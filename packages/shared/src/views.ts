@@ -71,7 +71,7 @@ export interface SavedViewDto {
   scopeProjectIds: string[];
   kind: ViewKind;
   name: string;
-  groupingField: BoardGroupField | null;
+  groupingField: BoardGroupingField | null;
   filters: ViewFiltersDto;
   sort: ViewSortDto[];
   hiddenColumns: string[];
@@ -87,7 +87,7 @@ export interface CreateSavedViewRequest {
   kind: ViewKind;
   scopeKind?: ViewScopeKind;
   scopeProjectIds?: string[];
-  groupingField?: BoardGroupField | null;
+  groupingField?: BoardGroupingField | null;
   filters?: ViewFiltersDto | null;
   sort?: ViewSortDto[] | ViewSortDto | null;
   hiddenColumns?: string[] | null;
@@ -100,7 +100,7 @@ export interface UpdateSavedViewRequest {
   kind?: ViewKind;
   scopeKind?: ViewScopeKind;
   scopeProjectIds?: string[];
-  groupingField?: BoardGroupField | null;
+  groupingField?: BoardGroupingField | null;
   filters?: ViewFiltersDto | null;
   sort?: ViewSortDto[] | ViewSortDto | null;
   hiddenColumns?: string[] | null;

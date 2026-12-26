@@ -3,6 +3,8 @@ import {
   makeProjectPermissionFlags,
   type BoardDto,
   type BoardGroupDto,
+  type FieldDefinitionDto,
+  type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
   type SavedViewDto,
   type TaskDto,
@@ -945,6 +947,21 @@ describe("view utils", () => {
       pinned: true,
     });
 
+    const customFieldPayload = buildSavedViewPayload({
+      name: "Stage Board",
+      kind: "board",
+      groupingField: "field:f-1",
+      filters: { archived: "active" },
+      sort: [],
+      hiddenColumns: [],
+      columnOrder: [],
+      pinned: false,
+      previousKind: "board",
+      previousGroupingField: "status",
+    });
+    expect(customFieldPayload.groupingField).toBe("field:f-1");
+    expect(customFieldPayload.columnOrder).toEqual([]);
+
     const tablePayload = buildSavedViewPayload({
       name: "Table",
       kind: "table",
@@ -1054,5 +1071,99 @@ describe("view utils", () => {
     const created = buildSavedViewPayload({ ...base, previousKind: null });
     expect(created.columnOrder).toEqual(["none", "urgent"]);
     expect(created.hiddenColumns).toEqual(["none"]);
+  });
+
+  it("groups multi-project boards by a custom field", () => {
+    const makeField = (
+      id: string,
+      type: FieldDefinitionDto["type"],
+      options: FieldDefinitionDto["options"] = [],
+    ): FieldDefinitionDto => ({
+      id,
+      workspaceId: "ws-1",
+      name: id,
+      type,
+      options,
+      createdBy: "u-1",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+      archivedAt: null,
+    });
+    const makeSetting = (field: FieldDefinitionDto, position: number): ProjectFieldSettingDto => ({
+      projectId: "p-1",
+      workspaceId: "ws-1",
+      fieldId: field.id,
+      field,
+      position,
+      visible: true,
+      label: null,
+      color: null,
+      icon: null,
+      required: false,
+      showOnCard: true,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    const selectSetting = makeSetting(
+      makeField("f-select", "select", [
+        { id: "o-1", label: "High", color: "#f00", icon: null },
+        { id: "none", label: "None option", color: null, icon: null },
+      ]),
+      0,
+    );
+    const multiSetting = makeSetting(
+      makeField("f-multi", "multi_select", [
+        { id: "o-1", label: "One", color: null, icon: null },
+        { id: "o-2", label: "Two", color: null, icon: null },
+      ]),
+      1,
+    );
+    const personSetting = makeSetting(makeField("f-person", "person"), 2);
+    const tasks = [makeTask({ id: "t-1" }), makeTask({ id: "t-2", projectId: "p-2" })];
+    const members = [
+      {
+        workspaceId: "ws-1",
+        userId: "u-1",
+        displayName: "Alice",
+        email: "a@example.com",
+        role: "member" as const,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      },
+    ];
+    const base = {
+      projectId: "p-1",
+      boardSettings: { defaultGroupField: "status", doneColumnId: null },
+      columns: [],
+      members,
+      tags: [],
+      tasks,
+      fieldSettings: [selectSetting, multiSetting, personSetting],
+      fieldValuesByTask: {
+        "t-1": { "f-select": "o-1", "f-multi": ["o-1", "o-2"], "f-person": "u-1" },
+        "t-2": { "f-select": "none", "f-multi": ["missing"], "f-person": "missing" },
+      },
+    };
+
+    const selectBoard = buildBoardFromTasks({ ...base, groupBy: "field:f-select" });
+    expect(selectBoard.groupBy).toBe("field:f-select");
+    expect(selectBoard.columns.map((group) => [group.key, group.title])).toEqual([
+      ["o-1", "High"],
+      ["value:none", "None option"],
+      ["none", "No value"],
+    ]);
+    expect(selectBoard.columns[0]?.tasks.map((task) => task.id)).toEqual(["t-1"]);
+    expect(selectBoard.columns[1]?.tasks.map((task) => task.id)).toEqual(["t-2"]);
+
+    const multiBoard = buildBoardFromTasks({ ...base, groupBy: "field:f-multi" });
+    expect(multiBoard.columns[0]?.tasks.map((task) => task.id)).toEqual(["t-1"]);
+    expect(multiBoard.columns[1]?.tasks.map((task) => task.id)).toEqual(["t-1"]);
+    expect(multiBoard.columns[2]?.tasks.map((task) => task.id)).toEqual(["t-2"]);
+
+    const personBoard = buildBoardFromTasks({ ...base, groupBy: "field:f-person" });
+    expect(personBoard.columns.map((group) => [group.key, group.title])).toEqual([
+      ["u-1", "Alice"],
+      ["none", "No value"],
+    ]);
+    expect(personBoard.columns[1]?.tasks.map((task) => task.id)).toEqual(["t-2"]);
   });
 });

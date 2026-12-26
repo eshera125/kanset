@@ -1,9 +1,10 @@
-import type {
-  ArchivedFilter,
-  BoardGroupField,
-  TaskDto,
-  ViewFiltersDto,
-  ViewSortDto,
+import {
+  validateBoardGroupField,
+  type ArchivedFilter,
+  type BoardGroupingField,
+  type TaskDto,
+  type ViewFiltersDto,
+  type ViewSortDto,
 } from "@kanset/shared";
 
 export const TASK_PAGE_LIMIT = 500;
@@ -105,7 +106,7 @@ export const buildMyTasksParams = (
 };
 
 export const buildBoardParams = (
-  groupBy: BoardGroupField,
+  groupBy: BoardGroupingField,
   archived?: ArchivedFilter,
 ): URLSearchParams => {
   const params = new URLSearchParams();
@@ -116,22 +117,7 @@ export const buildBoardParams = (
   return params;
 };
 
-export const defaultBoardGroupField = (configured: string): BoardGroupField => {
-  const value = configured
-    .trim()
-    .toLowerCase()
-    .replace(/[-_\s]/g, "");
-  if (value === "priority") {
-    return "priority";
-  }
-  if (value === "assignee" || value === "assignees") {
-    return "assignee";
-  }
-  if (value === "tag" || value === "tags") {
-    return "tag";
-  }
-  if (value === "responsible" || value === "responsibleuser") {
-    return "responsible";
-  }
-  return "status";
+export const defaultBoardGroupField = (configured: string): BoardGroupingField => {
+  const parsed = validateBoardGroupField(configured);
+  return parsed.ok ? parsed.value : "status";
 };

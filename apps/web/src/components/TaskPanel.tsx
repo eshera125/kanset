@@ -5,6 +5,7 @@ import {
   type ChecklistDto,
   type ColumnDto,
   type CommentDto,
+  type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
   type TagDto,
   type TaskDto,
@@ -13,12 +14,22 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { api } from "../api";
-import { errorMessage } from "../lib/errors";
+import { describeApiError, errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import {
+  buildFieldChips,
+  buildFieldEditorDrafts,
+  fieldEditorValue,
+  parseFieldEditorValue,
+  resolveFieldLabel,
+  toggleMultiSelectValue,
+  type FieldEditorValue,
+} from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { activityLabel, formatDateTime, summarizeActivityChanges } from "../lib/format";
 import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/view-utils";
+import { FieldChips } from "./FieldChips";
 
 interface TaskPanelProps {
   taskId: string;
@@ -82,6 +93,13 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
   const [projectTasks, setProjectTasks] = useState<TaskDto[]>([]);
   const [comments, setComments] = useState<CommentDto[]>([]);
   const [commentsError, setCommentsError] = useState<string | null>(null);
+  const [fieldSettings, setFieldSettings] = useState<ProjectFieldSettingDto[]>([]);
+  const [fieldValues, setFieldValues] = useState<Record<string, unknown>>({});
+  const [fieldDrafts, setFieldDrafts] = useState<Record<string, FieldEditorValue>>({});
+  const [fieldsLoading, setFieldsLoading] = useState(false);
+  const [fieldsError, setFieldsError] = useState<string | null>(null);
+  const [fieldSaving, setFieldSaving] = useState<Record<string, boolean>>({});
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string | null>>({});
   const [activity, setActivity] = useState<ActivityEventDto[]>([]);
   const [activityError, setActivityError] = useState<string | null>(null);
   const [metaVersion, setMetaVersion] = useState(0);
@@ -96,6 +114,7 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
   const mountedRef = useRef(true);
   const taskIdRef = useRef(taskId);
   const panelRef = useRef<HTMLElement | null>(null);
+  const fieldSavingRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -146,6 +165,14 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
     setCommentsError(null);
     setActivity([]);
     setActivityError(null);
+    setFieldSettings([]);
+    setFieldValues({});
+    setFieldDrafts({});
+    setFieldsLoading(false);
+    setFieldsError(null);
+    setFieldSaving({});
+    setFieldErrors({});
+    fieldSavingRef.current.clear();
     setActionError(null);
     setChecklistTitle("");
     setItemDrafts({});
@@ -175,6 +202,44 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
       cancelled = true;
     };
   }, [taskId]);
+
+  useEffect(() => {
+    const targetTaskId = task?.id;
+    const projectId = task?.projectId;
+    if (!targetTaskId || !projectId) {
+      return;
+    }
+    let cancelled = false;
+    setFieldsLoading(true);
+    setFieldsError(null);
+    Promise.all([api.listProjectFields(projectId), api.getTaskFieldValues(targetTaskId)])
+      .then(([settings, values]) => {
+        if (cancelled) {
+          return;
+        }
+        const visibleSettings = settings.filter((setting) => setting.visible);
+        setFieldSettings(settings);
+        setFieldValues(values.fieldValues);
+        setFieldDrafts(buildFieldEditorDrafts(visibleSettings, values.fieldValues));
+        setFieldErrors({});
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setFieldsError(errorMessage(caught));
+          setFieldSettings([]);
+          setFieldValues({});
+          setFieldDrafts({});
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setFieldsLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [task?.id, task?.projectId]);
 
   useEffect(() => {
     const projectId = task?.projectId;
@@ -827,6 +892,223 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
     );
   };
 
+  const commitFieldValue = async (setting: ProjectFieldSettingDto, rawValue: FieldEditorValue) => {
+    if (!task || !canEdit) {
+      return;
+    }
+    const fieldId = setting.fieldId;
+    if (fieldSavingRef.current.has(fieldId)) {
+      return;
+    }
+    const parsed = parseFieldEditorValue(
+      setting.field.type,
+      rawValue,
+      setting.field.options,
+      setting.required,
+    );
+    if (!parsed.ok) {
+      setFieldErrors((current) => ({
+        ...current,
+        [fieldId]: describeApiError(400, parsed.error),
+      }));
+      return;
+    }
+    const currentTaskId = task.id;
+    const previousValue = fieldValues[fieldId];
+    const previousDraft = fieldDrafts[fieldId];
+    fieldSavingRef.current.add(fieldId);
+    setFieldErrors((current) => ({ ...current, [fieldId]: null }));
+    setFieldSaving((current) => ({ ...current, [fieldId]: true }));
+    setFieldValues((current) => ({ ...current, [fieldId]: parsed.value }));
+    try {
+      const response = await api.updateTaskFieldValues(currentTaskId, {
+        values: { [fieldId]: parsed.value },
+      });
+      if (isCurrent(currentTaskId)) {
+        setFieldValues(response.fieldValues);
+        setFieldDrafts((current) => ({
+          ...current,
+          [fieldId]: fieldEditorValue(setting, response.fieldValues[fieldId]),
+        }));
+        setActivityVersion((value) => value + 1);
+        onChanged();
+      }
+    } catch (caught) {
+      if (isCurrent(currentTaskId)) {
+        setFieldValues((current) => {
+          const next = { ...current };
+          if (previousValue === undefined) {
+            delete next[fieldId];
+          } else {
+            next[fieldId] = previousValue;
+          }
+          return next;
+        });
+        setFieldDrafts((current) => ({
+          ...current,
+          [fieldId]: previousDraft ?? fieldEditorValue(setting, previousValue),
+        }));
+        setFieldErrors((current) => ({ ...current, [fieldId]: errorMessage(caught) }));
+      }
+    } finally {
+      fieldSavingRef.current.delete(fieldId);
+      if (isCurrent(currentTaskId)) {
+        setFieldSaving((current) => ({ ...current, [fieldId]: false }));
+      }
+    }
+  };
+
+  const renderFieldEditor = (setting: ProjectFieldSettingDto) => {
+    const fieldId = setting.fieldId;
+    const label = resolveFieldLabel(setting);
+    const requiredLabel = setting.required ? `${label} *` : label;
+    const saving = fieldSaving[fieldId] === true;
+    const disabled = !canEdit || saving;
+    const rawDraft = fieldDrafts[fieldId] ?? fieldEditorValue(setting, fieldValues[fieldId]);
+    const stringValue = typeof rawDraft === "string" ? rawDraft : "";
+    const multiValue = Array.isArray(rawDraft) ? rawDraft : [];
+    const boolValue = rawDraft === true;
+    const updateDraft = (value: FieldEditorValue) => {
+      setFieldDrafts((current) => ({ ...current, [fieldId]: value }));
+      setFieldErrors((current) => ({ ...current, [fieldId]: null }));
+    };
+    const commitString = (value: string) => {
+      if (value === fieldEditorValue(setting, fieldValues[fieldId])) {
+        return;
+      }
+      void commitFieldValue(setting, value);
+    };
+
+    switch (setting.field.type) {
+      case "text":
+      case "number":
+      case "date":
+      case "link": {
+        const inputType =
+          setting.field.type === "text"
+            ? "text"
+            : setting.field.type === "link"
+              ? "url"
+              : setting.field.type;
+        return (
+          <label className="field">
+            <span>{requiredLabel}</span>
+            <input
+              type={inputType}
+              step={setting.field.type === "number" ? "any" : undefined}
+              value={stringValue}
+              disabled={disabled}
+              placeholder={setting.field.type === "link" ? "https://" : undefined}
+              onChange={(event) => updateDraft(event.target.value)}
+              onBlur={(event) => commitString(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.currentTarget.blur();
+                }
+              }}
+            />
+          </label>
+        );
+      }
+      case "select":
+        return (
+          <label className="field">
+            <span>{requiredLabel}</span>
+            <select
+              value={stringValue}
+              disabled={disabled}
+              onChange={(event) => {
+                const next = event.target.value;
+                updateDraft(next);
+                void commitFieldValue(setting, next);
+              }}
+            >
+              <option value="">Не выбрано</option>
+              {setting.field.options.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        );
+      case "multi_select":
+        return (
+          <fieldset className="field task-field-editor" disabled={disabled}>
+            <legend>{requiredLabel}</legend>
+            {setting.field.options.length === 0 ? (
+              <span className="muted small">Варианты не заданы.</span>
+            ) : (
+              <div className="field-option-grid">
+                {setting.field.options.map((option) => (
+                  <label key={option.id} className="checkbox sticker-option">
+                    <input
+                      type="checkbox"
+                      checked={multiValue.includes(option.id)}
+                      disabled={disabled}
+                      onChange={() => {
+                        const next = toggleMultiSelectValue(multiValue, option.id);
+                        updateDraft(next);
+                        void commitFieldValue(setting, next);
+                      }}
+                    />
+                    <span style={option.color ? { color: option.color } : undefined}>
+                      {option.icon ? `${option.icon} ` : ""}
+                      {option.label}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </fieldset>
+        );
+      case "checkbox":
+        return (
+          <label className="checkbox task-field-checkbox">
+            <input
+              type="checkbox"
+              checked={boolValue}
+              disabled={disabled}
+              onChange={(event) => {
+                const next = event.target.checked;
+                updateDraft(next);
+                void commitFieldValue(setting, next);
+              }}
+            />
+            <span>{requiredLabel}</span>
+          </label>
+        );
+      case "person":
+        return (
+          <label className="field">
+            <span>{requiredLabel}</span>
+            <select
+              value={stringValue}
+              disabled={disabled}
+              onChange={(event) => {
+                const next = event.target.value;
+                updateDraft(next);
+                void commitFieldValue(setting, next);
+              }}
+            >
+              <option value="">Не выбран</option>
+              {stringValue && !members.some((member) => member.userId === stringValue) ? (
+                <option value={stringValue}>{nameForUser(stringValue)}</option>
+              ) : null}
+              {members.map((member) => (
+                <option key={member.userId} value={member.userId}>
+                  {member.displayName}
+                </option>
+              ))}
+            </select>
+          </label>
+        );
+    }
+  };
+
+  const visibleFieldSettings = fieldSettings.filter((setting) => setting.visible);
+
   return (
     <div
       className="panel-backdrop"
@@ -1068,6 +1350,34 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
                 Сохранить изменения
               </button>
             </div>
+
+            {fieldsLoading || fieldsError || visibleFieldSettings.length > 0 ? (
+              <section className="panel-section task-fields-section">
+                <h3>Поля задачи</h3>
+                {fieldsLoading ? <p className="muted small">Загрузка полей…</p> : null}
+                {fieldsError ? <p className="banner warning">{fieldsError}</p> : null}
+                {visibleFieldSettings.map((setting) => {
+                  const fieldId = setting.fieldId;
+                  const chips = buildFieldChips(setting, fieldValues[fieldId], { members });
+                  const saving = fieldSaving[fieldId] === true;
+                  const fieldError = fieldErrors[fieldId];
+                  return (
+                    <div key={fieldId} className="task-field-row">
+                      {chips.length > 0 ? (
+                        <FieldChips chips={chips} className="task-field-chips" />
+                      ) : null}
+                      {renderFieldEditor(setting)}
+                      {saving ? <span className="muted small">Сохранение…</span> : null}
+                      {fieldError ? (
+                        <span className="field-error small" role="alert">
+                          {fieldError}
+                        </span>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </section>
+            ) : null}
 
             <section className="panel-section">
               <h3>Родитель и подзадачи</h3>

@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ARCHIVED_FILTERS,
-  BOARD_GROUP_FIELDS,
   TASK_PRIORITIES,
   TASK_SORT_FIELDS,
   type ArchivedFilter,
   type BoardDto,
-  type BoardGroupField,
+  type BoardGroupingField,
   type ColumnDto,
+  type ProjectFieldSettingDto,
   type SortDirection,
   type TagDto,
   type TaskPriority,
@@ -19,8 +19,9 @@ import {
 } from "@kanset/shared";
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import { buildBoardGroupingOptions, isCustomFieldGroupingDragDisabled } from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
-import { BOARD_GROUP_LABELS, TASK_SORT_LABELS } from "../lib/format";
+import { TASK_SORT_LABELS } from "../lib/format";
 import {
   ARCHIVED_LABELS,
   buildBoardHiddenColumnOptions,
@@ -36,7 +37,7 @@ export interface SavedViewDialogData {
   name: string;
   kind: "board" | "table";
   scopeKind: "project" | "workspace";
-  groupingField: BoardGroupField;
+  groupingField: BoardGroupingField;
   filters: ViewFiltersDto;
   sort: ViewSortDto[];
   hiddenColumns: string[];
@@ -48,7 +49,7 @@ interface SavedViewDialogProps {
   initialName: string;
   initialKind: ViewKind;
   initialScopeKind: "project" | "workspace";
-  initialGroupingField: BoardGroupField;
+  initialGroupingField: BoardGroupingField;
   initialFiltersByKind: Record<"board" | "table", ViewFiltersDto>;
   initialSortByKind: Record<"board" | "table", ViewSortDto[]>;
   initialHiddenColumns: string[];
@@ -57,6 +58,7 @@ interface SavedViewDialogProps {
   columns: ColumnDto[];
   members: WorkspaceMemberDto[];
   tags: TagDto[];
+  fieldSettings: readonly ProjectFieldSettingDto[];
   onSubmit: (data: SavedViewDialogData) => Promise<void>;
   onClose: () => void;
 }
@@ -82,6 +84,7 @@ export function SavedViewDialog({
   columns,
   members,
   tags,
+  fieldSettings,
   onSubmit,
   onClose,
 }: SavedViewDialogProps) {
@@ -89,7 +92,7 @@ export function SavedViewDialog({
   const [name, setName] = useState(initialName);
   const [kind, setKind] = useState<"board" | "table">(startKind);
   const [scopeKind, setScopeKind] = useState<"project" | "workspace">(initialScopeKind);
-  const [groupingField, setGroupingField] = useState<BoardGroupField>(initialGroupingField);
+  const [groupingField, setGroupingField] = useState<BoardGroupingField>(initialGroupingField);
   const [filters, setFilters] = useState<ViewFiltersDto>(() => ({
     ...initialFiltersByKind[startKind],
   }));
@@ -124,7 +127,7 @@ export function SavedViewDialog({
     });
   }, []);
 
-  const boardOptionsForGroup = (nextGroupBy: BoardGroupField): HiddenColumnOption[] =>
+  const boardOptionsForGroup = (nextGroupBy: BoardGroupingField): HiddenColumnOption[] =>
     buildBoardHiddenColumnOptions({
       groupBy: nextGroupBy,
       activeBoard,
@@ -134,6 +137,8 @@ export function SavedViewDialog({
     });
 
   const options = kind === "board" ? boardOptionsForGroup(groupingField) : TABLE_HIDDEN_OPTIONS;
+  const groupingOptions = buildBoardGroupingOptions(fieldSettings, groupingField);
+  const dragDisabled = isCustomFieldGroupingDragDisabled(groupingField);
   const primarySort: ViewSortDto = sort[0] ?? { field: "position", direction: "asc" };
 
   const patchFilters = (patch: Partial<ViewFiltersDto>) => {
@@ -163,7 +168,7 @@ export function SavedViewDialog({
     setSort([...initialSortByKind[nextKind]]);
   };
 
-  const changeGroupingField = (nextGroupingField: BoardGroupField) => {
+  const changeGroupingField = (nextGroupingField: BoardGroupingField) => {
     const nextOptions = boardOptionsForGroup(nextGroupingField);
     setHiddenColumns((current) => {
       const next = resolveDialogHiddenColumns({
@@ -273,14 +278,21 @@ export function SavedViewDialog({
                 <span>Группировка</span>
                 <select
                   value={groupingField}
-                  onChange={(event) => changeGroupingField(event.target.value as BoardGroupField)}
+                  onChange={(event) =>
+                    changeGroupingField(event.target.value as BoardGroupingField)
+                  }
                 >
-                  {BOARD_GROUP_FIELDS.map((field) => (
-                    <option key={field} value={field}>
-                      {BOARD_GROUP_LABELS[field]}
+                  {groupingOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
                     </option>
                   ))}
                 </select>
+                {dragDisabled ? (
+                  <span className="muted small">
+                    Перетаскивание карточек между колонками недоступно для этой группировки.
+                  </span>
+                ) : null}
               </label>
             ) : null}
           </div>

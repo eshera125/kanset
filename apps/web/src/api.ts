@@ -12,13 +12,20 @@ import type {
   CreateChecklistItemRequest,
   CreateChecklistRequest,
   CreateCommentRequest,
+  CreateFieldRequest,
   CreateProjectRequest,
   CreateSavedViewRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
+  FieldDefinitionDto,
+  FieldDefinitionListResponse,
+  FieldDefinitionResponse,
   LoginRequest,
   MeResponse,
   ProjectDto,
+  ProjectFieldSettingDto,
+  ProjectFieldSettingsRequest,
+  ProjectFieldSettingsResponse,
   ProjectListResponse,
   ProjectPermissionsDto,
   ProjectPermissionsResponse,
@@ -32,9 +39,12 @@ import type {
   TagListResponse,
   TaskActivityResponse,
   TaskDto,
+  TaskFieldValuesDto,
+  TaskFieldValuesRequest,
   TaskListResponse,
   TaskResponse,
   UpdateChecklistItemRequest,
+  UpdateFieldRequest,
   UpdateProjectRequest,
   UpdateSavedViewRequest,
   UpdateTaskRequest,
@@ -48,7 +58,7 @@ import type {
 import { ApiError } from "./lib/errors";
 
 interface RequestOptions {
-  readonly method?: "GET" | "POST" | "PATCH" | "DELETE";
+  readonly method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
   readonly body?: unknown;
   readonly query?: URLSearchParams;
 }
@@ -100,6 +110,9 @@ const ok = <T>(path: string, body: unknown): Promise<T> =>
 
 const patch = <T>(path: string, body: unknown): Promise<T> =>
   request<T>(path, { method: "PATCH", body });
+
+const put = <T>(path: string, body: unknown): Promise<T> =>
+  request<T>(path, { method: "PUT", body });
 
 const remove = <T>(path: string): Promise<T> => request<T>(path, { method: "DELETE" });
 
@@ -263,6 +276,55 @@ export const api = {
     remove<{ ok: boolean }>(`/api/views/${segment(viewId)}`).then(() => undefined),
   getViewTasks: (viewId: string, query: URLSearchParams): Promise<SavedViewTasksResponse> =>
     request<SavedViewTasksResponse>(`/api/views/${segment(viewId)}/tasks`, { query }),
+
+  listFields: (workspaceId: string, includeArchived = false): Promise<FieldDefinitionDto[]> => {
+    const query = new URLSearchParams();
+    if (includeArchived) {
+      query.set("includeArchived", "true");
+    }
+    return request<FieldDefinitionListResponse>(
+      `/api/workspaces/${segment(workspaceId)}/fields`,
+      query.toString().length > 0 ? { query } : {},
+    ).then((res) => res.fields);
+  },
+  createField: (workspaceId: string, input: CreateFieldRequest): Promise<FieldDefinitionDto> =>
+    ok<FieldDefinitionResponse>(`/api/workspaces/${segment(workspaceId)}/fields`, input).then(
+      (res) => res.field,
+    ),
+  updateField: (fieldId: string, input: UpdateFieldRequest): Promise<FieldDefinitionDto> =>
+    patch<FieldDefinitionResponse>(`/api/fields/${segment(fieldId)}`, input).then(
+      (res) => res.field,
+    ),
+  deleteField: (fieldId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/fields/${segment(fieldId)}`).then(() => undefined),
+  listProjectFields: (projectId: string): Promise<ProjectFieldSettingDto[]> =>
+    request<ProjectFieldSettingsResponse>(`/api/projects/${segment(projectId)}/fields`).then(
+      (res) => res.fields,
+    ),
+  updateProjectFields: (
+    projectId: string,
+    input: ProjectFieldSettingsRequest,
+    method: "PUT" | "PATCH" = "PUT",
+  ): Promise<ProjectFieldSettingDto[]> => {
+    const path = `/api/projects/${segment(projectId)}/fields`;
+    if (method === "PATCH") {
+      return patch<ProjectFieldSettingsResponse>(path, input).then((res) => res.fields);
+    }
+    return put<ProjectFieldSettingsResponse>(path, input).then((res) => res.fields);
+  },
+  getTaskFieldValues: (taskId: string): Promise<TaskFieldValuesDto> =>
+    request<TaskFieldValuesDto>(`/api/tasks/${segment(taskId)}/fields`),
+  updateTaskFieldValues: (
+    taskId: string,
+    input: TaskFieldValuesRequest,
+    method: "PUT" | "PATCH" = "PATCH",
+  ): Promise<TaskFieldValuesDto> => {
+    const path = `/api/tasks/${segment(taskId)}/fields`;
+    if (method === "PUT") {
+      return put<TaskFieldValuesDto>(path, input);
+    }
+    return patch<TaskFieldValuesDto>(path, input);
+  },
 
   myTasks: (query: URLSearchParams): Promise<TaskListResponse> =>
     request<TaskListResponse>("/api/me/tasks", { query }),

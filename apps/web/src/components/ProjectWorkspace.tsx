@@ -8,15 +8,17 @@ import {
 } from "react";
 import {
   ARCHIVED_FILTERS,
-  BOARD_GROUP_FIELDS,
   TASK_PRIORITIES,
   TASK_SORT_FIELDS,
+  customFieldIdFromGroupField,
+  isCustomFieldGroupField,
   type ArchivedFilter,
   type BoardDto,
   type BoardGroupDto,
-  type BoardGroupField,
+  type BoardGroupingField,
   type ColumnDto,
   type ProjectDto,
+  type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
   type SavedViewDto,
   type SortDirection,
@@ -34,7 +36,12 @@ import {
 import { api } from "../api";
 import { calendarScopeKey } from "../lib/calendar";
 import { errorMessage } from "../lib/errors";
-import { BOARD_GROUP_LABELS, TASK_SORT_LABELS } from "../lib/format";
+import { TASK_SORT_LABELS } from "../lib/format";
+import {
+  buildBoardGroupingOptions,
+  canManageProjectFields as hasManageFieldsPermission,
+  canManageWorkspaceFields,
+} from "../lib/fields";
 import {
   buildBoardParams,
   buildPaginationParams,
@@ -58,6 +65,7 @@ import {
 import type { ResolvedTheme } from "../lib/theme";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
+import { FieldSettingsPanel } from "./FieldSettingsPanel";
 import { NewTaskModal } from "./NewTaskModal";
 import { SavedViewDialog, type SavedViewDialogData } from "./SavedViewDialog";
 import { TableView } from "./TableView";
@@ -98,6 +106,8 @@ export function ProjectWorkspace({
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
   const defaultGroupField = defaultBoardGroupField(project.boardSettings.defaultGroupField);
+  const resolveViewGrouping = (value: SavedViewDto["groupingField"]): BoardGroupingField =>
+    value ?? defaultGroupField;
   const [tab, setTab] = useState<WorkspaceTab>("board");
   const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
   const [tags, setTags] = useState<TagDto[]>([]);
@@ -112,7 +122,14 @@ export function ProjectWorkspace({
   const [views, setViews] = useState<SavedViewDto[]>([]);
   const [viewsError, setViewsError] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<SavedViewDto | null>(null);
-  const [boardGroupBy, setBoardGroupBy] = useState<BoardGroupField>(defaultGroupField);
+  const [fieldSettings, setFieldSettings] = useState<ProjectFieldSettingDto[]>([]);
+  const [fieldsLoaded, setFieldsLoaded] = useState(false);
+  const [fieldValuesByTask, setFieldValuesByTask] = useState<
+    Record<string, Record<string, unknown>>
+  >({});
+  const [fieldsVersion, setFieldsVersion] = useState(0);
+  const [fieldsOpen, setFieldsOpen] = useState(false);
+  const [boardGroupBy, setBoardGroupBy] = useState<BoardGroupingField>(defaultGroupField);
   const [boardFilters, setBoardFilters] = useState<ViewFiltersDto>(defaultFilters);
   const [boardSort, setBoardSort] = useState<ViewSortDto[]>(defaultSort);
   const [boardSearchDraft, setBoardSearchDraft] = useState("");
@@ -241,6 +258,41 @@ export function ProjectWorkspace({
       cancelled = true;
     };
   }, [project.id, workspace.id, loadViews, refreshToken]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setFieldsLoaded(false);
+    api
+      .listProjectFields(project.id)
+      .then((list) => {
+        if (!cancelled) {
+          setFieldSettings(list);
+          setFieldsLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFieldSettings([]);
+          setFieldsLoaded(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [project.id, refreshToken, fieldsVersion]);
+
+  useEffect(() => {
+    if (!fieldsLoaded || !isCustomFieldGroupField(boardGroupBy)) {
+      return;
+    }
+    const fieldId = customFieldIdFromGroupField(boardGroupBy);
+    const enabled =
+      fieldId !== null &&
+      fieldSettings.some((setting) => setting.fieldId === fieldId && setting.visible);
+    if (!enabled) {
+      setBoardGroupBy(defaultGroupField);
+    }
+  }, [fieldsLoaded, fieldSettings, boardGroupBy, defaultGroupField]);
 
   useEffect(() => {
     setBoardSearchDraft(boardFilters.search ?? "");
@@ -440,7 +492,7 @@ export function ProjectWorkspace({
     if (view.kind === "board") {
       setActiveView(view);
       setTab("board");
-      setBoardGroupBy(view.groupingField ?? defaultGroupField);
+      setBoardGroupBy(resolveViewGrouping(view.groupingField));
       setBoardFilters({ ...view.filters, archived: view.filters.archived ?? "active" });
       setBoardSort(view.sort.length > 0 ? view.sort : defaultSort());
       setShowHiddenColumns(false);
@@ -535,6 +587,8 @@ export function ProjectWorkspace({
             members,
             tags,
             projects: projectList,
+            fieldSettings,
+            fieldValuesByTask,
             tasks: multiBoardTasks,
           })
         : null;
@@ -551,7 +605,68 @@ export function ProjectWorkspace({
     members,
     tags,
     projectList,
+    fieldSettings,
+    fieldValuesByTask,
     board,
+  ]);
+
+  const trackedFieldIdsKey = useMemo(() => {
+    const ids = fieldSettings
+      .filter((setting) => setting.visible && setting.showOnCard)
+      .map((setting) => setting.fieldId);
+    if (isCustomFieldGroupField(boardGroupBy)) {
+      const groupingFieldId = customFieldIdFromGroupField(boardGroupBy);
+      if (
+        groupingFieldId &&
+        fieldSettings.some((setting) => setting.fieldId === groupingFieldId && setting.visible) &&
+        !ids.includes(groupingFieldId)
+      ) {
+        ids.push(groupingFieldId);
+      }
+    }
+    return ids.join("|");
+  }, [fieldSettings, boardGroupBy]);
+  const cardTaskIds = useMemo(() => {
+    if (!activeBoard) {
+      return [];
+    }
+    const ids = new Set<string>();
+    for (const group of activeBoard.columns) {
+      for (const task of group.tasks) {
+        ids.add(task.id);
+      }
+    }
+    return [...ids].sort();
+  }, [activeBoard]);
+  const cardTaskIdsKey = cardTaskIds.join("|");
+
+  useEffect(() => {
+    if (!permissionsReady || trackedFieldIdsKey.length === 0 || cardTaskIdsKey.length === 0) {
+      setFieldValuesByTask({});
+      return;
+    }
+    let cancelled = false;
+    const requests = cardTaskIdsKey.split("|").map((taskId) =>
+      api
+        .getTaskFieldValues(taskId)
+        .then((response) => [taskId, response.fieldValues] as const)
+        .catch(() => [taskId, {} as Record<string, unknown>] as const),
+    );
+    Promise.all(requests).then((entries) => {
+      if (!cancelled) {
+        setFieldValuesByTask(Object.fromEntries(entries));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    permissionsReady,
+    project.id,
+    trackedFieldIdsKey,
+    cardTaskIdsKey,
+    refreshToken,
+    fieldsVersion,
   ]);
 
   const handleDialogSubmit = async (data: SavedViewDialogData) => {
@@ -566,7 +681,7 @@ export function ProjectWorkspace({
             : [],
       previousKind: editingView?.kind ?? null,
       previousGroupingField:
-        editingView?.kind === "board" ? (editingView.groupingField ?? defaultGroupField) : null,
+        editingView?.kind === "board" ? resolveViewGrouping(editingView.groupingField) : null,
     });
     if (dialogMode === "edit" && activeView) {
       const updated = await api.updateView(activeView.id, base);
@@ -757,7 +872,7 @@ export function ProjectWorkspace({
     dialogMode === "edit" && activeView && activeView.scopeKind === "workspace"
       ? "workspace"
       : "project";
-  const dialogInitialGrouping: BoardGroupField = boardGroupBy;
+  const dialogInitialGrouping: BoardGroupingField = boardGroupBy;
   const dialogInitialFiltersByKind: Record<"board" | "table", ViewFiltersDto> = {
     board: boardFilters,
     table: tableFilters,
@@ -771,7 +886,7 @@ export function ProjectWorkspace({
       ? resolveDialogHiddenColumns({
           kind: dialogInitialKind === "table" ? "table" : "board",
           groupingField: dialogInitialGrouping,
-          previousGroupingField: activeView.groupingField ?? defaultGroupField,
+          previousGroupingField: resolveViewGrouping(activeView.groupingField),
           hiddenColumns: activeView.hiddenColumns,
           options: buildBoardHiddenColumnOptions({
             groupBy: dialogInitialGrouping,
@@ -788,6 +903,11 @@ export function ProjectWorkspace({
 
   const canCreateTasks = permissions?.projectFlags.edit_tasks ?? false;
   const canManageProjectBoard = permissions?.projectFlags.manage_board ?? false;
+  const canManageProjectFields = hasManageFieldsPermission(permissions);
+  const canManageWorkspaceFieldsRole = canManageWorkspaceFields(workspace.role);
+  const handleFieldsChanged = () => {
+    setFieldsVersion((value) => value + 1);
+  };
   const canManageViewItem = (view: SavedViewDto): boolean =>
     canManageSavedView(view, currentUserId, workspace.role, canManageProjectBoard);
   const canManageActiveView = activeView ? canManageViewItem(activeView) : false;
@@ -861,7 +981,7 @@ export function ProjectWorkspace({
           hiddenColumns: resolveDialogHiddenColumns({
             kind: "board",
             groupingField: activeBoard.groupBy,
-            previousGroupingField: activeBoardView.groupingField ?? defaultGroupField,
+            previousGroupingField: resolveViewGrouping(activeBoardView.groupingField),
             hiddenColumns: activeBoardView.hiddenColumns,
             options: buildBoardHiddenColumnOptions({
               groupBy: activeBoard.groupBy,
@@ -872,7 +992,7 @@ export function ProjectWorkspace({
             }),
           }),
           columnOrder:
-            (activeBoardView.groupingField ?? defaultGroupField) === activeBoard.groupBy
+            resolveViewGrouping(activeBoardView.groupingField) === activeBoard.groupBy
               ? activeBoardView.columnOrder
               : [],
         }
@@ -974,11 +1094,11 @@ export function ProjectWorkspace({
           <span>Группировка</span>
           <select
             value={boardGroupBy}
-            onChange={(event) => setBoardGroupBy(event.target.value as BoardGroupField)}
+            onChange={(event) => setBoardGroupBy(event.target.value as BoardGroupingField)}
           >
-            {BOARD_GROUP_FIELDS.map((field) => (
-              <option key={field} value={field}>
-                {BOARD_GROUP_LABELS[field]}
+            {buildBoardGroupingOptions(fieldSettings, boardGroupBy).map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
               </option>
             ))}
           </select>
@@ -1171,6 +1291,12 @@ export function ProjectWorkspace({
           <span className="muted small">Готовая колонка настроена</span>
         ) : null}
       </div>
+      {isCustomFieldGroupField(boardGroupBy) ? (
+        <p className="board-hint muted small" role="note">
+          Группировка по пользовательскому полю: перетаскивание карточек недоступно. Откройте
+          задачу, чтобы изменить поле.
+        </p>
+      ) : null}
       {boardError ? (
         <div className="banner error">
           <span>{boardError}</span>
@@ -1197,6 +1323,8 @@ export function ProjectWorkspace({
           columnsByProject={columnsByProject}
           userId={permissions?.userId ?? ""}
           movingTaskId={movingTaskId}
+          fieldSettings={fieldSettings}
+          fieldValuesByTask={fieldValuesByTask}
           onOpenTask={onOpenTask}
           onMove={(task, source, target) => {
             void handleMoveTask(task, source, target);
@@ -1283,6 +1411,15 @@ export function ProjectWorkspace({
           <h1 className="project-title">{project.name}</h1>
         </div>
         <div className="topbar-actions">
+          <button
+            type="button"
+            className="ghost"
+            aria-expanded={fieldsOpen}
+            aria-controls="project-fields-panel"
+            onClick={() => setFieldsOpen(true)}
+          >
+            Поля
+          </button>
           <button
             type="button"
             className="ghost"
@@ -1394,6 +1531,16 @@ export function ProjectWorkspace({
           onCreated={handleCreatedTask}
         />
       ) : null}
+      {fieldsOpen ? (
+        <FieldSettingsPanel
+          project={project}
+          workspace={workspace}
+          canManageProjectFields={canManageProjectFields}
+          canManageWorkspaceFields={canManageWorkspaceFieldsRole}
+          onClose={() => setFieldsOpen(false)}
+          onFieldsChanged={handleFieldsChanged}
+        />
+      ) : null}
       {dialogMode ? (
         <SavedViewDialog
           key={`${dialogMode}:${activeView?.id ?? "new"}:${tab}:${boardGroupBy}`}
@@ -1410,6 +1557,7 @@ export function ProjectWorkspace({
           columns={columns}
           members={members}
           tags={tags}
+          fieldSettings={fieldSettings}
           onSubmit={handleDialogSubmit}
           onClose={() => setDialogMode(null)}
         />

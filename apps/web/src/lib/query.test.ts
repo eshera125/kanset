@@ -104,6 +104,7 @@ describe("query helpers", () => {
     expect(defaultBoardGroupField("assignees")).toBe("assignee");
     expect(defaultBoardGroupField("tags")).toBe("tag");
     expect(defaultBoardGroupField("responsible_user")).toBe("responsible");
+    expect(defaultBoardGroupField("field:Field-1")).toBe("field:Field-1");
     expect(defaultBoardGroupField("unknown")).toBe("status");
   });
 

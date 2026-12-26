@@ -1,18 +1,22 @@
 import { useState } from "react";
-import type {
-  BoardGroupDto,
-  BoardGroupingField,
-  ColumnDto,
-  ProjectPermissionsDto,
-  TaskDto,
-  WorkspaceMemberDto,
+import {
+  isCustomFieldGroupField,
+  type BoardGroupDto,
+  type BoardGroupingField,
+  type ColumnDto,
+  type ProjectFieldSettingDto,
+  type ProjectPermissionsDto,
+  type TaskDto,
+  type WorkspaceMemberDto,
 } from "@kanset/shared";
+import { buildCardFieldChips } from "../lib/fields";
 import { formatDueDate } from "../lib/format";
 import {
   buildBoardMoveRequest,
   PRIORITY_LABELS,
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
+import { FieldChips } from "./FieldChips";
 
 interface BoardViewProps {
   groups: BoardGroupDto[];
@@ -22,6 +26,8 @@ interface BoardViewProps {
   columnsByProject: Readonly<Record<string, readonly Pick<ColumnDto, "id">[] | undefined>>;
   userId: string;
   movingTaskId: string | null;
+  fieldSettings?: readonly ProjectFieldSettingDto[];
+  fieldValuesByTask?: Readonly<Record<string, Record<string, unknown> | undefined>>;
   onOpenTask: (taskId: string) => void;
   onMove: (task: TaskDto, source: BoardGroupDto, target: BoardGroupDto) => void;
 }
@@ -39,6 +45,8 @@ export function BoardView({
   columnsByProject,
   userId,
   movingTaskId,
+  fieldSettings = [],
+  fieldValuesByTask = {},
   onOpenTask,
   onMove,
 }: BoardViewProps) {
@@ -46,8 +54,10 @@ export function BoardView({
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
   const nameFor = (id: string): string => memberNames.get(id) ?? id;
+  const fieldGrouping = isCustomFieldGroupField(groupBy);
   const canEditTask = (task: TaskDto): boolean =>
     movingTaskId === null &&
+    !fieldGrouping &&
     resolveTaskFlagsByProject(permissionsByProject, task, userId).edit_tasks;
 
   if (groups.length === 0) {
@@ -59,7 +69,7 @@ export function BoardView({
   }
 
   return (
-    <div className="board-scroll">
+    <div className={`board-scroll ${fieldGrouping ? "field-grouping-board" : ""}`.trim()}>
       <div className="board">
         {groups.map((group) => {
           const canDrop =
@@ -135,10 +145,22 @@ export function BoardView({
                       buildBoardMoveRequest(task, groupBy, group.key, target, columnsByProject) !==
                         null,
                   );
+                  const fieldChips = buildCardFieldChips(
+                    fieldSettings,
+                    fieldValuesByTask[task.id],
+                    { members },
+                  );
+                  const cardClass = [
+                    "task-card",
+                    movingTaskId === task.id ? "moving" : "",
+                    fieldGrouping ? "field-grouping" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ");
                   return (
                     <article
                       key={task.id}
-                      className={`task-card ${movingTaskId === task.id ? "moving" : ""}`}
+                      className={cardClass}
                       role="button"
                       tabIndex={0}
                       draggable={canEdit}
@@ -177,7 +199,10 @@ export function BoardView({
                         {task.archivedAt ? <span className="chip archived">архив</span> : null}
                       </div>
                       <p className="card-title">{task.title}</p>
-                      {task.dueDate || task.assignees.length > 0 || task.tags.length > 0 ? (
+                      {task.dueDate ||
+                      task.assignees.length > 0 ||
+                      task.tags.length > 0 ||
+                      fieldChips.length > 0 ? (
                         <div className="card-meta">
                           {task.dueDate ? (
                             <span className="chip due">
@@ -198,6 +223,7 @@ export function BoardView({
                               {tag.name}
                             </span>
                           ))}
+                          <FieldChips chips={fieldChips} />
                         </div>
                       ) : null}
                       {canEdit && moveOptions.length > 0 ? (
