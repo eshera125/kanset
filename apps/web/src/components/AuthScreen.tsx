@@ -10,7 +10,7 @@ import { api } from "../api";
 import { describeApiError, errorMessage } from "../lib/errors";
 
 interface AuthScreenProps {
-  onAuthenticated: (user: UserDto) => Promise<void> | void;
+  onAuthenticated: (user: UserDto, token?: string) => Promise<void> | void;
 }
 
 const unwrapValidation = <T,>(result: ValidationResult<T>): T => {
@@ -41,10 +41,10 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           password: validPassword,
           displayName: validName,
         });
-        await onAuthenticated(response.user);
+        await onAuthenticated(response.user, response.token);
       } else {
         const response = await api.login({ email: validEmail, password: validPassword });
-        await onAuthenticated(response.user);
+        await onAuthenticated(response.user, response.token);
       }
     } catch (caught) {
       setError(errorMessage(caught));

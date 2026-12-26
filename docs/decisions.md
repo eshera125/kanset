@@ -37,6 +37,7 @@ spec is normative; this log explains the reasoning.
 | D30 | Views: migration v6 (saved_views, columns.hidden); subset multi-project view access; sub-project scope deferred; board move via updateTask; virtual My tasks.                            |
 | D31 | Sync: Hocuspocus on `/sync` (HTTP upgrade), per-entity docs, ACL (workspace/project/task, note/view reserved), read-only viewers, own_only, live revocation, persistence hook.           |
 | D32 | Phase 1.6b: SQLite Yjs store `yjs_documents` (v7), atomic `BEGIN IMMEDIATE` save+materialize, `SyncMaterializer` mappings and rebuild.                                                   |
+| D33 | Phase 1.6c: client sync (`apps/web/src/sync`): Yjs/Hocuspocus provider, IndexedDB offline store, revocation/logout cleanup, status indicator and `/sync` WS proxy.                       |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -325,3 +326,46 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
   without deleting workspaces/projects or auth tables; corrupt/invalid documents are
   reported in `skipped` and do not abort the rest. `rebuildDocument` replays one stored
   document; `materializeDocument` applies an explicit Y.Doc/update (transactional).
+
+## D33: Client sync layer — Hocuspocus provider, IndexedDB and offline-first UI integration
+
+- **Module layout**: `apps/web/src/sync/documents.ts` builds canonical entity document
+  names (`workspace:<id>`, `project:<id>`, `task:<id>`, `view:<id>`);
+  `apps/web/src/sync/store.ts` implements the local store; `apps/web/src/sync/client.ts`
+  owns per-document providers, persistence, status and cleanup.
+- **Transport**: each open document gets its own `HocuspocusProviderWebsocket` +
+  `@hocuspocus/provider` connection to the server gateway `/sync` (one WebSocket per
+  document). The token is supplied through the provider `token` option payload and the
+  httpOnly session cookie remains the fallback when no token is available (e.g. after a
+  page reload). Separate sockets allow targeted document teardown on revocation instead of
+  dropping unrelated documents. Provider backoff is configured with exponential delay,
+  jitter and retries; browser `online`/`offline` events disconnect and reconnect the
+  sockets explicitly.
+- **Local persistence**: a small native IndexedDB adapter is used instead of
+  `y-indexeddb` so all documents share one database (`kanset-sync-documents`, object store
+  `documents`) that holds the latest full Yjs state (`ArrayBuffer`) per accessible team
+  document. Document updates (local offline edits and accepted remote updates) are queued
+  in order and saved; opening a document applies its stored state before connecting, so
+  offline edits survive reloads and are sent to the gateway on reconnect. Yjs handles
+  merging naturally; no custom offline operation queue is maintained.
+- **Revocation and logout**: authentication failures (`unauthorized`,
+  `document_not_found`, `workspace_not_team`, `forbidden`, `auth_failed`), server close
+  code `4403` / close reasons such as `access_revoked`, and explicit document close tear
+  down the provider/doc; revocations and auth denials delete that document from IndexedDB.
+  Logout (`SyncClient.signOut` / clearing local data) closes all documents and clears the
+  entire IndexedDB store. Corrupt local updates are discarded instead of blocking open.
+- **UI integration (minimal)**: `App` creates the sync client after authentication, stops
+  it when the user becomes unauthenticated, calls `signOut` on logout, and opens
+  `project:<id>` while a team project is selected (no board rewrite to Yjs; REST views
+  continue to work). `Sidebar` shows an accessible status pill (`Офлайн`,
+  `Подключение…`, `Онлайн`, `Синхронизация…`) driven by `SyncStatus`
+  (`offline | connecting | connected | syncing`).
+- **Dev proxy**: `vite.config.ts` proxies `/sync` to `ws://localhost:3000` with
+  `ws: true` and default `changeOrigin: false`, preserving `Origin === Host` so cookie
+  authentication passes the gateway same-host check.
+- **Tests**: Vitest tests in `apps/web/src/sync/sync.test.ts` use `fake-indexeddb` and an
+  ephemeral mock Hocuspocus WebSocket server to cover IndexedDB restart persistence,
+  two-client offline merge/reconnect, online/offline status transitions, denial/revocation
+  cleanup and logout cleanup. Server-side REST and gateway behavior remain unchanged; no
+  document-list endpoint was added because the minimal UI opens the selected project
+  document directly.

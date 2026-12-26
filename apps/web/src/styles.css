@@ -406,6 +406,42 @@ ul {
   color: var(--muted);
 }
 
+.sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.08);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.sync-pill.sync-connected {
+  color: var(--success);
+  border-color: rgba(74, 222, 128, 0.4);
+}
+
+.sync-pill.sync-connecting,
+.sync-pill.sync-syncing {
+  color: var(--warning);
+  border-color: rgba(251, 191, 36, 0.4);
+}
+
+.sync-pill.sync-offline {
+  color: var(--muted);
+}
+
 .sidebar-section {
   display: grid;
   gap: 8px;

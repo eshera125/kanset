@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { api } from "./api";
 import { AuthScreen } from "./components/AuthScreen";
@@ -8,6 +8,8 @@ import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { Sidebar } from "./components/Sidebar";
 import { TaskPanel } from "./components/TaskPanel";
 import { ApiError, errorMessage } from "./lib/errors";
+import { SyncClient, type SyncStatus } from "./sync/client";
+import { projectDocumentName } from "./sync/documents";
 
 const SELECTED_WORKSPACE_KEY = "kanset.selectedWorkspace";
 const SELECTED_PROJECT_KEY = "kanset.selectedProject";
@@ -54,6 +56,9 @@ export function App() {
   const [navMode, setNavMode] = useState<NavMode>("project");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
+  const authTokenRef = useRef<string | null>(null);
+  const syncClientRef = useRef<SyncClient | null>(null);
 
   const loadWorkspaces = useCallback(async (preferredId?: string) => {
     setWorkspacesLoading(true);
@@ -111,6 +116,30 @@ export function App() {
       cancelled = true;
     };
   }, [bootAttempt, loadWorkspaces]);
+
+  useEffect(() => {
+    if (!user) {
+      const existing = syncClientRef.current;
+      syncClientRef.current = null;
+      if (existing) {
+        void existing.shutdown();
+      }
+      setSyncStatus("offline");
+      return;
+    }
+    const client = new SyncClient({ token: authTokenRef.current });
+    syncClientRef.current = client;
+    setSyncStatus(client.status);
+    const unsubscribe = client.onStatusChange(setSyncStatus);
+    client.start();
+    return () => {
+      unsubscribe();
+      if (syncClientRef.current === client) {
+        syncClientRef.current = null;
+      }
+      void client.shutdown();
+    };
+  }, [user?.id]);
 
   useEffect(() => {
     if (selectedWorkspaceId) {
@@ -178,7 +207,23 @@ export function App() {
   const selectedProject = projects.find((item) => item.id === selectedProjectId) ?? null;
   const teamWorkspaces = workspaces.filter((item) => item.kind === "team");
 
-  const handleAuthenticated = async (nextUser: UserDto) => {
+  useEffect(() => {
+    const client = syncClientRef.current;
+    if (!client || !user || navMode !== "project" || !selectedWorkspace || !selectedProject) {
+      return;
+    }
+    if (selectedWorkspace.kind !== "team") {
+      return;
+    }
+    const documentName = projectDocumentName(selectedProject.id);
+    void client.openDocument(documentName).catch(() => undefined);
+    return () => {
+      void client.closeDocument(documentName);
+    };
+  }, [user?.id, navMode, selectedWorkspace?.id, selectedWorkspace?.kind, selectedProject?.id]);
+
+  const handleAuthenticated = async (nextUser: UserDto, token?: string) => {
+    authTokenRef.current = token ?? null;
     setUser(nextUser);
     setBootError(null);
     setBooting(false);
@@ -190,6 +235,15 @@ export function App() {
       await api.logout();
     } catch {
       // local session cleanup still happens
+    }
+    authTokenRef.current = null;
+    const client = syncClientRef.current;
+    if (client) {
+      try {
+        await client.signOut();
+      } catch {
+        // local sync cleanup should not block logout
+      }
     }
     setUser(null);
     setWorkspaces([]);
@@ -372,6 +426,7 @@ export function App() {
         onSelectProject={handleSelectProject}
         onCreateProject={handleCreateProject}
         navMode={navMode}
+        syncStatus={syncStatus}
         onSelectMyTasks={handleSelectMyTasks}
         onLogout={() => {
           void handleLogout();

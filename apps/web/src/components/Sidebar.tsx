@@ -1,9 +1,18 @@
 import { useState } from "react";
 import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { errorMessage } from "../lib/errors";
+import type { SyncStatus } from "../sync/client";
+
+const SYNC_STATUS_LABELS: Record<SyncStatus, string> = {
+  offline: "Офлайн",
+  connecting: "Подключение…",
+  connected: "Онлайн",
+  syncing: "Синхронизация…",
+};
 
 interface SidebarProps {
   user: UserDto;
+  syncStatus: SyncStatus;
   workspaces: WorkspaceDto[];
   workspacesLoading: boolean;
   workspaceError: string | null;
@@ -23,6 +32,7 @@ interface SidebarProps {
 
 export function Sidebar({
   user,
+  syncStatus,
   workspaces,
   workspacesLoading,
   workspaceError,
@@ -98,6 +108,10 @@ export function Sidebar({
           <strong>KanSet</strong>
           <span className="brand-note">задачи команды</span>
         </div>
+      </div>
+      <div className={`sync-pill sync-${syncStatus}`} role="status" aria-live="polite">
+        <span className="sync-dot" aria-hidden="true" />
+        {SYNC_STATUS_LABELS[syncStatus]}
       </div>
 
       <section className="sidebar-section">
