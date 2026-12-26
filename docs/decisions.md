@@ -33,6 +33,7 @@ spec is normative; this log explains the reasoning.
 | D26 | Auth: `crypto.scrypt` password hashing, opaque 32-byte tokens hashed with SHA-256 in DB, httpOnly SameSite=Lax session cookie (plus Bearer header), single-use invite links.             |
 | D27 | Workspaces: auto Personal on register; owner manages settings/deletion and all roles, admin manages members (member role only), groups and invites; revocable invites; migration v3.     |
 | D28 | Projects: migration v4 (projects, project_roles, project_members); private by default; per-role permission resolver for own_only; built-in manager/member/viewer presets; migrate v4.    |
+| D29 | Tasks: migration v5; lazy default columns; atomic PREFIX-N IDs; role and own_only checks.                                                                                                |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -119,3 +120,43 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
 - **Deferred**: tasks/board/UI/Yjs integration; when tasks arrive, task endpoints should
   use `resolveProjectPermissions().can(flag, isAssigned)` (or the serialized `taskFlags`)
   and never combine flags across roles before checking `own_only`.
+
+## D29: Task domain, board columns, tags, comments and activity
+
+- **Schema (migration v5)**: `columns`, `tasks`, `task_assignees`, `checklists`,
+  `checklist_items`, `tags`, `task_tags`, `comments` and `activity_events`. All
+  workspace-owned rows use workspace-scoped project foreign keys where practical. Tasks
+  reference their column with `ON DELETE SET NULL` and their parent with a self-reference;
+  service validation enforces same-project columns and acyclic parents.
+- **Default columns are lazy**: `ProjectService.createProject` is untouched, so existing
+  project tests keep `boardSettings.doneColumnId = null`. The first columns/tasks access
+  seeds `To do`, `In progress`, and `Done` (`is_done_column = 1`); if the project has no
+  explicit done column yet, `board_done_column_id` is pointed at `Done`.
+- **Human-readable IDs**: `project_task_counters(project_id, last_number)` is incremented
+  with `INSERT OR IGNORE` + `UPDATE ... last_number + 1` inside the task creation
+  `BEGIN IMMEDIATE` transaction. This serializes allocation per project instead of using
+  a racy `MAX() + 1`, producing unique sequential `PREFIX-N` values (`KAN-1`, `KAN-2`).
+- **Permissions and visibility**: every task lookup resolves project permissions and
+  returns `task_not_found` (404) when the task is invisible, including when a role is
+  `own_only` and the user is neither an assignee nor the responsible user. Creating a
+  task auto-assigns its author when no assignees are supplied (and always keeps the
+  author assigned for an `own_only` creator), so authors can immediately read their tasks.
+  Editing uses `edit_tasks`, commenting uses `comment`, column CRUD/reorder uses
+  `manage_board`, and hard deletion requires `manage_board`; soft deletion archives.
+- **Task routes**: `/api/projects/:projectId/columns` (CRUD, `POST /reorder`; delete
+  transfers tasks to `moveTo` or the first remaining column), `/api/projects/:projectId/tasks`
+  (list filters: `status`/`columnId`, `assignee`/`assigneeId`, `tag`/`tagId`,
+  `parent`/`parentId`, `archived`/`includeArchived`, `limit`, `offset`), `/api/tasks/:id`
+  (GET/PATCH/DELETE with `?hard=true` for permanent delete), plus task actions
+  `/complete`, `/uncomplete`, `/archive`, `/unarchive`. Nested resources live under
+  `/api/tasks/:id/checklists`, `/api/tasks/:id/comments`, and `/api/tasks/:id/activity`
+  (`/history` alias). Workspace tags live under `/api/workspaces/:workspaceId/tags`.
+- **Completion helper**: completing sets `completed_at` and moves the task to the done
+  column when one exists; uncompleting clears `completed_at` and moves out of a done
+  column when a non-done column exists. This is a direct service behavior, not the
+  configurable automation system.
+- **Checklists, comments and history**: checklist DTOs include items and
+  `progress: { completed, total }`; comments store mentions as a JSON string array and
+  track `edited_at`; task create/field changes/completion/archive/checklist/comment
+  events are persisted with actor and field changes and exposed via the task activity
+  endpoint. Hard-deleting a task sets `activity_events.task_id` to NULL through the FK.

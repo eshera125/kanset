@@ -198,4 +198,152 @@ export const migrations: readonly Migration[] = [
       END;
     `,
   },
+  {
+    version: 5,
+    name: "tasks_board_tags_comments_and_activity",
+    sql: `
+      CREATE TABLE columns (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        color TEXT,
+        position INTEGER NOT NULL DEFAULT 0,
+        is_done_column INTEGER NOT NULL DEFAULT 0 CHECK (is_done_column IN (0, 1)),
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (project_id, id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_columns_project_position ON columns (project_id, position);
+
+      CREATE TABLE project_task_counters (
+        project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+        last_number INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        human_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        column_id TEXT REFERENCES columns (id) ON DELETE SET NULL,
+        priority TEXT NOT NULL DEFAULT 'none'
+          CHECK (priority IN ('none', 'low', 'medium', 'high', 'urgent')),
+        due_date TEXT,
+        due_time TEXT,
+        completed_at TEXT,
+        archived_at TEXT,
+        created_by TEXT NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+        responsible_user_id TEXT REFERENCES users (id) ON DELETE SET NULL,
+        parent_id TEXT REFERENCES tasks (id) ON DELETE SET NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (project_id, human_id),
+        UNIQUE (project_id, id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_tasks_project_column ON tasks (project_id, column_id, position);
+      CREATE INDEX idx_tasks_project_parent ON tasks (project_id, parent_id);
+      CREATE INDEX idx_tasks_project_archived ON tasks (project_id, archived_at);
+      CREATE INDEX idx_tasks_responsible ON tasks (responsible_user_id);
+
+      CREATE TABLE task_assignees (
+        task_id TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (task_id, user_id)
+      );
+
+      CREATE INDEX idx_task_assignees_user_id ON task_assignees (user_id);
+
+      CREATE TABLE checklists (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (task_id, id)
+      );
+
+      CREATE INDEX idx_checklists_task_position ON checklists (task_id, position);
+
+      CREATE TABLE checklist_items (
+        id TEXT PRIMARY KEY,
+        checklist_id TEXT NOT NULL,
+        task_id TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
+        position INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        FOREIGN KEY (task_id, checklist_id)
+          REFERENCES checklists (task_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_checklist_items_checklist_position
+        ON checklist_items (checklist_id, position);
+      CREATE INDEX idx_checklist_items_task_id ON checklist_items (task_id);
+
+      CREATE TABLE tags (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        name TEXT NOT NULL COLLATE NOCASE,
+        color TEXT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (workspace_id, name),
+        UNIQUE (workspace_id, id)
+      );
+
+      CREATE INDEX idx_tags_workspace_id ON tags (workspace_id);
+
+      CREATE TABLE task_tags (
+        task_id TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+        tag_id TEXT NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (task_id, tag_id)
+      );
+
+      CREATE INDEX idx_task_tags_tag_id ON task_tags (tag_id);
+
+      CREATE TABLE comments (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+        author_id TEXT NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+        body TEXT NOT NULL,
+        mentions TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        edited_at TEXT
+      );
+
+      CREATE INDEX idx_comments_task_created ON comments (task_id, created_at);
+
+      CREATE TABLE activity_events (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        task_id TEXT REFERENCES tasks (id) ON DELETE SET NULL,
+        actor_id TEXT REFERENCES users (id) ON DELETE SET NULL,
+        type TEXT NOT NULL,
+        changes TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_activity_events_task_created
+        ON activity_events (task_id, created_at);
+      CREATE INDEX idx_activity_events_project_created
+        ON activity_events (project_id, created_at);
+    `,
+  },
 ];

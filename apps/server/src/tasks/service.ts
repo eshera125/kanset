@@ -1,0 +1,2345 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  validateBoolean,
+  validateChecklistTitle,
+  validateColumnColor,
+  validateColumnName,
+  validateCommentBody,
+  validateDueDate,
+  validateDueTime,
+  validateIdList,
+  validateMentions,
+  validateParent,
+  validatePosition,
+  validateTagColor,
+  validateTagName,
+  validateTaskDescription,
+  validateTaskPriority,
+  validateTaskTitle,
+  type ActivityChanges,
+  type ActivityEventDto,
+  type ChecklistDto,
+  type ChecklistItem,
+  type ColumnDto,
+  type CommentDto,
+  type TagDto,
+  type TaskDto,
+  type TaskListResponse,
+  type TaskPriority,
+  type ValidationResult,
+} from "@kanset/shared";
+import { HttpError } from "../errors";
+import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
+
+export type TaskErrorCode =
+  | "invalid_input"
+  | "workspace_not_found"
+  | "workspace_not_team"
+  | "project_not_found"
+  | "task_not_found"
+  | "column_not_found"
+  | "column_in_use"
+  | "checklist_not_found"
+  | "checklist_item_not_found"
+  | "comment_not_found"
+  | "tag_not_found"
+  | "tag_name_taken"
+  | "user_not_found"
+  | "forbidden"
+  | "self_parent"
+  | "parent_cycle"
+  | "service_unavailable";
+
+export class TaskError extends HttpError {
+  readonly code: TaskErrorCode;
+
+  constructor(code: TaskErrorCode, status: number) {
+    super(code, status);
+    this.name = "TaskError";
+    this.code = code;
+  }
+}
+
+export interface TaskServiceOptions {
+  readonly db: DatabaseSync;
+  readonly now?: () => Date;
+}
+
+export interface CreateColumnInput {
+  readonly name?: unknown;
+  readonly color?: unknown;
+  readonly position?: unknown;
+  readonly isDoneColumn?: unknown;
+}
+
+export interface UpdateColumnInput {
+  readonly name?: unknown;
+  readonly color?: unknown;
+  readonly position?: unknown;
+  readonly isDoneColumn?: unknown;
+}
+
+export interface ReorderColumnsInput {
+  readonly columnIds?: unknown;
+}
+
+export interface DeleteColumnInput {
+  readonly moveTo?: unknown;
+  readonly moveToColumnId?: unknown;
+}
+
+export interface CreateTagInput {
+  readonly name?: unknown;
+  readonly color?: unknown;
+}
+
+export interface UpdateTagInput {
+  readonly name?: unknown;
+  readonly color?: unknown;
+}
+
+export interface TaskListFilterInput {
+  readonly status?: unknown;
+  readonly columnId?: unknown;
+  readonly assignee?: unknown;
+  readonly assigneeId?: unknown;
+  readonly tag?: unknown;
+  readonly tagId?: unknown;
+  readonly parent?: unknown;
+  readonly parentId?: unknown;
+  readonly archived?: unknown;
+  readonly includeArchived?: unknown;
+  readonly limit?: unknown;
+  readonly offset?: unknown;
+}
+
+export interface CreateTaskInput {
+  readonly title?: unknown;
+  readonly description?: unknown;
+  readonly status?: unknown;
+  readonly columnId?: unknown;
+  readonly priority?: unknown;
+  readonly dueDate?: unknown;
+  readonly dueTime?: unknown;
+  readonly assignees?: unknown;
+  readonly assigneeIds?: unknown;
+  readonly responsible?: unknown;
+  readonly responsibleUserId?: unknown;
+  readonly parentId?: unknown;
+  readonly tags?: unknown;
+  readonly tagIds?: unknown;
+  readonly position?: unknown;
+}
+
+export interface UpdateTaskInput {
+  readonly title?: unknown;
+  readonly description?: unknown;
+  readonly status?: unknown;
+  readonly columnId?: unknown;
+  readonly priority?: unknown;
+  readonly dueDate?: unknown;
+  readonly dueTime?: unknown;
+  readonly assignees?: unknown;
+  readonly assigneeIds?: unknown;
+  readonly responsible?: unknown;
+  readonly responsibleUserId?: unknown;
+  readonly parentId?: unknown;
+  readonly tags?: unknown;
+  readonly tagIds?: unknown;
+  readonly position?: unknown;
+  readonly archived?: unknown;
+}
+
+export interface CreateChecklistInput {
+  readonly title?: unknown;
+  readonly position?: unknown;
+}
+
+export interface UpdateChecklistInput {
+  readonly title?: unknown;
+  readonly position?: unknown;
+}
+
+export interface CreateChecklistItemInput {
+  readonly title?: unknown;
+  readonly done?: unknown;
+  readonly position?: unknown;
+}
+
+export interface UpdateChecklistItemInput {
+  readonly title?: unknown;
+  readonly done?: unknown;
+  readonly position?: unknown;
+}
+
+export interface CreateCommentInput {
+  readonly body?: unknown;
+  readonly mentions?: unknown;
+}
+
+export interface UpdateCommentInput {
+  readonly body?: unknown;
+  readonly mentions?: unknown;
+}
+
+export interface DeleteTaskOptions {
+  readonly hard?: unknown;
+}
+
+interface ProjectRow {
+  id: string;
+  workspace_id: string;
+  workspace_kind: string;
+  prefix: string;
+  board_done_column_id: string | null;
+}
+
+interface ColumnRow {
+  id: string;
+  workspace_id: string;
+  project_id: string;
+  name: string;
+  color: string | null;
+  position: number;
+  is_done_column: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface TaskRow {
+  id: string;
+  workspace_id: string;
+  project_id: string;
+  human_id: string;
+  title: string;
+  description: string;
+  column_id: string | null;
+  priority: string;
+  due_date: string | null;
+  due_time: string | null;
+  completed_at: string | null;
+  archived_at: string | null;
+  created_by: string;
+  responsible_user_id: string | null;
+  parent_id: string | null;
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface TagRow {
+  id: string;
+  workspace_id: string;
+  name: string;
+  color: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ChecklistRow {
+  id: string;
+  task_id: string;
+  title: string;
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ChecklistItemRow {
+  id: string;
+  checklist_id: string;
+  task_id: string;
+  title: string;
+  done: number;
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface CommentRow {
+  id: string;
+  task_id: string;
+  author_id: string;
+  body: string;
+  mentions: string;
+  created_at: string;
+  edited_at: string | null;
+}
+
+interface ActivityRow {
+  id: string;
+  workspace_id: string;
+  project_id: string;
+  task_id: string | null;
+  actor_id: string | null;
+  type: string;
+  changes: string;
+  created_at: string;
+}
+
+const PROJECT_SELECT =
+  "SELECT p.id, p.workspace_id, w.kind AS workspace_kind, p.prefix, p.board_done_column_id " +
+  "FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ?";
+
+const COLUMN_SELECT =
+  "SELECT id, workspace_id, project_id, name, color, position, is_done_column, " +
+  "created_at, updated_at FROM columns ";
+
+const TASK_SELECT =
+  "SELECT t.id, t.workspace_id, t.project_id, t.human_id, t.title, t.description, t.column_id, " +
+  "t.priority, t.due_date, t.due_time, t.completed_at, t.archived_at, t.created_by, " +
+  "t.responsible_user_id, t.parent_id, t.position, t.created_at, t.updated_at FROM tasks t ";
+
+const TAG_SELECT = "SELECT id, workspace_id, name, color, created_at, updated_at FROM tags ";
+
+const CHECKLIST_SELECT =
+  "SELECT id, task_id, title, position, created_at, updated_at FROM checklists ";
+
+const CHECKLIST_ITEM_SELECT =
+  "SELECT id, checklist_id, task_id, title, done, position, created_at, updated_at " +
+  "FROM checklist_items ";
+
+const invalidInput = (): never => {
+  throw new TaskError("invalid_input", 400);
+};
+
+const unwrap = <T>(result: ValidationResult<T>): T => {
+  if (!result.ok) {
+    return invalidInput();
+  }
+  return result.value;
+};
+
+const aliasValue = (primary: unknown, secondary: unknown): unknown => {
+  if (primary !== undefined && secondary !== undefined && primary !== secondary) {
+    return invalidInput();
+  }
+  return primary !== undefined ? primary : secondary;
+};
+
+const parseNullableId = (value: unknown): string | null => {
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== "string") {
+    return invalidInput();
+  }
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? null : trimmed;
+};
+
+const parseRequiredId = (value: unknown): string => {
+  if (typeof value !== "string") {
+    return invalidInput();
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return invalidInput();
+  }
+  return trimmed;
+};
+
+const parseBooleanOption = (value: unknown): boolean | undefined => {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "true" || normalized === "1" || normalized === "yes") {
+      return true;
+    }
+    if (normalized === "false" || normalized === "0" || normalized === "no" || normalized === "") {
+      return false;
+    }
+  }
+  return invalidInput();
+};
+
+const parseStringFilter = (value: unknown): string | undefined => {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    return invalidInput();
+  }
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+};
+
+const parseLimit = (value: unknown, fallback: number, max: number): number => {
+  if (value === undefined || value === null || value === "") {
+    return fallback;
+  }
+  const parsed = typeof value === "number" ? value : Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    return invalidInput();
+  }
+  return Math.min(parsed, max);
+};
+
+const parseOffset = (value: unknown): number => {
+  if (value === undefined || value === null || value === "") {
+    return 0;
+  }
+  const parsed = typeof value === "number" ? value : Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    return invalidInput();
+  }
+  return parsed;
+};
+
+const sameStringArray = (left: readonly string[], right: readonly string[]): boolean =>
+  left.length === right.length && left.every((value, index) => value === right[index]);
+
+const toColumnDto = (row: ColumnRow, doneColumnId?: string | null): ColumnDto => ({
+  id: row.id,
+  workspaceId: row.workspace_id,
+  projectId: row.project_id,
+  name: row.name,
+  color: row.color,
+  position: Number(row.position),
+  isDoneColumn:
+    doneColumnId === undefined ? Number(row.is_done_column) === 1 : row.id === doneColumnId,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const toTagDto = (row: TagRow): TagDto => ({
+  id: row.id,
+  workspaceId: row.workspace_id,
+  name: row.name,
+  color: row.color,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const toChecklistItemDto = (row: ChecklistItemRow): ChecklistItem => ({
+  id: row.id,
+  checklistId: row.checklist_id,
+  taskId: row.task_id,
+  title: row.title,
+  done: Number(row.done) === 1,
+  position: Number(row.position),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+export class TaskService {
+  private readonly db: DatabaseSync;
+  private readonly now: () => Date;
+  private transactionDepth = 0;
+
+  constructor({ db, now }: TaskServiceOptions) {
+    this.db = db;
+    this.now = now ?? (() => new Date());
+  }
+
+  private nowIso(): string {
+    return this.now().toISOString();
+  }
+
+  private transaction<T>(action: () => T): T {
+    if (this.transactionDepth > 0) {
+      return action();
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    this.transactionDepth += 1;
+    try {
+      const result = action();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    } finally {
+      this.transactionDepth -= 1;
+    }
+  }
+
+  private getProjectRow(projectId: string): ProjectRow | undefined {
+    return this.db.prepare(PROJECT_SELECT).get(projectId) as unknown as ProjectRow | undefined;
+  }
+
+  private requireProjectAccess(
+    userId: string,
+    projectId: string,
+  ): { project: ProjectRow; permissions: ProjectPermissions } {
+    const project = this.getProjectRow(projectId);
+    if (!project) {
+      throw new TaskError("project_not_found", 404);
+    }
+    const permissions = resolveProjectPermissions({ db: this.db, projectId, userId });
+    if (!permissions || !permissions.canView()) {
+      throw new TaskError("project_not_found", 404);
+    }
+    if (project.workspace_kind !== "team") {
+      throw new TaskError("workspace_not_team", 400);
+    }
+    return { project, permissions };
+  }
+
+  private requireBoardManager(
+    userId: string,
+    projectId: string,
+  ): { project: ProjectRow; permissions: ProjectPermissions } {
+    const access = this.requireProjectAccess(userId, projectId);
+    if (!access.permissions.canProject("manage_board")) {
+      throw new TaskError("forbidden", 403);
+    }
+    return access;
+  }
+
+  private taskIsAssigned(row: TaskRow, userId: string): boolean {
+    if (row.responsible_user_id === userId) {
+      return true;
+    }
+    const assignment = this.db
+      .prepare("SELECT 1 AS assigned FROM task_assignees WHERE task_id = ? AND user_id = ?")
+      .get(row.id, userId);
+    return Boolean(assignment);
+  }
+
+  private getTaskRow(taskId: string): TaskRow | undefined {
+    return this.db.prepare(`${TASK_SELECT}WHERE t.id = ?`).get(taskId) as unknown as
+      TaskRow | undefined;
+  }
+
+  private getColumnRow(projectId: string, columnId: string): ColumnRow | undefined {
+    return this.db
+      .prepare(`${COLUMN_SELECT}WHERE project_id = ? AND id = ?`)
+      .get(projectId, columnId) as unknown as ColumnRow | undefined;
+  }
+
+  private getTagRow(workspaceId: string, tagId: string): TagRow | undefined {
+    return this.db
+      .prepare(`${TAG_SELECT}WHERE workspace_id = ? AND id = ?`)
+      .get(workspaceId, tagId) as unknown as TagRow | undefined;
+  }
+
+  private getChecklistRow(taskId: string, checklistId: string): ChecklistRow | undefined {
+    return this.db
+      .prepare(`${CHECKLIST_SELECT}WHERE task_id = ? AND id = ?`)
+      .get(taskId, checklistId) as unknown as ChecklistRow | undefined;
+  }
+
+  private getChecklistItemRow(
+    taskId: string,
+    checklistId: string,
+    itemId: string,
+  ): ChecklistItemRow | undefined {
+    return this.db
+      .prepare(`${CHECKLIST_ITEM_SELECT}WHERE task_id = ? AND checklist_id = ? AND id = ?`)
+      .get(taskId, checklistId, itemId) as unknown as ChecklistItemRow | undefined;
+  }
+
+  private getCommentRow(taskId: string, commentId: string): CommentRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT id, task_id, author_id, body, mentions, created_at, edited_at " +
+          "FROM comments WHERE task_id = ? AND id = ?",
+      )
+      .get(taskId, commentId) as unknown as CommentRow | undefined;
+  }
+
+  private requireTaskContext(
+    userId: string,
+    taskId: string,
+  ): {
+    task: TaskRow;
+    project: ProjectRow;
+    permissions: ProjectPermissions;
+    isAssigned: boolean;
+  } {
+    const task = this.getTaskRow(taskId);
+    if (!task) {
+      throw new TaskError("task_not_found", 404);
+    }
+    const project = this.getProjectRow(task.project_id);
+    if (!project) {
+      throw new TaskError("task_not_found", 404);
+    }
+    const permissions = resolveProjectPermissions({
+      db: this.db,
+      projectId: task.project_id,
+      userId,
+    });
+    const isAssigned = this.taskIsAssigned(task, userId);
+    if (!permissions || !permissions.can("view_project", isAssigned)) {
+      throw new TaskError("task_not_found", 404);
+    }
+    if (project.workspace_kind !== "team") {
+      throw new TaskError("workspace_not_team", 400);
+    }
+    return { task, project, permissions, isAssigned };
+  }
+
+  private requireTaskEdit(
+    userId: string,
+    taskId: string,
+  ): {
+    task: TaskRow;
+    project: ProjectRow;
+    permissions: ProjectPermissions;
+    isAssigned: boolean;
+  } {
+    const context = this.requireTaskContext(userId, taskId);
+    if (!context.permissions.can("edit_tasks", context.isAssigned)) {
+      throw new TaskError("forbidden", 403);
+    }
+    return context;
+  }
+
+  private requireWorkspaceMember(
+    userId: string,
+    workspaceId: string,
+  ): { workspaceId: string; role: string } {
+    const row = this.db
+      .prepare(
+        "SELECT w.id AS workspace_id, w.kind AS workspace_kind, wm.role FROM workspaces w " +
+          "JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = ? " +
+          "WHERE w.id = ?",
+      )
+      .get(userId, workspaceId) as
+      { workspace_id: string; workspace_kind: string; role: string } | undefined;
+    if (row) {
+      if (row.workspace_kind !== "team") {
+        throw new TaskError("workspace_not_team", 400);
+      }
+      return { workspaceId: row.workspace_id, role: row.role };
+    }
+    const exists = this.db.prepare("SELECT id FROM workspaces WHERE id = ?").get(workspaceId);
+    if (!exists) {
+      throw new TaskError("workspace_not_found", 404);
+    }
+    throw new TaskError("forbidden", 403);
+  }
+
+  private assertWorkspaceUsers(workspaceId: string, userIds: readonly string[]): void {
+    const statement = this.db.prepare(
+      "SELECT 1 AS member FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+    );
+    for (const userId of userIds) {
+      if (!statement.get(workspaceId, userId)) {
+        throw new TaskError("user_not_found", 404);
+      }
+    }
+  }
+
+  private assertWorkspaceTags(workspaceId: string, tagIds: readonly string[]): void {
+    for (const tagId of tagIds) {
+      if (!this.getTagRow(workspaceId, tagId)) {
+        throw new TaskError("tag_not_found", 404);
+      }
+    }
+  }
+
+  private assertColumn(projectId: string, columnId: string): ColumnRow {
+    const column = this.getColumnRow(projectId, columnId);
+    if (!column) {
+      throw new TaskError("column_not_found", 404);
+    }
+    return column;
+  }
+
+  private loadColumnRows(projectId: string): ColumnRow[] {
+    return this.db
+      .prepare(`${COLUMN_SELECT}WHERE project_id = ? ORDER BY position ASC, created_at ASC, id ASC`)
+      .all(projectId) as unknown as ColumnRow[];
+  }
+
+  private ensureDefaultColumns(projectId: string): ColumnRow[] {
+    const existing = this.loadColumnRows(projectId);
+    if (existing.length > 0) {
+      return existing;
+    }
+    return this.transaction(() => {
+      const again = this.loadColumnRows(projectId);
+      if (again.length > 0) {
+        return again;
+      }
+      const project = this.getProjectRow(projectId);
+      if (!project) {
+        throw new TaskError("project_not_found", 404);
+      }
+      const createdAt = this.nowIso();
+      const definitions = [
+        { name: "To do", isDoneColumn: false },
+        { name: "In progress", isDoneColumn: false },
+        { name: "Done", isDoneColumn: true },
+      ];
+      let doneColumnId: string | null = null;
+      for (const [index, definition] of definitions.entries()) {
+        const columnId = randomUUID();
+        if (definition.isDoneColumn) {
+          doneColumnId = columnId;
+        }
+        this.db
+          .prepare(
+            "INSERT INTO columns (id, workspace_id, project_id, name, color, position, " +
+              "is_done_column, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)",
+          )
+          .run(
+            columnId,
+            project.workspace_id,
+            projectId,
+            definition.name,
+            index,
+            definition.isDoneColumn ? 1 : 0,
+            createdAt,
+            createdAt,
+          );
+      }
+      if (project.board_done_column_id === null && doneColumnId !== null) {
+        this.db
+          .prepare(
+            "UPDATE projects SET board_done_column_id = ?, updated_at = ? " +
+              "WHERE id = ? AND board_done_column_id IS NULL",
+          )
+          .run(doneColumnId, createdAt, projectId);
+      }
+      return this.loadColumnRows(projectId);
+    });
+  }
+
+  private nextHumanId(project: ProjectRow): string {
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO project_task_counters (project_id, last_number) VALUES (?, 0)",
+      )
+      .run(project.id);
+    this.db
+      .prepare(
+        "UPDATE project_task_counters SET last_number = last_number + 1 WHERE project_id = ?",
+      )
+      .run(project.id);
+    const row = this.db
+      .prepare("SELECT last_number FROM project_task_counters WHERE project_id = ?")
+      .get(project.id) as { last_number: number } | undefined;
+    const number = Number(row?.last_number ?? 0);
+    return `${project.prefix}-${number}`;
+  }
+
+  private nextColumnPosition(projectId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(position), -1) AS max_position FROM columns WHERE project_id = ?",
+      )
+      .get(projectId);
+    return Number(row?.max_position ?? -1) + 1;
+  }
+
+  private nextTaskPosition(projectId: string, columnId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(position), -1) AS max_position " +
+          "FROM tasks WHERE project_id = ? AND column_id = ?",
+      )
+      .get(projectId, columnId);
+    return Number(row?.max_position ?? -1) + 1;
+  }
+
+  private nextChecklistPosition(taskId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(position), -1) AS max_position " + "FROM checklists WHERE task_id = ?",
+      )
+      .get(taskId);
+    return Number(row?.max_position ?? -1) + 1;
+  }
+
+  private nextChecklistItemPosition(checklistId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(position), -1) AS max_position " +
+          "FROM checklist_items WHERE checklist_id = ?",
+      )
+      .get(checklistId);
+    return Number(row?.max_position ?? -1) + 1;
+  }
+
+  private loadTaskAssignees(taskId: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT user_id FROM task_assignees WHERE task_id = ? ORDER BY created_at ASC, user_id ASC",
+      )
+      .all(taskId) as unknown as { user_id: string }[];
+    return rows.map((row) => row.user_id);
+  }
+
+  private syncTaskAssignees(taskId: string, userIds: readonly string[]): void {
+    this.db.prepare("DELETE FROM task_assignees WHERE task_id = ?").run(taskId);
+    const insert = this.db.prepare(
+      "INSERT INTO task_assignees (task_id, user_id, created_at) VALUES (?, ?, ?)",
+    );
+    const createdAt = this.nowIso();
+    for (const userId of userIds) {
+      insert.run(taskId, userId, createdAt);
+    }
+  }
+
+  private loadChecklistItems(checklistId: string): ChecklistItem[] {
+    const rows = this.db
+      .prepare(
+        `${CHECKLIST_ITEM_SELECT}WHERE checklist_id = ? ` +
+          "ORDER BY position ASC, created_at ASC, id ASC",
+      )
+      .all(checklistId) as unknown as ChecklistItemRow[];
+    return rows.map(toChecklistItemDto);
+  }
+
+  private toChecklistDto(row: ChecklistRow): ChecklistDto {
+    const items = this.loadChecklistItems(row.id);
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      title: row.title,
+      position: Number(row.position),
+      items,
+      progress: {
+        completed: items.filter((item) => item.done).length,
+        total: items.length,
+      },
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private loadChecklists(taskId: string): ChecklistDto[] {
+    const rows = this.db
+      .prepare(`${CHECKLIST_SELECT}WHERE task_id = ? ORDER BY position ASC, created_at ASC, id ASC`)
+      .all(taskId) as unknown as ChecklistRow[];
+    return rows.map((row) => this.toChecklistDto(row));
+  }
+
+  private loadTaskTags(taskId: string): TagDto[] {
+    const rows = this.db
+      .prepare(
+        "SELECT t.id, t.workspace_id, t.name, t.color, t.created_at, t.updated_at " +
+          "FROM task_tags tt JOIN tags t ON t.id = tt.tag_id " +
+          "WHERE tt.task_id = ? ORDER BY t.name COLLATE NOCASE ASC, t.id ASC",
+      )
+      .all(taskId) as unknown as TagRow[];
+    return rows.map(toTagDto);
+  }
+
+  private syncTaskTags(taskId: string, tagIds: readonly string[]): void {
+    this.db.prepare("DELETE FROM task_tags WHERE task_id = ?").run(taskId);
+    const insert = this.db.prepare(
+      "INSERT INTO task_tags (task_id, tag_id, created_at) VALUES (?, ?, ?)",
+    );
+    const createdAt = this.nowIso();
+    for (const tagId of tagIds) {
+      insert.run(taskId, tagId, createdAt);
+    }
+  }
+
+  private toTaskDto(row: TaskRow): TaskDto {
+    const tags = this.loadTaskTags(row.id);
+    const checklists = this.loadChecklists(row.id);
+    const status = row.column_id ?? "";
+    return {
+      id: row.id,
+      projectId: row.project_id,
+      humanId: row.human_id,
+      title: row.title,
+      description: row.description,
+      status,
+      columnId: status,
+      priority: row.priority as TaskPriority,
+      dueDate: row.due_date,
+      dueTime: row.due_time,
+      completedAt: row.completed_at,
+      archivedAt: row.archived_at,
+      createdBy: row.created_by,
+      assignees: this.loadTaskAssignees(row.id),
+      responsible: row.responsible_user_id,
+      parentId: row.parent_id,
+      position: Number(row.position),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      tags,
+      tagIds: tags.map((tag) => tag.id),
+      checklists,
+    };
+  }
+
+  private getTaskDtoOrThrow(taskId: string): TaskDto {
+    const row = this.getTaskRow(taskId);
+    if (!row) {
+      throw new TaskError("task_not_found", 404);
+    }
+    return this.toTaskDto(row);
+  }
+
+  private parseMentions(raw: string): string[] {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((item): item is string => typeof item === "string");
+      }
+    } catch {
+      return [];
+    }
+    return [];
+  }
+
+  private toCommentDto(row: CommentRow): CommentDto {
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      authorId: row.author_id,
+      body: row.body,
+      mentions: this.parseMentions(row.mentions),
+      createdAt: row.created_at,
+      editedAt: row.edited_at,
+    };
+  }
+
+  private recordActivity(input: {
+    workspaceId: string;
+    projectId: string;
+    taskId: string;
+    actorId: string;
+    type: string;
+    changes?: ActivityChanges;
+  }): void {
+    this.db
+      .prepare(
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, actor_id, type, " +
+          "changes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        randomUUID(),
+        input.workspaceId,
+        input.projectId,
+        input.taskId,
+        input.actorId,
+        input.type,
+        JSON.stringify(input.changes ?? {}),
+        this.nowIso(),
+      );
+  }
+
+  private parseActivityChanges(raw: string): ActivityChanges {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as ActivityChanges;
+      }
+    } catch {
+      return {};
+    }
+    return {};
+  }
+
+  private assertParentAccess(
+    parentId: string,
+    projectId: string,
+    permissions: ProjectPermissions,
+    userId: string,
+  ): TaskRow {
+    const parent = this.getTaskRow(parentId);
+    if (!parent || parent.project_id !== projectId) {
+      throw new TaskError("task_not_found", 404);
+    }
+    if (!permissions.can("view_project", this.taskIsAssigned(parent, userId))) {
+      throw new TaskError("task_not_found", 404);
+    }
+    return parent;
+  }
+
+  private assertParentChain(taskId: string, parentId: string | null, projectId: string): void {
+    const result = validateParent({
+      taskId,
+      parentId,
+      getParentId: (id) => {
+        const row = this.db
+          .prepare("SELECT parent_id FROM tasks WHERE project_id = ? AND id = ?")
+          .get(projectId, id) as { parent_id: string | null } | undefined;
+        return row?.parent_id;
+      },
+    });
+    if (!result.ok) {
+      throw new TaskError(result.error, 400);
+    }
+  }
+
+  private resolveDoneColumn(project: ProjectRow): ColumnRow | undefined {
+    if (project.board_done_column_id) {
+      const configured = this.getColumnRow(project.id, project.board_done_column_id);
+      if (configured) {
+        return configured;
+      }
+    }
+    return this.db
+      .prepare(
+        `${COLUMN_SELECT}WHERE project_id = ? AND is_done_column = 1 ` +
+          "ORDER BY position ASC, created_at ASC, id ASC LIMIT 1",
+      )
+      .get(project.id) as unknown as ColumnRow | undefined;
+  }
+
+  private findDoneColumn(projectId: string): ColumnRow | undefined {
+    const project = this.getProjectRow(projectId);
+    if (!project) {
+      return undefined;
+    }
+    return this.resolveDoneColumn(project);
+  }
+
+  private parseArchivedFilter(
+    archived: unknown,
+    includeArchived: unknown,
+  ): "active" | "archived" | "all" {
+    const include = parseBooleanOption(includeArchived);
+    if (include === true) {
+      return "all";
+    }
+    if (archived === undefined || archived === null || archived === "") {
+      return "active";
+    }
+    if (typeof archived === "boolean") {
+      return archived ? "archived" : "active";
+    }
+    if (typeof archived === "string") {
+      const normalized = archived.trim().toLowerCase();
+      if (
+        normalized === "true" ||
+        normalized === "1" ||
+        normalized === "only" ||
+        normalized === "archived"
+      ) {
+        return "archived";
+      }
+      if (normalized === "all" || normalized === "any") {
+        return "all";
+      }
+      if (normalized === "false" || normalized === "0" || normalized === "active") {
+        return "active";
+      }
+    }
+    return invalidInput();
+  }
+
+  listColumns(userId: string, projectId: string): ColumnDto[] {
+    this.requireProjectAccess(userId, projectId);
+    const columns = this.ensureDefaultColumns(projectId);
+    const doneColumnId = this.findDoneColumn(projectId)?.id ?? null;
+    return columns.map((column) => toColumnDto(column, doneColumnId));
+  }
+
+  createColumn(userId: string, projectId: string, input: CreateColumnInput): ColumnDto {
+    const { project } = this.requireBoardManager(userId, projectId);
+    const name = unwrap(validateColumnName(input.name));
+    const color = unwrap(validateColumnColor(input.color));
+    const position =
+      input.position === undefined ? undefined : unwrap(validatePosition(input.position));
+    const isDoneColumn =
+      input.isDoneColumn === undefined ? false : unwrap(validateBoolean(input.isDoneColumn));
+    this.ensureDefaultColumns(projectId);
+
+    return this.transaction(() => {
+      const columnId = randomUUID();
+      const createdAt = this.nowIso();
+      const resolvedPosition = position ?? this.nextColumnPosition(projectId);
+      if (isDoneColumn) {
+        this.db
+          .prepare(
+            "UPDATE columns SET is_done_column = 0, updated_at = ? " +
+              "WHERE project_id = ? AND is_done_column = 1",
+          )
+          .run(createdAt, projectId);
+        this.db
+          .prepare("UPDATE projects SET board_done_column_id = ?, updated_at = ? WHERE id = ?")
+          .run(columnId, createdAt, projectId);
+      }
+      this.db
+        .prepare(
+          "INSERT INTO columns (id, workspace_id, project_id, name, color, position, " +
+            "is_done_column, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          columnId,
+          project.workspace_id,
+          projectId,
+          name,
+          color,
+          resolvedPosition,
+          isDoneColumn ? 1 : 0,
+          createdAt,
+          createdAt,
+        );
+      const row = this.getColumnRow(projectId, columnId);
+      if (!row) {
+        throw new TaskError("column_not_found", 404);
+      }
+      const doneColumnId = this.findDoneColumn(projectId)?.id ?? null;
+      return toColumnDto(row, doneColumnId);
+    });
+  }
+
+  updateColumn(
+    userId: string,
+    projectId: string,
+    columnId: string,
+    input: UpdateColumnInput,
+  ): ColumnDto {
+    this.requireBoardManager(userId, projectId);
+    let nextName: string | undefined;
+    let nextColor: string | null | undefined;
+    let nextPosition: number | undefined;
+    let nextIsDone: boolean | undefined;
+    if (input.name !== undefined) {
+      nextName = unwrap(validateColumnName(input.name));
+    }
+    if (input.color !== undefined) {
+      nextColor = unwrap(validateColumnColor(input.color));
+    }
+    if (input.position !== undefined) {
+      nextPosition = unwrap(validatePosition(input.position));
+    }
+    if (input.isDoneColumn !== undefined) {
+      nextIsDone = unwrap(validateBoolean(input.isDoneColumn));
+    }
+    this.ensureDefaultColumns(projectId);
+
+    return this.transaction(() => {
+      const currentProject = this.getProjectRow(projectId);
+      if (!currentProject) {
+        throw new TaskError("project_not_found", 404);
+      }
+      const current = this.getColumnRow(projectId, columnId);
+      if (!current) {
+        throw new TaskError("column_not_found", 404);
+      }
+      const activeDoneColumnId = this.resolveDoneColumn(currentProject)?.id ?? null;
+      const currentIsDone = activeDoneColumnId === columnId;
+      const currentDbIsDone = Number(current.is_done_column) === 1;
+      const name = nextName ?? current.name;
+      const color = nextColor === undefined ? current.color : nextColor;
+      const position = nextPosition ?? Number(current.position);
+      const isDoneColumn = nextIsDone ?? currentIsDone;
+      const now = this.nowIso();
+      if (
+        name === current.name &&
+        color === current.color &&
+        position === Number(current.position) &&
+        (nextIsDone === undefined ||
+          (isDoneColumn === currentIsDone && isDoneColumn === currentDbIsDone))
+      ) {
+        return toColumnDto(current, activeDoneColumnId);
+      }
+      let nextDbIsDone = currentDbIsDone;
+      if (nextIsDone !== undefined) {
+        nextDbIsDone = isDoneColumn;
+        if (isDoneColumn) {
+          this.db
+            .prepare(
+              "UPDATE columns SET is_done_column = 0, updated_at = ? " +
+                "WHERE project_id = ? AND id != ? AND is_done_column = 1",
+            )
+            .run(now, projectId, columnId);
+          if (currentProject.board_done_column_id !== columnId) {
+            this.db
+              .prepare("UPDATE projects SET board_done_column_id = ?, updated_at = ? WHERE id = ?")
+              .run(columnId, now, projectId);
+          }
+        } else {
+          if (currentIsDone) {
+            this.db
+              .prepare(
+                "UPDATE columns SET is_done_column = 0, updated_at = ? " +
+                  "WHERE project_id = ? AND id != ? AND is_done_column = 1",
+              )
+              .run(now, projectId, columnId);
+          }
+          if (currentProject.board_done_column_id === columnId) {
+            this.db
+              .prepare(
+                "UPDATE projects SET board_done_column_id = NULL, updated_at = ? WHERE id = ?",
+              )
+              .run(now, projectId);
+          }
+        }
+      }
+      this.db
+        .prepare(
+          "UPDATE columns SET name = ?, color = ?, position = ?, is_done_column = ?, " +
+            "updated_at = ? WHERE project_id = ? AND id = ?",
+        )
+        .run(name, color, position, nextDbIsDone ? 1 : 0, now, projectId, columnId);
+      const nextDoneColumnId = this.findDoneColumn(projectId)?.id ?? null;
+      return toColumnDto(this.assertColumn(projectId, columnId), nextDoneColumnId);
+    });
+  }
+
+  reorderColumns(userId: string, projectId: string, input: ReorderColumnsInput): ColumnDto[] {
+    this.requireBoardManager(userId, projectId);
+    const columnIds = unwrap(validateIdList(input.columnIds));
+    this.ensureDefaultColumns(projectId);
+
+    return this.transaction(() => {
+      const existing = this.loadColumnRows(projectId);
+      const byId = new Map(existing.map((column) => [column.id, column]));
+      const ordered: string[] = [];
+      for (const columnId of columnIds) {
+        if (!byId.has(columnId)) {
+          throw new TaskError("column_not_found", 404);
+        }
+        ordered.push(columnId);
+      }
+      for (const column of existing) {
+        if (!ordered.includes(column.id)) {
+          ordered.push(column.id);
+        }
+      }
+      const now = this.nowIso();
+      ordered.forEach((columnId, index) => {
+        this.db
+          .prepare(
+            "UPDATE columns SET position = ?, updated_at = ? WHERE project_id = ? AND id = ?",
+          )
+          .run(index, now, projectId, columnId);
+      });
+      const doneColumnId = this.findDoneColumn(projectId)?.id ?? null;
+      return this.loadColumnRows(projectId).map((column) => toColumnDto(column, doneColumnId));
+    });
+  }
+
+  deleteColumn(
+    userId: string,
+    projectId: string,
+    columnId: string,
+    input: DeleteColumnInput = {},
+  ): void {
+    this.requireBoardManager(userId, projectId);
+    const moveToRaw = aliasValue(input.moveTo, input.moveToColumnId);
+    const moveTo =
+      moveToRaw === undefined || moveToRaw === null ? null : parseRequiredId(moveToRaw);
+    this.ensureDefaultColumns(projectId);
+
+    this.transaction(() => {
+      const { project, permissions } = this.requireBoardManager(userId, projectId);
+      const column = this.getColumnRow(projectId, columnId);
+      if (!column) {
+        throw new TaskError("column_not_found", 404);
+      }
+      const others = this.loadColumnRows(projectId).filter((item) => item.id !== columnId);
+      let destination: ColumnRow | undefined;
+      if (moveTo !== null) {
+        if (moveTo === columnId) {
+          invalidInput();
+        }
+        destination = others.find((item) => item.id === moveTo);
+        if (!destination) {
+          throw new TaskError("column_not_found", 404);
+        }
+      } else {
+        destination = others[0];
+      }
+      const movedTasks = this.db
+        .prepare(`${TASK_SELECT}WHERE t.project_id = ? AND t.column_id = ? ORDER BY t.id ASC`)
+        .all(projectId, columnId) as unknown as TaskRow[];
+      for (const task of movedTasks) {
+        if (!permissions.can("edit_tasks", this.taskIsAssigned(task, userId))) {
+          throw new TaskError("forbidden", 403);
+        }
+      }
+      if (!destination && movedTasks.length > 0) {
+        throw new TaskError("column_in_use", 409);
+      }
+      const now = this.nowIso();
+      if (destination) {
+        this.db
+          .prepare(
+            "UPDATE tasks SET column_id = ?, updated_at = ? " +
+              "WHERE project_id = ? AND column_id = ?",
+          )
+          .run(destination.id, now, projectId, columnId);
+        for (const task of movedTasks) {
+          this.recordActivity({
+            workspaceId: project.workspace_id,
+            projectId,
+            taskId: task.id,
+            actorId: userId,
+            type: "task_updated",
+            changes: { status: { from: columnId, to: destination.id } },
+          });
+        }
+      }
+      this.db
+        .prepare("DELETE FROM columns WHERE project_id = ? AND id = ?")
+        .run(projectId, columnId);
+      if (project.board_done_column_id === columnId) {
+        this.db
+          .prepare("UPDATE projects SET board_done_column_id = NULL, updated_at = ? WHERE id = ?")
+          .run(now, projectId);
+      }
+    });
+  }
+
+  listTags(userId: string, workspaceId: string): TagDto[] {
+    this.requireWorkspaceMember(userId, workspaceId);
+    const rows = this.db
+      .prepare(`${TAG_SELECT}WHERE workspace_id = ? ORDER BY name COLLATE NOCASE ASC, id ASC`)
+      .all(workspaceId) as unknown as TagRow[];
+    return rows.map(toTagDto);
+  }
+
+  createTag(userId: string, workspaceId: string, input: CreateTagInput): TagDto {
+    this.requireWorkspaceMember(userId, workspaceId);
+    const name = unwrap(validateTagName(input.name));
+    const color = unwrap(validateTagColor(input.color));
+    return this.transaction(() => {
+      const conflict = this.db
+        .prepare("SELECT id FROM tags WHERE workspace_id = ? AND name = ?")
+        .get(workspaceId, name);
+      if (conflict) {
+        throw new TaskError("tag_name_taken", 409);
+      }
+      const tagId = randomUUID();
+      const now = this.nowIso();
+      this.db
+        .prepare(
+          "INSERT INTO tags (id, workspace_id, name, color, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(tagId, workspaceId, name, color, now, now);
+      const row = this.getTagRow(workspaceId, tagId);
+      if (!row) {
+        throw new TaskError("tag_not_found", 404);
+      }
+      return toTagDto(row);
+    });
+  }
+
+  updateTag(userId: string, workspaceId: string, tagId: string, input: UpdateTagInput): TagDto {
+    this.requireWorkspaceMember(userId, workspaceId);
+    const nextName = input.name === undefined ? undefined : unwrap(validateTagName(input.name));
+    const nextColor = input.color === undefined ? undefined : unwrap(validateTagColor(input.color));
+    return this.transaction(() => {
+      const current = this.getTagRow(workspaceId, tagId);
+      if (!current) {
+        throw new TaskError("tag_not_found", 404);
+      }
+      const name = nextName ?? current.name;
+      const color = nextColor === undefined ? current.color : nextColor;
+      if (name === current.name && color === current.color) {
+        return toTagDto(current);
+      }
+      if (name !== current.name) {
+        const conflict = this.db
+          .prepare("SELECT id FROM tags WHERE workspace_id = ? AND name = ? AND id != ?")
+          .get(workspaceId, name, tagId);
+        if (conflict) {
+          throw new TaskError("tag_name_taken", 409);
+        }
+      }
+      this.db
+        .prepare(
+          "UPDATE tags SET name = ?, color = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+        )
+        .run(name, color, this.nowIso(), workspaceId, tagId);
+      return toTagDto(this.getTagRow(workspaceId, tagId) ?? current);
+    });
+  }
+
+  deleteTag(userId: string, workspaceId: string, tagId: string): void {
+    const member = this.requireWorkspaceMember(userId, workspaceId);
+    if (member.role !== "owner" && member.role !== "admin") {
+      throw new TaskError("forbidden", 403);
+    }
+    this.transaction(() => {
+      const current = this.getTagRow(workspaceId, tagId);
+      if (!current) {
+        throw new TaskError("tag_not_found", 404);
+      }
+      const linkedRows = this.db
+        .prepare("SELECT task_id FROM task_tags WHERE tag_id = ? ORDER BY task_id ASC")
+        .all(tagId) as unknown as { task_id: string }[];
+      const updates: {
+        taskId: string;
+        workspaceId: string;
+        projectId: string;
+        from: string[];
+        to: string[];
+      }[] = [];
+      for (const row of linkedRows) {
+        const { project } = this.requireTaskEdit(userId, row.task_id);
+        const currentTags = this.loadTaskTags(row.task_id).map((tag) => tag.id);
+        const nextTags = currentTags.filter((id) => id !== tagId);
+        updates.push({
+          taskId: row.task_id,
+          workspaceId: project.workspace_id,
+          projectId: project.id,
+          from: currentTags,
+          to: nextTags,
+        });
+      }
+      this.db.prepare("DELETE FROM tags WHERE workspace_id = ? AND id = ?").run(workspaceId, tagId);
+      if (updates.length > 0) {
+        const now = this.nowIso();
+        const updateTaskStmt = this.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?");
+        for (const update of updates) {
+          updateTaskStmt.run(now, update.taskId);
+          this.recordActivity({
+            workspaceId: update.workspaceId,
+            projectId: update.projectId,
+            taskId: update.taskId,
+            actorId: userId,
+            type: "task_updated",
+            changes: { tags: { from: update.from, to: update.to } },
+          });
+        }
+      }
+    });
+  }
+
+  listTasks(
+    userId: string,
+    projectId: string,
+    filters: TaskListFilterInput = {},
+  ): TaskListResponse {
+    const { permissions } = this.requireProjectAccess(userId, projectId);
+    this.ensureDefaultColumns(projectId);
+    const limit = parseLimit(filters.limit, 100, 500);
+    const offset = parseOffset(filters.offset);
+    const where = ["t.project_id = ?"];
+    const params: string[] = [projectId];
+    const status = parseStringFilter(aliasValue(filters.status, filters.columnId));
+    if (status) {
+      where.push("t.column_id = ?");
+      params.push(status);
+    }
+    const assignee = parseStringFilter(aliasValue(filters.assignee, filters.assigneeId));
+    if (assignee) {
+      where.push(
+        "(t.responsible_user_id = ? OR EXISTS (" +
+          "SELECT 1 FROM task_assignees ta WHERE ta.task_id = t.id AND ta.user_id = ?))",
+      );
+      params.push(assignee, assignee);
+    }
+    const tag = parseStringFilter(aliasValue(filters.tag, filters.tagId));
+    if (tag) {
+      where.push("EXISTS (SELECT 1 FROM task_tags tt WHERE tt.task_id = t.id AND tt.tag_id = ?)");
+      params.push(tag);
+    }
+    const parent = parseStringFilter(aliasValue(filters.parent, filters.parentId));
+    if (parent) {
+      if (
+        parent.toLowerCase() === "null" ||
+        parent.toLowerCase() === "none" ||
+        parent.toLowerCase() === "root"
+      ) {
+        where.push("t.parent_id IS NULL");
+      } else {
+        where.push("t.parent_id = ?");
+        params.push(parent);
+      }
+    }
+    const archivedFilter = this.parseArchivedFilter(filters.archived, filters.includeArchived);
+    if (archivedFilter === "active") {
+      where.push("t.archived_at IS NULL");
+    } else if (archivedFilter === "archived") {
+      where.push("t.archived_at IS NOT NULL");
+    }
+    const sql =
+      `${TASK_SELECT}WHERE ${where.join(" AND ")} ` +
+      "ORDER BY t.position ASC, t.created_at ASC, t.id ASC";
+    const rows = this.db.prepare(sql).all(...params) as unknown as TaskRow[];
+    const visible = rows.filter((row) =>
+      permissions.can("view_project", this.taskIsAssigned(row, userId)),
+    );
+    const total = visible.length;
+    const page = visible.slice(offset, offset + limit);
+    return {
+      tasks: page.map((row) => this.toTaskDto(row)),
+      total,
+      limit,
+      offset,
+    };
+  }
+
+  createTask(userId: string, projectId: string, input: CreateTaskInput): TaskDto {
+    const title = unwrap(validateTaskTitle(input.title));
+    const description = unwrap(validateTaskDescription(input.description));
+    const statusInput = aliasValue(input.status, input.columnId);
+    const statusId = statusInput === undefined ? null : parseRequiredId(statusInput);
+    const priority =
+      input.priority === undefined ? "none" : unwrap(validateTaskPriority(input.priority));
+    const dueDate = unwrap(validateDueDate(input.dueDate));
+    const dueTime = unwrap(validateDueTime(input.dueTime));
+    if (dueTime !== null && dueDate === null) {
+      invalidInput();
+    }
+    const positionInput =
+      input.position === undefined ? undefined : unwrap(validatePosition(input.position));
+    const rawAssignees = aliasValue(input.assignees, input.assigneeIds);
+    const explicitAssignees =
+      rawAssignees === undefined ? undefined : unwrap(validateIdList(rawAssignees));
+    const rawResponsible = aliasValue(input.responsible, input.responsibleUserId);
+    const responsible = rawResponsible === undefined ? null : parseNullableId(rawResponsible);
+    const rawParent = input.parentId;
+    const parentId = rawParent === undefined ? null : parseNullableId(rawParent);
+    const rawTags = aliasValue(input.tags, input.tagIds);
+    const tagIds = rawTags === undefined ? [] : unwrap(validateIdList(rawTags));
+
+    const { permissions } = this.requireProjectAccess(userId, projectId);
+    const assignees = explicitAssignees === undefined ? [userId] : [...explicitAssignees];
+    if (
+      permissions.can("edit_tasks", true) &&
+      !permissions.can("view_project", false) &&
+      responsible !== userId &&
+      !assignees.includes(userId)
+    ) {
+      assignees.unshift(userId);
+    }
+    const isAssigned = responsible === userId || assignees.includes(userId);
+    if (!permissions.can("edit_tasks", isAssigned)) {
+      throw new TaskError("forbidden", 403);
+    }
+    this.ensureDefaultColumns(projectId);
+
+    return this.transaction(() => {
+      const reloadedProject = this.getProjectRow(projectId);
+      if (!reloadedProject) {
+        throw new TaskError("project_not_found", 404);
+      }
+      const columns = this.loadColumnRows(projectId);
+      const column = statusId ? this.assertColumn(projectId, statusId) : columns[0];
+      if (!column) {
+        throw new TaskError("column_not_found", 404);
+      }
+      if (parentId !== null) {
+        this.assertParentAccess(parentId, projectId, permissions, userId);
+        this.assertParentChain(randomUUID(), parentId, projectId);
+      }
+      this.assertWorkspaceUsers(reloadedProject.workspace_id, assignees);
+      if (responsible !== null) {
+        this.assertWorkspaceUsers(reloadedProject.workspace_id, [responsible]);
+      }
+      this.assertWorkspaceTags(reloadedProject.workspace_id, tagIds);
+      const taskId = randomUUID();
+      const humanId = this.nextHumanId(reloadedProject);
+      const position = positionInput ?? this.nextTaskPosition(projectId, column.id);
+      const now = this.nowIso();
+      this.db
+        .prepare(
+          "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
+            "column_id, priority, due_date, due_time, completed_at, archived_at, created_by, " +
+            "responsible_user_id, parent_id, position, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          taskId,
+          reloadedProject.workspace_id,
+          projectId,
+          humanId,
+          title,
+          description,
+          column.id,
+          priority,
+          dueDate,
+          dueTime,
+          userId,
+          responsible,
+          parentId,
+          position,
+          now,
+          now,
+        );
+      this.syncTaskAssignees(taskId, assignees);
+      this.syncTaskTags(taskId, tagIds);
+      this.recordActivity({
+        workspaceId: reloadedProject.workspace_id,
+        projectId,
+        taskId,
+        actorId: userId,
+        type: "task_created",
+        changes: {
+          humanId: { from: null, to: humanId },
+          title: { from: null, to: title },
+          description: { from: null, to: description },
+          status: { from: null, to: column.id },
+          priority: { from: null, to: priority },
+          dueDate: { from: null, to: dueDate },
+          dueTime: { from: null, to: dueTime },
+          assignees: { from: [], to: assignees },
+          responsible: { from: null, to: responsible },
+          parentId: { from: null, to: parentId },
+          tags: { from: [], to: tagIds },
+        },
+      });
+      return this.getTaskDtoOrThrow(taskId);
+    });
+  }
+
+  getTask(userId: string, taskId: string): TaskDto {
+    return this.toTaskDto(this.requireTaskContext(userId, taskId).task);
+  }
+
+  updateTask(userId: string, taskId: string, input: UpdateTaskInput): TaskDto {
+    return this.transaction(() => {
+      const { task, project, permissions } = this.requireTaskEdit(userId, taskId);
+      const changes: ActivityChanges = {};
+      let nextTitle = task.title;
+      let nextDescription = task.description;
+      let nextColumnId = task.column_id;
+      let nextPriority = task.priority;
+      let nextDueDate = task.due_date;
+      let nextDueTime = task.due_time;
+      let nextResponsible = task.responsible_user_id;
+      let nextParentId = task.parent_id;
+      let nextPosition = Number(task.position);
+      let nextArchivedAt = task.archived_at;
+      let nextAssignees: string[] | undefined;
+      let nextTags: string[] | undefined;
+      let hasChanges = false;
+
+      if (input.title !== undefined) {
+        nextTitle = unwrap(validateTaskTitle(input.title));
+        if (nextTitle !== task.title) {
+          changes.title = { from: task.title, to: nextTitle };
+          hasChanges = true;
+        }
+      }
+      if (input.description !== undefined) {
+        nextDescription = unwrap(validateTaskDescription(input.description));
+        if (nextDescription !== task.description) {
+          changes.description = { from: task.description, to: nextDescription };
+          hasChanges = true;
+        }
+      }
+      const statusInput = aliasValue(input.status, input.columnId);
+      if (statusInput !== undefined) {
+        const columnId = parseRequiredId(statusInput);
+        const column = this.assertColumn(project.id, columnId);
+        nextColumnId = column.id;
+        if (nextColumnId !== task.column_id) {
+          changes.status = { from: task.column_id, to: nextColumnId };
+          hasChanges = true;
+        }
+      }
+      if (input.priority !== undefined) {
+        nextPriority = unwrap(validateTaskPriority(input.priority));
+        if (nextPriority !== task.priority) {
+          changes.priority = { from: task.priority, to: nextPriority };
+          hasChanges = true;
+        }
+      }
+      if (input.dueDate !== undefined) {
+        nextDueDate = unwrap(validateDueDate(input.dueDate));
+        if (nextDueDate !== task.due_date) {
+          changes.dueDate = { from: task.due_date, to: nextDueDate };
+          hasChanges = true;
+        }
+      }
+      if (input.dueTime !== undefined) {
+        nextDueTime = unwrap(validateDueTime(input.dueTime));
+        if (nextDueTime !== task.due_time) {
+          changes.dueTime = { from: task.due_time, to: nextDueTime };
+          hasChanges = true;
+        }
+      }
+      if (
+        input.dueDate !== undefined &&
+        nextDueDate === null &&
+        input.dueTime === undefined &&
+        nextDueTime !== null
+      ) {
+        nextDueTime = null;
+        if (nextDueTime !== task.due_time) {
+          changes.dueTime = { from: task.due_time, to: null };
+          hasChanges = true;
+        }
+      }
+      if (nextDueTime !== null && nextDueDate === null) {
+        invalidInput();
+      }
+      if (input.responsible !== undefined || input.responsibleUserId !== undefined) {
+        const raw = aliasValue(input.responsible, input.responsibleUserId);
+        const responsible = parseNullableId(raw);
+        if (responsible !== null) {
+          this.assertWorkspaceUsers(project.workspace_id, [responsible]);
+        }
+        nextResponsible = responsible;
+        if (nextResponsible !== task.responsible_user_id) {
+          changes.responsible = { from: task.responsible_user_id, to: nextResponsible };
+          hasChanges = true;
+        }
+      }
+      if (input.parentId !== undefined) {
+        const parentId = parseNullableId(input.parentId);
+        if (parentId !== null) {
+          this.assertParentAccess(parentId, project.id, permissions, userId);
+          this.assertParentChain(taskId, parentId, project.id);
+        }
+        nextParentId = parentId;
+        if (nextParentId !== task.parent_id) {
+          changes.parentId = { from: task.parent_id, to: nextParentId };
+          hasChanges = true;
+        }
+      }
+      if (input.position !== undefined) {
+        nextPosition = unwrap(validatePosition(input.position));
+        if (nextPosition !== Number(task.position)) {
+          changes.position = { from: Number(task.position), to: nextPosition };
+          hasChanges = true;
+        }
+      }
+      if (input.archived !== undefined) {
+        const archived = unwrap(validateBoolean(input.archived));
+        nextArchivedAt = archived ? (task.archived_at ?? this.nowIso()) : null;
+        if (nextArchivedAt !== task.archived_at) {
+          changes.archivedAt = { from: task.archived_at, to: nextArchivedAt };
+          hasChanges = true;
+        }
+      }
+      const rawAssignees = aliasValue(input.assignees, input.assigneeIds);
+      if (rawAssignees !== undefined) {
+        nextAssignees = unwrap(validateIdList(rawAssignees));
+        this.assertWorkspaceUsers(project.workspace_id, nextAssignees);
+        const currentAssignees = this.loadTaskAssignees(taskId);
+        if (!sameStringArray(currentAssignees, nextAssignees)) {
+          changes.assignees = { from: currentAssignees, to: nextAssignees };
+          hasChanges = true;
+        }
+      }
+      const rawTags = aliasValue(input.tags, input.tagIds);
+      if (rawTags !== undefined) {
+        nextTags = unwrap(validateIdList(rawTags));
+        this.assertWorkspaceTags(project.workspace_id, nextTags);
+        const currentTags = this.loadTaskTags(taskId).map((tag) => tag.id);
+        if (!sameStringArray(currentTags, nextTags)) {
+          changes.tags = { from: currentTags, to: nextTags };
+          hasChanges = true;
+        }
+      }
+      const finalAssignees = nextAssignees ?? this.loadTaskAssignees(taskId);
+      const finalIsAssigned = nextResponsible === userId || finalAssignees.includes(userId);
+      if (!permissions.can("edit_tasks", finalIsAssigned)) {
+        throw new TaskError("forbidden", 403);
+      }
+      if (!hasChanges) {
+        return this.toTaskDto(task);
+      }
+      const now = this.nowIso();
+      this.db
+        .prepare(
+          "UPDATE tasks SET title = ?, description = ?, column_id = ?, priority = ?, " +
+            "due_date = ?, due_time = ?, responsible_user_id = ?, parent_id = ?, position = ?, " +
+            "archived_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(
+          nextTitle,
+          nextDescription,
+          nextColumnId,
+          nextPriority,
+          nextDueDate,
+          nextDueTime,
+          nextResponsible,
+          nextParentId,
+          nextPosition,
+          nextArchivedAt,
+          now,
+          taskId,
+        );
+      if (nextAssignees !== undefined) {
+        this.syncTaskAssignees(taskId, nextAssignees);
+      }
+      if (nextTags !== undefined) {
+        this.syncTaskTags(taskId, nextTags);
+      }
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "task_updated",
+        changes,
+      });
+      return this.getTaskDtoOrThrow(taskId);
+    });
+  }
+
+  completeTask(userId: string, taskId: string): TaskDto {
+    const initial = this.requireTaskEdit(userId, taskId);
+    this.ensureDefaultColumns(initial.project.id);
+    return this.transaction(() => {
+      const { task, project } = this.requireTaskEdit(userId, taskId);
+      const now = this.nowIso();
+      const doneColumn = this.findDoneColumn(project.id);
+      const nextColumnId = doneColumn ? doneColumn.id : task.column_id;
+      const nextCompletedAt = task.completed_at ?? now;
+      if (nextCompletedAt === task.completed_at && nextColumnId === task.column_id) {
+        return this.toTaskDto(task);
+      }
+      const changes: ActivityChanges = {};
+      if (nextCompletedAt !== task.completed_at) {
+        changes.completedAt = { from: task.completed_at, to: nextCompletedAt };
+      }
+      if (nextColumnId !== task.column_id) {
+        changes.status = { from: task.column_id, to: nextColumnId };
+      }
+      this.db
+        .prepare("UPDATE tasks SET completed_at = ?, column_id = ?, updated_at = ? WHERE id = ?")
+        .run(nextCompletedAt, nextColumnId, now, taskId);
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "task_completed",
+        changes,
+      });
+      return this.getTaskDtoOrThrow(taskId);
+    });
+  }
+
+  uncompleteTask(userId: string, taskId: string): TaskDto {
+    const initial = this.requireTaskEdit(userId, taskId);
+    this.ensureDefaultColumns(initial.project.id);
+    return this.transaction(() => {
+      const { task, project } = this.requireTaskEdit(userId, taskId);
+      const now = this.nowIso();
+      let nextColumnId = task.column_id;
+      const doneColumn = this.resolveDoneColumn(project);
+      if (doneColumn && task.column_id === doneColumn.id) {
+        const fallback = this.db
+          .prepare(
+            `${COLUMN_SELECT}WHERE project_id = ? AND id != ? ` +
+              "ORDER BY is_done_column ASC, position ASC, created_at ASC, id ASC LIMIT 1",
+          )
+          .get(project.id, doneColumn.id) as unknown as ColumnRow | undefined;
+        if (fallback) {
+          nextColumnId = fallback.id;
+        }
+      }
+      if (task.completed_at === null && nextColumnId === task.column_id) {
+        return this.toTaskDto(task);
+      }
+      const changes: ActivityChanges = {};
+      if (task.completed_at !== null) {
+        changes.completedAt = { from: task.completed_at, to: null };
+      }
+      if (nextColumnId !== task.column_id) {
+        changes.status = { from: task.column_id, to: nextColumnId };
+      }
+      this.db
+        .prepare("UPDATE tasks SET completed_at = NULL, column_id = ?, updated_at = ? WHERE id = ?")
+        .run(nextColumnId, now, taskId);
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "task_uncompleted",
+        changes,
+      });
+      return this.getTaskDtoOrThrow(taskId);
+    });
+  }
+
+  archiveTask(userId: string, taskId: string): TaskDto {
+    return this.transaction(() => {
+      const { task, project } = this.requireTaskEdit(userId, taskId);
+      if (task.archived_at !== null) {
+        return this.toTaskDto(task);
+      }
+      const now = this.nowIso();
+      this.db
+        .prepare("UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ?")
+        .run(now, now, taskId);
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "task_archived",
+        changes: { archivedAt: { from: null, to: now } },
+      });
+      return this.getTaskDtoOrThrow(taskId);
+    });
+  }
+
+  unarchiveTask(userId: string, taskId: string): TaskDto {
+    return this.transaction(() => {
+      const { task, project } = this.requireTaskEdit(userId, taskId);
+      if (task.archived_at === null) {
+        return this.toTaskDto(task);
+      }
+      const now = this.nowIso();
+      this.db
+        .prepare("UPDATE tasks SET archived_at = NULL, updated_at = ? WHERE id = ?")
+        .run(now, taskId);
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "task_unarchived",
+        changes: { archivedAt: { from: task.archived_at, to: null } },
+      });
+      return this.getTaskDtoOrThrow(taskId);
+    });
+  }
+
+  deleteTask(userId: string, taskId: string, options: DeleteTaskOptions = {}): void {
+    const hard = parseBooleanOption(options.hard) ?? false;
+    this.transaction(() => {
+      const { task, project, permissions, isAssigned } = this.requireTaskContext(userId, taskId);
+      if (hard) {
+        if (!permissions.can("manage_board", isAssigned)) {
+          throw new TaskError("forbidden", 403);
+        }
+        const childRows = this.db
+          .prepare(`${TASK_SELECT}WHERE t.parent_id = ? ORDER BY t.id ASC`)
+          .all(taskId) as unknown as TaskRow[];
+        for (const child of childRows) {
+          const childPermissions =
+            child.project_id === project.id
+              ? permissions
+              : resolveProjectPermissions({ db: this.db, projectId: child.project_id, userId });
+          const childIsAssigned = this.taskIsAssigned(child, userId);
+          if (!childPermissions || !childPermissions.can("edit_tasks", childIsAssigned)) {
+            throw new TaskError("forbidden", 403);
+          }
+        }
+        if (childRows.length > 0) {
+          const now = this.nowIso();
+          const detachChild = this.db.prepare(
+            "UPDATE tasks SET parent_id = NULL, updated_at = ? WHERE id = ?",
+          );
+          for (const child of childRows) {
+            detachChild.run(now, child.id);
+            this.recordActivity({
+              workspaceId: child.workspace_id,
+              projectId: child.project_id,
+              taskId: child.id,
+              actorId: userId,
+              type: "task_updated",
+              changes: { parentId: { from: taskId, to: null } },
+            });
+          }
+        }
+        this.recordActivity({
+          workspaceId: project.workspace_id,
+          projectId: project.id,
+          taskId,
+          actorId: userId,
+          type: "task_deleted",
+          changes: {
+            humanId: { from: task.human_id, to: null },
+            title: { from: task.title, to: null },
+            hard: { from: false, to: true },
+          },
+        });
+        this.db.prepare("DELETE FROM tasks WHERE id = ?").run(taskId);
+        return;
+      }
+      if (!permissions.can("edit_tasks", isAssigned)) {
+        throw new TaskError("forbidden", 403);
+      }
+      if (task.archived_at !== null) {
+        return;
+      }
+      const now = this.nowIso();
+      this.db
+        .prepare("UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ?")
+        .run(now, now, taskId);
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "task_deleted",
+        changes: {
+          archivedAt: { from: null, to: now },
+          hard: { from: false, to: false },
+        },
+      });
+    });
+  }
+
+  listChecklists(userId: string, taskId: string): ChecklistDto[] {
+    this.requireTaskContext(userId, taskId);
+    return this.loadChecklists(taskId);
+  }
+
+  getChecklist(userId: string, taskId: string, checklistId: string): ChecklistDto {
+    this.requireTaskContext(userId, taskId);
+    const row = this.getChecklistRow(taskId, checklistId);
+    if (!row) {
+      throw new TaskError("checklist_not_found", 404);
+    }
+    return this.toChecklistDto(row);
+  }
+
+  createChecklist(userId: string, taskId: string, input: CreateChecklistInput): ChecklistDto {
+    return this.transaction(() => {
+      const { project } = this.requireTaskEdit(userId, taskId);
+      const title = unwrap(validateChecklistTitle(input.title));
+      const position =
+        input.position === undefined
+          ? this.nextChecklistPosition(taskId)
+          : unwrap(validatePosition(input.position));
+      const checklistId = randomUUID();
+      const now = this.nowIso();
+      this.db
+        .prepare(
+          "INSERT INTO checklists (id, task_id, title, position, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(checklistId, taskId, title, position, now, now);
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "checklist_created",
+        changes: { title: { from: null, to: title }, position: { from: null, to: position } },
+      });
+      return this.toChecklistDto(this.getChecklistRow(taskId, checklistId) as ChecklistRow);
+    });
+  }
+
+  updateChecklist(
+    userId: string,
+    taskId: string,
+    checklistId: string,
+    input: UpdateChecklistInput,
+  ): ChecklistDto {
+    return this.transaction(() => {
+      const { project } = this.requireTaskEdit(userId, taskId);
+      const current = this.getChecklistRow(taskId, checklistId);
+      if (!current) {
+        throw new TaskError("checklist_not_found", 404);
+      }
+      const nextTitle =
+        input.title === undefined ? current.title : unwrap(validateChecklistTitle(input.title));
+      const nextPosition =
+        input.position === undefined
+          ? Number(current.position)
+          : unwrap(validatePosition(input.position));
+      const changes: ActivityChanges = {};
+      if (nextTitle !== current.title) {
+        changes.title = { from: current.title, to: nextTitle };
+      }
+      if (nextPosition !== Number(current.position)) {
+        changes.position = { from: Number(current.position), to: nextPosition };
+      }
+      if (Object.keys(changes).length === 0) {
+        return this.toChecklistDto(current);
+      }
+      this.db
+        .prepare(
+          "UPDATE checklists SET title = ?, position = ?, updated_at = ? " +
+            "WHERE task_id = ? AND id = ?",
+        )
+        .run(nextTitle, nextPosition, this.nowIso(), taskId, checklistId);
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "checklist_updated",
+        changes,
+      });
+      return this.toChecklistDto(this.getChecklistRow(taskId, checklistId) as ChecklistRow);
+    });
+  }
+
+  deleteChecklist(userId: string, taskId: string, checklistId: string): void {
+    this.transaction(() => {
+      const { project } = this.requireTaskEdit(userId, taskId);
+      const current = this.getChecklistRow(taskId, checklistId);
+      if (!current) {
+        throw new TaskError("checklist_not_found", 404);
+      }
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "checklist_deleted",
+        changes: { title: { from: current.title, to: null } },
+      });
+      this.db
+        .prepare("DELETE FROM checklists WHERE task_id = ? AND id = ?")
+        .run(taskId, checklistId);
+    });
+  }
+
+  listChecklistItems(userId: string, taskId: string, checklistId: string): ChecklistItem[] {
+    this.requireTaskContext(userId, taskId);
+    if (!this.getChecklistRow(taskId, checklistId)) {
+      throw new TaskError("checklist_not_found", 404);
+    }
+    return this.loadChecklistItems(checklistId);
+  }
+
+  createChecklistItem(
+    userId: string,
+    taskId: string,
+    checklistId: string,
+    input: CreateChecklistItemInput,
+  ): ChecklistItem {
+    return this.transaction(() => {
+      const { project } = this.requireTaskEdit(userId, taskId);
+      if (!this.getChecklistRow(taskId, checklistId)) {
+        throw new TaskError("checklist_not_found", 404);
+      }
+      const title = unwrap(validateChecklistTitle(input.title));
+      const done = input.done === undefined ? false : unwrap(validateBoolean(input.done));
+      const position =
+        input.position === undefined
+          ? this.nextChecklistItemPosition(checklistId)
+          : unwrap(validatePosition(input.position));
+      const itemId = randomUUID();
+      const now = this.nowIso();
+      this.db
+        .prepare(
+          "INSERT INTO checklist_items (id, checklist_id, task_id, title, done, position, " +
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(itemId, checklistId, taskId, title, done ? 1 : 0, position, now, now);
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "checklist_item_created",
+        changes: {
+          title: { from: null, to: title },
+          done: { from: null, to: done },
+          position: { from: null, to: position },
+        },
+      });
+      return toChecklistItemDto(
+        this.getChecklistItemRow(taskId, checklistId, itemId) as ChecklistItemRow,
+      );
+    });
+  }
+
+  updateChecklistItem(
+    userId: string,
+    taskId: string,
+    checklistId: string,
+    itemId: string,
+    input: UpdateChecklistItemInput,
+  ): ChecklistItem {
+    return this.transaction(() => {
+      const { project } = this.requireTaskEdit(userId, taskId);
+      if (!this.getChecklistRow(taskId, checklistId)) {
+        throw new TaskError("checklist_not_found", 404);
+      }
+      const current = this.getChecklistItemRow(taskId, checklistId, itemId);
+      if (!current) {
+        throw new TaskError("checklist_item_not_found", 404);
+      }
+      const nextTitle =
+        input.title === undefined ? current.title : unwrap(validateChecklistTitle(input.title));
+      const currentDone = Number(current.done) === 1;
+      const nextDone = input.done === undefined ? currentDone : unwrap(validateBoolean(input.done));
+      const nextPosition =
+        input.position === undefined
+          ? Number(current.position)
+          : unwrap(validatePosition(input.position));
+      const changes: ActivityChanges = {};
+      if (nextTitle !== current.title) {
+        changes.title = { from: current.title, to: nextTitle };
+      }
+      if (nextDone !== currentDone) {
+        changes.done = { from: currentDone, to: nextDone };
+      }
+      if (nextPosition !== Number(current.position)) {
+        changes.position = { from: Number(current.position), to: nextPosition };
+      }
+      if (Object.keys(changes).length === 0) {
+        return toChecklistItemDto(current);
+      }
+      this.db
+        .prepare(
+          "UPDATE checklist_items SET title = ?, done = ?, position = ?, updated_at = ? " +
+            "WHERE task_id = ? AND checklist_id = ? AND id = ?",
+        )
+        .run(nextTitle, nextDone ? 1 : 0, nextPosition, this.nowIso(), taskId, checklistId, itemId);
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "checklist_item_updated",
+        changes,
+      });
+      return toChecklistItemDto(
+        this.getChecklistItemRow(taskId, checklistId, itemId) as ChecklistItemRow,
+      );
+    });
+  }
+
+  deleteChecklistItem(userId: string, taskId: string, checklistId: string, itemId: string): void {
+    this.transaction(() => {
+      const { project } = this.requireTaskEdit(userId, taskId);
+      if (!this.getChecklistRow(taskId, checklistId)) {
+        throw new TaskError("checklist_not_found", 404);
+      }
+      const current = this.getChecklistItemRow(taskId, checklistId, itemId);
+      if (!current) {
+        throw new TaskError("checklist_item_not_found", 404);
+      }
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "checklist_item_deleted",
+        changes: { title: { from: current.title, to: null } },
+      });
+      this.db
+        .prepare("DELETE FROM checklist_items WHERE task_id = ? AND checklist_id = ? AND id = ?")
+        .run(taskId, checklistId, itemId);
+    });
+  }
+
+  listComments(userId: string, taskId: string): CommentDto[] {
+    this.requireTaskContext(userId, taskId);
+    const rows = this.db
+      .prepare(
+        "SELECT id, task_id, author_id, body, mentions, created_at, edited_at " +
+          "FROM comments WHERE task_id = ? ORDER BY created_at ASC, rowid ASC",
+      )
+      .all(taskId) as unknown as CommentRow[];
+    return rows.map((row) => this.toCommentDto(row));
+  }
+
+  createComment(userId: string, taskId: string, input: CreateCommentInput): CommentDto {
+    return this.transaction(() => {
+      const { project, permissions, isAssigned } = this.requireTaskContext(userId, taskId);
+      if (!permissions.can("comment", isAssigned)) {
+        throw new TaskError("forbidden", 403);
+      }
+      const body = unwrap(validateCommentBody(input.body));
+      const mentions = input.mentions === undefined ? [] : unwrap(validateMentions(input.mentions));
+      const commentId = randomUUID();
+      const now = this.nowIso();
+      this.db
+        .prepare(
+          "INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, edited_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, NULL)",
+        )
+        .run(commentId, taskId, userId, body, JSON.stringify(mentions), now);
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "comment_created",
+        changes: {
+          body: { from: null, to: body },
+          mentions: { from: [], to: mentions },
+        },
+      });
+      return this.toCommentDto(this.getCommentRow(taskId, commentId) as CommentRow);
+    });
+  }
+
+  updateComment(
+    userId: string,
+    taskId: string,
+    commentId: string,
+    input: UpdateCommentInput,
+  ): CommentDto {
+    return this.transaction(() => {
+      const { project, permissions, isAssigned } = this.requireTaskContext(userId, taskId);
+      const current = this.getCommentRow(taskId, commentId);
+      if (!current) {
+        throw new TaskError("comment_not_found", 404);
+      }
+      if (!permissions.can("comment", isAssigned) || current.author_id !== userId) {
+        throw new TaskError("forbidden", 403);
+      }
+      const nextBody =
+        input.body === undefined ? current.body : unwrap(validateCommentBody(input.body));
+      const currentMentions = this.parseMentions(current.mentions);
+      const nextMentions =
+        input.mentions === undefined ? currentMentions : unwrap(validateMentions(input.mentions));
+      const changes: ActivityChanges = {};
+      if (nextBody !== current.body) {
+        changes.body = { from: current.body, to: nextBody };
+      }
+      if (!sameStringArray(currentMentions, nextMentions)) {
+        changes.mentions = { from: currentMentions, to: nextMentions };
+      }
+      if (Object.keys(changes).length === 0) {
+        return this.toCommentDto(current);
+      }
+      const now = this.nowIso();
+      this.db
+        .prepare(
+          "UPDATE comments SET body = ?, mentions = ?, edited_at = ? " +
+            "WHERE task_id = ? AND id = ?",
+        )
+        .run(nextBody, JSON.stringify(nextMentions), now, taskId, commentId);
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "comment_updated",
+        changes,
+      });
+      return this.toCommentDto(this.getCommentRow(taskId, commentId) as CommentRow);
+    });
+  }
+
+  deleteComment(userId: string, taskId: string, commentId: string): void {
+    this.transaction(() => {
+      const { project, permissions, isAssigned } = this.requireTaskContext(userId, taskId);
+      const current = this.getCommentRow(taskId, commentId);
+      if (!current) {
+        throw new TaskError("comment_not_found", 404);
+      }
+      if (!permissions.can("comment", isAssigned)) {
+        throw new TaskError("forbidden", 403);
+      }
+      const canModerate = permissions.can("manage_board", isAssigned);
+      if (current.author_id !== userId && !canModerate) {
+        throw new TaskError("forbidden", 403);
+      }
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId,
+        actorId: userId,
+        type: "comment_deleted",
+        changes: { body: { from: current.body, to: null } },
+      });
+      this.db.prepare("DELETE FROM comments WHERE task_id = ? AND id = ?").run(taskId, commentId);
+    });
+  }
+
+  listTaskActivity(userId: string, taskId: string): ActivityEventDto[] {
+    this.requireTaskContext(userId, taskId);
+    const rows = this.db
+      .prepare(
+        "SELECT id, workspace_id, project_id, task_id, actor_id, type, changes, created_at " +
+          "FROM activity_events WHERE task_id = ? ORDER BY created_at ASC, rowid ASC",
+      )
+      .all(taskId) as unknown as ActivityRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      taskId: row.task_id,
+      actorId: row.actor_id,
+      type: row.type,
+      changes: this.parseActivityChanges(row.changes),
+      createdAt: row.created_at,
+    }));
+  }
+}

@@ -1,0 +1,495 @@
+import type { Hono } from "hono";
+import { handleApiError, parseJsonBody, requireUser, type AuthService } from "../auth";
+import { TaskError, type TaskService } from "./service";
+
+export interface TaskRoutesOptions {
+  readonly authService: AuthService | null;
+  readonly taskService: TaskService | null;
+}
+
+export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void => {
+  const { authService, taskService } = options;
+
+  const requireService = (): TaskService => {
+    if (!taskService) {
+      throw new TaskError("service_unavailable", 503);
+    }
+    return taskService;
+  };
+
+  app.get("/api/projects/:projectId/columns", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const columns = requireService().listColumns(user.id, c.req.param("projectId"));
+      return c.json({ columns }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/projects/:projectId/columns", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const column = requireService().createColumn(user.id, c.req.param("projectId"), {
+        name: body.name,
+        color: body.color,
+        position: body.position,
+        isDoneColumn: body.isDoneColumn,
+      });
+      return c.json({ column }, 201);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/projects/:projectId/columns/reorder", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const columns = requireService().reorderColumns(user.id, c.req.param("projectId"), {
+        columnIds: body.columnIds,
+      });
+      return c.json({ columns }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.patch("/api/projects/:projectId/columns/:columnId", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const column = requireService().updateColumn(
+        user.id,
+        c.req.param("projectId"),
+        c.req.param("columnId"),
+        {
+          name: body.name,
+          color: body.color,
+          position: body.position,
+          isDoneColumn: body.isDoneColumn,
+        },
+      );
+      return c.json({ column }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.delete("/api/projects/:projectId/columns/:columnId", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      requireService().deleteColumn(user.id, c.req.param("projectId"), c.req.param("columnId"), {
+        moveTo: c.req.query("moveTo") ?? c.req.query("moveToColumnId"),
+      });
+      return c.json({ ok: true }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.get("/api/workspaces/:workspaceId/tags", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const tags = requireService().listTags(user.id, c.req.param("workspaceId"));
+      return c.json({ tags }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/workspaces/:workspaceId/tags", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const tag = requireService().createTag(user.id, c.req.param("workspaceId"), {
+        name: body.name,
+        color: body.color,
+      });
+      return c.json({ tag }, 201);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.patch("/api/workspaces/:workspaceId/tags/:tagId", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const tag = requireService().updateTag(
+        user.id,
+        c.req.param("workspaceId"),
+        c.req.param("tagId"),
+        {
+          name: body.name,
+          color: body.color,
+        },
+      );
+      return c.json({ tag }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.delete("/api/workspaces/:workspaceId/tags/:tagId", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      requireService().deleteTag(user.id, c.req.param("workspaceId"), c.req.param("tagId"));
+      return c.json({ ok: true }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.get("/api/projects/:projectId/tasks", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const result = requireService().listTasks(user.id, c.req.param("projectId"), {
+        status: c.req.query("status"),
+        columnId: c.req.query("columnId"),
+        assignee: c.req.query("assignee"),
+        assigneeId: c.req.query("assigneeId"),
+        tag: c.req.query("tag"),
+        tagId: c.req.query("tagId"),
+        parent: c.req.query("parent"),
+        parentId: c.req.query("parentId"),
+        archived: c.req.query("archived"),
+        includeArchived: c.req.query("includeArchived"),
+        limit: c.req.query("limit"),
+        offset: c.req.query("offset"),
+      });
+      return c.json(result, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/projects/:projectId/tasks", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const task = requireService().createTask(user.id, c.req.param("projectId"), {
+        title: body.title,
+        description: body.description,
+        status: body.status,
+        columnId: body.columnId,
+        priority: body.priority,
+        dueDate: body.dueDate,
+        dueTime: body.dueTime,
+        assignees: body.assignees,
+        assigneeIds: body.assigneeIds,
+        responsible: body.responsible,
+        responsibleUserId: body.responsibleUserId,
+        parentId: body.parentId,
+        tags: body.tags,
+        tagIds: body.tagIds,
+        position: body.position,
+      });
+      return c.json({ task }, 201);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.get("/api/tasks/:id", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const task = requireService().getTask(user.id, c.req.param("id"));
+      return c.json({ task }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.patch("/api/tasks/:id", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const task = requireService().updateTask(user.id, c.req.param("id"), {
+        title: body.title,
+        description: body.description,
+        status: body.status,
+        columnId: body.columnId,
+        priority: body.priority,
+        dueDate: body.dueDate,
+        dueTime: body.dueTime,
+        assignees: body.assignees,
+        assigneeIds: body.assigneeIds,
+        responsible: body.responsible,
+        responsibleUserId: body.responsibleUserId,
+        parentId: body.parentId,
+        tags: body.tags,
+        tagIds: body.tagIds,
+        position: body.position,
+        archived: body.archived,
+      });
+      return c.json({ task }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.delete("/api/tasks/:id", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const mode = c.req.query("mode");
+      const hard =
+        c.req.query("hard") ?? c.req.query("permanent") ?? (mode === "hard" ? "true" : undefined);
+      requireService().deleteTask(user.id, c.req.param("id"), { hard });
+      return c.json({ ok: true }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/tasks/:id/complete", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const task = requireService().completeTask(user.id, c.req.param("id"));
+      return c.json({ task }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/tasks/:id/uncomplete", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const task = requireService().uncompleteTask(user.id, c.req.param("id"));
+      return c.json({ task }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/tasks/:id/archive", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const task = requireService().archiveTask(user.id, c.req.param("id"));
+      return c.json({ task }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/tasks/:id/unarchive", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const task = requireService().unarchiveTask(user.id, c.req.param("id"));
+      return c.json({ task }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.get("/api/tasks/:id/checklists", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const checklists = requireService().listChecklists(user.id, c.req.param("id"));
+      return c.json({ checklists }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/tasks/:id/checklists", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const checklist = requireService().createChecklist(user.id, c.req.param("id"), {
+        title: body.title,
+        position: body.position,
+      });
+      return c.json({ checklist }, 201);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.get("/api/tasks/:id/checklists/:checklistId", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const checklist = requireService().getChecklist(
+        user.id,
+        c.req.param("id"),
+        c.req.param("checklistId"),
+      );
+      return c.json({ checklist }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.patch("/api/tasks/:id/checklists/:checklistId", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const checklist = requireService().updateChecklist(
+        user.id,
+        c.req.param("id"),
+        c.req.param("checklistId"),
+        {
+          title: body.title,
+          position: body.position,
+        },
+      );
+      return c.json({ checklist }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.delete("/api/tasks/:id/checklists/:checklistId", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      requireService().deleteChecklist(user.id, c.req.param("id"), c.req.param("checklistId"));
+      return c.json({ ok: true }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.get("/api/tasks/:id/checklists/:checklistId/items", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const items = requireService().listChecklistItems(
+        user.id,
+        c.req.param("id"),
+        c.req.param("checklistId"),
+      );
+      return c.json({ items }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/tasks/:id/checklists/:checklistId/items", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const item = requireService().createChecklistItem(
+        user.id,
+        c.req.param("id"),
+        c.req.param("checklistId"),
+        {
+          title: body.title,
+          done: body.done,
+          position: body.position,
+        },
+      );
+      return c.json({ item }, 201);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.patch("/api/tasks/:id/checklists/:checklistId/items/:itemId", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const item = requireService().updateChecklistItem(
+        user.id,
+        c.req.param("id"),
+        c.req.param("checklistId"),
+        c.req.param("itemId"),
+        {
+          title: body.title,
+          done: body.done,
+          position: body.position,
+        },
+      );
+      return c.json({ item }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.delete("/api/tasks/:id/checklists/:checklistId/items/:itemId", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      requireService().deleteChecklistItem(
+        user.id,
+        c.req.param("id"),
+        c.req.param("checklistId"),
+        c.req.param("itemId"),
+      );
+      return c.json({ ok: true }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.get("/api/tasks/:id/comments", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const comments = requireService().listComments(user.id, c.req.param("id"));
+      return c.json({ comments }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/tasks/:id/comments", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const comment = requireService().createComment(user.id, c.req.param("id"), {
+        body: body.body,
+        mentions: body.mentions,
+      });
+      return c.json({ comment }, 201);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.patch("/api/tasks/:id/comments/:commentId", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const comment = requireService().updateComment(
+        user.id,
+        c.req.param("id"),
+        c.req.param("commentId"),
+        {
+          body: body.body,
+          mentions: body.mentions,
+        },
+      );
+      return c.json({ comment }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.delete("/api/tasks/:id/comments/:commentId", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      requireService().deleteComment(user.id, c.req.param("id"), c.req.param("commentId"));
+      return c.json({ ok: true }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.get("/api/tasks/:id/activity", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const activity = requireService().listTaskActivity(user.id, c.req.param("id"));
+      return c.json({ activity, events: activity }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.get("/api/tasks/:id/history", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const activity = requireService().listTaskActivity(user.id, c.req.param("id"));
+      return c.json({ activity, events: activity }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+};

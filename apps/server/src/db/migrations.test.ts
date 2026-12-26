@@ -83,6 +83,16 @@ describe("migration runner", () => {
         "projects",
         "project_roles",
         "project_members",
+        "columns",
+        "project_task_counters",
+        "tasks",
+        "task_assignees",
+        "checklists",
+        "checklist_items",
+        "tags",
+        "task_tags",
+        "comments",
+        "activity_events",
       ]) {
         expect(tables).toContain(table);
       }
@@ -459,6 +469,89 @@ describe("migration runner", () => {
       expect(
         count(db, "SELECT COUNT(*) AS count FROM project_members WHERE workspace_id = 'w1'"),
       ).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v5 task, tag, checklist and activity constraints and cascades", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position, is_done_column) " +
+          "VALUES ('c1', 'w1', 'p1', 'To do', 0, 0)",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t1', 'w1', 'p1', 'KAN-1', 'First', 'c1', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t2', 'w1', 'p1', 'KAN-2', 'Second', 'c1', 'u1')",
+      );
+
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+            "VALUES ('t3', 'w1', 'p1', 'KAN-1', 'Dup', 'u1')",
+        ),
+      ).toThrow();
+
+      run(db, "INSERT INTO tags (id, workspace_id, name) VALUES ('tag1', 'w1', 'Bug')");
+      expect(() =>
+        run(db, "INSERT INTO tags (id, workspace_id, name) VALUES ('tag2', 'w1', 'bug')"),
+      ).toThrow();
+
+      run(db, "INSERT INTO checklists (id, task_id, title) VALUES ('cl1', 't1', 'Steps')");
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO checklist_items (id, checklist_id, task_id, title) " +
+            "VALUES ('ci-bad', 'cl1', 't2', 'Wrong task')",
+        ),
+      ).toThrow();
+      run(
+        db,
+        "INSERT INTO checklist_items (id, checklist_id, task_id, title) " +
+          "VALUES ('ci1', 'cl1', 't1', 'Valid')",
+      );
+
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, actor_id, type) " +
+          "VALUES ('ev1', 'w1', 'p1', 't1', 'u1', 'task_created')",
+      );
+      run(db, "DELETE FROM columns WHERE id = 'c1'");
+      expect(
+        (db.prepare("SELECT column_id FROM tasks WHERE id = 't1'").get() as { column_id: null })
+          .column_id,
+      ).toBeNull();
+
+      run(db, "DELETE FROM tasks WHERE id = 't1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM checklists WHERE id = 'cl1'")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM checklist_items WHERE id = 'ci1'")).toBe(0);
+      expect(
+        (
+          db.prepare("SELECT task_id FROM activity_events WHERE id = 'ev1'").get() as {
+            task_id: null;
+          }
+        ).task_id,
+      ).toBeNull();
     } finally {
       db.close();
     }

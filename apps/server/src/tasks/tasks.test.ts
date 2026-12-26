@@ -1,0 +1,1928 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  type ActivityEventDto,
+  type ChecklistDto,
+  type ChecklistItem,
+  type ColumnDto,
+  type CommentDto,
+  type ProjectDto,
+  type ProjectRoleDto,
+  type TagDto,
+  type TaskDto,
+  type TaskListResponse,
+  type WorkspaceDto,
+  type WorkspaceRole,
+} from "@kanset/shared";
+import { afterEach, describe, expect, it } from "vitest";
+import { createApp } from "../app";
+import { openDatabase, runMigrations } from "../db";
+
+type App = ReturnType<typeof createApp>;
+
+const openDatabases: { db: DatabaseSync; dir: string }[] = [];
+
+const setup = (): { app: App; db: DatabaseSync; clock: { current: Date } } => {
+  const dir = mkdtempSync(join(tmpdir(), "kanset-tasks-"));
+  const db = openDatabase(join(dir, "kanset.db"));
+  openDatabases.push({ db, dir });
+  runMigrations(db);
+  const clock = { current: new Date("2026-02-01T00:00:00.000Z") };
+  const app = createApp({ db, now: () => clock.current });
+  return { app, db, clock };
+};
+
+afterEach(() => {
+  while (openDatabases.length > 0) {
+    const entry = openDatabases.pop();
+    if (entry) {
+      entry.db.close();
+      rmSync(entry.dir, { recursive: true, force: true });
+    }
+  }
+});
+
+const authHeaders = (token: string): Record<string, string> => ({
+  authorization: `Bearer ${token}`,
+});
+
+const jsonRequest = (body: unknown, token?: string): RequestInit => ({
+  method: "POST",
+  headers: {
+    "content-type": "application/json",
+    ...(token ? authHeaders(token) : {}),
+  },
+  body: JSON.stringify(body),
+});
+
+const methodRequest = (
+  method: "POST" | "PATCH" | "DELETE",
+  token?: string,
+  body?: unknown,
+): RequestInit => ({
+  method,
+  headers: {
+    ...(body === undefined ? {} : { "content-type": "application/json" }),
+    ...(token ? authHeaders(token) : {}),
+  },
+  ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+});
+
+interface RegisteredUser {
+  id: string;
+  token: string;
+  email: string;
+}
+
+const register = async (app: App, email: string, displayName = "User"): Promise<RegisteredUser> => {
+  const response = await app.request(
+    "/api/auth/register",
+    jsonRequest({ email, password: "correct-horse-battery", displayName }),
+  );
+  expect(response.status).toBe(201);
+  const body = (await response.json()) as { user: { id: string }; token: string };
+  return { id: body.user.id, token: body.token, email };
+};
+
+const createTeam = async (app: App, token: string, name = "Team"): Promise<WorkspaceDto> => {
+  const response = await app.request("/api/workspaces", jsonRequest({ name }, token));
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { workspace: WorkspaceDto }).workspace;
+};
+
+const ensureWorkspaceMember = async (
+  app: App,
+  token: string,
+  workspaceId: string,
+  userId: string,
+  role: WorkspaceRole = "member",
+): Promise<void> => {
+  const response = await app.request(
+    `/api/workspaces/${workspaceId}/members`,
+    jsonRequest({ userId, role }, token),
+  );
+  expect(response.status).toBe(201);
+};
+
+const createProject = async (
+  app: App,
+  token: string,
+  workspaceId: string,
+  body: Record<string, unknown>,
+): Promise<ProjectDto> => {
+  const response = await app.request(
+    `/api/workspaces/${workspaceId}/projects`,
+    jsonRequest(body, token),
+  );
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { project: ProjectDto }).project;
+};
+
+const getJson = async <T>(
+  app: App,
+  path: string,
+  token: string,
+  expectedStatus = 200,
+): Promise<T> => {
+  const response = await app.request(path, { headers: authHeaders(token) });
+  expect(response.status).toBe(expectedStatus);
+  return (await response.json()) as T;
+};
+
+const listRoles = async (app: App, token: string, projectId: string): Promise<ProjectRoleDto[]> => {
+  const body = await getJson<{ roles: ProjectRoleDto[] }>(
+    app,
+    `/api/projects/${projectId}/roles`,
+    token,
+  );
+  return body.roles;
+};
+
+const roleByPreset = (
+  roles: ProjectRoleDto[],
+  preset: ProjectRoleDto["preset"],
+): ProjectRoleDto => {
+  const role = roles.find((item) => item.preset === preset);
+  if (!role) {
+    throw new Error(`missing role preset: ${String(preset)}`);
+  }
+  return role;
+};
+
+const createRole = async (
+  app: App,
+  token: string,
+  projectId: string,
+  body: Record<string, unknown>,
+): Promise<ProjectRoleDto> => {
+  const response = await app.request(`/api/projects/${projectId}/roles`, jsonRequest(body, token));
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { role: ProjectRoleDto }).role;
+};
+
+const addProjectMember = async (
+  app: App,
+  token: string,
+  projectId: string,
+  userId: string,
+  roleId: string,
+): Promise<void> => {
+  const response = await app.request(
+    `/api/projects/${projectId}/members`,
+    jsonRequest({ userId, roleId }, token),
+  );
+  expect(response.status).toBe(201);
+};
+
+const listColumns = async (app: App, token: string, projectId: string): Promise<ColumnDto[]> => {
+  const body = await getJson<{ columns: ColumnDto[] }>(
+    app,
+    `/api/projects/${projectId}/columns`,
+    token,
+  );
+  return body.columns;
+};
+
+const createColumn = async (
+  app: App,
+  token: string,
+  projectId: string,
+  body: Record<string, unknown>,
+): Promise<ColumnDto> => {
+  const response = await app.request(
+    `/api/projects/${projectId}/columns`,
+    jsonRequest(body, token),
+  );
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { column: ColumnDto }).column;
+};
+
+const createTag = async (
+  app: App,
+  token: string,
+  workspaceId: string,
+  body: Record<string, unknown>,
+): Promise<TagDto> => {
+  const response = await app.request(
+    `/api/workspaces/${workspaceId}/tags`,
+    jsonRequest(body, token),
+  );
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { tag: TagDto }).tag;
+};
+
+const createTask = async (
+  app: App,
+  token: string,
+  projectId: string,
+  body: Record<string, unknown>,
+): Promise<TaskDto> => {
+  const response = await app.request(`/api/projects/${projectId}/tasks`, jsonRequest(body, token));
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { task: TaskDto }).task;
+};
+
+const getTask = async (
+  app: App,
+  token: string,
+  taskId: string,
+  expectedStatus = 200,
+): Promise<TaskDto> => {
+  const body = await getJson<{ task: TaskDto }>(app, `/api/tasks/${taskId}`, token, expectedStatus);
+  return body.task;
+};
+
+const updateTask = async (
+  app: App,
+  token: string,
+  taskId: string,
+  body: Record<string, unknown>,
+  expectedStatus = 200,
+): Promise<TaskDto> => {
+  const response = await app.request(`/api/tasks/${taskId}`, methodRequest("PATCH", token, body));
+  expect(response.status).toBe(expectedStatus);
+  return ((await response.json()) as { task: TaskDto }).task;
+};
+
+const listTasks = async (
+  app: App,
+  token: string,
+  projectId: string,
+  query = "",
+): Promise<TaskListResponse> =>
+  getJson<TaskListResponse>(app, `/api/projects/${projectId}/tasks${query}`, token);
+
+const taskAction = async (
+  app: App,
+  token: string,
+  taskId: string,
+  action: string,
+  expectedStatus = 200,
+): Promise<TaskDto> => {
+  const response = await app.request(
+    `/api/tasks/${taskId}/${action}`,
+    methodRequest("POST", token),
+  );
+  expect(response.status).toBe(expectedStatus);
+  return ((await response.json()) as { task: TaskDto }).task;
+};
+
+const createChecklist = async (
+  app: App,
+  token: string,
+  taskId: string,
+  body: Record<string, unknown>,
+): Promise<ChecklistDto> => {
+  const response = await app.request(`/api/tasks/${taskId}/checklists`, jsonRequest(body, token));
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { checklist: ChecklistDto }).checklist;
+};
+
+const createChecklistItem = async (
+  app: App,
+  token: string,
+  taskId: string,
+  checklistId: string,
+  body: Record<string, unknown>,
+): Promise<ChecklistItem> => {
+  const response = await app.request(
+    `/api/tasks/${taskId}/checklists/${checklistId}/items`,
+    jsonRequest(body, token),
+  );
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { item: ChecklistItem }).item;
+};
+
+const listActivity = async (
+  app: App,
+  token: string,
+  taskId: string,
+): Promise<ActivityEventDto[]> => {
+  const body = await getJson<{ activity: ActivityEventDto[]; events: ActivityEventDto[] }>(
+    app,
+    `/api/tasks/${taskId}/activity`,
+    token,
+  );
+  expect(body.events).toEqual(body.activity);
+  return body.activity;
+};
+
+describe("board columns and default board", () => {
+  it("lazily creates default columns and supports CRUD, reorder and safe delete", async () => {
+    const { app } = setup();
+    const creator = await register(app, "creator@example.com", "Creator");
+    const viewer = await register(app, "viewer@example.com", "Viewer");
+    const team = await createTeam(app, creator.token);
+    await ensureWorkspaceMember(app, creator.token, team.id, viewer.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Board",
+      prefix: "kan",
+    });
+    expect(project.boardSettings.doneColumnId).toBeNull();
+
+    const roles = await listRoles(app, creator.token, project.id);
+    await addProjectMember(
+      app,
+      creator.token,
+      project.id,
+      viewer.id,
+      roleByPreset(roles, "viewer").id,
+    );
+
+    const defaults = await listColumns(app, creator.token, project.id);
+    expect(defaults.map((column) => column.name)).toEqual(["To do", "In progress", "Done"]);
+    expect(defaults.map((column) => column.position)).toEqual([0, 1, 2]);
+    expect(defaults.map((column) => column.isDoneColumn)).toEqual([false, false, true]);
+    const todo = defaults[0] as ColumnDto;
+    const done = defaults[2] as ColumnDto;
+
+    const projectAfterDefaults = await getJson<{ project: ProjectDto }>(
+      app,
+      `/api/projects/${project.id}`,
+      creator.token,
+    );
+    expect(projectAfterDefaults.project.boardSettings.doneColumnId).toBe(done.id);
+
+    const viewerCreate = await app.request(
+      `/api/projects/${project.id}/columns`,
+      jsonRequest({ name: "No" }, viewer.token),
+    );
+    expect(viewerCreate.status).toBe(403);
+    expect((await listColumns(app, viewer.token, project.id)).length).toBe(3);
+
+    const review = await createColumn(app, creator.token, project.id, {
+      name: "Review",
+      color: "#ff0000",
+    });
+    expect(review.position).toBe(3);
+    expect(review.isDoneColumn).toBe(false);
+
+    const renamedResponse = await app.request(
+      `/api/projects/${project.id}/columns/${review.id}`,
+      methodRequest("PATCH", creator.token, { name: "QA", color: "#00ff00", position: 2 }),
+    );
+    expect(renamedResponse.status).toBe(200);
+    const renamed = ((await renamedResponse.json()) as { column: ColumnDto }).column;
+    expect(renamed).toMatchObject({ name: "QA", color: "#00ff00", position: 2 });
+
+    const reorderResponse = await app.request(
+      `/api/projects/${project.id}/columns/reorder`,
+      jsonRequest({ columnIds: [review.id, done.id, todo.id] }, creator.token),
+    );
+    expect(reorderResponse.status).toBe(200);
+    const reordered = ((await reorderResponse.json()) as { columns: ColumnDto[] }).columns;
+    expect(reordered.map((column) => column.id)).toEqual([
+      review.id,
+      done.id,
+      todo.id,
+      defaults[1]?.id,
+    ]);
+
+    const task = await createTask(app, creator.token, project.id, {
+      title: "Move me",
+      status: todo.id,
+    });
+
+    const deleteTodo = await app.request(
+      `/api/projects/${project.id}/columns/${todo.id}?moveTo=${review.id}`,
+      methodRequest("DELETE", creator.token),
+    );
+    expect(deleteTodo.status).toBe(200);
+    expect(await deleteTodo.json()).toEqual({ ok: true });
+    expect((await getTask(app, creator.token, task.id)).status).toBe(review.id);
+    const afterDelete = await listColumns(app, creator.token, project.id);
+    expect(afterDelete.some((column) => column.id === todo.id)).toBe(false);
+
+    const markDoneResponse = await app.request(
+      `/api/projects/${project.id}/columns/${review.id}`,
+      methodRequest("PATCH", creator.token, { isDoneColumn: true }),
+    );
+    expect(markDoneResponse.status).toBe(200);
+    const afterDoneChange = await listColumns(app, creator.token, project.id);
+    const doneColumnIds = afterDoneChange
+      .filter((column) => column.isDoneColumn)
+      .map((column) => column.id);
+    expect(doneColumnIds).toEqual([review.id]);
+    const projectAfterDone = await getJson<{ project: ProjectDto }>(
+      app,
+      `/api/projects/${project.id}`,
+      creator.token,
+    );
+    expect(projectAfterDone.project.boardSettings.doneColumnId).toBe(review.id);
+  });
+});
+
+describe("tasks, tags and filters", () => {
+  it("creates sequential human IDs, manages fields, assignees, tags and filters", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const creator = await register(app, "creator@example.com", "Creator");
+    const teammate = await register(app, "teammate@example.com", "Teammate");
+    const outsider = await register(app, "outsider@example.com", "Outsider");
+    const team = await createTeam(app, owner.token);
+    await ensureWorkspaceMember(app, owner.token, team.id, creator.id);
+    await ensureWorkspaceMember(app, owner.token, team.id, teammate.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Tasks",
+      prefix: "kan",
+    });
+    const otherProject = await createProject(app, creator.token, team.id, {
+      name: "Other",
+      prefix: "ops",
+    });
+
+    const tag = await createTag(app, owner.token, team.id, { name: "Bug", color: "#aa0000" });
+    expect(tag).toMatchObject({ workspaceId: team.id, name: "Bug", color: "#aa0000" });
+    const duplicateTag = await app.request(
+      `/api/workspaces/${team.id}/tags`,
+      jsonRequest({ name: "bug" }, creator.token),
+    );
+    expect(duplicateTag.status).toBe(409);
+    expect(await duplicateTag.json()).toEqual({ error: "tag_name_taken" });
+
+    const patchTag = await app.request(
+      `/api/workspaces/${team.id}/tags/${tag.id}`,
+      methodRequest("PATCH", owner.token, { name: "Defect", color: null }),
+    );
+    expect(patchTag.status).toBe(200);
+    expect(((await patchTag.json()) as { tag: TagDto }).tag).toMatchObject({
+      name: "Defect",
+      color: null,
+    });
+    const listedTags = await getJson<{ tags: TagDto[] }>(
+      app,
+      `/api/workspaces/${team.id}/tags`,
+      creator.token,
+    );
+    expect(listedTags.tags.map((item) => item.id)).toEqual([tag.id]);
+    const outsiderTags = await app.request(`/api/workspaces/${team.id}/tags`, {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderTags.status).toBe(403);
+    expect(
+      (await app.request("/api/workspaces/missing/tags", { headers: authHeaders(creator.token) }))
+        .status,
+    ).toBe(404);
+
+    const task1 = await createTask(app, creator.token, project.id, {
+      title: "  Fix login  ",
+      description: "  Details  ",
+      priority: "high",
+      dueDate: "2026-02-10",
+      dueTime: "14:30",
+      assignees: [teammate.id],
+      responsible: teammate.id,
+      tags: [tag.id],
+      position: 0,
+    });
+    expect(task1).toMatchObject({
+      projectId: project.id,
+      humanId: "KAN-1",
+      title: "Fix login",
+      description: "Details",
+      priority: "high",
+      dueDate: "2026-02-10",
+      dueTime: "14:30",
+      createdBy: creator.id,
+      assignees: [teammate.id],
+      responsible: teammate.id,
+      position: 0,
+      completedAt: null,
+      archivedAt: null,
+      parentId: null,
+    });
+    expect(task1.status).toBe(task1.columnId);
+    expect(task1.tagIds).toEqual([tag.id]);
+    expect(task1.tags[0]).toMatchObject({ id: tag.id, name: "Defect" });
+
+    const task2 = await createTask(app, creator.token, project.id, { title: "Second" });
+    expect(task2.humanId).toBe("KAN-2");
+    expect(task2.assignees).toEqual([creator.id]);
+    expect(task2.position).toBe(1);
+
+    const otherTask = await createTask(app, creator.token, otherProject.id, {
+      title: "Other project",
+    });
+    expect(otherTask.humanId).toBe("OPS-1");
+
+    const all = await listTasks(app, creator.token, project.id);
+    expect(all.tasks.map((task) => task.id)).toEqual([task1.id, task2.id]);
+    expect(all.total).toBe(2);
+    expect(all.limit).toBe(100);
+    expect(all.offset).toBe(0);
+
+    const columns = await listColumns(app, creator.token, project.id);
+    const todo = columns[0] as ColumnDto;
+    const inProgress = columns[1] as ColumnDto;
+    expect(
+      (await listTasks(app, creator.token, project.id, `?status=${todo.id}`)).tasks.map(
+        (task) => task.id,
+      ),
+    ).toEqual([task1.id, task2.id]);
+    expect(
+      (await listTasks(app, creator.token, project.id, `?assignee=${teammate.id}`)).tasks.map(
+        (task) => task.id,
+      ),
+    ).toEqual([task1.id]);
+    expect(
+      (await listTasks(app, creator.token, project.id, `?tag=${tag.id}`)).tasks.map(
+        (task) => task.id,
+      ),
+    ).toEqual([task1.id]);
+
+    const paged = await listTasks(app, creator.token, project.id, "?limit=1&offset=1");
+    expect(paged.total).toBe(2);
+    expect(paged.limit).toBe(1);
+    expect(paged.offset).toBe(1);
+    expect(paged.tasks.map((task) => task.id)).toEqual([task2.id]);
+
+    const updated = await updateTask(app, creator.token, task1.id, {
+      title: "Fix login flow",
+      status: inProgress.id,
+      priority: "low",
+      dueDate: null,
+      dueTime: null,
+      assignees: [creator.id, teammate.id],
+      responsible: creator.id,
+      tags: [],
+      position: 5,
+    });
+    expect(updated).toMatchObject({
+      title: "Fix login flow",
+      status: inProgress.id,
+      columnId: inProgress.id,
+      priority: "low",
+      dueDate: null,
+      dueTime: null,
+      responsible: creator.id,
+      position: 5,
+    });
+    expect([...updated.assignees].sort()).toEqual([creator.id, teammate.id].sort());
+    expect(updated.tagIds).toEqual([]);
+
+    const invalidTask = await app.request(
+      `/api/projects/${project.id}/tasks`,
+      jsonRequest({ title: "   " }, creator.token),
+    );
+    expect(invalidTask.status).toBe(400);
+    expect(await invalidTask.json()).toEqual({ error: "invalid_input" });
+
+    const missingTask = await app.request("/api/tasks/missing", {
+      headers: authHeaders(creator.token),
+    });
+    expect(missingTask.status).toBe(404);
+    expect(await missingTask.json()).toEqual({ error: "task_not_found" });
+
+    const deleteTag = await app.request(
+      `/api/workspaces/${team.id}/tags/${tag.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(deleteTag.status).toBe(200);
+    const afterTagDelete = await getTask(app, creator.token, task1.id);
+    expect(afterTagDelete.tagIds).toEqual([]);
+  });
+});
+
+describe("subtasks and parent validation", () => {
+  it("supports subtasks of any depth, filters by parent and rejects cycles", async () => {
+    const { app } = setup();
+    const creator = await register(app, "creator@example.com", "Creator");
+    const team = await createTeam(app, creator.token);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Tree",
+      prefix: "TRE",
+    });
+    const otherProject = await createProject(app, creator.token, team.id, {
+      name: "Other",
+      prefix: "OTH",
+    });
+
+    const root = await createTask(app, creator.token, project.id, { title: "Root" });
+    const child = await createTask(app, creator.token, project.id, {
+      title: "Child",
+      parentId: root.id,
+    });
+    const grandchild = await createTask(app, creator.token, project.id, {
+      title: "Grandchild",
+      parentId: child.id,
+    });
+    expect(child.parentId).toBe(root.id);
+    expect(grandchild.parentId).toBe(child.id);
+
+    const children = await listTasks(app, creator.token, project.id, `?parentId=${root.id}`);
+    expect(children.tasks.map((task) => task.id)).toEqual([child.id]);
+    const roots = await listTasks(app, creator.token, project.id, "?parentId=null");
+    expect(roots.tasks.map((task) => task.id)).toEqual([root.id]);
+
+    const selfParent = await app.request(
+      `/api/tasks/${root.id}`,
+      methodRequest("PATCH", creator.token, { parentId: root.id }),
+    );
+    expect(selfParent.status).toBe(400);
+    expect(await selfParent.json()).toEqual({ error: "self_parent" });
+
+    const cycle = await app.request(
+      `/api/tasks/${root.id}`,
+      methodRequest("PATCH", creator.token, { parentId: grandchild.id }),
+    );
+    expect(cycle.status).toBe(400);
+    expect(await cycle.json()).toEqual({ error: "parent_cycle" });
+
+    const missingParent = await app.request(
+      `/api/tasks/${child.id}`,
+      methodRequest("PATCH", creator.token, { parentId: "missing-parent" }),
+    );
+    expect(missingParent.status).toBe(404);
+    expect(await missingParent.json()).toEqual({ error: "task_not_found" });
+
+    const otherTask = await createTask(app, creator.token, otherProject.id, {
+      title: "Cross-project",
+    });
+    const crossProject = await app.request(
+      `/api/tasks/${root.id}`,
+      methodRequest("PATCH", creator.token, { parentId: otherTask.id }),
+    );
+    expect(crossProject.status).toBe(404);
+    expect(await crossProject.json()).toEqual({ error: "task_not_found" });
+
+    const reparent = await updateTask(app, creator.token, grandchild.id, {
+      parentId: root.id,
+    });
+    expect(reparent.parentId).toBe(root.id);
+    const clearParent = await updateTask(app, creator.token, grandchild.id, { parentId: null });
+    expect(clearParent.parentId).toBeNull();
+  });
+});
+
+describe("task lifecycle, deletion and activity", () => {
+  it("completes, uncompletes, archives, soft/hard deletes and records activity", async () => {
+    const { app, db, clock } = setup();
+    const creator = await register(app, "creator@example.com", "Creator");
+    const member = await register(app, "member@example.com", "Member");
+    const viewer = await register(app, "viewer@example.com", "Viewer");
+    const team = await createTeam(app, creator.token);
+    await ensureWorkspaceMember(app, creator.token, team.id, member.id);
+    await ensureWorkspaceMember(app, creator.token, team.id, viewer.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Lifecycle",
+      prefix: "LIF",
+    });
+    const roles = await listRoles(app, creator.token, project.id);
+    await addProjectMember(
+      app,
+      creator.token,
+      project.id,
+      member.id,
+      roleByPreset(roles, "member").id,
+    );
+    await addProjectMember(
+      app,
+      creator.token,
+      project.id,
+      viewer.id,
+      roleByPreset(roles, "viewer").id,
+    );
+
+    const task = await createTask(app, creator.token, project.id, { title: "Lifecycle task" });
+    const done = (await listColumns(app, creator.token, project.id)).find(
+      (column) => column.isDoneColumn,
+    ) as ColumnDto;
+    const todo = (await listColumns(app, creator.token, project.id)).find(
+      (column) => !column.isDoneColumn,
+    ) as ColumnDto;
+
+    const initialActivity = await listActivity(app, creator.token, task.id);
+    expect(initialActivity).toHaveLength(1);
+    expect(initialActivity[0]).toMatchObject({
+      type: "task_created",
+      actorId: creator.id,
+      taskId: task.id,
+      projectId: project.id,
+    });
+    expect(initialActivity[0]?.changes.humanId).toEqual({ from: null, to: "LIF-1" });
+
+    clock.current = new Date("2026-02-02T00:00:00.000Z");
+    const renamed = await updateTask(app, member.token, task.id, { title: "Renamed" });
+    expect(renamed.title).toBe("Renamed");
+
+    const completed = await taskAction(app, member.token, task.id, "complete");
+    expect(completed.completedAt).toBe("2026-02-02T00:00:00.000Z");
+    expect(completed.status).toBe(done.id);
+
+    const uncompleted = await taskAction(app, member.token, task.id, "uncomplete");
+    expect(uncompleted.completedAt).toBeNull();
+    expect(uncompleted.status).toBe(todo.id);
+
+    const archived = await taskAction(app, member.token, task.id, "archive");
+    expect(archived.archivedAt).toBe("2026-02-02T00:00:00.000Z");
+    const defaultList = await listTasks(app, creator.token, project.id);
+    expect(defaultList.tasks).toEqual([]);
+    const archivedList = await listTasks(app, creator.token, project.id, "?archived=true");
+    expect(archivedList.tasks.map((item) => item.id)).toEqual([task.id]);
+    const includeList = await listTasks(app, creator.token, project.id, "?includeArchived=true");
+    expect(includeList.tasks.map((item) => item.id)).toEqual([task.id]);
+
+    const unarchived = await taskAction(app, member.token, task.id, "unarchive");
+    expect(unarchived.archivedAt).toBeNull();
+
+    const viewerUpdate = await app.request(
+      `/api/tasks/${task.id}`,
+      methodRequest("PATCH", viewer.token, { title: "Nope" }),
+    );
+    expect(viewerUpdate.status).toBe(403);
+    const viewerCreate = await app.request(
+      `/api/projects/${project.id}/tasks`,
+      jsonRequest({ title: "Nope" }, viewer.token),
+    );
+    expect(viewerCreate.status).toBe(403);
+
+    const memberHardDelete = await app.request(
+      `/api/tasks/${task.id}?hard=true`,
+      methodRequest("DELETE", member.token),
+    );
+    expect(memberHardDelete.status).toBe(403);
+    const viewerSoftDelete = await app.request(
+      `/api/tasks/${task.id}`,
+      methodRequest("DELETE", viewer.token),
+    );
+    expect(viewerSoftDelete.status).toBe(403);
+
+    const softDelete = await app.request(
+      `/api/tasks/${task.id}`,
+      methodRequest("DELETE", member.token),
+    );
+    expect(softDelete.status).toBe(200);
+    expect((await getTask(app, creator.token, task.id)).archivedAt).not.toBeNull();
+
+    const activity = await listActivity(app, creator.token, task.id);
+    const types = activity.map((event) => event.type);
+    expect(types).toContain("task_created");
+    expect(types).toContain("task_updated");
+    expect(types).toContain("task_completed");
+    expect(types).toContain("task_uncompleted");
+    expect(types).toContain("task_archived");
+    expect(types).toContain("task_unarchived");
+    expect(types).toContain("task_deleted");
+    const updateEvent = activity.find((event) => event.type === "task_updated");
+    expect(updateEvent).toMatchObject({ actorId: member.id });
+    expect(updateEvent?.changes.title).toEqual({ from: "Lifecycle task", to: "Renamed" });
+
+    const history = await getJson<{ activity: ActivityEventDto[]; events: ActivityEventDto[] }>(
+      app,
+      `/api/tasks/${task.id}/history`,
+      creator.token,
+    );
+    expect(history.activity).toEqual(activity);
+    expect(history.events).toEqual(activity);
+
+    const hardDelete = await app.request(
+      `/api/tasks/${task.id}?hard=true`,
+      methodRequest("DELETE", creator.token),
+    );
+    expect(hardDelete.status).toBe(200);
+    const missing = await app.request(`/api/tasks/${task.id}`, {
+      headers: authHeaders(creator.token),
+    });
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "task_not_found" });
+    const detached = db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM activity_events " +
+          "WHERE project_id = ? AND task_id IS NULL AND type = 'task_deleted' " +
+          "AND json_extract(changes, '$.hard.to') = 1",
+      )
+      .get(project.id) as { count: number } | undefined;
+    expect(Number(detached?.count)).toBe(1);
+  });
+});
+
+describe("checklists", () => {
+  it("supports multiple checklists, item done toggle, progress, delete and activity", async () => {
+    const { app } = setup();
+    const creator = await register(app, "creator@example.com", "Creator");
+    const viewer = await register(app, "viewer@example.com", "Viewer");
+    const team = await createTeam(app, creator.token);
+    await ensureWorkspaceMember(app, creator.token, team.id, viewer.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Checklists",
+      prefix: "CHK",
+    });
+    const roles = await listRoles(app, creator.token, project.id);
+    await addProjectMember(
+      app,
+      creator.token,
+      project.id,
+      viewer.id,
+      roleByPreset(roles, "viewer").id,
+    );
+    const task = await createTask(app, creator.token, project.id, { title: "Checklist task" });
+
+    const viewerChecklist = await app.request(
+      `/api/tasks/${task.id}/checklists`,
+      jsonRequest({ title: "No" }, viewer.token),
+    );
+    expect(viewerChecklist.status).toBe(403);
+
+    const first = await createChecklist(app, creator.token, task.id, { title: "Plan" });
+    const second = await createChecklist(app, creator.token, task.id, { title: "Review" });
+    expect(first.position).toBe(0);
+    expect(second.position).toBe(1);
+
+    const item1 = await createChecklistItem(app, creator.token, task.id, first.id, {
+      title: "Step 1",
+    });
+    const item2 = await createChecklistItem(app, creator.token, task.id, first.id, {
+      title: "Step 2",
+    });
+    expect(item1.done).toBe(false);
+
+    const itemDoneResponse = await app.request(
+      `/api/tasks/${task.id}/checklists/${first.id}/items/${item1.id}`,
+      methodRequest("PATCH", creator.token, { done: true }),
+    );
+    expect(itemDoneResponse.status).toBe(200);
+    expect(((await itemDoneResponse.json()) as { item: ChecklistItem }).item.done).toBe(true);
+
+    const checkerResponse = await app.request(
+      `/api/tasks/${task.id}/checklists/${first.id}`,
+      methodRequest("PATCH", creator.token, { title: "Plan v2", position: 4 }),
+    );
+    expect(checkerResponse.status).toBe(200);
+    const updatedChecklist = ((await checkerResponse.json()) as { checklist: ChecklistDto })
+      .checklist;
+    expect(updatedChecklist).toMatchObject({ title: "Plan v2", position: 4 });
+    expect(updatedChecklist.progress).toEqual({ completed: 1, total: 2 });
+
+    const listed = await getJson<{ checklists: ChecklistDto[] }>(
+      app,
+      `/api/tasks/${task.id}/checklists`,
+      viewer.token,
+    );
+    const byId = new Map(listed.checklists.map((checklist) => [checklist.id, checklist]));
+    expect(byId.get(first.id)?.progress).toEqual({ completed: 1, total: 2 });
+    expect(byId.get(second.id)?.progress).toEqual({ completed: 0, total: 0 });
+    expect(byId.get(first.id)?.items.map((item) => item.id)).toEqual([item1.id, item2.id]);
+
+    const taskDetail = await getTask(app, creator.token, task.id);
+    expect(taskDetail.checklists).toHaveLength(2);
+
+    const deleteItem = await app.request(
+      `/api/tasks/${task.id}/checklists/${first.id}/items/${item2.id}`,
+      methodRequest("DELETE", creator.token),
+    );
+    expect(deleteItem.status).toBe(200);
+    const deleteChecklist = await app.request(
+      `/api/tasks/${task.id}/checklists/${second.id}`,
+      methodRequest("DELETE", creator.token),
+    );
+    expect(deleteChecklist.status).toBe(200);
+    const checklistsAfter = await getJson<{ checklists: ChecklistDto[] }>(
+      app,
+      `/api/tasks/${task.id}/checklists`,
+      creator.token,
+    );
+    expect(checklistsAfter.checklists).toHaveLength(1);
+    expect(checklistsAfter.checklists[0]?.progress).toEqual({ completed: 1, total: 1 });
+
+    const activity = await listActivity(app, creator.token, task.id);
+    const types = activity.map((event) => event.type);
+    expect(types).toContain("checklist_created");
+    expect(types).toContain("checklist_updated");
+    expect(types).toContain("checklist_item_created");
+    expect(types).toContain("checklist_item_updated");
+    expect(types).toContain("checklist_item_deleted");
+    expect(types).toContain("checklist_deleted");
+  });
+});
+
+describe("comments", () => {
+  it("creates, edits and deletes comments with author, mentions and history", async () => {
+    const { app, clock } = setup();
+    const creator = await register(app, "creator@example.com", "Creator");
+    const member = await register(app, "member@example.com", "Member");
+    const viewer = await register(app, "viewer@example.com", "Viewer");
+    const team = await createTeam(app, creator.token);
+    await ensureWorkspaceMember(app, creator.token, team.id, member.id);
+    await ensureWorkspaceMember(app, creator.token, team.id, viewer.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Comments",
+      prefix: "CMT",
+    });
+    const roles = await listRoles(app, creator.token, project.id);
+    await addProjectMember(
+      app,
+      creator.token,
+      project.id,
+      member.id,
+      roleByPreset(roles, "member").id,
+    );
+    await addProjectMember(
+      app,
+      creator.token,
+      project.id,
+      viewer.id,
+      roleByPreset(roles, "viewer").id,
+    );
+    const task = await createTask(app, creator.token, project.id, { title: "Discuss" });
+
+    const viewerComment = await app.request(
+      `/api/tasks/${task.id}/comments`,
+      jsonRequest({ body: "No comment flag" }, viewer.token),
+    );
+    expect(viewerComment.status).toBe(403);
+
+    const createResponse = await app.request(
+      `/api/tasks/${task.id}/comments`,
+      jsonRequest({ body: "  Hello  ", mentions: [creator.id, "@bob"] }, member.token),
+    );
+    expect(createResponse.status).toBe(201);
+    const comment = ((await createResponse.json()) as { comment: CommentDto }).comment;
+    expect(comment).toMatchObject({
+      taskId: task.id,
+      authorId: member.id,
+      body: "Hello",
+      mentions: [creator.id, "@bob"],
+      editedAt: null,
+    });
+
+    clock.current = new Date("2026-02-03T00:00:00.000Z");
+    const editResponse = await app.request(
+      `/api/tasks/${task.id}/comments/${comment.id}`,
+      methodRequest("PATCH", member.token, { body: "Edited", mentions: ["@alice"] }),
+    );
+    expect(editResponse.status).toBe(200);
+    const edited = ((await editResponse.json()) as { comment: CommentDto }).comment;
+    expect(edited).toMatchObject({
+      body: "Edited",
+      mentions: ["@alice"],
+      editedAt: "2026-02-03T00:00:00.000Z",
+    });
+
+    const viewerEdit = await app.request(
+      `/api/tasks/${task.id}/comments/${comment.id}`,
+      methodRequest("PATCH", viewer.token, { body: "Nope" }),
+    );
+    expect(viewerEdit.status).toBe(403);
+
+    const managerEditOther = await app.request(
+      `/api/tasks/${task.id}/comments/${comment.id}`,
+      methodRequest("PATCH", creator.token, { body: "Hijacked" }),
+    );
+    expect(managerEditOther.status).toBe(403);
+    expect(await managerEditOther.json()).toEqual({ error: "forbidden" });
+
+    const boardOnly = await register(app, "board-only@example.com", "Board Only");
+    await ensureWorkspaceMember(app, creator.token, team.id, boardOnly.id);
+    const boardOnlyRole = await createRole(app, creator.token, project.id, {
+      name: "Board only",
+      flags: { view_project: true, manage_board: true, comment: true },
+    });
+    await addProjectMember(app, creator.token, project.id, boardOnly.id, boardOnlyRole.id);
+    const ownCommentRes = await app.request(
+      `/api/tasks/${task.id}/comments`,
+      jsonRequest({ body: "My own" }, boardOnly.token),
+    );
+    expect(ownCommentRes.status).toBe(201);
+    const ownComment = ((await ownCommentRes.json()) as { comment: CommentDto }).comment;
+    const dropCommentFlag = await app.request(
+      `/api/projects/${project.id}/roles/${boardOnlyRole.id}`,
+      methodRequest("PATCH", creator.token, { flags: { comment: false } }),
+    );
+    expect(dropCommentFlag.status).toBe(200);
+    const boardOnlyEditOwn = await app.request(
+      `/api/tasks/${task.id}/comments/${ownComment.id}`,
+      methodRequest("PATCH", boardOnly.token, { body: "No comment flag" }),
+    );
+    expect(boardOnlyEditOwn.status).toBe(403);
+    expect(await boardOnlyEditOwn.json()).toEqual({ error: "forbidden" });
+    const boardOnlyEditOther = await app.request(
+      `/api/tasks/${task.id}/comments/${comment.id}`,
+      methodRequest("PATCH", boardOnly.token, { body: "No comment flag other" }),
+    );
+    expect(boardOnlyEditOther.status).toBe(403);
+    expect(await boardOnlyEditOther.json()).toEqual({ error: "forbidden" });
+
+    const listed = await getJson<{ comments: CommentDto[] }>(
+      app,
+      `/api/tasks/${task.id}/comments`,
+      viewer.token,
+    );
+    expect(listed.comments).toHaveLength(2);
+    expect(listed.comments[0]?.body).toBe("Edited");
+    expect(listed.comments[1]?.body).toBe("My own");
+
+    const deleteResponse = await app.request(
+      `/api/tasks/${task.id}/comments/${comment.id}`,
+      methodRequest("DELETE", creator.token),
+    );
+    expect(deleteResponse.status).toBe(200);
+    const listedAfter = await getJson<{ comments: CommentDto[] }>(
+      app,
+      `/api/tasks/${task.id}/comments`,
+      creator.token,
+    );
+    expect(listedAfter.comments).toHaveLength(1);
+    expect(listedAfter.comments[0]).toMatchObject({ id: ownComment.id, body: "My own" });
+    expect(listedAfter.comments.some((item) => item.id === comment.id)).toBe(false);
+
+    const activity = await listActivity(app, creator.token, task.id);
+    const types = activity.map((event) => event.type);
+    expect(types).toContain("comment_created");
+    expect(types).toContain("comment_updated");
+    expect(types).toContain("comment_deleted");
+    expect(activity.find((event) => event.type === "comment_created")?.actorId).toBe(member.id);
+  });
+
+  it("enforces comment flag and manage_board rules on delete", async () => {
+    const { app } = setup();
+    const creator = await register(app, "creator@example.com", "Creator");
+    const author = await register(app, "author@example.com", "Author");
+    const boardOnly = await register(app, "board-only@example.com", "Board Only");
+    const moderator = await register(app, "moderator@example.com", "Moderator");
+    const team = await createTeam(app, creator.token);
+    await ensureWorkspaceMember(app, creator.token, team.id, author.id);
+    await ensureWorkspaceMember(app, creator.token, team.id, boardOnly.id);
+    await ensureWorkspaceMember(app, creator.token, team.id, moderator.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Comment Delete",
+      prefix: "CDL",
+    });
+    const roles = await listRoles(app, creator.token, project.id);
+    await addProjectMember(
+      app,
+      creator.token,
+      project.id,
+      author.id,
+      roleByPreset(roles, "member").id,
+    );
+    const boardOnlyRole = await createRole(app, creator.token, project.id, {
+      name: "Board no comment",
+      flags: { view_project: true, manage_board: true, comment: true },
+    });
+    await addProjectMember(app, creator.token, project.id, boardOnly.id, boardOnlyRole.id);
+    const moderatorRole = await createRole(app, creator.token, project.id, {
+      name: "Board moderator",
+      flags: { view_project: true, manage_board: true, comment: true },
+    });
+    await addProjectMember(app, creator.token, project.id, moderator.id, moderatorRole.id);
+
+    const task = await createTask(app, creator.token, project.id, { title: "Moderation" });
+
+    const authorCommentRes = await app.request(
+      `/api/tasks/${task.id}/comments`,
+      jsonRequest({ body: "Author comment" }, author.token),
+    );
+    expect(authorCommentRes.status).toBe(201);
+    const authorComment = ((await authorCommentRes.json()) as { comment: CommentDto }).comment;
+
+    const boardOnlyOwnRes = await app.request(
+      `/api/tasks/${task.id}/comments`,
+      jsonRequest({ body: "Board own" }, boardOnly.token),
+    );
+    expect(boardOnlyOwnRes.status).toBe(201);
+    const boardOnlyOwn = ((await boardOnlyOwnRes.json()) as { comment: CommentDto }).comment;
+
+    const otherCommentRes = await app.request(
+      `/api/tasks/${task.id}/comments`,
+      jsonRequest({ body: "Creator comment" }, creator.token),
+    );
+    expect(otherCommentRes.status).toBe(201);
+    const otherComment = ((await otherCommentRes.json()) as { comment: CommentDto }).comment;
+
+    const dropCommentFlag = await app.request(
+      `/api/projects/${project.id}/roles/${boardOnlyRole.id}`,
+      methodRequest("PATCH", creator.token, { flags: { comment: false } }),
+    );
+    expect(dropCommentFlag.status).toBe(200);
+
+    const boardOnlyDeleteOwn = await app.request(
+      `/api/tasks/${task.id}/comments/${boardOnlyOwn.id}`,
+      methodRequest("DELETE", boardOnly.token),
+    );
+    expect(boardOnlyDeleteOwn.status).toBe(403);
+    expect(await boardOnlyDeleteOwn.json()).toEqual({ error: "forbidden" });
+
+    const boardOnlyDeleteOther = await app.request(
+      `/api/tasks/${task.id}/comments/${authorComment.id}`,
+      methodRequest("DELETE", boardOnly.token),
+    );
+    expect(boardOnlyDeleteOther.status).toBe(403);
+    expect(await boardOnlyDeleteOther.json()).toEqual({ error: "forbidden" });
+
+    const authorDeleteOther = await app.request(
+      `/api/tasks/${task.id}/comments/${otherComment.id}`,
+      methodRequest("DELETE", author.token),
+    );
+    expect(authorDeleteOther.status).toBe(403);
+    expect(await authorDeleteOther.json()).toEqual({ error: "forbidden" });
+
+    const authorDeleteOwn = await app.request(
+      `/api/tasks/${task.id}/comments/${authorComment.id}`,
+      methodRequest("DELETE", author.token),
+    );
+    expect(authorDeleteOwn.status).toBe(200);
+
+    const moderatorDeleteOther = await app.request(
+      `/api/tasks/${task.id}/comments/${otherComment.id}`,
+      methodRequest("DELETE", moderator.token),
+    );
+    expect(moderatorDeleteOther.status).toBe(200);
+
+    const remaining = await getJson<{ comments: CommentDto[] }>(
+      app,
+      `/api/tasks/${task.id}/comments`,
+      creator.token,
+    );
+    expect(remaining.comments).toHaveLength(1);
+    expect(remaining.comments[0]).toMatchObject({ id: boardOnlyOwn.id, body: "Board own" });
+  });
+});
+
+describe("permissions and own_only visibility", () => {
+  it("hides unassigned tasks, keeps assigned/responsible visible and enforces flags", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const creator = await register(app, "creator@example.com", "Creator");
+    const limited = await register(app, "limited@example.com", "Limited");
+    const viewer = await register(app, "viewer@example.com", "Viewer");
+    const outsider = await register(app, "outsider@example.com", "Outsider");
+    const team = await createTeam(app, owner.token);
+    await ensureWorkspaceMember(app, owner.token, team.id, creator.id);
+    await ensureWorkspaceMember(app, owner.token, team.id, limited.id);
+    await ensureWorkspaceMember(app, owner.token, team.id, viewer.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Private board",
+      prefix: "OWN",
+    });
+    const builtin = await listRoles(app, creator.token, project.id);
+    const ownOnlyRole = await createRole(app, creator.token, project.id, {
+      name: "Own tasks",
+      flags: { view_project: true, edit_tasks: true, comment: true },
+      ownOnly: true,
+    });
+    expect(ownOnlyRole.ownOnly).toBe(true);
+    expect(ownOnlyRole.visibility).toBe("own_tasks");
+    await addProjectMember(app, creator.token, project.id, limited.id, ownOnlyRole.id);
+    await addProjectMember(
+      app,
+      creator.token,
+      project.id,
+      viewer.id,
+      roleByPreset(builtin, "viewer").id,
+    );
+
+    const ownTask = await createTask(app, limited.token, project.id, { title: "My task" });
+    expect(ownTask.assignees).toEqual([limited.id]);
+    expect(ownTask.createdBy).toBe(limited.id);
+
+    const autoAssigned = await createTask(app, limited.token, project.id, {
+      title: "Auto-keep author",
+      assignees: [creator.id],
+    });
+    expect([...autoAssigned.assignees].sort()).toEqual([limited.id, creator.id].sort());
+
+    const ownResponsible = await createTask(app, limited.token, project.id, {
+      title: "Self responsible",
+      assignees: [],
+      responsible: limited.id,
+    });
+    expect(ownResponsible.assignees).toEqual([]);
+    expect(ownResponsible.responsible).toBe(limited.id);
+
+    const creatorTask = await createTask(app, creator.token, project.id, {
+      title: "Creator task",
+      assignees: [creator.id],
+      responsible: creator.id,
+    });
+    const responsibleTask = await createTask(app, creator.token, project.id, {
+      title: "Responsible task",
+      assignees: [],
+      responsible: limited.id,
+    });
+
+    expect((await getTask(app, limited.token, ownTask.id)).id).toBe(ownTask.id);
+    expect((await getTask(app, limited.token, responsibleTask.id)).id).toBe(responsibleTask.id);
+    const hiddenGet = await app.request(`/api/tasks/${creatorTask.id}`, {
+      headers: authHeaders(limited.token),
+    });
+    expect(hiddenGet.status).toBe(404);
+    expect(await hiddenGet.json()).toEqual({ error: "task_not_found" });
+
+    const limitedList = await listTasks(app, limited.token, project.id);
+    expect(limitedList.total).toBe(4);
+    expect(limitedList.tasks.map((task) => task.id).sort()).toEqual(
+      [ownTask.id, autoAssigned.id, ownResponsible.id, responsibleTask.id].sort(),
+    );
+
+    const hiddenUpdate = await app.request(
+      `/api/tasks/${creatorTask.id}`,
+      methodRequest("PATCH", limited.token, { title: "Nope" }),
+    );
+    expect(hiddenUpdate.status).toBe(404);
+    const hiddenComment = await app.request(
+      `/api/tasks/${creatorTask.id}/comments`,
+      jsonRequest({ body: "Nope" }, limited.token),
+    );
+    expect(hiddenComment.status).toBe(404);
+    const hiddenDelete = await app.request(
+      `/api/tasks/${creatorTask.id}`,
+      methodRequest("DELETE", limited.token),
+    );
+    expect(hiddenDelete.status).toBe(404);
+
+    const ownUpdate = await updateTask(app, limited.token, ownTask.id, { title: "My task v2" });
+    expect(ownUpdate.title).toBe("My task v2");
+    const ownComplete = await taskAction(app, limited.token, ownTask.id, "complete");
+    expect(ownComplete.completedAt).not.toBeNull();
+    const ownComment = await app.request(
+      `/api/tasks/${ownTask.id}/comments`,
+      jsonRequest({ body: "Own comment" }, limited.token),
+    );
+    expect(ownComment.status).toBe(201);
+
+    const ownHardDelete = await app.request(
+      `/api/tasks/${ownTask.id}?hard=true`,
+      methodRequest("DELETE", limited.token),
+    );
+    expect(ownHardDelete.status).toBe(403);
+
+    const viewerList = await listTasks(app, viewer.token, project.id);
+    expect(viewerList.total).toBe(5);
+    expect((await listColumns(app, viewer.token, project.id)).length).toBe(3);
+    const viewerCreateTask = await app.request(
+      `/api/projects/${project.id}/tasks`,
+      jsonRequest({ title: "Nope" }, viewer.token),
+    );
+    expect(viewerCreateTask.status).toBe(403);
+    const viewerUpdateTask = await app.request(
+      `/api/tasks/${ownTask.id}`,
+      methodRequest("PATCH", viewer.token, { title: "Nope" }),
+    );
+    expect(viewerUpdateTask.status).toBe(403);
+    const viewerColumn = await app.request(
+      `/api/projects/${project.id}/columns`,
+      jsonRequest({ name: "Nope" }, viewer.token),
+    );
+    expect(viewerColumn.status).toBe(403);
+    const viewerComment = await app.request(
+      `/api/tasks/${ownTask.id}/comments`,
+      jsonRequest({ body: "Nope" }, viewer.token),
+    );
+    expect(viewerComment.status).toBe(403);
+
+    const outsiderList = await app.request(`/api/projects/${project.id}/tasks`, {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderList.status).toBe(404);
+    expect(await outsiderList.json()).toEqual({ error: "project_not_found" });
+    const outsiderTask = await app.request(`/api/tasks/${ownTask.id}`, {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderTask.status).toBe(404);
+    expect(await outsiderTask.json()).toEqual({ error: "task_not_found" });
+  });
+
+  it("blocks personal workspace tasks, columns and tags with workspace_not_team", async () => {
+    const { app, db } = setup();
+    const owner = await register(app, "personal-owner@example.com", "Owner");
+    const outsider = await register(app, "personal-outsider@example.com", "Outsider");
+    const workspacesBody = await getJson<{ workspaces: WorkspaceDto[] }>(
+      app,
+      "/api/workspaces",
+      owner.token,
+    );
+    const personal = workspacesBody.workspaces.find((workspace) => workspace.kind === "personal");
+    expect(personal).toBeDefined();
+    const personalId = personal!.id;
+    const project = await createProject(app, owner.token, personalId, {
+      name: "Personal",
+      prefix: "per",
+    });
+
+    const columnsRes = await app.request(`/api/projects/${project.id}/columns`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(columnsRes.status).toBe(400);
+    expect(await columnsRes.json()).toEqual({ error: "workspace_not_team" });
+
+    const createColumnRes = await app.request(
+      `/api/projects/${project.id}/columns`,
+      jsonRequest({ name: "Todo" }, owner.token),
+    );
+    expect(createColumnRes.status).toBe(400);
+    expect(await createColumnRes.json()).toEqual({ error: "workspace_not_team" });
+
+    const listTasksRes = await app.request(`/api/projects/${project.id}/tasks`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(listTasksRes.status).toBe(400);
+    expect(await listTasksRes.json()).toEqual({ error: "workspace_not_team" });
+
+    const createTaskRes = await app.request(
+      `/api/projects/${project.id}/tasks`,
+      jsonRequest({ title: "Plaintext secret" }, owner.token),
+    );
+    expect(createTaskRes.status).toBe(400);
+    expect(await createTaskRes.json()).toEqual({ error: "workspace_not_team" });
+
+    const listTagsRes = await app.request(`/api/workspaces/${personalId}/tags`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(listTagsRes.status).toBe(400);
+    expect(await listTagsRes.json()).toEqual({ error: "workspace_not_team" });
+
+    const createTagRes = await app.request(
+      `/api/workspaces/${personalId}/tags`,
+      jsonRequest({ name: "Private" }, owner.token),
+    );
+    expect(createTagRes.status).toBe(400);
+    expect(await createTagRes.json()).toEqual({ error: "workspace_not_team" });
+
+    const outsiderRes = await app.request(`/api/projects/${project.id}/tasks`, {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderRes.status).toBe(404);
+    expect(await outsiderRes.json()).toEqual({ error: "project_not_found" });
+
+    const taskCount = db
+      .prepare("SELECT COUNT(*) AS count FROM tasks WHERE project_id = ?")
+      .get(project.id) as { count: number } | undefined;
+    expect(Number(taskCount?.count)).toBe(0);
+    const columnCount = db
+      .prepare("SELECT COUNT(*) AS count FROM columns WHERE project_id = ?")
+      .get(project.id) as { count: number } | undefined;
+    expect(Number(columnCount?.count)).toBe(0);
+
+    db.prepare(
+      "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
+        "column_id, priority, created_by) VALUES (?, ?, ?, ?, ?, '', NULL, 'none', ?)",
+    ).run("personal-task-1", personalId, project.id, "PER-1", "Seeded", owner.id);
+
+    const ownerTaskRes = await app.request("/api/tasks/personal-task-1", {
+      headers: authHeaders(owner.token),
+    });
+    expect(ownerTaskRes.status).toBe(400);
+    expect(await ownerTaskRes.json()).toEqual({ error: "workspace_not_team" });
+
+    const outsiderTaskRes = await app.request("/api/tasks/personal-task-1", {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderTaskRes.status).toBe(404);
+    expect(await outsiderTaskRes.json()).toEqual({ error: "task_not_found" });
+  });
+
+  it("prefers boardSettings.doneColumnId and keeps done column state consistent", async () => {
+    const { app } = setup();
+    const creator = await register(app, "done-creator@example.com", "Creator");
+    const team = await createTeam(app, creator.token);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Done settings",
+      prefix: "dne",
+    });
+
+    const defaults = await listColumns(app, creator.token, project.id);
+    const todo = defaults[0] as ColumnDto;
+    const inProgress = defaults[1] as ColumnDto;
+    const defaultDone = defaults[2] as ColumnDto;
+    const review = await createColumn(app, creator.token, project.id, { name: "Review" });
+
+    const patchDoneSetting = await app.request(
+      `/api/projects/${project.id}`,
+      methodRequest("PATCH", creator.token, { boardSettings: { doneColumnId: review.id } }),
+    );
+    expect(patchDoneSetting.status).toBe(200);
+
+    const afterSetting = await listColumns(app, creator.token, project.id);
+    expect(afterSetting.filter((col) => col.isDoneColumn).map((col) => col.id)).toEqual([
+      review.id,
+    ]);
+
+    const task = await createTask(app, creator.token, project.id, {
+      title: "Ship it",
+      status: todo.id,
+    });
+    const completed = await taskAction(app, creator.token, task.id, "complete");
+    expect(completed.status).toBe(review.id);
+    expect(completed.completedAt).not.toBeNull();
+
+    const uncompleted = await taskAction(app, creator.token, task.id, "uncomplete");
+    expect(uncompleted.status).toBe(todo.id);
+    expect(uncompleted.completedAt).toBeNull();
+
+    const renameOldDone = await app.request(
+      `/api/projects/${project.id}/columns/${defaultDone.id}`,
+      methodRequest("PATCH", creator.token, { name: "Legacy done" }),
+    );
+    expect(renameOldDone.status).toBe(200);
+    const renamedOldDone = ((await renameOldDone.json()) as { column: ColumnDto }).column;
+    expect(renamedOldDone.isDoneColumn).toBe(false);
+    const projectCheck = await getJson<{ project: ProjectDto }>(
+      app,
+      `/api/projects/${project.id}`,
+      creator.token,
+    );
+    expect(projectCheck.project.boardSettings.doneColumnId).toBe(review.id);
+
+    const setFirstAsDone = await app.request(
+      `/api/projects/${project.id}`,
+      methodRequest("PATCH", creator.token, { boardSettings: { doneColumnId: todo.id } }),
+    );
+    expect(setFirstAsDone.status).toBe(200);
+    const completedToFirst = await taskAction(app, creator.token, task.id, "complete");
+    expect(completedToFirst.status).toBe(todo.id);
+    const uncompletedFromFirst = await taskAction(app, creator.token, task.id, "uncomplete");
+    expect(uncompletedFromFirst.status).toBe(inProgress.id);
+  });
+
+  it("checks final assignment when viewer and own_only editor roles are combined", async () => {
+    const { app } = setup();
+    const owner = await register(app, "mix-owner@example.com", "Owner");
+    const creator = await register(app, "mix-creator@example.com", "Creator");
+    const combo = await register(app, "mix-combo@example.com", "Combo");
+    const team = await createTeam(app, owner.token);
+    await ensureWorkspaceMember(app, owner.token, team.id, creator.id);
+    await ensureWorkspaceMember(app, owner.token, team.id, combo.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Mixed roles",
+      prefix: "mix",
+    });
+
+    const roles = await listRoles(app, creator.token, project.id);
+    const ownOnlyEditor = await createRole(app, creator.token, project.id, {
+      name: "Own editor",
+      flags: { view_project: true, edit_tasks: true },
+      ownOnly: true,
+    });
+    const viewerGroupResponse = await app.request(
+      `/api/workspaces/${team.id}/groups`,
+      jsonRequest({ name: "Viewers" }, owner.token),
+    );
+    expect(viewerGroupResponse.status).toBe(201);
+    const viewerGroup = ((await viewerGroupResponse.json()) as { group: { id: string } }).group;
+    const viewerGroupMember = await app.request(
+      `/api/workspaces/${team.id}/groups/${viewerGroup.id}/members`,
+      jsonRequest({ userId: combo.id }, owner.token),
+    );
+    expect(viewerGroupMember.status).toBe(201);
+    const viewerGroupProjectMember = await app.request(
+      `/api/projects/${project.id}/members`,
+      jsonRequest(
+        { groupId: viewerGroup.id, roleId: roleByPreset(roles, "viewer").id },
+        creator.token,
+      ),
+    );
+    expect(viewerGroupProjectMember.status).toBe(201);
+    await addProjectMember(app, creator.token, project.id, combo.id, ownOnlyEditor.id);
+
+    const otherTask = await createTask(app, creator.token, project.id, {
+      title: "Creator visible",
+      assignees: [creator.id],
+    });
+    expect((await getTask(app, combo.token, otherTask.id)).id).toBe(otherTask.id);
+
+    const createForOther = await app.request(
+      `/api/projects/${project.id}/tasks`,
+      jsonRequest({ title: "Not allowed", assignees: [creator.id] }, combo.token),
+    );
+    expect(createForOther.status).toBe(403);
+    expect(await createForOther.json()).toEqual({ error: "forbidden" });
+
+    const createUnassigned = await app.request(
+      `/api/projects/${project.id}/tasks`,
+      jsonRequest({ title: "No assignee", assignees: [] }, combo.token),
+    );
+    expect(createUnassigned.status).toBe(403);
+    expect(await createUnassigned.json()).toEqual({ error: "forbidden" });
+
+    const createDefault = await createTask(app, combo.token, project.id, {
+      title: "Default self",
+    });
+    expect(createDefault.humanId).toBe("MIX-2");
+    expect(createDefault.assignees).toEqual([combo.id]);
+
+    const createShared = await createTask(app, combo.token, project.id, {
+      title: "Shared with self",
+      assignees: [creator.id, combo.id],
+    });
+    expect([...createShared.assignees].sort()).toEqual([combo.id, creator.id].sort());
+
+    const createSelfResponsible = await createTask(app, combo.token, project.id, {
+      title: "Responsible self",
+      assignees: [],
+      responsible: combo.id,
+    });
+    expect(createSelfResponsible.assignees).toEqual([]);
+    expect(createSelfResponsible.responsible).toBe(combo.id);
+  });
+
+  it("rejects PATCH that unassigns own_only editor and keeps preserved assignment", async () => {
+    const { app, clock } = setup();
+    const owner = await register(app, "patch-owner@example.com", "Owner");
+    const creator = await register(app, "patch-creator@example.com", "Creator");
+    const limited = await register(app, "patch-limited@example.com", "Limited");
+    const combo = await register(app, "patch-combo@example.com", "Combo");
+    const team = await createTeam(app, owner.token);
+    await ensureWorkspaceMember(app, owner.token, team.id, creator.id);
+    await ensureWorkspaceMember(app, owner.token, team.id, limited.id);
+    await ensureWorkspaceMember(app, owner.token, team.id, combo.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Patch own only",
+      prefix: "po",
+    });
+
+    const roles = await listRoles(app, creator.token, project.id);
+    const ownOnlyEditor = await createRole(app, creator.token, project.id, {
+      name: "Own editor",
+      flags: { view_project: true, edit_tasks: true },
+      ownOnly: true,
+    });
+    await addProjectMember(app, creator.token, project.id, limited.id, ownOnlyEditor.id);
+    const viewerGroupResponse = await app.request(
+      `/api/workspaces/${team.id}/groups`,
+      jsonRequest({ name: "Viewers" }, owner.token),
+    );
+    expect(viewerGroupResponse.status).toBe(201);
+    const viewerGroup = ((await viewerGroupResponse.json()) as { group: { id: string } }).group;
+    const viewerGroupMember = await app.request(
+      `/api/workspaces/${team.id}/groups/${viewerGroup.id}/members`,
+      jsonRequest({ userId: combo.id }, owner.token),
+    );
+    expect(viewerGroupMember.status).toBe(201);
+    const viewerGroupProjectMember = await app.request(
+      `/api/projects/${project.id}/members`,
+      jsonRequest(
+        { groupId: viewerGroup.id, roleId: roleByPreset(roles, "viewer").id },
+        creator.token,
+      ),
+    );
+    expect(viewerGroupProjectMember.status).toBe(201);
+    await addProjectMember(app, creator.token, project.id, combo.id, ownOnlyEditor.id);
+
+    const task = await createTask(app, creator.token, project.id, {
+      title: "Shared task",
+      assignees: [limited.id, combo.id],
+      responsible: limited.id,
+    });
+    const beforeTask = await getTask(app, creator.token, task.id);
+    const beforeEvents = await listActivity(app, creator.token, task.id);
+
+    clock.current = new Date("2026-02-07T00:00:00.000Z");
+    const limitedRemoveSelf = await app.request(
+      `/api/tasks/${task.id}`,
+      methodRequest("PATCH", limited.token, {
+        title: "Bypass",
+        assignees: [combo.id],
+        responsible: null,
+      }),
+    );
+    expect(limitedRemoveSelf.status).toBe(403);
+    expect(await limitedRemoveSelf.json()).toEqual({ error: "forbidden" });
+    expect(await getTask(app, creator.token, task.id)).toEqual(beforeTask);
+    expect(await listActivity(app, creator.token, task.id)).toHaveLength(beforeEvents.length);
+
+    clock.current = new Date("2026-02-08T00:00:00.000Z");
+    const comboRemoveSelf = await app.request(
+      `/api/tasks/${task.id}`,
+      methodRequest("PATCH", combo.token, {
+        title: "Viewer bypass",
+        assignees: [limited.id],
+        responsible: limited.id,
+      }),
+    );
+    expect(comboRemoveSelf.status).toBe(403);
+    expect(await comboRemoveSelf.json()).toEqual({ error: "forbidden" });
+    expect(await getTask(app, creator.token, task.id)).toEqual(beforeTask);
+    expect(await listActivity(app, creator.token, task.id)).toHaveLength(beforeEvents.length);
+
+    const comboTitleOnly = await updateTask(app, combo.token, task.id, {
+      title: "Combo title",
+    });
+    expect(comboTitleOnly.title).toBe("Combo title");
+    expect([...comboTitleOnly.assignees].sort()).toEqual([combo.id, limited.id].sort());
+    expect(comboTitleOnly.responsible).toBe(limited.id);
+
+    const comboKeepsSelf = await updateTask(app, combo.token, task.id, {
+      assignees: [limited.id],
+      responsible: combo.id,
+    });
+    expect(comboKeepsSelf.assignees).toEqual([limited.id]);
+    expect(comboKeepsSelf.responsible).toBe(combo.id);
+
+    const limitedTitleOnly = await updateTask(app, limited.token, task.id, {
+      title: "Limited title",
+    });
+    expect(limitedTitleOnly.title).toBe("Limited title");
+    expect(limitedTitleOnly.assignees).toEqual([limited.id]);
+    expect(limitedTitleOnly.responsible).toBe(combo.id);
+
+    const limitedResponsibleOnly = await updateTask(app, limited.token, task.id, {
+      assignees: [],
+      responsible: limited.id,
+    });
+    expect(limitedResponsibleOnly.assignees).toEqual([]);
+    expect(limitedResponsibleOnly.responsible).toBe(limited.id);
+
+    const stillResponsible = await updateTask(app, limited.token, task.id, {
+      title: "Still responsible",
+    });
+    expect(stillResponsible.title).toBe("Still responsible");
+    expect(stillResponsible.responsible).toBe(limited.id);
+
+    const afterSuccessEvents = await listActivity(app, creator.token, task.id);
+    const limitedRemoveResponsible = await app.request(
+      `/api/tasks/${task.id}`,
+      methodRequest("PATCH", limited.token, { responsible: null }),
+    );
+    expect(limitedRemoveResponsible.status).toBe(403);
+    expect(await limitedRemoveResponsible.json()).toEqual({ error: "forbidden" });
+    expect(await getTask(app, creator.token, task.id)).toEqual(stillResponsible);
+    expect(await listActivity(app, creator.token, task.id)).toHaveLength(afterSuccessEvents.length);
+  });
+
+  it("restricts tag deletion to workspace owner/admin and logs task activity", async () => {
+    const { app } = setup();
+    const owner = await register(app, "tag-owner@example.com", "Owner");
+    const admin = await register(app, "tag-admin@example.com", "Admin");
+    const member = await register(app, "tag-member@example.com", "Member");
+    const team = await createTeam(app, owner.token);
+    await ensureWorkspaceMember(app, owner.token, team.id, admin.id, "admin");
+    await ensureWorkspaceMember(app, owner.token, team.id, member.id, "member");
+    const visibleProject = await createProject(app, member.token, team.id, {
+      name: "Visible",
+      prefix: "vis",
+    });
+    const hiddenProject = await createProject(app, owner.token, team.id, {
+      name: "Hidden",
+      prefix: "hid",
+    });
+    const sharedTag = await createTag(app, owner.token, team.id, { name: "Shared" });
+    const keptTag = await createTag(app, owner.token, team.id, { name: "Alpha" });
+    const visibleTask = await createTask(app, member.token, visibleProject.id, {
+      title: "Member task",
+      tags: [sharedTag.id, keptTag.id],
+    });
+    const hiddenTask = await createTask(app, owner.token, hiddenProject.id, {
+      title: "Secret task",
+      tags: [sharedTag.id],
+    });
+
+    const memberDelete = await app.request(
+      `/api/workspaces/${team.id}/tags/${sharedTag.id}`,
+      methodRequest("DELETE", member.token),
+    );
+    expect(memberDelete.status).toBe(403);
+    expect(await memberDelete.json()).toEqual({ error: "forbidden" });
+    expect((await getTask(app, owner.token, hiddenTask.id)).tagIds).toEqual([sharedTag.id]);
+    expect((await getTask(app, member.token, visibleTask.id)).tagIds.sort()).toEqual(
+      [keptTag.id, sharedTag.id].sort(),
+    );
+
+    const adminDelete = await app.request(
+      `/api/workspaces/${team.id}/tags/${sharedTag.id}`,
+      methodRequest("DELETE", admin.token),
+    );
+    expect(adminDelete.status).toBe(200);
+    expect((await getTask(app, owner.token, hiddenTask.id)).tagIds).toEqual([]);
+    expect((await getTask(app, member.token, visibleTask.id)).tagIds).toEqual([keptTag.id]);
+
+    const visibleEvents = await listActivity(app, member.token, visibleTask.id);
+    const visibleTagEvent = visibleEvents.find(
+      (event) => event.type === "task_updated" && event.changes.tags !== undefined,
+    );
+    expect(visibleTagEvent).toMatchObject({
+      actorId: admin.id,
+      changes: { tags: { from: [keptTag.id, sharedTag.id], to: [keptTag.id] } },
+    });
+
+    const hiddenEvents = await listActivity(app, owner.token, hiddenTask.id);
+    const hiddenTagEvent = hiddenEvents.find(
+      (event) => event.type === "task_updated" && event.changes.tags !== undefined,
+    );
+    expect(hiddenTagEvent).toMatchObject({
+      actorId: admin.id,
+      changes: { tags: { from: [sharedTag.id], to: [] } },
+    });
+  });
+
+  it("rejects dueTime without dueDate and clears dueTime when dueDate is cleared", async () => {
+    const { app } = setup();
+    const creator = await register(app, "due-creator@example.com", "Creator");
+    const team = await createTeam(app, creator.token);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Due dates",
+      prefix: "due",
+    });
+
+    const createTimeOnly = await app.request(
+      `/api/projects/${project.id}/tasks`,
+      jsonRequest({ title: "No date", dueTime: "14:30" }, creator.token),
+    );
+    expect(createTimeOnly.status).toBe(400);
+    expect(await createTimeOnly.json()).toEqual({ error: "invalid_input" });
+
+    const createNullDateTime = await app.request(
+      `/api/projects/${project.id}/tasks`,
+      jsonRequest({ title: "Null date", dueDate: null, dueTime: "14:30" }, creator.token),
+    );
+    expect(createNullDateTime.status).toBe(400);
+    expect(await createNullDateTime.json()).toEqual({ error: "invalid_input" });
+
+    const noDateTask = await createTask(app, creator.token, project.id, { title: "Undated" });
+    const patchTimeOnly = await app.request(
+      `/api/tasks/${noDateTask.id}`,
+      methodRequest("PATCH", creator.token, { dueTime: "09:00" }),
+    );
+    expect(patchTimeOnly.status).toBe(400);
+    expect(await patchTimeOnly.json()).toEqual({ error: "invalid_input" });
+    expect((await getTask(app, creator.token, noDateTask.id)).dueTime).toBeNull();
+
+    const scheduled = await createTask(app, creator.token, project.id, {
+      title: "Scheduled",
+      dueDate: "2026-02-10",
+      dueTime: "14:30",
+    });
+    const clearDateKeepTime = await app.request(
+      `/api/tasks/${scheduled.id}`,
+      methodRequest("PATCH", creator.token, { dueDate: null, dueTime: "14:30" }),
+    );
+    expect(clearDateKeepTime.status).toBe(400);
+    expect(await clearDateKeepTime.json()).toEqual({ error: "invalid_input" });
+    expect(await getTask(app, creator.token, scheduled.id)).toMatchObject({
+      dueDate: "2026-02-10",
+      dueTime: "14:30",
+    });
+
+    const clearedDate = await updateTask(app, creator.token, scheduled.id, { dueDate: null });
+    expect(clearedDate).toMatchObject({ dueDate: null, dueTime: null });
+    const events = await listActivity(app, creator.token, scheduled.id);
+    const clearEvent = events.find((event) => event.type === "task_updated");
+    expect(clearEvent?.changes).toMatchObject({
+      dueDate: { from: "2026-02-10", to: null },
+      dueTime: { from: "14:30", to: null },
+    });
+  });
+
+  it("blocks own_only manager from deleting a column with hidden tasks atomically", async () => {
+    const { app } = setup();
+    const creator = await register(app, "col-own-creator@example.com", "Creator");
+    const limited = await register(app, "col-own-limited@example.com", "Limited");
+    const team = await createTeam(app, creator.token);
+    await ensureWorkspaceMember(app, creator.token, team.id, limited.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Column own only",
+      prefix: "col",
+    });
+
+    const ownOnlyManager = await createRole(app, creator.token, project.id, {
+      name: "Own manager",
+      flags: { view_project: true, edit_tasks: true, manage_board: true },
+      ownOnly: true,
+    });
+    await addProjectMember(app, creator.token, project.id, limited.id, ownOnlyManager.id);
+
+    const defaults = await listColumns(app, creator.token, project.id);
+    const todo = defaults[0] as ColumnDto;
+    const inProgress = defaults[1] as ColumnDto;
+    const ownTask = await createTask(app, limited.token, project.id, {
+      title: "Own task",
+      status: todo.id,
+    });
+    const hiddenTask = await createTask(app, creator.token, project.id, {
+      title: "Hidden task",
+      status: todo.id,
+      assignees: [creator.id],
+    });
+
+    const blocked = await app.request(
+      `/api/projects/${project.id}/columns/${todo.id}?moveTo=${inProgress.id}`,
+      methodRequest("DELETE", limited.token),
+    );
+    expect(blocked.status).toBe(403);
+    expect(await blocked.json()).toEqual({ error: "forbidden" });
+
+    const columnsAfterBlock = await listColumns(app, creator.token, project.id);
+    expect(columnsAfterBlock.map((c) => c.id)).toContain(todo.id);
+    expect((await getTask(app, creator.token, ownTask.id)).status).toBe(todo.id);
+    expect((await getTask(app, creator.token, hiddenTask.id)).status).toBe(todo.id);
+    expect(
+      (await listActivity(app, creator.token, ownTask.id)).some(
+        (event) => event.type === "task_updated" && event.changes.status !== undefined,
+      ),
+    ).toBe(false);
+    expect(
+      (await listActivity(app, creator.token, hiddenTask.id)).some(
+        (event) => event.type === "task_updated" && event.changes.status !== undefined,
+      ),
+    ).toBe(false);
+
+    const tempCol = await createColumn(app, limited.token, project.id, { name: "Temp" });
+    const movedOwn = await updateTask(app, limited.token, ownTask.id, { status: tempCol.id });
+    expect(movedOwn.status).toBe(tempCol.id);
+
+    const allowed = await app.request(
+      `/api/projects/${project.id}/columns/${tempCol.id}?moveTo=${inProgress.id}`,
+      methodRequest("DELETE", limited.token),
+    );
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toEqual({ ok: true });
+    expect((await getTask(app, creator.token, ownTask.id)).status).toBe(inProgress.id);
+    const columnsAfterAllowed = await listColumns(app, creator.token, project.id);
+    expect(columnsAfterAllowed.map((c) => c.id)).not.toContain(tempCol.id);
+  });
+
+  it("checks child edit permissions and records parentId history on hard delete", async () => {
+    const { app, db, clock } = setup();
+    const creator = await register(app, "del-own-creator@example.com", "Creator");
+    const limited = await register(app, "del-own-limited@example.com", "Limited");
+    const team = await createTeam(app, creator.token);
+    await ensureWorkspaceMember(app, creator.token, team.id, limited.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Hard delete own only",
+      prefix: "hdl",
+    });
+
+    const ownOnlyManager = await createRole(app, creator.token, project.id, {
+      name: "Own manager",
+      flags: { view_project: true, edit_tasks: true, manage_board: true },
+      ownOnly: true,
+    });
+    await addProjectMember(app, creator.token, project.id, limited.id, ownOnlyManager.id);
+
+    const parent = await createTask(app, limited.token, project.id, { title: "Parent" });
+    const ownChild = await createTask(app, limited.token, project.id, {
+      title: "Own child",
+      parentId: parent.id,
+    });
+    const hiddenChild = await createTask(app, creator.token, project.id, {
+      title: "Hidden child",
+      parentId: parent.id,
+      assignees: [creator.id],
+    });
+    const initialOwnUpdatedAt = ownChild.updatedAt;
+    const initialHiddenUpdatedAt = hiddenChild.updatedAt;
+
+    clock.current = new Date("2026-02-05T00:00:00.000Z");
+    const blocked = await app.request(
+      `/api/tasks/${parent.id}?hard=true`,
+      methodRequest("DELETE", limited.token),
+    );
+    expect(blocked.status).toBe(403);
+    expect(await blocked.json()).toEqual({ error: "forbidden" });
+
+    expect((await getTask(app, creator.token, parent.id)).id).toBe(parent.id);
+    const ownChildAfterBlock = await getTask(app, creator.token, ownChild.id);
+    const hiddenChildAfterBlock = await getTask(app, creator.token, hiddenChild.id);
+    expect(ownChildAfterBlock.parentId).toBe(parent.id);
+    expect(ownChildAfterBlock.updatedAt).toBe(initialOwnUpdatedAt);
+    expect(hiddenChildAfterBlock.parentId).toBe(parent.id);
+    expect(hiddenChildAfterBlock.updatedAt).toBe(initialHiddenUpdatedAt);
+    expect(
+      (await listActivity(app, creator.token, ownChild.id)).some(
+        (event) => event.type === "task_updated" && event.changes.parentId !== undefined,
+      ),
+    ).toBe(false);
+    expect(
+      (await listActivity(app, creator.token, hiddenChild.id)).some(
+        (event) => event.type === "task_updated" && event.changes.parentId !== undefined,
+      ),
+    ).toBe(false);
+    const deletedEventsAfterBlock = db
+      .prepare("SELECT COUNT(*) AS count FROM activity_events WHERE type = 'task_deleted'")
+      .get() as { count: number } | undefined;
+    expect(Number(deletedEventsAfterBlock?.count)).toBe(0);
+
+    const soloParent = await createTask(app, limited.token, project.id, { title: "Solo parent" });
+    const allowedChild = await createTask(app, limited.token, project.id, {
+      title: "Allowed child",
+      parentId: soloParent.id,
+    });
+
+    clock.current = new Date("2026-02-06T00:00:00.000Z");
+    const allowed = await app.request(
+      `/api/tasks/${soloParent.id}?hard=true`,
+      methodRequest("DELETE", limited.token),
+    );
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toEqual({ ok: true });
+
+    const missingParent = await app.request(`/api/tasks/${soloParent.id}`, {
+      headers: authHeaders(limited.token),
+    });
+    expect(missingParent.status).toBe(404);
+    expect(await missingParent.json()).toEqual({ error: "task_not_found" });
+
+    const detachedChild = await getTask(app, limited.token, allowedChild.id);
+    expect(detachedChild.parentId).toBeNull();
+    expect(detachedChild.updatedAt).toBe("2026-02-06T00:00:00.000Z");
+    const childEvents = await listActivity(app, limited.token, allowedChild.id);
+    const detachEvent = childEvents.find(
+      (event) => event.type === "task_updated" && event.changes.parentId !== undefined,
+    );
+    expect(detachEvent).toMatchObject({
+      actorId: limited.id,
+      changes: { parentId: { from: soloParent.id, to: null } },
+    });
+  });
+});

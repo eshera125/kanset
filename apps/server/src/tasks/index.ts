@@ -1,0 +1,23 @@
+export {
+  TaskError,
+  TaskService,
+  type CreateChecklistInput,
+  type CreateChecklistItemInput,
+  type CreateColumnInput,
+  type CreateCommentInput,
+  type CreateTagInput,
+  type CreateTaskInput,
+  type DeleteColumnInput,
+  type DeleteTaskOptions,
+  type ReorderColumnsInput,
+  type TaskErrorCode,
+  type TaskListFilterInput,
+  type TaskServiceOptions,
+  type UpdateChecklistInput,
+  type UpdateChecklistItemInput,
+  type UpdateColumnInput,
+  type UpdateCommentInput,
+  type UpdateTagInput,
+  type UpdateTaskInput,
+} from "./service";
+export { registerTaskRoutes, type TaskRoutesOptions } from "./routes";
