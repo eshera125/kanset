@@ -29,3 +29,10 @@ spec is normative; this log explains the reasoning.
 | D22 | UI reference: YouGile-inspired visuals with per-project/board wallpapers, glass panels, compact cards and chips; no copied brand assets; no Unsplash integration in v1.                  |
 | D23 | Migration from OpenTodo is a one-off CLI, not a product feature.                                                                                                                         |
 | D24 | Deferred: dev-project agent workspace (VibeKanban-like claim/lease), summary query columns, reports, Gantt, time tracking, SSO, guests, issue-tracker sync, webhooks, S3/WebDAV backups. |
+| D25 | SQLite driver: built-in `node:sqlite` (DatabaseSync) instead of better-sqlite3; rationale below.                                                                                         |
+
+`node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
+zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
+its types ship with `@types/node`. Trade-offs: marked experimental in Node 22 (API may change
+in future Node versions) and no `.transaction()` helper, so migrations use explicit
+`BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK` with a forward-only runner.
