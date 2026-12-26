@@ -106,4 +106,96 @@ export const migrations: readonly Migration[] = [
       CREATE INDEX idx_group_members_workspace_user ON group_members (workspace_id, user_id);
     `,
   },
+  {
+    version: 4,
+    name: "projects_roles_and_members",
+    sql: `
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        color TEXT,
+        icon TEXT,
+        prefix TEXT NOT NULL COLLATE NOCASE,
+        description TEXT,
+        background TEXT,
+        archived_at TEXT,
+        board_default_group_field TEXT NOT NULL DEFAULT 'status',
+        board_done_column_id TEXT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (workspace_id, prefix),
+        UNIQUE (workspace_id, id)
+      );
+
+      CREATE INDEX idx_projects_workspace_id ON projects (workspace_id);
+      CREATE INDEX idx_projects_workspace_archived ON projects (workspace_id, archived_at);
+
+      CREATE TABLE project_roles (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        name TEXT NOT NULL COLLATE NOCASE,
+        preset TEXT CHECK (preset IN ('manager', 'member', 'viewer')),
+        builtin INTEGER NOT NULL DEFAULT 0 CHECK (builtin IN (0, 1)),
+        view_project INTEGER NOT NULL DEFAULT 0 CHECK (view_project IN (0, 1)),
+        edit_tasks INTEGER NOT NULL DEFAULT 0 CHECK (edit_tasks IN (0, 1)),
+        manage_board INTEGER NOT NULL DEFAULT 0 CHECK (manage_board IN (0, 1)),
+        manage_fields INTEGER NOT NULL DEFAULT 0 CHECK (manage_fields IN (0, 1)),
+        manage_automations INTEGER NOT NULL DEFAULT 0 CHECK (manage_automations IN (0, 1)),
+        manage_members INTEGER NOT NULL DEFAULT 0 CHECK (manage_members IN (0, 1)),
+        comment INTEGER NOT NULL DEFAULT 0 CHECK (comment IN (0, 1)),
+        own_only INTEGER NOT NULL DEFAULT 0 CHECK (own_only IN (0, 1)),
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (project_id, id),
+        UNIQUE (project_id, name),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        CHECK ((builtin = 1 AND preset IS NOT NULL) OR (builtin = 0 AND preset IS NULL))
+      );
+
+      CREATE INDEX idx_project_roles_project_id ON project_roles (project_id);
+      CREATE INDEX idx_project_roles_workspace_id ON project_roles (workspace_id);
+      CREATE UNIQUE INDEX idx_project_roles_project_preset
+        ON project_roles (project_id, preset) WHERE preset IS NOT NULL;
+
+      CREATE TABLE project_members (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        user_id TEXT,
+        group_id TEXT,
+        role_id TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        CHECK (
+          (user_id IS NOT NULL AND group_id IS NULL) OR
+          (user_id IS NULL AND group_id IS NOT NULL)
+        ),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, user_id)
+          REFERENCES workspace_members (workspace_id, user_id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, group_id)
+          REFERENCES groups (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (project_id, role_id)
+          REFERENCES project_roles (project_id, id) ON DELETE RESTRICT
+      );
+
+      CREATE UNIQUE INDEX idx_project_members_project_user
+        ON project_members (project_id, user_id) WHERE user_id IS NOT NULL;
+      CREATE UNIQUE INDEX idx_project_members_project_group
+        ON project_members (project_id, group_id) WHERE group_id IS NOT NULL;
+      CREATE INDEX idx_project_members_workspace_id ON project_members (workspace_id);
+      CREATE INDEX idx_project_members_role_id ON project_members (role_id);
+
+      CREATE TRIGGER trg_projects_delete_children
+      BEFORE DELETE ON projects
+      BEGIN
+        DELETE FROM project_members WHERE project_id = OLD.id;
+        DELETE FROM project_roles WHERE project_id = OLD.id;
+      END;
+    `,
+  },
 ];

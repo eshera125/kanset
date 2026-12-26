@@ -16,6 +16,7 @@ import {
   type WorkspaceRole,
 } from "@kanset/shared";
 import { HttpError } from "../errors";
+import { countProjectManagers } from "../projects/service";
 
 export type WorkspaceErrorCode =
   | "invalid_input"
@@ -25,6 +26,7 @@ export type WorkspaceErrorCode =
   | "member_exists"
   | "member_not_found"
   | "last_owner"
+  | "last_manager"
   | "user_not_found"
   | "group_not_found"
   | "group_member_exists"
@@ -246,6 +248,42 @@ export class WorkspaceService {
       .prepare("SELECT COUNT(*) AS count FROM group_members WHERE group_id = ?")
       .get(groupId);
     return Number(row?.count ?? 0);
+  }
+
+  private getManagedProjectIdsForUser(workspaceId: string, userId: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT DISTINCT pm.project_id FROM project_members pm " +
+          "JOIN project_roles pr ON pr.id = pm.role_id AND pr.project_id = pm.project_id " +
+          "WHERE pm.workspace_id = ? AND pr.builtin = 1 AND pr.preset = 'manager' " +
+          "AND (pm.user_id = ? OR (pm.group_id IS NOT NULL AND EXISTS (" +
+          "SELECT 1 FROM group_members gm WHERE gm.group_id = pm.group_id " +
+          "AND gm.workspace_id = pm.workspace_id AND gm.user_id = ?)))",
+      )
+      .all(workspaceId, userId, userId) as unknown as { project_id: string }[];
+    return rows.map((row) => row.project_id);
+  }
+
+  private getManagedProjectIdsForGroup(workspaceId: string, groupId: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT DISTINCT pm.project_id FROM project_members pm " +
+          "JOIN project_roles pr ON pr.id = pm.role_id AND pr.project_id = pm.project_id " +
+          "WHERE pm.workspace_id = ? AND pm.group_id = ? " +
+          "AND pr.builtin = 1 AND pr.preset = 'manager' " +
+          "AND EXISTS (SELECT 1 FROM group_members gm " +
+          "WHERE gm.group_id = pm.group_id AND gm.workspace_id = pm.workspace_id)",
+      )
+      .all(workspaceId, groupId) as unknown as { project_id: string }[];
+    return rows.map((row) => row.project_id);
+  }
+
+  private ensureProjectsHaveManager(projectIds: readonly string[]): void {
+    for (const projectId of projectIds) {
+      if (countProjectManagers(this.db, projectId) === 0) {
+        throw new WorkspaceError("last_manager", 409);
+      }
+    }
   }
 
   listWorkspaces(userId: string): WorkspaceDto[] {
@@ -476,9 +514,11 @@ export class WorkspaceService {
       if (target.role === "owner" && this.countOwners(workspaceId) <= 1) {
         throw new WorkspaceError("last_owner", 409);
       }
+      const managerProjects = this.getManagedProjectIdsForUser(workspaceId, targetId.value);
       this.db
         .prepare("DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
         .run(workspaceId, targetId.value);
+      this.ensureProjectsHaveManager(managerProjects);
       if (target.role === "owner" && workspace.owner_id === targetId.value) {
         this.transferOwnerId(workspaceId, targetId.value);
       }
@@ -541,13 +581,17 @@ export class WorkspaceService {
   }
 
   deleteGroup(userId: string, workspaceId: string, groupId: string): void {
-    const workspace = this.requireWorkspaceAccess(userId, workspaceId);
-    this.requireManagerRole(workspace);
-    this.requireTeamKind(workspace);
-    const group = this.requireGroup(workspaceId, groupId);
-    this.db
-      .prepare("DELETE FROM groups WHERE id = ? AND workspace_id = ?")
-      .run(group.id, workspaceId);
+    this.transaction(() => {
+      const workspace = this.requireWorkspaceAccess(userId, workspaceId);
+      this.requireManagerRole(workspace);
+      this.requireTeamKind(workspace);
+      const group = this.requireGroup(workspaceId, groupId);
+      const managerProjects = this.getManagedProjectIdsForGroup(workspaceId, group.id);
+      this.db
+        .prepare("DELETE FROM groups WHERE id = ? AND workspace_id = ?")
+        .run(group.id, workspaceId);
+      this.ensureProjectsHaveManager(managerProjects);
+    });
   }
 
   listGroupMembers(userId: string, workspaceId: string, groupId: string): GroupMemberDto[] {
@@ -612,25 +656,31 @@ export class WorkspaceService {
     groupId: string,
     targetUserId: string,
   ): void {
-    const workspace = this.requireWorkspaceAccess(userId, workspaceId);
-    this.requireManagerRole(workspace);
-    this.requireTeamKind(workspace);
-    const group = this.requireGroup(workspaceId, groupId);
-    const targetId = validateUserId(targetUserId);
-    if (!targetId.ok) {
-      throw new WorkspaceError("invalid_input", 400);
-    }
-    const existing = this.db
-      .prepare(
-        "SELECT user_id FROM group_members " +
-          "WHERE group_id = ? AND workspace_id = ? AND user_id = ?",
-      )
-      .get(group.id, workspaceId, targetId.value);
-    if (!existing) {
-      throw new WorkspaceError("group_member_not_found", 404);
-    }
-    this.db
-      .prepare("DELETE FROM group_members WHERE group_id = ? AND workspace_id = ? AND user_id = ?")
-      .run(group.id, workspaceId, targetId.value);
+    this.transaction(() => {
+      const workspace = this.requireWorkspaceAccess(userId, workspaceId);
+      this.requireManagerRole(workspace);
+      this.requireTeamKind(workspace);
+      const group = this.requireGroup(workspaceId, groupId);
+      const targetId = validateUserId(targetUserId);
+      if (!targetId.ok) {
+        throw new WorkspaceError("invalid_input", 400);
+      }
+      const existing = this.db
+        .prepare(
+          "SELECT user_id FROM group_members " +
+            "WHERE group_id = ? AND workspace_id = ? AND user_id = ?",
+        )
+        .get(group.id, workspaceId, targetId.value);
+      if (!existing) {
+        throw new WorkspaceError("group_member_not_found", 404);
+      }
+      const managerProjects = this.getManagedProjectIdsForGroup(workspaceId, group.id);
+      this.db
+        .prepare(
+          "DELETE FROM group_members WHERE group_id = ? AND workspace_id = ? AND user_id = ?",
+        )
+        .run(group.id, workspaceId, targetId.value);
+      this.ensureProjectsHaveManager(managerProjects);
+    });
   }
 }

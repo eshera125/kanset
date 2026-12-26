@@ -80,6 +80,9 @@ describe("migration runner", () => {
         "invites",
         "groups",
         "group_members",
+        "projects",
+        "project_roles",
+        "project_members",
       ]) {
         expect(tables).toContain(table);
       }
@@ -130,6 +133,55 @@ describe("migration runner", () => {
       );
       expect(columnNames(db, "group_members")).toEqual(
         expect.arrayContaining(["group_id", "workspace_id", "user_id", "created_at"]),
+      );
+      expect(columnNames(db, "projects")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "workspace_id",
+          "name",
+          "color",
+          "icon",
+          "prefix",
+          "description",
+          "archived_at",
+          "background",
+          "board_default_group_field",
+          "board_done_column_id",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(columnNames(db, "project_roles")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "workspace_id",
+          "project_id",
+          "name",
+          "preset",
+          "builtin",
+          "view_project",
+          "edit_tasks",
+          "manage_board",
+          "manage_fields",
+          "manage_automations",
+          "manage_members",
+          "comment",
+          "own_only",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(columnNames(db, "project_members")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "workspace_id",
+          "project_id",
+          "user_id",
+          "group_id",
+          "role_id",
+          "created_at",
+          "updated_at",
+        ]),
       );
 
       const applied = db
@@ -256,6 +308,157 @@ describe("migration runner", () => {
       run(db, "DELETE FROM workspaces WHERE id = 'w1'");
       expect(count(db, "SELECT COUNT(*) AS count FROM groups")).toBe(0);
       expect(count(db, "SELECT COUNT(*) AS count FROM group_members")).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces project prefix, role and member constraints and cascades", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u2', 'b@example.com', 'B', 'ph')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ('w1', 'u1', 'owner')",
+      );
+      run(db, "INSERT INTO groups (id, workspace_id, name) VALUES ('g1', 'w1', 'Design')");
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p2', 'w1', 'Two', 'kan')",
+        ),
+      ).toThrow();
+
+      run(
+        db,
+        "INSERT INTO project_roles (id, workspace_id, project_id, name, preset, builtin) " +
+          "VALUES ('r-manager', 'w1', 'p1', 'manager', 'manager', 1)",
+      );
+      run(
+        db,
+        "INSERT INTO project_roles (id, workspace_id, project_id, name, preset, builtin) " +
+          "VALUES ('r-member', 'w1', 'p1', 'member', 'member', 1)",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO project_roles (id, workspace_id, project_id, name, builtin) " +
+            "VALUES ('r-bad', 'w1', 'p1', 'bad', 1)",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO project_roles (id, workspace_id, project_id, name, preset, builtin) " +
+            "VALUES ('r-bad-2', 'w1', 'p1', 'bad-2', 'manager', 0)",
+        ),
+      ).toThrow();
+
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO project_members (id, workspace_id, project_id, user_id, group_id, role_id) " +
+            "VALUES ('m-bad', 'w1', 'p1', 'u1', 'g1', 'r-manager')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO project_members (id, workspace_id, project_id, role_id) " +
+            "VALUES ('m-bad-2', 'w1', 'p1', 'r-manager')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id) " +
+            "VALUES ('m-u2', 'w1', 'p1', 'u2', 'r-manager')",
+        ),
+      ).toThrow();
+
+      run(
+        db,
+        "INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id) " +
+          "VALUES ('m1', 'w1', 'p1', 'u1', 'r-manager')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id) " +
+            "VALUES ('m-dup', 'w1', 'p1', 'u1', 'r-member')",
+        ),
+      ).toThrow();
+      expect(() => run(db, "DELETE FROM project_roles WHERE id = 'r-manager'")).toThrow();
+      expect(() => run(db, "DELETE FROM project_roles WHERE id = 'r-member'")).not.toThrow();
+
+      run(
+        db,
+        "INSERT INTO project_roles (id, workspace_id, project_id, name, preset, builtin) " +
+          "VALUES ('r-viewer', 'w1', 'p1', 'viewer', 'viewer', 1)",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO project_roles (id, workspace_id, project_id, name) " +
+            "VALUES ('r-dup', 'w1', 'p1', 'VIEWER')",
+        ),
+      ).toThrow();
+      run(
+        db,
+        "INSERT INTO project_members (id, workspace_id, project_id, group_id, role_id) " +
+          "VALUES ('m-group', 'w1', 'p1', 'g1', 'r-viewer')",
+      );
+      run(db, "DELETE FROM groups WHERE id = 'g1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM project_members WHERE id = 'm-group'")).toBe(
+        0,
+      );
+
+      run(db, "DELETE FROM projects WHERE id = 'p1'");
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM project_members WHERE project_id = 'p1'"),
+      ).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM project_roles WHERE project_id = 'p1'")).toBe(
+        0,
+      );
+
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p2', 'w1', 'Two', 'DEV')",
+      );
+      run(
+        db,
+        "INSERT INTO project_roles (id, workspace_id, project_id, name, preset, builtin) " +
+          "VALUES ('r2', 'w1', 'p2', 'manager', 'manager', 1)",
+      );
+      run(
+        db,
+        "INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id) " +
+          "VALUES ('m-ws', 'w1', 'p2', 'u1', 'r2')",
+      );
+      run(db, "DELETE FROM workspaces WHERE id = 'w1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM projects WHERE workspace_id = 'w1'")).toBe(0);
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM project_roles WHERE workspace_id = 'w1'"),
+      ).toBe(0);
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM project_members WHERE workspace_id = 'w1'"),
+      ).toBe(0);
     } finally {
       db.close();
     }

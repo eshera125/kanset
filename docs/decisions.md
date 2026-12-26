@@ -32,6 +32,7 @@ spec is normative; this log explains the reasoning.
 | D25 | SQLite driver: built-in `node:sqlite` (DatabaseSync) instead of better-sqlite3; rationale below.                                                                                         |
 | D26 | Auth: `crypto.scrypt` password hashing, opaque 32-byte tokens hashed with SHA-256 in DB, httpOnly SameSite=Lax session cookie (plus Bearer header), single-use invite links.             |
 | D27 | Workspaces: auto Personal on register; owner manages settings/deletion and all roles, admin manages members (member role only), groups and invites; revocable invites; migration v3.     |
+| D28 | Projects: migration v4 (projects, project_roles, project_members); private by default; per-role permission resolver for own_only; built-in manager/member/viewer presets; migrate v4.    |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -75,3 +76,46 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
   `invites.revoked_at` (migration v3), keeping history and making the link unusable
   (`invite_revoked`, 410).
 - Migration v3 adds `groups`, `group_members` and `invites.revoked_at`.
+
+## D28: Project domain, roles and effective permissions
+
+- **Schema (migration v4)**: `projects` stores workspace-scoped metadata (`prefix` unique
+  per workspace, normalized uppercase), board settings (`board_default_group_field`,
+  `board_done_column_id`) and archive timestamp. `project_roles` stores built-in presets
+  (`preset` + `builtin=1`) and custom roles with the seven action flags plus `own_only`.
+  `project_members` references exactly one of a workspace user or workspace group via
+  composite FKs (`workspace_id` scoped), and references `project_roles` with
+  `ON DELETE RESTRICT`.
+- **Presets**: created transactionally per project. `manager` has all flags; `member` has
+  `view_project`, `edit_tasks`, `comment`; `viewer` has `view_project`. All presets are
+  `own_only=false`; preset rows are immutable (`role_immutable`, 403) and cannot be
+  deleted. Project deletion explicitly removes members and roles first; a
+  `BEFORE DELETE` trigger makes direct/cascade project deletion safe with `RESTRICT`.
+- **Privacy**: projects are private by default; the creator receives a direct membership
+  with the built-in `manager` preset. Workspace `owner`/`admin` see and manage all
+  workspace projects. Other workspace members see only projects where they are direct or
+  group members with a role granting `view_project`; invisible projects return
+  `project_not_found` (404), never 403.
+- **Action mapping**: project metadata/board settings/archive/restore require
+  `manage_board`; member and role management plus project deletion require
+  `manage_members`. Removing or demoting the last membership holding the built-in
+  `manager` preset returns `last_manager` (409). Custom roles in use return
+  `role_in_use` (409) on delete.
+- **Effective permissions resolver**: `apps/server/src/projects/permissions.ts` resolves
+  workspace owner/admin as an implicit all-flags role, then unions direct and group
+  project memberships **per role**: `can(flag, isAssigned)` is true only if some effective
+  role grants the flag and either is not `own_only` or the task is assigned to the user.
+  This avoids OR-of-flags escalation such as `edit_tasks(own_only)` plus `viewer(all)`.
+  `projectFlags` covers project-level actions (ignoring `own_only`), while
+  `taskFlags.assigned` / `taskFlags.unassigned` expose the per-assignment matrix; the
+  `GET /api/projects/:id/permissions` route serializes it for current user.
+- **Routes**: workspace-scoped `GET/POST /api/workspaces/:workspaceId/projects`; project
+  `GET/PATCH/DELETE /api/projects/:id`, `POST /api/projects/:id/archive`,
+  `POST /api/projects/:id/restore`, `GET /api/projects/:id/permissions`; members under
+  `/api/projects/:id/members` (`GET/POST`, `PATCH/DELETE /:memberId`); roles under
+  `/api/projects/:id/roles` (`GET/POST`, `PATCH/DELETE /:roleId`). Project creation
+  auto-derives a valid unique prefix when `prefix` is omitted; explicit invalid prefixes
+  return `invalid_input` (400) and duplicates `prefix_taken` (409).
+- **Deferred**: tasks/board/UI/Yjs integration; when tasks arrive, task endpoints should
+  use `resolveProjectPermissions().can(flag, isAssigned)` (or the serialized `taskFlags`)
+  and never combine flags across roles before checking `own_only`.

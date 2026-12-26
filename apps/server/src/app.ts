@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import type { DatabaseSync } from "node:sqlite";
 import { APP_NAME, APP_VERSION, type HealthResponse } from "@kanset/shared";
 import { AuthService, registerAuthRoutes } from "./auth";
+import { ProjectService, registerProjectRoutes } from "./projects";
 import { WorkspaceService, registerWorkspaceRoutes } from "./workspaces";
 
 export interface CreateAppOptions {
@@ -15,6 +16,9 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
   const service = options.db ? new AuthService({ db: options.db, now: options.now }) : null;
   const workspaceService = options.db
     ? new WorkspaceService({ db: options.db, now: options.now })
+    : null;
+  const projectService = options.db
+    ? new ProjectService({ db: options.db, now: options.now })
     : null;
 
   app.get("/api/health", (c) => {
@@ -31,6 +35,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
     secureCookies: options.secureCookies ?? process.env.NODE_ENV === "production",
   });
   registerWorkspaceRoutes(app, { authService: service, workspaceService });
+  registerProjectRoutes(app, { authService: service, projectService });
 
   app.get("/", (c) => c.text(`${APP_NAME} server — pre-alpha`));
 
