@@ -1,0 +1,915 @@
+import type { ValidationResult } from "./auth";
+import type { TaskPriority } from "./index";
+import {
+  validateDueDate,
+  validateTaskPriority,
+  type TaskDto,
+  type TaskListResponse,
+} from "./tasks";
+
+export const SAVED_VIEW_NAME_MAX_LENGTH = 100;
+export const VIEW_SEARCH_MAX_LENGTH = 200;
+export const VIEW_ID_MAX_LENGTH = 100;
+export const VIEW_COLUMN_MAX_LENGTH = 100;
+export const VIEW_FILTER_MAX_IDS = 200;
+export const VIEW_SORT_MAX_ENTRIES = 5;
+export const VIEW_COLUMN_LIST_MAX_ENTRIES = 200;
+export const VIEW_SCOPE_MAX_PROJECTS = 200;
+
+export const VIEW_SCOPE_KINDS = ["project", "selected_projects", "workspace"] as const;
+export type ViewScopeKind = (typeof VIEW_SCOPE_KINDS)[number];
+
+export const VIEW_KINDS = ["board", "table", "calendar"] as const;
+export type ViewKind = (typeof VIEW_KINDS)[number];
+
+export const BOARD_GROUP_FIELDS = ["status", "priority", "assignee", "tag", "responsible"] as const;
+export type BoardGroupField = (typeof BOARD_GROUP_FIELDS)[number];
+
+export const TASK_SORT_FIELDS = [
+  "position",
+  "createdAt",
+  "updatedAt",
+  "dueDate",
+  "priority",
+  "title",
+] as const;
+export type TaskSortField = (typeof TASK_SORT_FIELDS)[number];
+
+export const SORT_DIRECTIONS = ["asc", "desc"] as const;
+export type SortDirection = (typeof SORT_DIRECTIONS)[number];
+
+export const ARCHIVED_FILTERS = ["active", "archived", "all"] as const;
+export type ArchivedFilter = (typeof ARCHIVED_FILTERS)[number];
+
+export interface ViewSortDto {
+  field: TaskSortField;
+  direction: SortDirection;
+}
+
+export interface ViewFiltersDto {
+  statusIds?: string[];
+  priorities?: TaskPriority[];
+  assigneeIds?: string[];
+  responsibleIds?: string[];
+  tagIds?: string[];
+  parentId?: string;
+  rootOnly?: boolean;
+  archived?: ArchivedFilter;
+  dueFrom?: string;
+  dueTo?: string;
+  search?: string;
+  projectIds?: string[];
+}
+
+export interface SavedViewDto {
+  id: string;
+  workspaceId: string;
+  scopeKind: ViewScopeKind;
+  scopeProjectIds: string[];
+  kind: ViewKind;
+  name: string;
+  groupingField: BoardGroupField | null;
+  filters: ViewFiltersDto;
+  sort: ViewSortDto[];
+  hiddenColumns: string[];
+  columnOrder: string[];
+  pinned: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateSavedViewRequest {
+  name: string;
+  kind: ViewKind;
+  scopeKind?: ViewScopeKind;
+  scopeProjectIds?: string[];
+  groupingField?: BoardGroupField | null;
+  filters?: ViewFiltersDto | null;
+  sort?: ViewSortDto[] | ViewSortDto | null;
+  hiddenColumns?: string[] | null;
+  columnOrder?: string[] | null;
+  pinned?: boolean;
+}
+
+export interface UpdateSavedViewRequest {
+  name?: string;
+  kind?: ViewKind;
+  scopeKind?: ViewScopeKind;
+  scopeProjectIds?: string[];
+  groupingField?: BoardGroupField | null;
+  filters?: ViewFiltersDto | null;
+  sort?: ViewSortDto[] | ViewSortDto | null;
+  hiddenColumns?: string[] | null;
+  columnOrder?: string[] | null;
+  pinned?: boolean;
+}
+
+export interface SavedViewResponse {
+  view: SavedViewDto;
+}
+
+export interface SavedViewListResponse {
+  views: SavedViewDto[];
+}
+
+export interface SavedViewTasksResponse extends TaskListResponse {
+  view: SavedViewDto;
+}
+
+export interface BoardGroupDto {
+  id: string;
+  key: string;
+  kind: "column" | "value";
+  title: string;
+  color: string | null;
+  position: number;
+  isDone: boolean;
+  hidden: boolean;
+  tasks: TaskDto[];
+}
+
+export interface BoardDto {
+  projectId: string;
+  groupBy: BoardGroupField;
+  boardSettings: {
+    defaultGroupField: string;
+    doneColumnId: string | null;
+  };
+  columns: BoardGroupDto[];
+}
+
+export interface BoardResponse {
+  board: BoardDto;
+}
+
+export interface BoardMoveRequest {
+  taskId: string;
+  groupBy?: BoardGroupField | string;
+  columnId?: string;
+  status?: string;
+  priority?: TaskPriority;
+  assigneeId?: string | null;
+  assigneeIds?: string[];
+  assignees?: string[];
+  tagId?: string | null;
+  tagIds?: string[];
+  tags?: string[];
+  responsible?: string | null;
+  responsibleUserId?: string | null;
+  from?: string | null;
+  to?: string | null;
+  position?: number;
+  mode?: "replace" | "swap";
+}
+
+export interface BoardMoveResponse {
+  task: TaskDto;
+}
+
+const ok = <T>(value: T): ValidationResult<T> => ({ ok: true, value });
+const fail = (error: string): ValidationResult<never> => ({ ok: false, error });
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+const hasOwn = (record: Record<string, unknown>, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(record, key);
+
+const INVALID_STRING = Symbol("invalid");
+
+const parseTrimmedString = (
+  value: unknown,
+  maxLength: number,
+): string | null | typeof INVALID_STRING => {
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== "string") {
+    return INVALID_STRING;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.length > maxLength) {
+    return INVALID_STRING;
+  }
+  return trimmed;
+};
+
+const splitListValue = (value: unknown): unknown[] | null => {
+  if (Array.isArray(value)) {
+    return value;
+  }
+  if (typeof value === "string") {
+    return value.split(",");
+  }
+  return null;
+};
+
+export function validateSavedViewName(name: unknown): ValidationResult<string> {
+  if (typeof name !== "string") {
+    return fail("view_name_required");
+  }
+  const value = name.trim();
+  if (value.length === 0) {
+    return fail("view_name_required");
+  }
+  if (value.length > SAVED_VIEW_NAME_MAX_LENGTH) {
+    return fail("view_name_too_long");
+  }
+  return ok(value);
+}
+
+export function validateViewScopeKind(value: unknown): ValidationResult<ViewScopeKind> {
+  if (typeof value !== "string" || !VIEW_SCOPE_KINDS.includes(value as ViewScopeKind)) {
+    return fail("view_scope_invalid");
+  }
+  return ok(value as ViewScopeKind);
+}
+
+export function validateViewKind(value: unknown): ValidationResult<ViewKind> {
+  if (typeof value !== "string" || !VIEW_KINDS.includes(value as ViewKind)) {
+    return fail("view_kind_invalid");
+  }
+  return ok(value as ViewKind);
+}
+
+export function validateBoardGroupField(value: unknown): ValidationResult<BoardGroupField> {
+  if (typeof value !== "string") {
+    return fail("view_grouping_field_invalid");
+  }
+  const normalized = value
+    .trim()
+    .toLowerCase()
+    .replace(/[-_\s]/g, "");
+  const mapping: Record<string, BoardGroupField> = {
+    status: "status",
+    statusid: "status",
+    column: "status",
+    columns: "status",
+    columnid: "status",
+    priority: "priority",
+    priorities: "priority",
+    assignee: "assignee",
+    assignees: "assignee",
+    assigneeid: "assignee",
+    assigneeids: "assignee",
+    tag: "tag",
+    tags: "tag",
+    tagid: "tag",
+    tagids: "tag",
+    responsible: "responsible",
+    responsibleuser: "responsible",
+    responsibleuserid: "responsible",
+    responsibleuserids: "responsible",
+  };
+  const field = hasOwn(mapping, normalized) ? mapping[normalized] : undefined;
+  return field ? ok(field) : fail("view_grouping_field_invalid");
+}
+
+export function validateTaskSortField(value: unknown): ValidationResult<TaskSortField> {
+  if (typeof value !== "string") {
+    return fail("view_sort_invalid");
+  }
+  const normalized = value
+    .trim()
+    .toLowerCase()
+    .replace(/[-_\s]/g, "");
+  const mapping: Record<string, TaskSortField> = {
+    position: "position",
+    createdat: "createdAt",
+    updatedat: "updatedAt",
+    duedate: "dueDate",
+    priority: "priority",
+    title: "title",
+  };
+  const field = hasOwn(mapping, normalized) ? mapping[normalized] : undefined;
+  return field ? ok(field) : fail("view_sort_invalid");
+}
+
+export function validateSortDirection(value: unknown): ValidationResult<SortDirection> {
+  if (typeof value !== "string") {
+    return fail("view_sort_invalid");
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "asc" || normalized === "ascending") {
+    return ok("asc");
+  }
+  if (normalized === "desc" || normalized === "descending") {
+    return ok("desc");
+  }
+  return fail("view_sort_invalid");
+}
+
+const parseSortEntry = (entry: unknown): ValidationResult<ViewSortDto> => {
+  if (typeof entry === "string") {
+    const text = entry.trim();
+    if (text.length === 0) {
+      return fail("view_sort_invalid");
+    }
+    let direction: SortDirection = "asc";
+    let fieldText = text;
+    if (text.startsWith("-")) {
+      direction = "desc";
+      fieldText = text.slice(1).trim();
+    } else if (text.includes(":")) {
+      const parts = text.split(":");
+      if (parts.length !== 2) {
+        return fail("view_sort_invalid");
+      }
+      const [fieldPart = "", directionPart = ""] = parts;
+      fieldText = fieldPart.trim();
+      const dirResult = validateSortDirection(directionPart);
+      if (!dirResult.ok) {
+        return dirResult;
+      }
+      direction = dirResult.value;
+    } else {
+      const parts = text.split(/\s+/);
+      if (parts.length === 2) {
+        fieldText = parts[0] ?? "";
+        const dirResult = validateSortDirection(parts[1]);
+        if (!dirResult.ok) {
+          return dirResult;
+        }
+        direction = dirResult.value;
+      } else if (parts.length > 2) {
+        return fail("view_sort_invalid");
+      }
+    }
+    const fieldResult = validateTaskSortField(fieldText);
+    if (!fieldResult.ok) {
+      return fieldResult;
+    }
+    return ok({ field: fieldResult.value, direction });
+  }
+  if (isRecord(entry)) {
+    let fieldValue: unknown;
+    let directionValue: unknown;
+    for (const key of Object.keys(entry)) {
+      if (key === "field" || key === "sortField" || key === "by" || key === "sortBy") {
+        if (fieldValue !== undefined) {
+          return fail("view_sort_invalid");
+        }
+        fieldValue = entry[key];
+      } else if (key === "direction" || key === "dir" || key === "order" || key === "sortDir") {
+        if (directionValue !== undefined) {
+          return fail("view_sort_invalid");
+        }
+        directionValue = entry[key];
+      } else {
+        return fail("view_sort_invalid");
+      }
+    }
+    const fieldResult = validateTaskSortField(fieldValue);
+    if (!fieldResult.ok) {
+      return fieldResult;
+    }
+    let direction: SortDirection = "asc";
+    if (directionValue !== undefined && directionValue !== null) {
+      const dirResult = validateSortDirection(directionValue);
+      if (!dirResult.ok) {
+        return dirResult;
+      }
+      direction = dirResult.value;
+    }
+    return ok({ field: fieldResult.value, direction });
+  }
+  return fail("view_sort_invalid");
+};
+
+export function validateViewSort(input: unknown): ValidationResult<ViewSortDto[]> {
+  if (input === undefined || input === null) {
+    return ok([]);
+  }
+  if (typeof input === "string") {
+    const parts = input
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    if (parts.length === 0) {
+      return ok([]);
+    }
+    if (parts.length > VIEW_SORT_MAX_ENTRIES) {
+      return fail("view_sort_invalid");
+    }
+    const result: ViewSortDto[] = [];
+    for (const part of parts) {
+      const parsed = parseSortEntry(part);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      result.push(parsed.value);
+    }
+    return ok(result);
+  }
+  const entries = Array.isArray(input) ? input : [input];
+  if (entries.length > VIEW_SORT_MAX_ENTRIES) {
+    return fail("view_sort_invalid");
+  }
+  const result: ViewSortDto[] = [];
+  for (const entry of entries) {
+    const parsed = parseSortEntry(entry);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    result.push(parsed.value);
+  }
+  return ok(result);
+}
+
+export function validateViewStringList(
+  input: unknown,
+  field: "hiddenColumns" | "columnOrder" | "scopeProjectIds",
+): ValidationResult<string[]> {
+  if (input === undefined || input === null) {
+    return ok([]);
+  }
+  if (!Array.isArray(input)) {
+    return fail(`${field}_invalid`);
+  }
+  const maxEntries =
+    field === "scopeProjectIds" ? VIEW_SCOPE_MAX_PROJECTS : VIEW_COLUMN_LIST_MAX_ENTRIES;
+  if (input.length > maxEntries) {
+    return fail(`${field}_invalid`);
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of input) {
+    if (typeof item !== "string") {
+      return fail(`${field}_invalid`);
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0 || trimmed.length > VIEW_COLUMN_MAX_LENGTH) {
+      return fail(`${field}_invalid`);
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      result.push(trimmed);
+    }
+  }
+  return ok(result);
+}
+
+export function validateHiddenColumns(input: unknown): ValidationResult<string[]> {
+  return validateViewStringList(input, "hiddenColumns");
+}
+
+export function validateColumnOrder(input: unknown): ValidationResult<string[]> {
+  return validateViewStringList(input, "columnOrder");
+}
+
+export function validateScopeProjectIds(input: unknown): ValidationResult<string[]> {
+  return validateViewStringList(input, "scopeProjectIds");
+}
+
+export function validateDateOnly(value: unknown): ValidationResult<string> {
+  if (typeof value !== "string") {
+    return fail("view_due_date_invalid");
+  }
+  const trimmed = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return fail("view_due_date_invalid");
+  }
+  const result = validateDueDate(trimmed);
+  if (!result.ok || result.value === null) {
+    return fail("view_due_date_invalid");
+  }
+  return ok(trimmed);
+}
+
+const ROOT_PARENT_TOKENS = new Set(["null", "none", "root"]);
+const NONE_VALUE_TOKENS = new Set(["", "none", "null"]);
+
+const parseIdFilterList = (
+  value: unknown,
+  maxEntries: number,
+): ValidationResult<string[] | undefined> => {
+  if (value === undefined) {
+    return ok(undefined);
+  }
+  const items = splitListValue(value);
+  if (items === null) {
+    return fail("filters_invalid");
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== "string") {
+      return fail("filters_invalid");
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    if (trimmed.length > VIEW_ID_MAX_LENGTH) {
+      return fail("filters_invalid");
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      result.push(trimmed);
+    }
+    if (result.length > maxEntries) {
+      return fail("filters_invalid");
+    }
+  }
+  if (result.length === 0) {
+    return ok(undefined);
+  }
+  return ok(result);
+};
+
+const normalizeResponsibleFilter = (value: unknown): ValidationResult<string[] | undefined> => {
+  if (value === undefined) {
+    return ok(undefined);
+  }
+  if (value === null) {
+    return ok(["none"]);
+  }
+  const items = splitListValue(value);
+  if (items === null) {
+    return fail("filters_invalid");
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (item === null) {
+      if (!seen.has("none")) {
+        seen.add("none");
+        result.push("none");
+      }
+      continue;
+    }
+    if (typeof item !== "string") {
+      return fail("filters_invalid");
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const normalized = NONE_VALUE_TOKENS.has(trimmed.toLowerCase()) ? "none" : trimmed;
+    if (normalized.length > VIEW_ID_MAX_LENGTH) {
+      return fail("filters_invalid");
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+    if (result.length > VIEW_FILTER_MAX_IDS) {
+      return fail("filters_invalid");
+    }
+  }
+  if (result.length === 0) {
+    return ok(undefined);
+  }
+  return ok(result);
+};
+
+export function parseArchivedFilterValues(
+  archived: unknown,
+  includeArchived: unknown,
+): ValidationResult<ArchivedFilter | undefined> {
+  const parseInclude = (): ValidationResult<boolean | undefined> => {
+    if (includeArchived === undefined || includeArchived === null || includeArchived === "") {
+      return ok(undefined);
+    }
+    if (typeof includeArchived === "boolean") {
+      return ok(includeArchived);
+    }
+    if (typeof includeArchived === "string") {
+      const normalized = includeArchived.trim().toLowerCase();
+      if (normalized === "true" || normalized === "1" || normalized === "yes") {
+        return ok(true);
+      }
+      if (
+        normalized === "false" ||
+        normalized === "0" ||
+        normalized === "no" ||
+        normalized === ""
+      ) {
+        return ok(false);
+      }
+    }
+    return fail("filters_invalid");
+  };
+  const include = parseInclude();
+  if (!include.ok) {
+    return include;
+  }
+  if (include.value === true) {
+    return ok("all");
+  }
+  if (archived === undefined || archived === null || archived === "") {
+    return include.value === false ? ok("active") : ok(undefined);
+  }
+  if (typeof archived === "boolean") {
+    return ok(archived ? "archived" : "active");
+  }
+  if (typeof archived === "string") {
+    const normalized = archived.trim().toLowerCase();
+    if (
+      normalized === "true" ||
+      normalized === "1" ||
+      normalized === "only" ||
+      normalized === "archived"
+    ) {
+      return ok("archived");
+    }
+    if (normalized === "all" || normalized === "any") {
+      return ok("all");
+    }
+    if (normalized === "false" || normalized === "0" || normalized === "active") {
+      return ok("active");
+    }
+  }
+  return fail("filters_invalid");
+}
+
+const vectorKey = (value: unknown): string => JSON.stringify(value);
+
+export function validateViewFilters(input: unknown): ValidationResult<ViewFiltersDto> {
+  if (input === undefined || input === null) {
+    return ok({});
+  }
+  if (!isRecord(input)) {
+    return fail("filters_invalid");
+  }
+
+  const result: ViewFiltersDto = {};
+  const setField = <K extends keyof ViewFiltersDto>(
+    field: K,
+    value: ViewFiltersDto[K] | undefined,
+  ): ValidationResult<true> => {
+    if (value === undefined) {
+      return ok(true);
+    }
+    if (result[field] !== undefined && vectorKey(result[field]) !== vectorKey(value)) {
+      return fail("filters_invalid");
+    }
+    result[field] = value as ViewFiltersDto[K];
+    return ok(true);
+  };
+
+  const allowedKeys = new Set([
+    "status",
+    "statusId",
+    "statusIds",
+    "columnId",
+    "columnIds",
+    "priority",
+    "priorities",
+    "assignee",
+    "assigneeId",
+    "assigneeIds",
+    "assignees",
+    "responsible",
+    "responsibleId",
+    "responsibleIds",
+    "tag",
+    "tagId",
+    "tagIds",
+    "tags",
+    "parent",
+    "parentId",
+    "rootOnly",
+    "archived",
+    "includeArchived",
+    "dueFrom",
+    "dueTo",
+    "dueDateFrom",
+    "dueDateTo",
+    "dueFromDate",
+    "dueToDate",
+    "dueAfter",
+    "dueBefore",
+    "search",
+    "q",
+    "projectId",
+    "projectIds",
+    "projects",
+  ]);
+  for (const key of Object.keys(input)) {
+    if (!allowedKeys.has(key)) {
+      return fail("filters_invalid");
+    }
+  }
+
+  for (const key of ["status", "statusId", "statusIds", "columnId", "columnIds"]) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const parsed = parseIdFilterList(input[key], VIEW_FILTER_MAX_IDS);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      const set = setField("statusIds", parsed.value);
+      if (!set.ok) {
+        return set;
+      }
+    }
+  }
+
+  for (const key of ["priority", "priorities"]) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const rawItems = splitListValue(input[key]);
+      if (rawItems === null) {
+        return fail("filters_invalid");
+      }
+      const priorities: TaskPriority[] = [];
+      const seen = new Set<string>();
+      for (const item of rawItems) {
+        if (typeof item !== "string") {
+          return fail("filters_invalid");
+        }
+        const trimmed = item.trim();
+        if (trimmed.length === 0) {
+          continue;
+        }
+        const validated = validateTaskPriority(trimmed);
+        if (!validated.ok) {
+          return fail("filters_invalid");
+        }
+        if (!seen.has(validated.value)) {
+          seen.add(validated.value);
+          priorities.push(validated.value);
+        }
+        if (priorities.length > VIEW_FILTER_MAX_IDS) {
+          return fail("filters_invalid");
+        }
+      }
+      const set = setField("priorities", priorities.length > 0 ? priorities : undefined);
+      if (!set.ok) {
+        return set;
+      }
+    }
+  }
+
+  for (const key of ["assignee", "assigneeId", "assigneeIds", "assignees"]) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const parsed = parseIdFilterList(input[key], VIEW_FILTER_MAX_IDS);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      const set = setField("assigneeIds", parsed.value);
+      if (!set.ok) {
+        return set;
+      }
+    }
+  }
+
+  for (const key of ["responsible", "responsibleId", "responsibleIds"]) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const parsed = normalizeResponsibleFilter(input[key]);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      const set = setField("responsibleIds", parsed.value);
+      if (!set.ok) {
+        return set;
+      }
+    }
+  }
+
+  for (const key of ["tag", "tagId", "tagIds", "tags"]) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const parsed = parseIdFilterList(input[key], VIEW_FILTER_MAX_IDS);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      const set = setField("tagIds", parsed.value);
+      if (!set.ok) {
+        return set;
+      }
+    }
+  }
+
+  for (const key of ["parent", "parentId"]) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const value = input[key];
+      if (value === null) {
+        const set = setField("rootOnly", true);
+        if (!set.ok) {
+          return set;
+        }
+        continue;
+      }
+      if (typeof value !== "string") {
+        return fail("filters_invalid");
+      }
+      const trimmed = value.trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+      if (ROOT_PARENT_TOKENS.has(trimmed.toLowerCase())) {
+        const set = setField("rootOnly", true);
+        if (!set.ok) {
+          return set;
+        }
+        continue;
+      }
+      if (trimmed.length > VIEW_ID_MAX_LENGTH) {
+        return fail("filters_invalid");
+      }
+      const set = setField("parentId", trimmed);
+      if (!set.ok) {
+        return set;
+      }
+    }
+  }
+
+  if (hasOwn(input, "rootOnly") && input.rootOnly !== undefined) {
+    if (typeof input.rootOnly !== "boolean") {
+      return fail("filters_invalid");
+    }
+    const set = setField("rootOnly", input.rootOnly ? true : undefined);
+    if (!set.ok) {
+      return set;
+    }
+  }
+
+  if (hasOwn(input, "archived") || hasOwn(input, "includeArchived")) {
+    const parsed = parseArchivedFilterValues(input.archived, input.includeArchived);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    const set = setField("archived", parsed.value);
+    if (!set.ok) {
+      return set;
+    }
+  }
+
+  for (const key of ["dueFrom", "dueDateFrom", "dueFromDate", "dueAfter"]) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const parsed = validateDateOnly(input[key]);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      const set = setField("dueFrom", parsed.value);
+      if (!set.ok) {
+        return set;
+      }
+    }
+  }
+  for (const key of ["dueTo", "dueDateTo", "dueToDate", "dueBefore"]) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const parsed = validateDateOnly(input[key]);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      const set = setField("dueTo", parsed.value);
+      if (!set.ok) {
+        return set;
+      }
+    }
+  }
+
+  for (const key of ["search", "q"]) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const parsed = parseTrimmedString(input[key], VIEW_SEARCH_MAX_LENGTH);
+      if (parsed === INVALID_STRING) {
+        return fail("filters_invalid");
+      }
+      const set = setField("search", parsed === null ? undefined : parsed);
+      if (!set.ok) {
+        return set;
+      }
+    }
+  }
+
+  for (const key of ["projectId", "projectIds", "projects"]) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const parsed = parseIdFilterList(input[key], VIEW_FILTER_MAX_IDS);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      const set = setField("projectIds", parsed.value);
+      if (!set.ok) {
+        return set;
+      }
+    }
+  }
+
+  if (result.dueFrom !== undefined && result.dueTo !== undefined && result.dueFrom > result.dueTo) {
+    return fail("filters_invalid");
+  }
+
+  if (result.rootOnly === true && result.parentId !== undefined) {
+    return fail("filters_invalid");
+  }
+
+  return ok(result);
+}
+
+export function validatePinned(value: unknown): ValidationResult<boolean> {
+  if (typeof value !== "boolean") {
+    return fail("view_pinned_invalid");
+  }
+  return ok(value);
+}
+
+export function isBoardNoneKey(value: string | null | undefined): boolean {
+  if (value === null || value === undefined) {
+    return true;
+  }
+  return NONE_VALUE_TOKENS.has(value.trim().toLowerCase());
+}

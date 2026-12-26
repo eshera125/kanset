@@ -4,6 +4,7 @@ import { APP_NAME, APP_VERSION, type HealthResponse } from "@kanset/shared";
 import { AuthService, registerAuthRoutes } from "./auth";
 import { ProjectService, registerProjectRoutes } from "./projects";
 import { TaskService, registerTaskRoutes } from "./tasks";
+import { ViewsService, registerViewRoutes } from "./views";
 import { WorkspaceService, registerWorkspaceRoutes } from "./workspaces";
 
 export interface CreateAppOptions {
@@ -22,6 +23,10 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
     ? new ProjectService({ db: options.db, now: options.now })
     : null;
   const taskService = options.db ? new TaskService({ db: options.db, now: options.now }) : null;
+  const viewsService =
+    options.db && taskService
+      ? new ViewsService({ db: options.db, taskService, now: options.now })
+      : null;
 
   app.get("/api/health", (c) => {
     const body: HealthResponse = {
@@ -39,6 +44,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
   registerWorkspaceRoutes(app, { authService: service, workspaceService });
   registerProjectRoutes(app, { authService: service, projectService });
   registerTaskRoutes(app, { authService: service, taskService });
+  registerViewRoutes(app, { authService: service, viewsService });
 
   app.get("/", (c) => c.text(`${APP_NAME} server — pre-alpha`));
 

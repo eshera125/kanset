@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import { handleApiError, parseJsonBody, requireUser, type AuthService } from "../auth";
+import { taskListFilterInputFromQuery } from "../views/query";
 import { TaskError, type TaskService } from "./service";
 
 export interface TaskRoutesOptions {
@@ -36,6 +37,7 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
         color: body.color,
         position: body.position,
         isDoneColumn: body.isDoneColumn,
+        hidden: body.hidden,
       });
       return c.json({ column }, 201);
     } catch (error) {
@@ -69,6 +71,7 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
           color: body.color,
           position: body.position,
           isDoneColumn: body.isDoneColumn,
+          hidden: body.hidden,
         },
       );
       return c.json({ column }, 200);
@@ -145,20 +148,11 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
   app.get("/api/projects/:projectId/tasks", (c) => {
     try {
       const { user } = requireUser(c, authService);
-      const result = requireService().listTasks(user.id, c.req.param("projectId"), {
-        status: c.req.query("status"),
-        columnId: c.req.query("columnId"),
-        assignee: c.req.query("assignee"),
-        assigneeId: c.req.query("assigneeId"),
-        tag: c.req.query("tag"),
-        tagId: c.req.query("tagId"),
-        parent: c.req.query("parent"),
-        parentId: c.req.query("parentId"),
-        archived: c.req.query("archived"),
-        includeArchived: c.req.query("includeArchived"),
-        limit: c.req.query("limit"),
-        offset: c.req.query("offset"),
-      });
+      const result = requireService().listTasks(
+        user.id,
+        c.req.param("projectId"),
+        taskListFilterInputFromQuery(c),
+      );
       return c.json(result, 200);
     } catch (error) {
       return handleApiError(c, error);

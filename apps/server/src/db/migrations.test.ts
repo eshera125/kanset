@@ -93,6 +93,7 @@ describe("migration runner", () => {
         "task_tags",
         "comments",
         "activity_events",
+        "saved_views",
       ]) {
         expect(tables).toContain(table);
       }
@@ -189,6 +190,26 @@ describe("migration runner", () => {
           "user_id",
           "group_id",
           "role_id",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(columnNames(db, "columns")).toEqual(expect.arrayContaining(["hidden"]));
+      expect(columnNames(db, "saved_views")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "workspace_id",
+          "scope_kind",
+          "scope_project_ids",
+          "kind",
+          "name",
+          "grouping_field",
+          "filters",
+          "sort",
+          "hidden_columns",
+          "column_order",
+          "pinned",
+          "created_by",
           "created_at",
           "updated_at",
         ]),
@@ -552,6 +573,71 @@ describe("migration runner", () => {
           }
         ).task_id,
       ).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v6 saved view constraints and cascades", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+      const insertView =
+        "INSERT INTO saved_views (id, workspace_id, scope_kind, scope_project_ids, kind, " +
+        "name, grouping_field, filters, sort, hidden_columns, column_order, pinned, created_by) " +
+        "VALUES (?, 'w1', ?, '[\"p1\"]', ?, 'View', 'status', '{}', '[]', '[]', '[]', ?, 'u1')";
+      db.prepare(insertView).run("v1", "project", "board", 1);
+      expect(() => db.prepare(insertView).run("v2", "bogus", "board", 0)).toThrow();
+      expect(() => db.prepare(insertView).run("v3", "project", "bogus", 0)).toThrow();
+      expect(() => db.prepare(insertView).run("v4", "project", "table", 2)).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO saved_views (id, workspace_id, scope_kind, kind, name, created_by) " +
+            "VALUES ('v5', 'w1', 'workspace', 'table', 'Missing user', 'nope')",
+        ),
+      ).toThrow();
+
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c1', 'w1', 'p1', 'To do', 0)",
+      );
+      const hidden = db
+        .prepare("SELECT hidden FROM columns WHERE project_id = 'p1' AND id = 'c1'")
+        .get() as { hidden: number } | undefined;
+      expect(Number(hidden?.hidden)).toBe(0);
+
+      run(db, "DELETE FROM workspaces WHERE id = 'w1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM saved_views")).toBe(0);
+
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u2', 'b@example.com', 'B', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w2', 'W2', 'team', 'u1')",
+      );
+      db.prepare(
+        "INSERT INTO saved_views (id, workspace_id, scope_kind, scope_project_ids, kind, " +
+          "name, grouping_field, filters, sort, hidden_columns, column_order, pinned, " +
+          "created_by) VALUES ('v6', 'w2', 'workspace', '[]', 'table', 'View', NULL, '{}', " +
+          "'[]', '[]', '[]', 0, 'u2')",
+      ).run();
+      run(db, "DELETE FROM users WHERE id = 'u2'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM saved_views")).toBe(0);
     } finally {
       db.close();
     }

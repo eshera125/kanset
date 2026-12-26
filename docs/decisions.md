@@ -34,6 +34,7 @@ spec is normative; this log explains the reasoning.
 | D27 | Workspaces: auto Personal on register; owner manages settings/deletion and all roles, admin manages members (member role only), groups and invites; revocable invites; migration v3.     |
 | D28 | Projects: migration v4 (projects, project_roles, project_members); private by default; per-role permission resolver for own_only; built-in manager/member/viewer presets; migrate v4.    |
 | D29 | Tasks: migration v5; lazy default columns; atomic PREFIX-N IDs; role and own_only checks.                                                                                                |
+| D30 | Views: migration v6 (saved_views, columns.hidden); subset multi-project view access; sub-project scope deferred; board move via updateTask; virtual My tasks.                            |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -160,3 +161,58 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
   track `edited_at`; task create/field changes/completion/archive/checklist/comment
   events are persisted with actor and field changes and exposed via the task activity
   endpoint. Hard-deleting a task sets `activity_events.task_id` to NULL through the FK.
+
+## D30: Board/table views, saved views and My tasks
+
+- **Schema (migration v6)**: adds `columns.hidden` (default `0`) and `saved_views`
+  (`id`, `workspace_id`, `scope_kind`, `scope_project_ids` JSON, `kind`, `name`,
+  `grouping_field`, `filters` JSON, `sort` JSON, `hidden_columns` JSON, `column_order`
+  JSON, `pinned`, `created_by`, `created_at`, `updated_at`), with `CHECK` constraints for
+  `scope_kind IN ('project', 'selected_projects', 'workspace')`,
+  `kind IN ('board', 'table', 'calendar')` and `pinned IN (0, 1)`. `scope_project_ids`
+  is stored as JSON without a join table/FK so stale/deleted IDs are simply filtered out
+  against accessible projects on read.
+- **Team-only restriction**: views, board grouping/move, cross-project lists and
+  `My tasks` operate only on `team` workspaces; personal E2EE workspaces return
+  `workspace_not_team` (400) for members and 404 for non-members.
+- **Sub-project hierarchy scope deferred**: the spec mentions saved view scope covering
+  a project and its sub-projects, but project hierarchy is not modeled in SQLite yet.
+  Only `project`, `selected_projects` and `workspace` scopes are implemented in v1.5b;
+  sub-project scope is deferred until project trees exist.
+- **Multi-project saved view privacy (Subset model)**:
+  - **Read** (`GET /api/views/:id`, `GET /api/views/:id/tasks`, workspace/project lists):
+    a `workspace` view is visible to all workspace members; a `project` or
+    `selected_projects` view is visible when the caller can view at least one project in
+    `scope_project_ids`. Returned DTOs strip inaccessible project IDs from both
+    `scopeProjectIds` and `filters.projectIds`. In `getViewTasks`, effective task scope
+    intersects `scopeProjectIds` with the raw stored `filters.projectIds` so stripping an
+    inaccessible filter ID never widens the query.
+  - **Create / update / delete**: creating a project/selected-projects view or setting
+    `filters.projectIds` requires view access to every referenced project. Updating or
+    deleting is allowed for workspace `owner`/`admin`, the creator while retaining view
+    access to every project in scope (or any creator for `workspace` scope), or a user
+    holding `manage_board` on every project in scope.
+- **Board grouping and move**: `GET /api/projects/:projectId/board` reuses
+  `projects.board_default_group_field` and `board_done_column_id`. `status` groups by
+  persisted `columns` (including `color`, `position`, `isDone`, `hidden`); `priority`,
+  `assignee`, `tag` and `responsible` produce dynamic value groups including a `none`
+  group. `POST /api/projects/:projectId/board/move` delegates to `TaskService.updateTask`
+  so role/`own_only` checks (including preventing an `own_only` editor from unassigning
+  themselves), activity history and atomic rollback apply uniformly. For multi-value
+  fields (`assignee`, `tag`), passing `from` (or `mode: "swap"`) swaps `from → to`;
+  omitting `from` (or passing `mode: "replace"`) replaces the list.
+- **Table view and My tasks**: `GET /api/projects/:projectId/tasks`,
+  `GET /api/workspaces/:workspaceId/tasks`, `GET /api/views/:id/tasks`,
+  `GET /api/me/tasks` and `GET /api/views/my-tasks` share the same filter/sort/pagination
+  pipeline (`status`/`columnId`, `priority`, `assignee`, `responsible` including `none`,
+  `tag`, `parent`/`root`, `archived`/`includeArchived`, `dueFrom`/`dueTo`, `search`/`q`,
+  `projectIds`; sort by `position`, `createdAt`, `updatedAt`, `dueDate` with nulls last,
+  `priority`, `title`). Effective `view_project` / `own_only` visibility is enforced per
+  project before filtering, sorting and pagination. `My tasks` always restricts to tasks
+  where the current user is an assignee or responsible across accessible team projects
+  (optionally scoped by `workspaceId`), then applies requested filters (including
+  `assignee` and `responsible`).
+- **Routes**: `/api/projects/:projectId/board` (+ `/move`),
+  `/api/projects/:projectId/views`, `/api/workspaces/:workspaceId/views`,
+  `/api/workspaces/:workspaceId/tasks`, `/api/views/:id` (+ `/tasks`), `/api/me/tasks` and
+  `/api/views/my-tasks` (registered before `/api/views/:id`).

@@ -40,6 +40,7 @@ export interface ColumnDto {
   color: string | null;
   position: number;
   isDoneColumn: boolean;
+  hidden: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -174,6 +175,7 @@ export interface CreateColumnRequest {
   color?: string | null;
   position?: number;
   isDoneColumn?: boolean;
+  hidden?: boolean;
 }
 
 export interface UpdateColumnRequest {
@@ -181,6 +183,7 @@ export interface UpdateColumnRequest {
   color?: string | null;
   position?: number;
   isDoneColumn?: boolean;
+  hidden?: boolean;
 }
 
 export interface ColumnListResponse {

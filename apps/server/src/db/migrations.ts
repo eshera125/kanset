@@ -346,4 +346,34 @@ export const migrations: readonly Migration[] = [
         ON activity_events (project_id, created_at);
     `,
   },
+  {
+    version: 6,
+    name: "saved_views_and_column_visibility",
+    sql: `
+      ALTER TABLE columns ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+
+      CREATE TABLE saved_views (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        scope_kind TEXT NOT NULL CHECK (scope_kind IN ('project', 'selected_projects', 'workspace')),
+        scope_project_ids TEXT NOT NULL DEFAULT '[]',
+        kind TEXT NOT NULL CHECK (kind IN ('board', 'table', 'calendar')),
+        name TEXT NOT NULL,
+        grouping_field TEXT,
+        filters TEXT NOT NULL DEFAULT '{}',
+        sort TEXT NOT NULL DEFAULT '[]',
+        hidden_columns TEXT NOT NULL DEFAULT '[]',
+        column_order TEXT NOT NULL DEFAULT '[]',
+        pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+        created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+
+      CREATE INDEX idx_saved_views_workspace_id ON saved_views (workspace_id);
+      CREATE INDEX idx_saved_views_workspace_pinned
+        ON saved_views (workspace_id, pinned DESC, created_at ASC);
+      CREATE INDEX idx_saved_views_created_by ON saved_views (created_by);
+    `,
+  },
 ];

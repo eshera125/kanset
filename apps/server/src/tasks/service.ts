@@ -17,6 +17,8 @@ import {
   validateTaskDescription,
   validateTaskPriority,
   validateTaskTitle,
+  validateViewFilters,
+  validateViewSort,
   type ActivityChanges,
   type ActivityEventDto,
   type ChecklistDto,
@@ -28,6 +30,8 @@ import {
   type TaskListResponse,
   type TaskPriority,
   type ValidationResult,
+  type ViewFiltersDto,
+  type ViewSortDto,
 } from "@kanset/shared";
 import { HttpError } from "../errors";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
@@ -71,6 +75,7 @@ export interface CreateColumnInput {
   readonly color?: unknown;
   readonly position?: unknown;
   readonly isDoneColumn?: unknown;
+  readonly hidden?: unknown;
 }
 
 export interface UpdateColumnInput {
@@ -78,6 +83,7 @@ export interface UpdateColumnInput {
   readonly color?: unknown;
   readonly position?: unknown;
   readonly isDoneColumn?: unknown;
+  readonly hidden?: unknown;
 }
 
 export interface ReorderColumnsInput {
@@ -101,17 +107,49 @@ export interface UpdateTagInput {
 
 export interface TaskListFilterInput {
   readonly status?: unknown;
+  readonly statusId?: unknown;
+  readonly statusIds?: unknown;
   readonly columnId?: unknown;
+  readonly columnIds?: unknown;
+  readonly priority?: unknown;
+  readonly priorities?: unknown;
   readonly assignee?: unknown;
   readonly assigneeId?: unknown;
+  readonly assigneeIds?: unknown;
+  readonly assignees?: unknown;
+  readonly responsible?: unknown;
+  readonly responsibleId?: unknown;
+  readonly responsibleIds?: unknown;
   readonly tag?: unknown;
   readonly tagId?: unknown;
+  readonly tagIds?: unknown;
+  readonly tags?: unknown;
   readonly parent?: unknown;
   readonly parentId?: unknown;
   readonly archived?: unknown;
   readonly includeArchived?: unknown;
+  readonly dueFrom?: unknown;
+  readonly dueTo?: unknown;
+  readonly dueDateFrom?: unknown;
+  readonly dueDateTo?: unknown;
+  readonly dueFromDate?: unknown;
+  readonly dueToDate?: unknown;
+  readonly dueAfter?: unknown;
+  readonly dueBefore?: unknown;
+  readonly search?: unknown;
+  readonly q?: unknown;
+  readonly projectId?: unknown;
+  readonly projectIds?: unknown;
+  readonly projects?: unknown;
   readonly limit?: unknown;
   readonly offset?: unknown;
+  readonly sort?: unknown;
+  readonly sortBy?: unknown;
+  readonly sortField?: unknown;
+  readonly sortDir?: unknown;
+  readonly order?: unknown;
+  readonly dir?: unknown;
+  readonly direction?: unknown;
 }
 
 export interface CreateTaskInput {
@@ -203,6 +241,7 @@ interface ColumnRow {
   color: string | null;
   position: number;
   is_done_column: number;
+  hidden: number;
   created_at: string;
   updated_at: string;
 }
@@ -278,12 +317,25 @@ interface ActivityRow {
   created_at: string;
 }
 
+interface ParsedTaskQuery {
+  filters: ViewFiltersDto;
+  sort: ViewSortDto[];
+  limit: number;
+  offset: number;
+}
+
+interface CollectedTaskRows {
+  rows: TaskRow[];
+  assignees: Map<string, string[]>;
+  tags: Map<string, string[]>;
+}
+
 const PROJECT_SELECT =
   "SELECT p.id, p.workspace_id, w.kind AS workspace_kind, p.prefix, p.board_done_column_id " +
   "FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ?";
 
 const COLUMN_SELECT =
-  "SELECT id, workspace_id, project_id, name, color, position, is_done_column, " +
+  "SELECT id, workspace_id, project_id, name, color, position, is_done_column, hidden, " +
   "created_at, updated_at FROM columns ";
 
 const TASK_SELECT =
@@ -300,7 +352,7 @@ const CHECKLIST_ITEM_SELECT =
   "SELECT id, checklist_id, task_id, title, done, position, created_at, updated_at " +
   "FROM checklist_items ";
 
-const invalidInput = (): never => {
+const invalidInput: () => never = () => {
   throw new TaskError("invalid_input", 400);
 };
 
@@ -359,17 +411,6 @@ const parseBooleanOption = (value: unknown): boolean | undefined => {
   return invalidInput();
 };
 
-const parseStringFilter = (value: unknown): string | undefined => {
-  if (value === undefined || value === null) {
-    return undefined;
-  }
-  if (typeof value !== "string") {
-    return invalidInput();
-  }
-  const trimmed = value.trim();
-  return trimmed.length === 0 ? undefined : trimmed;
-};
-
 const parseLimit = (value: unknown, fallback: number, max: number): number => {
   if (value === undefined || value === null || value === "") {
     return fallback;
@@ -404,6 +445,7 @@ const toColumnDto = (row: ColumnRow, doneColumnId?: string | null): ColumnDto =>
   position: Number(row.position),
   isDoneColumn:
     doneColumnId === undefined ? Number(row.is_done_column) === 1 : row.id === doneColumnId,
+  hidden: Number(row.hidden) === 1,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
@@ -501,6 +543,40 @@ export class TaskService {
       .prepare("SELECT 1 AS assigned FROM task_assignees WHERE task_id = ? AND user_id = ?")
       .get(row.id, userId);
     return Boolean(assignment);
+  }
+
+  private taskVisibleToUser(userId: string, row: TaskRow): boolean {
+    const project = this.getProjectRow(row.project_id);
+    if (!project || project.workspace_kind !== "team") {
+      return false;
+    }
+    const permissions = resolveProjectPermissions({
+      db: this.db,
+      projectId: row.project_id,
+      userId,
+    });
+    if (!permissions) {
+      return false;
+    }
+    return permissions.can("view_project", this.taskIsAssigned(row, userId));
+  }
+
+  private visibleParentId(userId: string, parentId: string | null): string | null {
+    if (parentId === null) {
+      return null;
+    }
+    const parent = this.getTaskRow(parentId);
+    if (!parent) {
+      return null;
+    }
+    return this.taskVisibleToUser(userId, parent) ? parentId : null;
+  }
+
+  private parentFilterIsVisible(userId: string, filters: ViewFiltersDto): boolean {
+    if (filters.parentId === undefined) {
+      return true;
+    }
+    return this.visibleParentId(userId, filters.parentId) !== null;
   }
 
   private getTaskRow(taskId: string): TaskRow | undefined {
@@ -837,7 +913,7 @@ export class TaskService {
     }
   }
 
-  private toTaskDto(row: TaskRow): TaskDto {
+  private toTaskDto(userId: string, row: TaskRow): TaskDto {
     const tags = this.loadTaskTags(row.id);
     const checklists = this.loadChecklists(row.id);
     const status = row.column_id ?? "";
@@ -857,7 +933,7 @@ export class TaskService {
       createdBy: row.created_by,
       assignees: this.loadTaskAssignees(row.id),
       responsible: row.responsible_user_id,
-      parentId: row.parent_id,
+      parentId: this.visibleParentId(userId, row.parent_id),
       position: Number(row.position),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -867,12 +943,12 @@ export class TaskService {
     };
   }
 
-  private getTaskDtoOrThrow(taskId: string): TaskDto {
+  private getTaskDtoOrThrow(userId: string, taskId: string): TaskDto {
     const row = this.getTaskRow(taskId);
     if (!row) {
       throw new TaskError("task_not_found", 404);
     }
-    return this.toTaskDto(row);
+    return this.toTaskDto(userId, row);
   }
 
   private parseMentions(raw: string): string[] {
@@ -991,38 +1067,301 @@ export class TaskService {
     return this.resolveDoneColumn(project);
   }
 
-  private parseArchivedFilter(
-    archived: unknown,
-    includeArchived: unknown,
-  ): "active" | "archived" | "all" {
-    const include = parseBooleanOption(includeArchived);
-    if (include === true) {
-      return "all";
+  private parseTaskQuery(input: TaskListFilterInput): ParsedTaskQuery {
+    const {
+      limit: rawLimit,
+      offset: rawOffset,
+      sort,
+      sortBy,
+      sortField,
+      sortDir,
+      order,
+      dir,
+      direction,
+      ...filterInput
+    } = input;
+    const filterResult = validateViewFilters(filterInput);
+    if (!filterResult.ok) {
+      invalidInput();
     }
-    if (archived === undefined || archived === null || archived === "") {
-      return "active";
+    const dirValue = sortDir ?? order ?? dir ?? direction;
+    let sortInput: unknown = sort;
+    if (sortInput === undefined && (sortBy !== undefined || sortField !== undefined)) {
+      const field = sortBy !== undefined ? sortBy : sortField;
+      sortInput = dirValue === undefined ? [{ field }] : [{ field, direction: dirValue }];
     }
-    if (typeof archived === "boolean") {
-      return archived ? "archived" : "active";
+    if (
+      typeof sortInput === "string" &&
+      dirValue !== undefined &&
+      !sortInput.includes(":") &&
+      !/\s/.test(sortInput) &&
+      !sortInput.startsWith("-")
+    ) {
+      sortInput = `${sortInput}:${String(dirValue)}`;
     }
-    if (typeof archived === "string") {
-      const normalized = archived.trim().toLowerCase();
+    const sortResult = validateViewSort(sortInput);
+    if (!sortResult.ok) {
+      invalidInput();
+    }
+    const parsedSort: ViewSortDto[] =
+      sortResult.value.length > 0 ? sortResult.value : [{ field: "position", direction: "asc" }];
+    return {
+      filters: filterResult.value,
+      sort: parsedSort,
+      limit: parseLimit(rawLimit, 100, 500),
+      offset: parseOffset(rawOffset),
+    };
+  }
+
+  private loadAssigneesMap(projectId: string): Map<string, string[]> {
+    const rows = this.db
+      .prepare(
+        "SELECT ta.task_id, ta.user_id FROM task_assignees ta " +
+          "JOIN tasks t ON t.id = ta.task_id WHERE t.project_id = ? " +
+          "ORDER BY ta.created_at ASC, ta.user_id ASC",
+      )
+      .all(projectId) as unknown as { task_id: string; user_id: string }[];
+    const map = new Map<string, string[]>();
+    for (const row of rows) {
+      const existing = map.get(row.task_id);
+      if (existing) {
+        if (!existing.includes(row.user_id)) {
+          existing.push(row.user_id);
+        }
+      } else {
+        map.set(row.task_id, [row.user_id]);
+      }
+    }
+    return map;
+  }
+
+  private loadTagsMap(projectId: string): Map<string, string[]> {
+    const rows = this.db
+      .prepare(
+        "SELECT tt.task_id, tt.tag_id FROM task_tags tt " +
+          "JOIN tasks t ON t.id = tt.task_id WHERE t.project_id = ? " +
+          "ORDER BY tt.created_at ASC, tt.tag_id ASC",
+      )
+      .all(projectId) as unknown as { task_id: string; tag_id: string }[];
+    const map = new Map<string, string[]>();
+    for (const row of rows) {
+      const existing = map.get(row.task_id);
+      if (existing) {
+        if (!existing.includes(row.tag_id)) {
+          existing.push(row.tag_id);
+        }
+      } else {
+        map.set(row.task_id, [row.tag_id]);
+      }
+    }
+    return map;
+  }
+
+  private collectVisibleRows(userId: string, projectIds: readonly string[]): CollectedTaskRows {
+    const rows: TaskRow[] = [];
+    const assignees = new Map<string, string[]>();
+    const tags = new Map<string, string[]>();
+    const seenProjects = new Set<string>();
+    for (const projectId of projectIds) {
+      if (seenProjects.has(projectId)) {
+        continue;
+      }
+      seenProjects.add(projectId);
+      const project = this.getProjectRow(projectId);
+      if (!project || project.workspace_kind !== "team") {
+        continue;
+      }
+      const permissions = resolveProjectPermissions({ db: this.db, projectId, userId });
+      if (!permissions || !permissions.canView()) {
+        continue;
+      }
+      const projectRows = this.db
+        .prepare(
+          `${TASK_SELECT}WHERE t.project_id = ? ORDER BY t.position ASC, t.created_at ASC, t.id ASC`,
+        )
+        .all(projectId) as unknown as TaskRow[];
+      const projectAssignees = this.loadAssigneesMap(projectId);
+      const projectTags = this.loadTagsMap(projectId);
+      for (const row of projectRows) {
+        const assigned =
+          row.responsible_user_id === userId ||
+          (projectAssignees.get(row.id)?.includes(userId) ?? false);
+        if (!permissions.can("view_project", assigned)) {
+          continue;
+        }
+        rows.push(row);
+        assignees.set(row.id, projectAssignees.get(row.id) ?? []);
+        tags.set(row.id, projectTags.get(row.id) ?? []);
+      }
+    }
+    return { rows, assignees, tags };
+  }
+
+  private matchesTaskFilters(
+    row: TaskRow,
+    filters: ViewFiltersDto,
+    assignees: Map<string, string[]>,
+    tags: Map<string, string[]>,
+  ): boolean {
+    if (
+      filters.projectIds !== undefined &&
+      filters.projectIds.length > 0 &&
+      !filters.projectIds.includes(row.project_id)
+    ) {
+      return false;
+    }
+    if (
+      filters.statusIds !== undefined &&
+      (row.column_id === null || !filters.statusIds.includes(row.column_id))
+    ) {
+      return false;
+    }
+    if (
+      filters.priorities !== undefined &&
+      !filters.priorities.includes(row.priority as TaskPriority)
+    ) {
+      return false;
+    }
+    const taskAssignees = assignees.get(row.id) ?? [];
+    if (
+      filters.assigneeIds !== undefined &&
+      !filters.assigneeIds.some(
+        (assigneeId) =>
+          row.responsible_user_id === assigneeId || taskAssignees.includes(assigneeId),
+      )
+    ) {
+      return false;
+    }
+    if (filters.responsibleIds !== undefined) {
+      const matchesResponsible = filters.responsibleIds.some((responsibleId) =>
+        responsibleId === "none"
+          ? row.responsible_user_id === null
+          : row.responsible_user_id === responsibleId,
+      );
+      if (!matchesResponsible) {
+        return false;
+      }
+    }
+    if (filters.tagIds !== undefined) {
+      const taskTags = tags.get(row.id) ?? [];
+      if (!filters.tagIds.some((tagId) => taskTags.includes(tagId))) {
+        return false;
+      }
+    }
+    if (filters.rootOnly === true && row.parent_id !== null) {
+      return false;
+    }
+    if (filters.parentId !== undefined && row.parent_id !== filters.parentId) {
+      return false;
+    }
+    const archived = filters.archived ?? "active";
+    if (archived === "active" && row.archived_at !== null) {
+      return false;
+    }
+    if (archived === "archived" && row.archived_at === null) {
+      return false;
+    }
+    if (filters.dueFrom !== undefined) {
+      if (row.due_date === null || row.due_date.slice(0, 10) < filters.dueFrom) {
+        return false;
+      }
+    }
+    if (filters.dueTo !== undefined) {
+      if (row.due_date === null || row.due_date.slice(0, 10) > filters.dueTo) {
+        return false;
+      }
+    }
+    if (filters.search !== undefined) {
+      const needle = filters.search.toLowerCase();
       if (
-        normalized === "true" ||
-        normalized === "1" ||
-        normalized === "only" ||
-        normalized === "archived"
+        !row.title.toLowerCase().includes(needle) &&
+        !row.description.toLowerCase().includes(needle)
       ) {
-        return "archived";
-      }
-      if (normalized === "all" || normalized === "any") {
-        return "all";
-      }
-      if (normalized === "false" || normalized === "0" || normalized === "active") {
-        return "active";
+        return false;
       }
     }
-    return invalidInput();
+    return true;
+  }
+
+  private sortTaskRows(rows: readonly TaskRow[], sort: readonly ViewSortDto[]): TaskRow[] {
+    const priorityRank = (priority: string): number => {
+      switch (priority) {
+        case "urgent":
+          return 4;
+        case "high":
+          return 3;
+        case "medium":
+          return 2;
+        case "low":
+          return 1;
+        default:
+          return 0;
+      }
+    };
+    const compareText = (left: string, right: string): number =>
+      left < right ? -1 : left > right ? 1 : 0;
+    const compareRows = (left: TaskRow, right: TaskRow): number => {
+      for (const spec of sort) {
+        let comparison = 0;
+        switch (spec.field) {
+          case "position": {
+            comparison = Number(left.position) - Number(right.position);
+            break;
+          }
+          case "createdAt": {
+            comparison = compareText(left.created_at, right.created_at);
+            break;
+          }
+          case "updatedAt": {
+            comparison = compareText(left.updated_at, right.updated_at);
+            break;
+          }
+          case "dueDate": {
+            if (left.due_date === null && right.due_date === null) {
+              comparison = 0;
+            } else if (left.due_date === null) {
+              comparison = 1;
+            } else if (right.due_date === null) {
+              comparison = -1;
+            } else {
+              comparison = compareText(left.due_date, right.due_date);
+              if (spec.direction === "desc") {
+                comparison = -comparison;
+              }
+            }
+            if (comparison !== 0) {
+              return comparison;
+            }
+            continue;
+          }
+          case "priority": {
+            comparison = priorityRank(left.priority) - priorityRank(right.priority);
+            break;
+          }
+          case "title": {
+            comparison = compareText(left.title.toLowerCase(), right.title.toLowerCase());
+            break;
+          }
+        }
+        if (comparison !== 0) {
+          return spec.direction === "desc" ? -comparison : comparison;
+        }
+      }
+      const positionComparison = Number(left.position) - Number(right.position);
+      if (positionComparison !== 0) {
+        return positionComparison;
+      }
+      const createdComparison = compareText(left.created_at, right.created_at);
+      if (createdComparison !== 0) {
+        return createdComparison;
+      }
+      const projectComparison = compareText(left.project_id, right.project_id);
+      if (projectComparison !== 0) {
+        return projectComparison;
+      }
+      return compareText(left.id, right.id);
+    };
+    return [...rows].sort(compareRows);
   }
 
   listColumns(userId: string, projectId: string): ColumnDto[] {
@@ -1040,6 +1379,7 @@ export class TaskService {
       input.position === undefined ? undefined : unwrap(validatePosition(input.position));
     const isDoneColumn =
       input.isDoneColumn === undefined ? false : unwrap(validateBoolean(input.isDoneColumn));
+    const hidden = input.hidden === undefined ? false : unwrap(validateBoolean(input.hidden));
     this.ensureDefaultColumns(projectId);
 
     return this.transaction(() => {
@@ -1060,7 +1400,7 @@ export class TaskService {
       this.db
         .prepare(
           "INSERT INTO columns (id, workspace_id, project_id, name, color, position, " +
-            "is_done_column, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "is_done_column, hidden, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .run(
           columnId,
@@ -1070,6 +1410,7 @@ export class TaskService {
           color,
           resolvedPosition,
           isDoneColumn ? 1 : 0,
+          hidden ? 1 : 0,
           createdAt,
           createdAt,
         );
@@ -1093,6 +1434,7 @@ export class TaskService {
     let nextColor: string | null | undefined;
     let nextPosition: number | undefined;
     let nextIsDone: boolean | undefined;
+    let nextHidden: boolean | undefined;
     if (input.name !== undefined) {
       nextName = unwrap(validateColumnName(input.name));
     }
@@ -1104,6 +1446,9 @@ export class TaskService {
     }
     if (input.isDoneColumn !== undefined) {
       nextIsDone = unwrap(validateBoolean(input.isDoneColumn));
+    }
+    if (input.hidden !== undefined) {
+      nextHidden = unwrap(validateBoolean(input.hidden));
     }
     this.ensureDefaultColumns(projectId);
 
@@ -1119,15 +1464,18 @@ export class TaskService {
       const activeDoneColumnId = this.resolveDoneColumn(currentProject)?.id ?? null;
       const currentIsDone = activeDoneColumnId === columnId;
       const currentDbIsDone = Number(current.is_done_column) === 1;
+      const currentHidden = Number(current.hidden) === 1;
       const name = nextName ?? current.name;
       const color = nextColor === undefined ? current.color : nextColor;
       const position = nextPosition ?? Number(current.position);
       const isDoneColumn = nextIsDone ?? currentIsDone;
+      const hidden = nextHidden ?? currentHidden;
       const now = this.nowIso();
       if (
         name === current.name &&
         color === current.color &&
         position === Number(current.position) &&
+        hidden === currentHidden &&
         (nextIsDone === undefined ||
           (isDoneColumn === currentIsDone && isDoneColumn === currentDbIsDone))
       ) {
@@ -1169,9 +1517,9 @@ export class TaskService {
       this.db
         .prepare(
           "UPDATE columns SET name = ?, color = ?, position = ?, is_done_column = ?, " +
-            "updated_at = ? WHERE project_id = ? AND id = ?",
+            "hidden = ?, updated_at = ? WHERE project_id = ? AND id = ?",
         )
-        .run(name, color, position, nextDbIsDone ? 1 : 0, now, projectId, columnId);
+        .run(name, color, position, nextDbIsDone ? 1 : 0, hidden ? 1 : 0, now, projectId, columnId);
       const nextDoneColumnId = this.findDoneColumn(projectId)?.id ?? null;
       return toColumnDto(this.assertColumn(projectId, columnId), nextDoneColumnId);
     });
@@ -1404,63 +1752,73 @@ export class TaskService {
     projectId: string,
     filters: TaskListFilterInput = {},
   ): TaskListResponse {
-    const { permissions } = this.requireProjectAccess(userId, projectId);
+    this.requireProjectAccess(userId, projectId);
     this.ensureDefaultColumns(projectId);
-    const limit = parseLimit(filters.limit, 100, 500);
-    const offset = parseOffset(filters.offset);
-    const where = ["t.project_id = ?"];
-    const params: string[] = [projectId];
-    const status = parseStringFilter(aliasValue(filters.status, filters.columnId));
-    if (status) {
-      where.push("t.column_id = ?");
-      params.push(status);
+    const query = this.parseTaskQuery(filters);
+    if (!this.parentFilterIsVisible(userId, query.filters)) {
+      return { tasks: [], total: 0, limit: query.limit, offset: query.offset };
     }
-    const assignee = parseStringFilter(aliasValue(filters.assignee, filters.assigneeId));
-    if (assignee) {
-      where.push(
-        "(t.responsible_user_id = ? OR EXISTS (" +
-          "SELECT 1 FROM task_assignees ta WHERE ta.task_id = t.id AND ta.user_id = ?))",
-      );
-      params.push(assignee, assignee);
-    }
-    const tag = parseStringFilter(aliasValue(filters.tag, filters.tagId));
-    if (tag) {
-      where.push("EXISTS (SELECT 1 FROM task_tags tt WHERE tt.task_id = t.id AND tt.tag_id = ?)");
-      params.push(tag);
-    }
-    const parent = parseStringFilter(aliasValue(filters.parent, filters.parentId));
-    if (parent) {
-      if (
-        parent.toLowerCase() === "null" ||
-        parent.toLowerCase() === "none" ||
-        parent.toLowerCase() === "root"
-      ) {
-        where.push("t.parent_id IS NULL");
-      } else {
-        where.push("t.parent_id = ?");
-        params.push(parent);
-      }
-    }
-    const archivedFilter = this.parseArchivedFilter(filters.archived, filters.includeArchived);
-    if (archivedFilter === "active") {
-      where.push("t.archived_at IS NULL");
-    } else if (archivedFilter === "archived") {
-      where.push("t.archived_at IS NOT NULL");
-    }
-    const sql =
-      `${TASK_SELECT}WHERE ${where.join(" AND ")} ` +
-      "ORDER BY t.position ASC, t.created_at ASC, t.id ASC";
-    const rows = this.db.prepare(sql).all(...params) as unknown as TaskRow[];
-    const visible = rows.filter((row) =>
-      permissions.can("view_project", this.taskIsAssigned(row, userId)),
+    const collected = this.collectVisibleRows(userId, [projectId]);
+    const filtered = collected.rows.filter((row) =>
+      this.matchesTaskFilters(row, query.filters, collected.assignees, collected.tags),
     );
-    const total = visible.length;
-    const page = visible.slice(offset, offset + limit);
+    const sorted = this.sortTaskRows(filtered, query.sort);
+    const total = sorted.length;
+    const page = sorted.slice(query.offset, query.offset + query.limit);
     return {
-      tasks: page.map((row) => this.toTaskDto(row)),
+      tasks: page.map((row) => this.toTaskDto(userId, row)),
       total,
-      limit,
-      offset,
+      limit: query.limit,
+      offset: query.offset,
+    };
+  }
+
+  listAllTasks(userId: string, projectId: string, filters: TaskListFilterInput = {}): TaskDto[] {
+    this.requireProjectAccess(userId, projectId);
+    this.ensureDefaultColumns(projectId);
+    const query = this.parseTaskQuery(filters);
+    if (!this.parentFilterIsVisible(userId, query.filters)) {
+      return [];
+    }
+    const collected = this.collectVisibleRows(userId, [projectId]);
+    const filtered = collected.rows.filter((row) =>
+      this.matchesTaskFilters(row, query.filters, collected.assignees, collected.tags),
+    );
+    return this.sortTaskRows(filtered, query.sort).map((row) => this.toTaskDto(userId, row));
+  }
+
+  listTasksInProjects(
+    userId: string,
+    projectIds: readonly string[],
+    filters: TaskListFilterInput = {},
+    options: { readonly assignedToUserId?: string } = {},
+  ): TaskListResponse {
+    const query = this.parseTaskQuery(filters);
+    if (!this.parentFilterIsVisible(userId, query.filters)) {
+      return { tasks: [], total: 0, limit: query.limit, offset: query.offset };
+    }
+    const collected = this.collectVisibleRows(userId, projectIds);
+    const assignedToUserId = options.assignedToUserId;
+    const baseRows =
+      assignedToUserId === undefined
+        ? collected.rows
+        : collected.rows.filter((row) => {
+            if (row.responsible_user_id === assignedToUserId) {
+              return true;
+            }
+            return collected.assignees.get(row.id)?.includes(assignedToUserId) ?? false;
+          });
+    const filtered = baseRows.filter((row) =>
+      this.matchesTaskFilters(row, query.filters, collected.assignees, collected.tags),
+    );
+    const sorted = this.sortTaskRows(filtered, query.sort);
+    const total = sorted.length;
+    const page = sorted.slice(query.offset, query.offset + query.limit);
+    return {
+      tasks: page.map((row) => this.toTaskDto(userId, row)),
+      total,
+      limit: query.limit,
+      offset: query.offset,
     };
   }
 
@@ -1574,12 +1932,12 @@ export class TaskService {
           tags: { from: [], to: tagIds },
         },
       });
-      return this.getTaskDtoOrThrow(taskId);
+      return this.getTaskDtoOrThrow(userId, taskId);
     });
   }
 
   getTask(userId: string, taskId: string): TaskDto {
-    return this.toTaskDto(this.requireTaskContext(userId, taskId).task);
+    return this.toTaskDto(userId, this.requireTaskContext(userId, taskId).task);
   }
 
   updateTask(userId: string, taskId: string, input: UpdateTaskInput): TaskDto {
@@ -1725,7 +2083,7 @@ export class TaskService {
         throw new TaskError("forbidden", 403);
       }
       if (!hasChanges) {
-        return this.toTaskDto(task);
+        return this.toTaskDto(userId, task);
       }
       const now = this.nowIso();
       this.db
@@ -1762,7 +2120,7 @@ export class TaskService {
         type: "task_updated",
         changes,
       });
-      return this.getTaskDtoOrThrow(taskId);
+      return this.getTaskDtoOrThrow(userId, taskId);
     });
   }
 
@@ -1776,7 +2134,7 @@ export class TaskService {
       const nextColumnId = doneColumn ? doneColumn.id : task.column_id;
       const nextCompletedAt = task.completed_at ?? now;
       if (nextCompletedAt === task.completed_at && nextColumnId === task.column_id) {
-        return this.toTaskDto(task);
+        return this.toTaskDto(userId, task);
       }
       const changes: ActivityChanges = {};
       if (nextCompletedAt !== task.completed_at) {
@@ -1796,7 +2154,7 @@ export class TaskService {
         type: "task_completed",
         changes,
       });
-      return this.getTaskDtoOrThrow(taskId);
+      return this.getTaskDtoOrThrow(userId, taskId);
     });
   }
 
@@ -1820,7 +2178,7 @@ export class TaskService {
         }
       }
       if (task.completed_at === null && nextColumnId === task.column_id) {
-        return this.toTaskDto(task);
+        return this.toTaskDto(userId, task);
       }
       const changes: ActivityChanges = {};
       if (task.completed_at !== null) {
@@ -1840,7 +2198,7 @@ export class TaskService {
         type: "task_uncompleted",
         changes,
       });
-      return this.getTaskDtoOrThrow(taskId);
+      return this.getTaskDtoOrThrow(userId, taskId);
     });
   }
 
@@ -1848,7 +2206,7 @@ export class TaskService {
     return this.transaction(() => {
       const { task, project } = this.requireTaskEdit(userId, taskId);
       if (task.archived_at !== null) {
-        return this.toTaskDto(task);
+        return this.toTaskDto(userId, task);
       }
       const now = this.nowIso();
       this.db
@@ -1862,7 +2220,7 @@ export class TaskService {
         type: "task_archived",
         changes: { archivedAt: { from: null, to: now } },
       });
-      return this.getTaskDtoOrThrow(taskId);
+      return this.getTaskDtoOrThrow(userId, taskId);
     });
   }
 
@@ -1870,7 +2228,7 @@ export class TaskService {
     return this.transaction(() => {
       const { task, project } = this.requireTaskEdit(userId, taskId);
       if (task.archived_at === null) {
-        return this.toTaskDto(task);
+        return this.toTaskDto(userId, task);
       }
       const now = this.nowIso();
       this.db
@@ -1884,7 +2242,7 @@ export class TaskService {
         type: "task_unarchived",
         changes: { archivedAt: { from: task.archived_at, to: null } },
       });
-      return this.getTaskDtoOrThrow(taskId);
+      return this.getTaskDtoOrThrow(userId, taskId);
     });
   }
 
@@ -2331,15 +2689,35 @@ export class TaskService {
           "FROM activity_events WHERE task_id = ? ORDER BY created_at ASC, rowid ASC",
       )
       .all(taskId) as unknown as ActivityRow[];
-    return rows.map((row) => ({
-      id: row.id,
-      workspaceId: row.workspace_id,
-      projectId: row.project_id,
-      taskId: row.task_id,
-      actorId: row.actor_id,
-      type: row.type,
-      changes: this.parseActivityChanges(row.changes),
-      createdAt: row.created_at,
-    }));
+    const maskParent = (value: unknown, actorId: string | null): string | null => {
+      if (typeof value !== "string" || value.length === 0) {
+        return null;
+      }
+      const parent = this.getTaskRow(value);
+      if (!parent) {
+        return actorId === userId ? value : null;
+      }
+      return this.taskVisibleToUser(userId, parent) ? value : null;
+    };
+    return rows.map((row) => {
+      const changes = this.parseActivityChanges(row.changes);
+      const parentChange = changes.parentId;
+      if (parentChange !== undefined && parentChange !== null && typeof parentChange === "object") {
+        changes.parentId = {
+          from: maskParent(parentChange.from, row.actor_id),
+          to: maskParent(parentChange.to, row.actor_id),
+        };
+      }
+      return {
+        id: row.id,
+        workspaceId: row.workspace_id,
+        projectId: row.project_id,
+        taskId: row.task_id,
+        actorId: row.actor_id,
+        type: row.type,
+        changes,
+        createdAt: row.created_at,
+      };
+    });
   }
 }
