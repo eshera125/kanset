@@ -33,9 +33,7 @@ npm run build
 npm run format:check
 ```
 
-The CI workflow template lives at `.github/ci-workflow.yml.example`. Copy it to
-`.github/workflows/ci.yml` once a GitHub token with `workflow` scope is available; it
-runs the same checks on every push and pull request.
+CI runs the same checks on every push and pull request.
 
 ## Repository layout
 
