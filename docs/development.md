@@ -29,6 +29,7 @@ npm run dev:web      # http://localhost:5173 (proxies /api to :3000)
 
 ```bash
 npm run typecheck
+npm test
 npm run build
 npm run format:check
 ```
@@ -56,7 +57,8 @@ docs/               product and architecture documentation
 
 ## Planned tooling
 
-- Unit/integration tests: Vitest.
+- Unit/integration tests use Vitest; add `*.test.ts` files under the server or shared
+  package source directories.
 - End-to-end tests: Playwright.
 - Local sync tests: multi-client Yjs convergence and offline replay.
 - Docs and configuration in `.env.example` as features land.

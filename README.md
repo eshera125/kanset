@@ -92,6 +92,7 @@ Requirements: Node.js 22+, npm 10+.
 npm install
 npm run dev        # placeholder API on :3000 + web on :5173
 npm run typecheck
+npm test
 npm run build
 npm run format:check
 ```

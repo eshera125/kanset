@@ -15,7 +15,8 @@
     "build": "npm run build -w @kanset/server && npm run build -w @kanset/web",
     "typecheck": "npm run typecheck -w @kanset/shared && npm run typecheck -w @kanset/server && npm run typecheck -w @kanset/web",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "test": "vitest run"
   },
   "engines": {
     "node": ">=22"
@@ -23,6 +24,7 @@
   "devDependencies": {
     "concurrently": "^10.1.0",
     "prettier": "^3.10.3",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
   }
 }
