@@ -42,8 +42,7 @@ export const TASK_TITLE_MAX_LENGTH = 200;
 export type TaskTitleError = "title_required" | "title_too_long";
 
 export type TaskTitleValidationResult =
-  | { ok: true; value: string }
-  | { ok: false; error: TaskTitleError };
+  { ok: true; value: string } | { ok: false; error: TaskTitleError };
 
 export function validateTaskTitle(title: string): TaskTitleValidationResult {
   const value = title.trim();
