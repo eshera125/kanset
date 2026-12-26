@@ -94,6 +94,7 @@ describe("migration runner", () => {
         "comments",
         "activity_events",
         "saved_views",
+        "yjs_documents",
       ]) {
         expect(tables).toContain(table);
       }
@@ -213,6 +214,10 @@ describe("migration runner", () => {
           "created_at",
           "updated_at",
         ]),
+      );
+
+      expect(columnNames(db, "yjs_documents")).toEqual(
+        expect.arrayContaining(["document_name", "state", "version", "checksum", "updated_at"]),
       );
 
       const applied = db

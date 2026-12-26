@@ -23,6 +23,10 @@ export interface SyncDocumentAccessAllowed {
   readonly projectIds: readonly string[];
   readonly readOnly: boolean;
   readonly ownOnly: boolean;
+  readonly canManageBoard: boolean;
+  readonly canManageRoles: boolean;
+  readonly canComment: boolean;
+  readonly canModerateComments: boolean;
 }
 
 export interface SyncDocumentAccessDenied {
@@ -110,6 +114,10 @@ const resolveWorkspaceAccess = (
     projectIds: [],
     readOnly: row.role !== "owner",
     ownOnly: false,
+    canManageBoard: false,
+    canManageRoles: false,
+    canComment: false,
+    canModerateComments: false,
   };
 };
 
@@ -144,6 +152,8 @@ const resolveProjectAccess = (
   const canWrite =
     !permissions.ownOnly &&
     (permissions.can("edit_tasks", false) || permissions.canProject("manage_board"));
+  const canManageBoard = !permissions.ownOnly && permissions.canProject("manage_board");
+  const canManageRoles = !permissions.ownOnly && permissions.canProject("manage_members");
   return {
     allowed: true,
     userId,
@@ -155,6 +165,10 @@ const resolveProjectAccess = (
     projectIds: [row.id],
     readOnly: !canWrite,
     ownOnly: permissions.ownOnly,
+    canManageBoard,
+    canManageRoles,
+    canComment: false,
+    canModerateComments: false,
   };
 };
 
@@ -193,6 +207,8 @@ const resolveTaskAccess = (
     return denied("document_not_found");
   }
   const canWrite = permissions.can("edit_tasks", isAssigned);
+  const canComment = permissions.can("comment", isAssigned);
+  const canModerateComments = canComment && permissions.can("manage_board", isAssigned);
   return {
     allowed: true,
     userId,
@@ -204,6 +220,10 @@ const resolveTaskAccess = (
     projectIds: [row.project_id],
     readOnly: !canWrite,
     ownOnly: permissions.ownOnly,
+    canManageBoard: false,
+    canManageRoles: false,
+    canComment,
+    canModerateComments,
   };
 };
 

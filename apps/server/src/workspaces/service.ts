@@ -17,6 +17,7 @@ import {
 } from "@kanset/shared";
 import { HttpError } from "../errors";
 import { countProjectManagers } from "../projects/service";
+import { SyncMaterializer } from "../sync/materializer";
 import type { SyncAccessRevoker } from "../sync/registry";
 
 export type WorkspaceErrorCode =
@@ -148,11 +149,17 @@ export class WorkspaceService {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
   private readonly revoker?: SyncAccessRevoker;
+  private readonly syncMaterializer: SyncMaterializer;
 
   constructor({ db, now, revoker }: WorkspaceServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
+    this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
+  }
+
+  private syncSnapshot(documentName: string): void {
+    this.syncMaterializer.syncDocumentFromReadModel(documentName);
   }
 
   private nowIso(): string {
@@ -398,13 +405,39 @@ export class WorkspaceService {
     this.db
       .prepare("UPDATE workspaces SET name = ?, color = ?, icon = ? WHERE id = ?")
       .run(nextName, nextColor, nextIcon, workspaceId);
+    this.syncSnapshot(`workspace:${workspaceId}`);
     return { ...toWorkspaceDto(row), name: nextName, color: nextColor, icon: nextIcon };
   }
 
   deleteWorkspace(userId: string, workspaceId: string): void {
     const row = this.requireWorkspaceAccess(userId, workspaceId);
     this.requireOwnerRole(row);
+    const projectIds = (
+      this.db
+        .prepare("SELECT id FROM projects WHERE workspace_id = ?")
+        .all(workspaceId) as unknown as { id: string }[]
+    ).map((item) => item.id);
+    const taskIds = (
+      this.db
+        .prepare("SELECT id FROM tasks WHERE workspace_id = ?")
+        .all(workspaceId) as unknown as { id: string }[]
+    ).map((item) => item.id);
+    const viewIds = (
+      this.db
+        .prepare("SELECT id FROM saved_views WHERE workspace_id = ?")
+        .all(workspaceId) as unknown as { id: string }[]
+    ).map((item) => item.id);
     this.db.prepare("DELETE FROM workspaces WHERE id = ?").run(workspaceId);
+    this.syncSnapshot(`workspace:${workspaceId}`);
+    for (const projectId of projectIds) {
+      this.syncSnapshot(`project:${projectId}`);
+    }
+    for (const taskId of taskIds) {
+      this.syncSnapshot(`task:${taskId}`);
+    }
+    for (const viewId of viewIds) {
+      this.syncSnapshot(`view:${viewId}`);
+    }
     this.revoker?.revokeWorkspace(workspaceId);
   }
 

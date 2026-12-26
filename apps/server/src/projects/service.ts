@@ -30,6 +30,7 @@ import {
   type WorkspaceRole,
 } from "@kanset/shared";
 import { HttpError } from "../errors";
+import { SyncMaterializer } from "../sync/materializer";
 import type { SyncAccessRevoker } from "../sync/registry";
 import { resolveProjectPermissions, type ProjectPermissions } from "./permissions";
 
@@ -364,11 +365,17 @@ export class ProjectService {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
   private readonly revoker?: SyncAccessRevoker;
+  private readonly syncMaterializer: SyncMaterializer;
 
   constructor({ db, now, revoker }: ProjectServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
+    this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
+  }
+
+  private syncSnapshot(documentName: string): void {
+    this.syncMaterializer.syncDocumentFromReadModel(documentName);
   }
 
   private nowIso(): string {
@@ -754,6 +761,9 @@ export class ProjectService {
         );
       return this.getProjectDtoOrThrow(projectId);
     });
+    if (hasChanges) {
+      this.syncSnapshot(`project:${projectId}`);
+    }
     if (project.archived_at === null && result.archivedAt !== null) {
       this.revoker?.revokeProject(projectId);
     }
@@ -769,6 +779,7 @@ export class ProjectService {
     this.db
       .prepare("UPDATE projects SET archived_at = ?, updated_at = ? WHERE id = ?")
       .run(now, now, projectId);
+    this.syncSnapshot(`project:${projectId}`);
     this.revoker?.revokeProject(projectId);
     return this.getProjectDtoOrThrow(projectId);
   }
@@ -782,16 +793,27 @@ export class ProjectService {
     this.db
       .prepare("UPDATE projects SET archived_at = NULL, updated_at = ? WHERE id = ?")
       .run(now, projectId);
+    this.syncSnapshot(`project:${projectId}`);
     return this.getProjectDtoOrThrow(projectId);
   }
 
   deleteProject(userId: string, projectId: string): void {
     this.requireProjectFlag(userId, projectId, "manage_members");
-    this.transaction(() => {
+    const taskIds = this.transaction(() => {
+      const ids = (
+        this.db.prepare("SELECT id FROM tasks WHERE project_id = ?").all(projectId) as unknown as {
+          id: string;
+        }[]
+      ).map((item) => item.id);
       this.db.prepare("DELETE FROM project_members WHERE project_id = ?").run(projectId);
       this.db.prepare("DELETE FROM project_roles WHERE project_id = ?").run(projectId);
       this.db.prepare("DELETE FROM projects WHERE id = ?").run(projectId);
+      return ids;
     });
+    this.syncSnapshot(`project:${projectId}`);
+    for (const taskId of taskIds) {
+      this.syncSnapshot(`task:${taskId}`);
+    }
     this.revoker?.revokeProject(projectId);
   }
 
@@ -820,7 +842,7 @@ export class ProjectService {
     const now = this.nowIso();
     const roleId = randomUUID();
 
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { project, permissions } = this.requireProjectFlag(userId, projectId, "manage_members");
       if (!canGrantRole(permissions, flags, ownOnly)) {
         throw new ProjectError("forbidden", 403);
@@ -847,6 +869,8 @@ export class ProjectService {
         );
       return this.getRoleDtoOrThrow(projectId, roleId);
     });
+    this.syncSnapshot(`project:${projectId}`);
+    return result;
   }
 
   updateRole(
@@ -929,6 +953,7 @@ export class ProjectService {
         );
       return this.getRoleDtoOrThrow(projectId, roleId);
     });
+    this.syncSnapshot(`project:${projectId}`);
     for (const affectedUserId of affectedUserIds) {
       this.revoker?.revokeUserInProject(projectId, affectedUserId);
     }
@@ -957,6 +982,7 @@ export class ProjectService {
         .prepare("DELETE FROM project_roles WHERE project_id = ? AND id = ?")
         .run(projectId, roleId);
     });
+    this.syncSnapshot(`project:${projectId}`);
   }
 
   listMembers(userId: string, projectId: string): ProjectMemberDto[] {

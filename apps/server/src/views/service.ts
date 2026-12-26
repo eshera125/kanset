@@ -32,6 +32,7 @@ import {
 } from "@kanset/shared";
 import { HttpError } from "../errors";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
+import { SyncMaterializer } from "../sync/materializer";
 import type { SyncAccessRevoker } from "../sync/registry";
 import { TaskService, type TaskListFilterInput, type UpdateTaskInput } from "../tasks";
 
@@ -223,12 +224,18 @@ export class ViewsService {
   private readonly taskService: TaskService;
   private readonly now: () => Date;
   private readonly revoker?: SyncAccessRevoker;
+  private readonly syncMaterializer: SyncMaterializer;
 
   constructor({ db, taskService, now, revoker }: ViewsServiceOptions) {
     this.db = db;
     this.taskService = taskService;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
+    this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
+  }
+
+  private syncSnapshot(documentName: string): void {
+    this.syncMaterializer.syncDocumentFromReadModel(documentName);
   }
 
   private nowIso(): string {
@@ -794,6 +801,7 @@ export class ViewsService {
     if (!updated) {
       throw new ViewError("view_not_found", 404);
     }
+    this.syncSnapshot(`view:${viewId}`);
     const previousScopeProjectIds = currentScopeKind === "workspace" ? [] : currentScopeProjectIds;
     const scopeChanged =
       nextScope.scopeKind !== currentScopeKind ||
@@ -811,6 +819,7 @@ export class ViewsService {
   deleteView(userId: string, viewId: string): void {
     const access = this.requireViewForManage(userId, viewId);
     this.db.prepare("DELETE FROM saved_views WHERE id = ?").run(access.row.id);
+    this.syncSnapshot(`view:${access.row.id}`);
     this.revoker?.revokeView(access.row.id);
   }
 

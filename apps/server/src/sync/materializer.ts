@@ -1,0 +1,3463 @@
+import type { DatabaseSync } from "node:sqlite";
+import { validateParent } from "@kanset/shared";
+import * as Y from "yjs";
+import { parseDocumentName } from "./acl";
+import { syncStateChecksum } from "./persistence";
+import type { SyncDocumentKind } from "./registry";
+
+export interface SyncMaterializerOptions {
+  readonly db: DatabaseSync;
+  readonly now?: () => Date;
+}
+
+export interface MaterializeRevocations {
+  readonly projectArchived?: string;
+  readonly projectRoleUsers?: readonly { readonly projectId: string; readonly userId: string }[];
+  readonly taskUnassignedUsers?: readonly { readonly taskId: string; readonly userId: string }[];
+}
+
+export interface TaskCommentActor {
+  readonly userId: string;
+  readonly canComment: boolean;
+  readonly canModerateComments: boolean;
+}
+
+export interface TaskImmutableFields {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly projectId: string;
+  readonly humanId: string;
+  readonly createdBy: string;
+  readonly createdAt: string;
+}
+
+export interface HydrateDocumentOptions {
+  readonly syncFromReadModel?: boolean;
+}
+
+export interface MergeRestChangesResult {
+  readonly restApplied: boolean;
+  readonly skipProjectColumns?: boolean;
+  readonly skipProjectRoles?: boolean;
+}
+
+export interface ApplyDocumentOptions {
+  readonly allowRoleChanges?: boolean;
+  readonly allowBoardChanges?: boolean;
+  readonly syncProjectColumns?: boolean;
+  readonly syncProjectRoles?: boolean;
+  readonly commentActor?: TaskCommentActor;
+  readonly commentWriters?: ReadonlyMap<string, TaskCommentActor>;
+  readonly deletableCommentIds?: ReadonlySet<string>;
+}
+
+export interface MaterializeDocumentResult {
+  readonly documentName: string;
+  readonly kind: SyncDocumentKind | null;
+  readonly applied: boolean;
+  readonly reason?: string;
+  readonly revocations?: MaterializeRevocations;
+}
+
+export interface RebuildSkip {
+  readonly documentName: string;
+  readonly reason: string;
+}
+
+export interface RebuildResult {
+  readonly documents: number;
+  readonly applied: number;
+  readonly skipped: readonly RebuildSkip[];
+}
+
+type SqlValue = string | number | null;
+
+const PROJECT_PERMISSION_COLUMNS = [
+  "view_project",
+  "edit_tasks",
+  "manage_board",
+  "manage_fields",
+  "manage_automations",
+  "manage_members",
+  "comment",
+] as const;
+
+const TASK_PRIORITIES = new Set(["none", "low", "medium", "high", "urgent"]);
+const ROLE_PRESETS = new Set(["manager", "member", "viewer"]);
+const VIEW_SCOPE_KINDS = new Set(["project", "selected_projects", "workspace"]);
+const VIEW_KINDS = new Set(["board", "table", "calendar"]);
+const DOCUMENT_ORDER: Record<string, number> = {
+  workspace: 0,
+  project: 1,
+  task: 2,
+  view: 3,
+  note: 4,
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+const toPlain = (value: unknown): unknown => {
+  if (value instanceof Y.Map) {
+    const result: Record<string, unknown> = {};
+    for (const [key, item] of value.entries()) {
+      result[key] = toPlain(item);
+    }
+    return result;
+  }
+  if (value instanceof Y.Array) {
+    return value.toArray().map(toPlain);
+  }
+  return value;
+};
+
+const asRecord = (value: unknown): Record<string, unknown> | null => {
+  const plain = toPlain(value);
+  return isRecord(plain) ? plain : null;
+};
+
+const has = (record: Record<string, unknown>, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(record, key);
+
+const pick = (record: Record<string, unknown>, ...keys: string[]): unknown => {
+  for (const key of keys) {
+    if (has(record, key) && record[key] !== undefined) {
+      return record[key];
+    }
+  }
+  return undefined;
+};
+
+const nonEmptyString = (value: unknown): string | undefined => {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+};
+
+const nullableString = (value: unknown): string | null | undefined => {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+};
+
+const plainString = (value: unknown): string | undefined => {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  return value;
+};
+
+const boolValue = (value: unknown): boolean | undefined => {
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (value === 0 || value === 1) {
+    return value === 1;
+  }
+  return undefined;
+};
+
+const intValue = (value: unknown): number | undefined => {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    return undefined;
+  }
+  return value;
+};
+
+const timestampValue = (value: unknown): string | undefined => {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    return undefined;
+  }
+  return value;
+};
+
+const jsonListText = (value: unknown, fallback: string): string => {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return JSON.stringify(value);
+  }
+  return fallback;
+};
+
+const jsonObjectText = (value: unknown, fallback: string): string => {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  if (isRecord(value) || Array.isArray(value)) {
+    return JSON.stringify(value);
+  }
+  return fallback;
+};
+
+const parseStringList = (value: unknown): string[] => {
+  const plain = toPlain(value);
+  let items: unknown[] = [];
+  if (Array.isArray(plain)) {
+    items = plain;
+  } else if (typeof plain === "string") {
+    try {
+      const parsed: unknown = JSON.parse(plain);
+      if (Array.isArray(parsed)) {
+        items = parsed;
+      }
+    } catch {
+      items = [];
+    }
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const candidate = isRecord(item) ? pick(item, "id", "userId", "tagId") : item;
+    const id = nonEmptyString(candidate);
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      result.push(id);
+    }
+  }
+  return result;
+};
+
+interface WorkspaceRow {
+  id: string;
+  kind: string;
+}
+
+interface ProjectRow {
+  id: string;
+  workspace_id: string;
+  name: string;
+  color: string | null;
+  icon: string | null;
+  prefix: string;
+  description: string | null;
+  background: string | null;
+  archived_at: string | null;
+  board_default_group_field: string;
+  board_done_column_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ColumnRow {
+  id: string;
+  project_id: string;
+  workspace_id: string;
+  name: string;
+  color: string | null;
+  position: number;
+  is_done_column: number;
+  hidden: number;
+  created_at: string;
+}
+
+interface RoleRow {
+  id: string;
+  project_id: string;
+  name: string;
+  preset: string | null;
+  builtin: number;
+  view_project: number;
+  edit_tasks: number;
+  manage_board: number;
+  manage_fields: number;
+  manage_automations: number;
+  manage_members: number;
+  comment: number;
+  own_only: number;
+}
+
+interface TaskRow {
+  id: string;
+  project_id: string;
+  workspace_id: string;
+  human_id: string;
+  title: string;
+  description: string;
+  column_id: string | null;
+  priority: string;
+  due_date: string | null;
+  due_time: string | null;
+  completed_at: string | null;
+  archived_at: string | null;
+  created_by: string;
+  responsible_user_id: string | null;
+  parent_id: string | null;
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ChecklistRow {
+  id: string;
+  task_id: string;
+  title: string;
+  position: number;
+  created_at: string;
+}
+
+interface ChecklistItemRow {
+  id: string;
+  checklist_id: string;
+  task_id: string;
+  title: string;
+  done: number;
+  position: number;
+  created_at: string;
+}
+
+interface CommentRow {
+  id: string;
+  task_id: string;
+  author_id: string;
+  body: string;
+  mentions: string;
+  created_at: string;
+  edited_at: string | null;
+}
+
+interface SavedViewRow {
+  id: string;
+  workspace_id: string;
+  scope_kind: string;
+  scope_project_ids: string;
+  kind: string;
+  name: string;
+  grouping_field: string | null;
+  filters: string;
+  sort: string;
+  hidden_columns: string;
+  column_order: string;
+  pinned: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface YjsDocumentStateRow {
+  document_name: string;
+  state: unknown;
+  checksum: string;
+  updated_at: string;
+}
+
+type DecodedDocumentState =
+  { readonly ok: true; readonly document: Y.Doc } | { readonly ok: false; readonly reason: string };
+
+const sharedMap = (doc: Y.Doc, name: string): Y.Map<unknown> | null => {
+  if (!doc.share.has(name)) {
+    return null;
+  }
+  const type = doc.share.get(name);
+  if (type instanceof Y.Map) {
+    return type;
+  }
+  const raw = type as unknown as { ctor: unknown; _start?: unknown };
+  raw.ctor = (type as unknown as { constructor: unknown }).constructor;
+  if (raw.ctor === Y.AbstractType && raw._start === null) {
+    return doc.getMap(name);
+  }
+  return null;
+};
+
+const sharedArray = (doc: Y.Doc, name: string): Y.Array<unknown> | null => {
+  if (!doc.share.has(name)) {
+    return null;
+  }
+  const type = doc.share.get(name);
+  if (type instanceof Y.Array) {
+    return type;
+  }
+  const raw = type as unknown as {
+    ctor: unknown;
+    _map?: { size: number };
+  };
+  raw.ctor = (type as unknown as { constructor: unknown }).constructor;
+  if (raw.ctor === Y.AbstractType && raw._map?.size === 0) {
+    return doc.getArray(name);
+  }
+  return null;
+};
+
+const canonicalizeValue = (value: unknown): unknown => {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (isRecord(value)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) {
+        sorted[key] = canonicalizeValue(value[key]);
+      }
+    }
+    return sorted;
+  }
+  return value;
+};
+
+const valuesEqual = (left: unknown, right: unknown): boolean =>
+  JSON.stringify(canonicalizeValue(left)) === JSON.stringify(canonicalizeValue(right));
+
+const hasRevocations = (revocations: MaterializeRevocations): boolean =>
+  revocations.projectArchived !== undefined ||
+  (revocations.projectRoleUsers?.length ?? 0) > 0 ||
+  (revocations.taskUnassignedUsers?.length ?? 0) > 0;
+
+interface WorkspaceMetaRow {
+  id: string;
+  name: string;
+  color: string | null;
+  icon: string | null;
+  kind: string;
+}
+
+const PROJECT_BOARD_META_KEYS = [
+  "archivedAt",
+  "archived_at",
+  "archived",
+  "boardDefaultGroupField",
+  "boardDoneColumnId",
+  "boardSettings",
+] as const;
+
+export const readProjectRolesSnapshot = (doc: Y.Doc): string | null => {
+  if (!doc.share.has("roles")) {
+    return null;
+  }
+  const array = sharedArray(doc, "roles");
+  if (!array) {
+    return JSON.stringify({ invalid: true });
+  }
+  return JSON.stringify(canonicalizeValue(toPlain(array)));
+};
+
+export const readProjectBoardSnapshot = (doc: Y.Doc): string => {
+  let columns: unknown = null;
+  if (doc.share.has("columns")) {
+    const array = sharedArray(doc, "columns");
+    columns = array ? canonicalizeValue(toPlain(array)) : { invalid: true };
+  }
+  let board: unknown = null;
+  if (doc.share.has("board")) {
+    const map = sharedMap(doc, "board");
+    board = map ? canonicalizeValue(toPlain(map)) : { invalid: true };
+  }
+  const metaRecord = doc.share.has("meta")
+    ? (() => {
+        const meta = sharedMap(doc, "meta");
+        return meta ? (asRecord(meta) ?? {}) : null;
+      })()
+    : {};
+  const boardMeta: Record<string, unknown> = {};
+  if (metaRecord === null) {
+    boardMeta.invalid = true;
+  } else {
+    for (const key of PROJECT_BOARD_META_KEYS) {
+      if (has(metaRecord, key)) {
+        boardMeta[key] = canonicalizeValue(metaRecord[key]);
+      }
+    }
+  }
+  return JSON.stringify({ columns, board, meta: boardMeta });
+};
+
+const parseMentionsArray = (raw: string): unknown[] => {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const normalizeMentionsText = (value: unknown): string => {
+  const plain = toPlain(value);
+  if (typeof plain === "string") {
+    return JSON.stringify(canonicalizeValue(parseMentionsArray(plain)));
+  }
+  if (Array.isArray(plain)) {
+    return JSON.stringify(canonicalizeValue(plain));
+  }
+  return "[]";
+};
+
+export interface TaskCommentSnapshot {
+  readonly id: string;
+  readonly authorId: string | null;
+  readonly body: string | null;
+  readonly mentions: string;
+  readonly createdAt: string | null;
+  readonly editedAt: string | null;
+}
+
+export interface TaskCommentCollectionSnapshot {
+  readonly valid: boolean;
+  readonly byId: ReadonlyMap<string, TaskCommentSnapshot>;
+  readonly invalidCount: number;
+  readonly serialized: string;
+}
+
+export type TaskCommentTransition =
+  | { readonly kind: "insert"; readonly id: string; readonly after: TaskCommentSnapshot }
+  | {
+      readonly kind: "update";
+      readonly id: string;
+      readonly before: TaskCommentSnapshot;
+      readonly after: TaskCommentSnapshot;
+    }
+  | { readonly kind: "delete"; readonly id: string; readonly before: TaskCommentSnapshot };
+
+export interface TaskCommentDiffResult {
+  readonly ok: boolean;
+  readonly transitions: readonly TaskCommentTransition[];
+}
+
+export const readTaskCommentsSnapshot = (doc: Y.Doc): TaskCommentCollectionSnapshot => {
+  if (!doc.share.has("comments")) {
+    return { valid: true, byId: new Map(), invalidCount: 0, serialized: "[]" };
+  }
+  const array = sharedArray(doc, "comments");
+  if (!array) {
+    return { valid: false, byId: new Map(), invalidCount: 1, serialized: '{"invalid":true}' };
+  }
+  const rawEntries = array.toArray().map(toPlain);
+  const byId = new Map<string, TaskCommentSnapshot>();
+  let invalidCount = 0;
+  let duplicate = false;
+  for (const entry of rawEntries) {
+    if (!isRecord(entry)) {
+      invalidCount += 1;
+      continue;
+    }
+    const id = nonEmptyString(entry.id);
+    if (!id) {
+      invalidCount += 1;
+      continue;
+    }
+    if (byId.has(id)) {
+      duplicate = true;
+      continue;
+    }
+    const authorIdRaw = pick(entry, "authorId", "author_id");
+    const authorId = nonEmptyString(authorIdRaw) ?? null;
+    const body = plainString(entry.body) ?? null;
+    const mentions = normalizeMentionsText(entry.mentions);
+    const createdAt = timestampValue(pick(entry, "createdAt", "created_at")) ?? null;
+    const editedAt = nullableString(pick(entry, "editedAt", "edited_at")) ?? null;
+    byId.set(id, { id, authorId, body, mentions, createdAt, editedAt });
+  }
+  return {
+    valid: !duplicate && invalidCount === 0,
+    byId,
+    invalidCount,
+    serialized: JSON.stringify(canonicalizeValue(rawEntries)),
+  };
+};
+
+const commentSnapshotFromPlain = (entry: Record<string, unknown>): TaskCommentSnapshot => ({
+  id: nonEmptyString(entry.id) ?? "",
+  authorId: nonEmptyString(pick(entry, "authorId", "author_id")) ?? null,
+  body: plainString(entry.body) ?? null,
+  mentions: normalizeMentionsText(entry.mentions),
+  createdAt: timestampValue(pick(entry, "createdAt", "created_at")) ?? null,
+  editedAt: nullableString(pick(entry, "editedAt", "edited_at")) ?? null,
+});
+
+const commentSnapshotsEqual = (left: TaskCommentSnapshot, right: TaskCommentSnapshot): boolean =>
+  left.authorId === right.authorId &&
+  left.body === right.body &&
+  left.mentions === right.mentions &&
+  left.createdAt === right.createdAt &&
+  left.editedAt === right.editedAt;
+
+export const diffTaskComments = (beforeDoc: Y.Doc, afterDoc: Y.Doc): TaskCommentDiffResult => {
+  const before = readTaskCommentsSnapshot(beforeDoc);
+  const after = readTaskCommentsSnapshot(afterDoc);
+  if (before.serialized === after.serialized) {
+    return { ok: true, transitions: [] };
+  }
+  if (!after.valid) {
+    return { ok: false, transitions: [] };
+  }
+  const transitions: TaskCommentTransition[] = [];
+  for (const [id, next] of after.byId) {
+    const prev = before.byId.get(id);
+    if (!prev) {
+      transitions.push({ kind: "insert", id, after: next });
+    } else if (!commentSnapshotsEqual(prev, next)) {
+      transitions.push({ kind: "update", id, before: prev, after: next });
+    }
+  }
+  for (const [id, prev] of before.byId) {
+    if (!after.byId.has(id)) {
+      transitions.push({ kind: "delete", id, before: prev });
+    }
+  }
+  return { ok: true, transitions };
+};
+
+export const isTaskCommentTransitionAllowed = (
+  beforeDoc: Y.Doc,
+  afterDoc: Y.Doc,
+  actor: TaskCommentActor,
+): boolean => {
+  const diff = diffTaskComments(beforeDoc, afterDoc);
+  if (!diff.ok) {
+    return false;
+  }
+  for (const transition of diff.transitions) {
+    if (transition.kind === "insert") {
+      if (!actor.canComment || transition.after.authorId !== actor.userId) {
+        return false;
+      }
+      continue;
+    }
+    if (transition.kind === "update") {
+      if (
+        transition.after.authorId !== transition.before.authorId ||
+        !actor.canComment ||
+        transition.before.authorId !== actor.userId
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (
+      !actor.canComment ||
+      (transition.before.authorId !== actor.userId && !actor.canModerateComments)
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const TASK_IMMUTABLE_FIELD_SPECS: readonly (readonly [
+  keyof TaskImmutableFields,
+  readonly string[],
+])[] = [
+  ["id", ["id"]],
+  ["workspaceId", ["workspaceId", "workspace_id"]],
+  ["projectId", ["projectId", "project_id"]],
+  ["humanId", ["humanId", "human_id"]],
+  ["createdBy", ["createdBy", "created_by"]],
+  ["createdAt", ["createdAt", "created_at"]],
+];
+
+export const isTaskImmutableFieldsTransitionAllowed = (
+  beforeDoc: Y.Doc,
+  afterDoc: Y.Doc,
+  expected: TaskImmutableFields,
+): boolean => {
+  if (afterDoc.share.has("fields") && !sharedMap(afterDoc, "fields")) {
+    return false;
+  }
+  const beforeMap = sharedMap(beforeDoc, "fields");
+  const afterMap = sharedMap(afterDoc, "fields");
+  const beforeRec = beforeMap ? (asRecord(beforeMap) ?? {}) : {};
+  const afterRec = afterMap ? (asRecord(afterMap) ?? {}) : {};
+  for (const [fieldKey, keys] of TASK_IMMUTABLE_FIELD_SPECS) {
+    for (const key of keys) {
+      const hadKey = has(beforeRec, key);
+      const hasKey = has(afterRec, key);
+      if (!hadKey && !hasKey) {
+        continue;
+      }
+      if (hadKey && hasKey && valuesEqual(beforeRec[key], afterRec[key])) {
+        continue;
+      }
+      if (!hasKey || afterRec[key] !== expected[fieldKey]) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+
+const readConsistentImmutableString = (
+  fields: Record<string, unknown>,
+  camelKey: string,
+  snakeKey: string,
+): { readonly ok: true; readonly value: string | undefined } | { readonly ok: false } => {
+  const hasCamel = has(fields, camelKey) && fields[camelKey] !== undefined;
+  const hasSnake = has(fields, snakeKey) && fields[snakeKey] !== undefined;
+  if (!hasCamel && !hasSnake) {
+    return { ok: true, value: undefined };
+  }
+  const camelVal = hasCamel ? nonEmptyString(fields[camelKey]) : undefined;
+  const snakeVal = hasSnake ? nonEmptyString(fields[snakeKey]) : undefined;
+  if (hasCamel && camelVal === undefined) {
+    return { ok: false };
+  }
+  if (hasSnake && snakeVal === undefined) {
+    return { ok: false };
+  }
+  if (hasCamel && hasSnake && camelVal !== snakeVal) {
+    return { ok: false };
+  }
+  return { ok: true, value: camelVal ?? snakeVal };
+};
+
+const extractPendingTaskParent = (taskId: string, doc: Y.Doc): string | null => {
+  const fieldsType = sharedMap(doc, "fields");
+  const fields = fieldsType ? asRecord(fieldsType) : null;
+  if (!fields || (!has(fields, "parentId") && !has(fields, "parent_id"))) {
+    return null;
+  }
+  const raw = pick(fields, "parentId", "parent_id");
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed !== taskId ? trimmed : null;
+};
+
+export class SyncMaterializer {
+  private readonly db: DatabaseSync;
+  private readonly now: () => Date;
+
+  constructor(options: SyncMaterializerOptions | DatabaseSync) {
+    if (typeof (options as DatabaseSync).prepare === "function") {
+      this.db = options as DatabaseSync;
+      this.now = () => new Date();
+    } else {
+      const { db, now } = options as SyncMaterializerOptions;
+      this.db = db;
+      this.now = now ?? (() => new Date());
+    }
+  }
+
+  private nowIso(): string {
+    return this.now().toISOString();
+  }
+
+  private getWorkspace(id: string): WorkspaceRow | undefined {
+    return this.db.prepare("SELECT id, kind FROM workspaces WHERE id = ?").get(id) as unknown as
+      WorkspaceRow | undefined;
+  }
+
+  private getWorkspaceMeta(id: string): WorkspaceMetaRow | undefined {
+    return this.db
+      .prepare("SELECT id, name, color, icon, kind FROM workspaces WHERE id = ?")
+      .get(id) as unknown as WorkspaceMetaRow | undefined;
+  }
+
+  private getProject(id: string): ProjectRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT id, workspace_id, name, color, icon, prefix, description, background, " +
+          "archived_at, board_default_group_field, board_done_column_id, created_at, updated_at " +
+          "FROM projects WHERE id = ?",
+      )
+      .get(id) as unknown as ProjectRow | undefined;
+  }
+
+  private getTask(id: string): TaskRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT id, project_id, workspace_id, human_id, title, description, column_id, " +
+          "priority, due_date, due_time, completed_at, archived_at, created_by, " +
+          "responsible_user_id, parent_id, position, created_at, updated_at " +
+          "FROM tasks WHERE id = ?",
+      )
+      .get(id) as unknown as TaskRow | undefined;
+  }
+
+  private getSavedView(id: string): SavedViewRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT id, workspace_id, scope_kind, scope_project_ids, kind, name, grouping_field, " +
+          "filters, sort, hidden_columns, column_order, pinned, created_by, created_at, " +
+          "updated_at FROM saved_views WHERE id = ?",
+      )
+      .get(id) as unknown as SavedViewRow | undefined;
+  }
+
+  private readModelEntityExists(kind: SyncDocumentKind, id: string): boolean {
+    switch (kind) {
+      case "workspace": {
+        const workspace = this.getWorkspace(id);
+        return workspace !== undefined && workspace.kind === "team";
+      }
+      case "project": {
+        const project = this.getProject(id);
+        if (!project) {
+          return false;
+        }
+        return this.getWorkspace(project.workspace_id)?.kind === "team";
+      }
+      case "task": {
+        const task = this.getTask(id);
+        if (!task) {
+          return false;
+        }
+        return this.getWorkspace(task.workspace_id)?.kind === "team";
+      }
+      case "view": {
+        const view = this.getSavedView(id);
+        if (!view) {
+          return false;
+        }
+        return this.getWorkspace(view.workspace_id)?.kind === "team";
+      }
+      case "note":
+        return false;
+    }
+  }
+
+  private userExists(id: string): boolean {
+    return this.db.prepare("SELECT 1 AS ok FROM users WHERE id = ?").get(id) !== undefined;
+  }
+
+  private isWorkspaceMember(workspaceId: string, userId: string): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 AS member FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
+        .get(workspaceId, userId) !== undefined
+    );
+  }
+
+  readTaskImmutableFields(taskId: string): TaskImmutableFields | null {
+    const task = this.getTask(taskId);
+    if (!task) {
+      return null;
+    }
+    return {
+      id: task.id,
+      workspaceId: task.workspace_id,
+      projectId: task.project_id,
+      humanId: task.human_id,
+      createdBy: task.created_by,
+      createdAt: task.created_at,
+    };
+  }
+
+  normalizeTaskImmutableFields(
+    taskId: string,
+    doc: Y.Doc,
+  ): { readonly valid: boolean; readonly changed: boolean } {
+    const expected = this.readTaskImmutableFields(taskId);
+    if (!expected) {
+      return { valid: false, changed: false };
+    }
+    if (doc.share.has("fields") && !sharedMap(doc, "fields")) {
+      return { valid: false, changed: false };
+    }
+    const fields = sharedMap(doc, "fields");
+    if (!fields) {
+      return { valid: true, changed: false };
+    }
+    let changed = false;
+    doc.transact(() => {
+      const ensureCanonical = (key: string, value: string, ...aliases: string[]): void => {
+        for (const alias of aliases) {
+          if (fields.has(alias) && fields.get(alias) !== value) {
+            fields.delete(alias);
+            changed = true;
+          }
+        }
+        if (fields.get(key) !== value) {
+          fields.set(key, value);
+          changed = true;
+        }
+      };
+      ensureCanonical("projectId", expected.projectId, "project_id");
+      ensureCanonical("humanId", expected.humanId, "human_id");
+      ensureCanonical("createdBy", expected.createdBy, "created_by");
+      ensureCanonical("createdAt", expected.createdAt, "created_at");
+      if (fields.has("id") && fields.get("id") !== expected.id) {
+        fields.set("id", expected.id);
+        changed = true;
+      }
+      if (fields.has("workspaceId") && fields.get("workspaceId") !== expected.workspaceId) {
+        fields.set("workspaceId", expected.workspaceId);
+        changed = true;
+      }
+      if (fields.has("workspace_id") && fields.get("workspace_id") !== expected.workspaceId) {
+        fields.delete("workspace_id");
+        changed = true;
+      }
+    }, "hydrate");
+    return { valid: true, changed };
+  }
+
+  private columnBelongsToProject(projectId: string, columnId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS ok FROM columns WHERE id = ? AND project_id = ?")
+      .get(columnId, projectId);
+    return row !== undefined;
+  }
+
+  hydrateDocument(
+    documentName: string,
+    document: Y.Doc,
+    options?: HydrateDocumentOptions,
+  ): boolean {
+    const parsed = parseDocumentName(documentName);
+    if (!parsed) {
+      return false;
+    }
+    const syncFromReadModel = options?.syncFromReadModel === true;
+    switch (parsed.kind) {
+      case "workspace":
+        return this.hydrateWorkspace(parsed.id, document, syncFromReadModel);
+      case "project":
+        return this.hydrateProject(parsed.id, document, syncFromReadModel);
+      case "task":
+        return this.hydrateTask(parsed.id, document, syncFromReadModel);
+      case "view":
+        return this.hydrateView(parsed.id, document, syncFromReadModel);
+      default:
+        return false;
+    }
+  }
+
+  private readWorkspaceMeta(workspaceId: string): Record<string, unknown> | null {
+    const row = this.getWorkspaceMeta(workspaceId);
+    if (!row || row.kind !== "team") {
+      return null;
+    }
+    return { name: row.name, color: row.color, icon: row.icon };
+  }
+
+  private hydrateWorkspace(workspaceId: string, doc: Y.Doc, syncFromReadModel: boolean): boolean {
+    const row = this.readWorkspaceMeta(workspaceId);
+    if (!row) {
+      return false;
+    }
+    doc.transact(() => {
+      const meta = sharedMap(doc, "meta") ?? (doc.share.has("meta") ? null : doc.getMap("meta"));
+      if (!meta) {
+        return;
+      }
+      for (const key of ["name", "color", "icon"] as const) {
+        const value = row[key];
+        if (!meta.has(key)) {
+          if (value !== null || syncFromReadModel) {
+            if (value !== null) {
+              meta.set(key, value);
+            }
+          }
+          continue;
+        }
+        if (syncFromReadModel && !valuesEqual(toPlain(meta.get(key)), value)) {
+          meta.set(key, value);
+        }
+      }
+    }, "hydrate");
+    return true;
+  }
+
+  private readProjectColumnsPlain(projectId: string): Record<string, unknown>[] {
+    const rows = this.db
+      .prepare(
+        "SELECT id, project_id, workspace_id, name, color, position, is_done_column, hidden, created_at " +
+          "FROM columns WHERE project_id = ? ORDER BY position, created_at, id",
+      )
+      .all(projectId) as unknown as ColumnRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      color: row.color,
+      position: Number(row.position),
+      isDoneColumn: Number(row.is_done_column) === 1,
+      hidden: Number(row.hidden) === 1,
+    }));
+  }
+
+  private readProjectRolesRows(projectId: string): RoleRow[] {
+    return this.db
+      .prepare(
+        "SELECT id, project_id, name, preset, builtin, view_project, edit_tasks, " +
+          "manage_board, manage_fields, manage_automations, manage_members, comment, own_only " +
+          "FROM project_roles WHERE project_id = ? ORDER BY created_at, id",
+      )
+      .all(projectId) as unknown as RoleRow[];
+  }
+
+  private roleRowToPlain(row: RoleRow): Record<string, unknown> {
+    return {
+      id: row.id,
+      name: row.name,
+      preset: row.preset,
+      builtin: Number(row.builtin) === 1,
+      flags: {
+        view_project: Number(row.view_project) === 1,
+        edit_tasks: Number(row.edit_tasks) === 1,
+        manage_board: Number(row.manage_board) === 1,
+        manage_fields: Number(row.manage_fields) === 1,
+        manage_automations: Number(row.manage_automations) === 1,
+        manage_members: Number(row.manage_members) === 1,
+        comment: Number(row.comment) === 1,
+      },
+      ownOnly: Number(row.own_only) === 1,
+    };
+  }
+
+  private writeColumnsArray(doc: Y.Doc, columns: readonly Record<string, unknown>[]): void {
+    const array = sharedArray(doc, "columns") ?? doc.getArray("columns");
+    if (array.length > 0) {
+      array.delete(0, array.length);
+    }
+    if (columns.length > 0) {
+      array.push(
+        columns.map((column) => {
+          const map = new Y.Map<unknown>();
+          for (const [key, value] of Object.entries(column)) {
+            map.set(key, value);
+          }
+          return map;
+        }),
+      );
+    }
+  }
+
+  private syncRolesArrayFromRows(doc: Y.Doc, rows: readonly RoleRow[]): boolean {
+    const array = sharedArray(doc, "roles");
+    if (!array) {
+      return false;
+    }
+    const existingEntries = array.toArray().map(toPlain);
+    const byId = new Map<string, RoleRow>();
+    for (const row of rows) {
+      byId.set(row.id, row);
+    }
+    const existingIds = new Set<string>();
+    const hasBuiltinInDoc = existingEntries.some(
+      (entry) =>
+        isRecord(entry) &&
+        (boolValue(entry.builtin) === true ||
+          (typeof entry.preset === "string" && ROLE_PRESETS.has(entry.preset))),
+    );
+    const nextEntries: Record<string, unknown>[] = [];
+    let changed = false;
+    for (const entry of existingEntries) {
+      if (!isRecord(entry)) {
+        changed = true;
+        continue;
+      }
+      const id = nonEmptyString(entry.id);
+      if (!id) {
+        changed = true;
+        continue;
+      }
+      existingIds.add(id);
+      const row = byId.get(id);
+      if (!row) {
+        changed = true;
+        continue;
+      }
+      const plain = this.roleRowToPlain(row);
+      if (!valuesEqual(entry, plain)) {
+        changed = true;
+      }
+      nextEntries.push(plain);
+    }
+    for (const row of rows) {
+      if (existingIds.has(row.id)) {
+        continue;
+      }
+      if (Number(row.builtin) === 1 && !hasBuiltinInDoc) {
+        continue;
+      }
+      nextEntries.push(this.roleRowToPlain(row));
+      changed = true;
+    }
+    if (!changed) {
+      return false;
+    }
+    if (array.length > 0) {
+      array.delete(0, array.length);
+    }
+    if (nextEntries.length > 0) {
+      array.push(
+        nextEntries.map((entry) => {
+          const map = new Y.Map<unknown>();
+          for (const [key, value] of Object.entries(entry)) {
+            map.set(key, value);
+          }
+          return map;
+        }),
+      );
+    }
+    return true;
+  }
+
+  private hydrateProject(projectId: string, doc: Y.Doc, syncFromReadModel: boolean): boolean {
+    const project = this.getProject(projectId);
+    if (!project) {
+      return false;
+    }
+    const workspace = this.getWorkspace(project.workspace_id);
+    if (!workspace || workspace.kind !== "team") {
+      return false;
+    }
+    const columns = this.readProjectColumnsPlain(projectId);
+    const roleRows =
+      syncFromReadModel && doc.share.has("roles") ? this.readProjectRolesRows(projectId) : [];
+
+    doc.transact(() => {
+      const meta = sharedMap(doc, "meta") ?? (doc.share.has("meta") ? null : doc.getMap("meta"));
+      if (meta) {
+        const setMeta = (key: string, value: unknown, ...aliases: string[]): void => {
+          const present = meta.has(key) || aliases.some((alias) => meta.has(alias));
+          if (!present) {
+            if (value !== null) {
+              meta.set(key, value);
+            }
+            return;
+          }
+          if (!syncFromReadModel) {
+            return;
+          }
+          const current = pick(asRecord(meta) ?? {}, key, ...aliases);
+          const normalizedCurrent =
+            key === "archivedAt" && typeof current === "boolean"
+              ? current
+                ? (project.archived_at ?? true)
+                : null
+              : current;
+          if (!valuesEqual(normalizedCurrent, value)) {
+            for (const alias of aliases) {
+              meta.delete(alias);
+            }
+            meta.set(key, value);
+          }
+        };
+        setMeta("workspaceId", project.workspace_id, "workspace_id");
+        setMeta("name", project.name);
+        setMeta("color", project.color);
+        setMeta("icon", project.icon);
+        setMeta("prefix", project.prefix);
+        setMeta("description", project.description);
+        setMeta("background", project.background);
+        setMeta("archivedAt", project.archived_at, "archived_at", "archived");
+      }
+
+      const hasNonDefaultBoard =
+        project.board_default_group_field !== "status" || project.board_done_column_id !== null;
+      const board =
+        sharedMap(doc, "board") ??
+        (doc.share.has("board") || !hasNonDefaultBoard ? null : doc.getMap("board"));
+      if (board) {
+        const setBoard = (key: string, value: unknown, ...aliases: string[]): void => {
+          const present = board.has(key) || aliases.some((alias) => board.has(alias));
+          if (!present) {
+            if (value !== null) {
+              board.set(key, value);
+            }
+            return;
+          }
+          if (!syncFromReadModel) {
+            return;
+          }
+          const current = pick(asRecord(board) ?? {}, key, ...aliases);
+          if (!valuesEqual(current, value)) {
+            for (const alias of aliases) {
+              board.delete(alias);
+            }
+            board.set(key, value);
+          }
+        };
+        setBoard("defaultGroupField", project.board_default_group_field, "boardDefaultGroupField");
+        setBoard("doneColumnId", project.board_done_column_id, "boardDoneColumnId");
+      }
+
+      if (!doc.share.has("columns")) {
+        if (columns.length > 0) {
+          this.writeColumnsArray(doc, columns);
+        }
+      } else if (syncFromReadModel) {
+        const currentColumns = sharedArray(doc, "columns");
+        if (currentColumns && !valuesEqual(toPlain(currentColumns), columns)) {
+          this.writeColumnsArray(doc, columns);
+        }
+      }
+
+      if (syncFromReadModel && doc.share.has("roles")) {
+        this.syncRolesArrayFromRows(doc, roleRows);
+      }
+    }, "hydrate");
+
+    return true;
+  }
+
+  private readTaskChildren(taskId: string): {
+    assignees: string[];
+    tagIds: string[];
+    checklists: Record<string, unknown>[];
+    comments: Record<string, unknown>[];
+  } {
+    const assigneeRows = this.db
+      .prepare("SELECT user_id FROM task_assignees WHERE task_id = ? ORDER BY created_at, user_id")
+      .all(taskId) as unknown as { user_id: string }[];
+    const tagRows = this.db
+      .prepare("SELECT tag_id FROM task_tags WHERE task_id = ? ORDER BY created_at, tag_id")
+      .all(taskId) as unknown as { tag_id: string }[];
+    const checklistRows = this.db
+      .prepare(
+        "SELECT id, task_id, title, position, created_at FROM checklists " +
+          "WHERE task_id = ? ORDER BY position, created_at, id",
+      )
+      .all(taskId) as unknown as ChecklistRow[];
+    const itemRows =
+      checklistRows.length > 0
+        ? (this.db
+            .prepare(
+              "SELECT id, checklist_id, task_id, title, done, position, created_at " +
+                "FROM checklist_items WHERE task_id = ? ORDER BY position, created_at, id",
+            )
+            .all(taskId) as unknown as ChecklistItemRow[])
+        : [];
+    const commentRows = this.db
+      .prepare(
+        "SELECT id, task_id, author_id, body, mentions, created_at, edited_at " +
+          "FROM comments WHERE task_id = ? ORDER BY created_at, id",
+      )
+      .all(taskId) as unknown as CommentRow[];
+
+    const itemsByChecklist = new Map<string, ChecklistItemRow[]>();
+    for (const item of itemRows) {
+      const list = itemsByChecklist.get(item.checklist_id);
+      if (list) {
+        list.push(item);
+      } else {
+        itemsByChecklist.set(item.checklist_id, [item]);
+      }
+    }
+
+    return {
+      assignees: assigneeRows.map((row) => row.user_id),
+      tagIds: tagRows.map((row) => row.tag_id),
+      checklists: checklistRows.map((row) => ({
+        id: row.id,
+        title: row.title,
+        position: Number(row.position),
+        items: (itemsByChecklist.get(row.id) ?? []).map((item) => ({
+          id: item.id,
+          title: item.title,
+          done: Number(item.done) === 1,
+          position: Number(item.position),
+        })),
+      })),
+      comments: commentRows.map((row) => ({
+        id: row.id,
+        authorId: row.author_id,
+        body: row.body,
+        mentions: parseMentionsArray(row.mentions),
+        createdAt: row.created_at,
+        editedAt: row.edited_at,
+      })),
+    };
+  }
+
+  private writeStringArray(doc: Y.Doc, name: string, values: readonly string[]): void {
+    const array = sharedArray(doc, name) ?? doc.getArray(name);
+    if (array.length > 0) {
+      array.delete(0, array.length);
+    }
+    if (values.length > 0) {
+      array.push([...values]);
+    }
+  }
+
+  private writeChecklistsArray(doc: Y.Doc, checklists: readonly Record<string, unknown>[]): void {
+    const array = sharedArray(doc, "checklists") ?? doc.getArray("checklists");
+    if (array.length > 0) {
+      array.delete(0, array.length);
+    }
+    if (checklists.length > 0) {
+      array.push(
+        checklists.map((row) => {
+          const checklistMap = new Y.Map<unknown>();
+          checklistMap.set("id", row.id);
+          checklistMap.set("title", row.title);
+          checklistMap.set("position", row.position);
+          const itemsArray = new Y.Array<Y.Map<unknown>>();
+          const nestedItems = Array.isArray(row.items)
+            ? (row.items as Record<string, unknown>[])
+            : [];
+          if (nestedItems.length > 0) {
+            itemsArray.push(
+              nestedItems.map((item) => {
+                const itemMap = new Y.Map<unknown>();
+                itemMap.set("id", item.id);
+                itemMap.set("title", item.title);
+                itemMap.set("done", item.done);
+                itemMap.set("position", item.position);
+                return itemMap;
+              }),
+            );
+          }
+          checklistMap.set("items", itemsArray);
+          return checklistMap;
+        }),
+      );
+    }
+  }
+
+  private toCommentYMap(row: Record<string, unknown>): Y.Map<unknown> {
+    const commentMap = new Y.Map<unknown>();
+    commentMap.set("id", row.id);
+    commentMap.set("authorId", row.authorId);
+    commentMap.set("body", row.body);
+    commentMap.set("mentions", row.mentions);
+    commentMap.set("createdAt", row.createdAt);
+    commentMap.set("editedAt", row.editedAt);
+    return commentMap;
+  }
+
+  private writeCommentsArray(doc: Y.Doc, comments: readonly Record<string, unknown>[]): void {
+    const array = sharedArray(doc, "comments") ?? doc.getArray("comments");
+    if (array.length > 0) {
+      array.delete(0, array.length);
+    }
+    if (comments.length > 0) {
+      array.push(comments.map((row) => this.toCommentYMap(row)));
+    }
+  }
+
+  private hydrateView(viewId: string, doc: Y.Doc, syncFromReadModel: boolean): boolean {
+    const row = this.getSavedView(viewId);
+    if (!row) {
+      return false;
+    }
+    const workspace = this.getWorkspace(row.workspace_id);
+    if (!workspace || workspace.kind !== "team") {
+      return false;
+    }
+    const parseJson = <T>(raw: string, fallback: T): T => {
+      try {
+        return JSON.parse(raw) as T;
+      } catch {
+        return fallback;
+      }
+    };
+    doc.transact(() => {
+      const meta = sharedMap(doc, "meta") ?? (doc.share.has("meta") ? null : doc.getMap("meta"));
+      if (!meta) {
+        return;
+      }
+      const setField = (key: string, value: unknown, ...aliases: string[]): void => {
+        const present = meta.has(key) || aliases.some((alias) => meta.has(alias));
+        if (!present) {
+          if (!syncFromReadModel || value !== null) {
+            meta.set(key, value);
+          }
+          return;
+        }
+        if (!syncFromReadModel) {
+          return;
+        }
+        const current = pick(asRecord(meta) ?? {}, key, ...aliases);
+        if (!valuesEqual(current, value)) {
+          for (const alias of aliases) {
+            meta.delete(alias);
+          }
+          meta.set(key, value);
+        }
+      };
+      setField("workspaceId", row.workspace_id, "workspace_id");
+      setField("scopeKind", row.scope_kind, "scope_kind");
+      setField(
+        "scopeProjectIds",
+        parseJson<unknown[]>(row.scope_project_ids, []),
+        "scope_project_ids",
+      );
+      setField("kind", row.kind);
+      setField("name", row.name);
+      setField("groupingField", row.grouping_field, "grouping_field");
+      setField("filters", parseJson<Record<string, unknown>>(row.filters, {}));
+      setField("sort", parseJson<unknown[]>(row.sort, []));
+      setField("hiddenColumns", parseJson<unknown[]>(row.hidden_columns, []), "hidden_columns");
+      setField("columnOrder", parseJson<unknown[]>(row.column_order, []), "column_order");
+      setField("pinned", Number(row.pinned) === 1);
+      setField("createdBy", row.created_by, "created_by");
+      setField("createdAt", row.created_at, "created_at");
+    }, "hydrate");
+    return true;
+  }
+
+  private hydrateTask(taskId: string, doc: Y.Doc, syncFromReadModel: boolean): boolean {
+    const task = this.getTask(taskId);
+    if (!task) {
+      return false;
+    }
+    const workspace = this.getWorkspace(task.workspace_id);
+    if (!workspace || workspace.kind !== "team") {
+      return false;
+    }
+    const children = this.readTaskChildren(taskId);
+
+    doc.transact(() => {
+      const fields =
+        sharedMap(doc, "fields") ?? (doc.share.has("fields") ? null : doc.getMap("fields"));
+      if (fields) {
+        const setField = (key: string, value: unknown, ...aliases: string[]): void => {
+          const present = fields.has(key) || aliases.some((alias) => fields.has(alias));
+          if (!present) {
+            if (!syncFromReadModel || value !== null) {
+              fields.set(key, value);
+            }
+            return;
+          }
+          if (!syncFromReadModel) {
+            return;
+          }
+          const current = pick(asRecord(fields) ?? {}, key, ...aliases);
+          const normalizedCurrent =
+            key === "archivedAt" && typeof current === "boolean"
+              ? current
+                ? (task.archived_at ?? true)
+                : null
+              : current;
+          if (!valuesEqual(normalizedCurrent, value)) {
+            for (const alias of aliases) {
+              fields.delete(alias);
+            }
+            fields.set(key, value);
+          }
+        };
+        setField("projectId", task.project_id, "project_id");
+        setField("humanId", task.human_id, "human_id");
+        setField("title", task.title);
+        setField("description", task.description);
+        setField("columnId", task.column_id, "status", "column_id");
+        setField("priority", task.priority);
+        setField("dueDate", task.due_date, "due_date");
+        setField("dueTime", task.due_time, "due_time");
+        setField("completedAt", task.completed_at, "completed_at");
+        setField("archivedAt", task.archived_at, "archived_at", "archived");
+        setField("createdBy", task.created_by, "created_by");
+        if (fields.has("project_id") && fields.get("project_id") !== task.project_id) {
+          fields.delete("project_id");
+        }
+        if (fields.has("human_id") && fields.get("human_id") !== task.human_id) {
+          fields.delete("human_id");
+        }
+        if (fields.has("created_by") && fields.get("created_by") !== task.created_by) {
+          fields.delete("created_by");
+        }
+        if (fields.has("id") && fields.get("id") !== task.id) {
+          fields.set("id", task.id);
+        }
+        if (fields.has("workspaceId") && fields.get("workspaceId") !== task.workspace_id) {
+          fields.set("workspaceId", task.workspace_id);
+        }
+        if (fields.has("workspace_id") && fields.get("workspace_id") !== task.workspace_id) {
+          fields.delete("workspace_id");
+        }
+        setField(
+          "responsible",
+          task.responsible_user_id,
+          "responsibleUserId",
+          "responsible_user_id",
+        );
+        setField("parentId", task.parent_id, "parent_id");
+        setField("position", Number(task.position));
+        setField("createdAt", task.created_at, "created_at");
+      }
+
+      if (!doc.share.has("assignees")) {
+        if (children.assignees.length > 0) {
+          this.writeStringArray(doc, "assignees", children.assignees);
+        }
+      } else if (syncFromReadModel) {
+        const current = sharedArray(doc, "assignees");
+        if (current && !valuesEqual(parseStringList(current), children.assignees)) {
+          this.writeStringArray(doc, "assignees", children.assignees);
+        }
+      }
+
+      const tagArrayName = doc.share.has("tagIds")
+        ? "tagIds"
+        : doc.share.has("tags")
+          ? "tags"
+          : null;
+      if (!tagArrayName) {
+        if (children.tagIds.length > 0) {
+          this.writeStringArray(doc, "tagIds", children.tagIds);
+        }
+      } else if (syncFromReadModel) {
+        const current = sharedArray(doc, tagArrayName);
+        if (current && !valuesEqual(parseStringList(current), children.tagIds)) {
+          this.writeStringArray(doc, tagArrayName, children.tagIds);
+        }
+      }
+
+      if (!doc.share.has("checklists")) {
+        if (children.checklists.length > 0) {
+          this.writeChecklistsArray(doc, children.checklists);
+        }
+      } else if (syncFromReadModel) {
+        const current = sharedArray(doc, "checklists");
+        if (current && !valuesEqual(toPlain(current), children.checklists)) {
+          this.writeChecklistsArray(doc, children.checklists);
+        }
+      }
+
+      if (!doc.share.has("comments")) {
+        if (children.comments.length > 0) {
+          this.writeCommentsArray(doc, children.comments);
+        }
+      } else if (syncFromReadModel) {
+        const current = sharedArray(doc, "comments");
+        if (current && !valuesEqual(toPlain(current), children.comments)) {
+          this.writeCommentsArray(doc, children.comments);
+        }
+      }
+    }, "hydrate");
+
+    return true;
+  }
+
+  mergeRestCommentsIntoDoc(
+    taskId: string,
+    baselineDoc: Y.Doc | null,
+    currentDoc: Y.Doc,
+    mergedDoc: Y.Doc,
+  ): boolean {
+    const task = this.getTask(taskId);
+    if (!task) {
+      return false;
+    }
+    const workspace = this.getWorkspace(task.workspace_id);
+    if (!workspace || workspace.kind !== "team") {
+      return false;
+    }
+    const currSnap = readTaskCommentsSnapshot(currentDoc);
+    if (!currSnap.valid) {
+      return false;
+    }
+    const emptyBase = baselineDoc ? null : new Y.Doc();
+    let baseSnap: TaskCommentCollectionSnapshot;
+    try {
+      baseSnap = readTaskCommentsSnapshot(baselineDoc ?? (emptyBase as Y.Doc));
+    } finally {
+      emptyBase?.destroy();
+    }
+    if (!baseSnap.valid) {
+      return false;
+    }
+
+    const sqliteComments = this.readTaskChildren(taskId).comments;
+    const sqliteById = new Map<string, Record<string, unknown>>();
+    const sqliteSnapById = new Map<string, TaskCommentSnapshot>();
+    for (const entry of sqliteComments) {
+      const id = nonEmptyString(entry.id);
+      if (!id) {
+        continue;
+      }
+      sqliteById.set(id, entry);
+      sqliteSnapById.set(id, commentSnapshotFromPlain(entry));
+    }
+
+    const restAdded: Record<string, unknown>[] = [];
+    for (const [id, entry] of sqliteById) {
+      if (!currSnap.byId.has(id) && !baseSnap.byId.has(id)) {
+        restAdded.push(entry);
+      }
+    }
+
+    let changed = false;
+    mergedDoc.transact(() => {
+      const commentsArray = sharedArray(mergedDoc, "comments");
+      if (commentsArray) {
+        for (let index = commentsArray.length - 1; index >= 0; index -= 1) {
+          const record = asRecord(commentsArray.get(index));
+          const id = record ? nonEmptyString(record.id) : undefined;
+          if (!id) {
+            continue;
+          }
+          const base = baseSnap.byId.get(id);
+          const curr = currSnap.byId.get(id);
+          if (!base || !curr || !commentSnapshotsEqual(base, curr)) {
+            continue;
+          }
+          const sqlPlain = sqliteById.get(id);
+          if (!sqlPlain) {
+            commentsArray.delete(index, 1);
+            changed = true;
+            continue;
+          }
+          const sqlSnap = sqliteSnapById.get(id);
+          if (sqlSnap && !commentSnapshotsEqual(base, sqlSnap)) {
+            commentsArray.delete(index, 1);
+            commentsArray.insert(index, [this.toCommentYMap(sqlPlain)]);
+            changed = true;
+          }
+        }
+        if (restAdded.length > 0) {
+          commentsArray.push(restAdded.map((entry) => this.toCommentYMap(entry)));
+          changed = true;
+        }
+      } else if (restAdded.length > 0 && !mergedDoc.share.has("comments")) {
+        this.writeCommentsArray(mergedDoc, restAdded);
+        changed = true;
+      }
+    }, "hydrate");
+
+    return changed;
+  }
+
+  syncDocumentFromReadModel(documentName: string): boolean {
+    const parsed = parseDocumentName(documentName);
+    if (!parsed || parsed.kind === "note") {
+      return false;
+    }
+    const row = this.db
+      .prepare(
+        "SELECT document_name, state, checksum, updated_at FROM yjs_documents " +
+          "WHERE document_name = ?",
+      )
+      .get(documentName) as unknown as YjsDocumentStateRow | undefined;
+    if (!row) {
+      return false;
+    }
+    if (!this.readModelEntityExists(parsed.kind, parsed.id)) {
+      this.db.prepare("DELETE FROM yjs_documents WHERE document_name = ?").run(documentName);
+      return true;
+    }
+    const decoded = this.decodeStoredState(row);
+    if (!decoded.ok) {
+      return false;
+    }
+    let mutated = false;
+    const onUpdate = (): void => {
+      mutated = true;
+    };
+    try {
+      decoded.document.on("update", onUpdate);
+      const hydrated = this.hydrateDocument(documentName, decoded.document, {
+        syncFromReadModel: true,
+      });
+      if (!hydrated || !mutated) {
+        return false;
+      }
+      const nextState = Y.encodeStateAsUpdate(decoded.document);
+      const checksum = syncStateChecksum(nextState);
+      const updatedAt = this.nowIso();
+      this.db
+        .prepare(
+          "UPDATE yjs_documents SET state = ?, version = version + 1, " +
+            "checksum = ?, updated_at = ? WHERE document_name = ?",
+        )
+        .run(nextState, checksum, updatedAt, documentName);
+      return true;
+    } finally {
+      decoded.document.off("update", onUpdate);
+      decoded.document.destroy();
+    }
+  }
+
+  mergeRestChangesIntoDoc(
+    documentName: string,
+    baselineDoc: Y.Doc,
+    currentDoc: Y.Doc,
+    mergedDoc: Y.Doc,
+  ): MergeRestChangesResult {
+    const parsed = parseDocumentName(documentName);
+    if (!parsed) {
+      return { restApplied: false };
+    }
+    const readField = (
+      map: Record<string, unknown> | null,
+      key: string,
+      aliases: readonly string[],
+    ): { present: boolean; value: unknown } => {
+      if (!map) {
+        return { present: false, value: undefined };
+      }
+      if (!has(map, key) && !aliases.some((alias) => has(map, alias))) {
+        return { present: false, value: undefined };
+      }
+      return { present: true, value: pick(map, key, ...aliases) };
+    };
+
+    const mergeScalar = (
+      targetMap: Y.Map<unknown>,
+      baseRec: Record<string, unknown> | null,
+      currRec: Record<string, unknown> | null,
+      key: string,
+      sqliteValue: unknown,
+      aliases: readonly string[] = [],
+      normalize?: (value: unknown) => unknown,
+    ): boolean => {
+      const base = readField(baseRec, key, aliases);
+      const curr = readField(currRec, key, aliases);
+      if (!base.present && !curr.present) {
+        return false;
+      }
+      if (base.present !== curr.present) {
+        return false;
+      }
+      const baseVal = normalize ? normalize(base.value) : base.value;
+      const currVal = normalize ? normalize(curr.value) : curr.value;
+      if (!valuesEqual(baseVal, currVal)) {
+        return false;
+      }
+      if (valuesEqual(baseVal, sqliteValue)) {
+        return false;
+      }
+      for (const alias of aliases) {
+        targetMap.delete(alias);
+      }
+      targetMap.set(key, sqliteValue);
+      return true;
+    };
+
+    let restApplied = false;
+    if (parsed.kind === "workspace") {
+      const row = this.readWorkspaceMeta(parsed.id);
+      if (!row) {
+        return { restApplied: false };
+      }
+      const baseRec = sharedMap(baselineDoc, "meta")
+        ? asRecord(sharedMap(baselineDoc, "meta"))
+        : null;
+      const currRec = sharedMap(currentDoc, "meta")
+        ? asRecord(sharedMap(currentDoc, "meta"))
+        : null;
+      mergedDoc.transact(() => {
+        const meta = mergedDoc.getMap("meta");
+        for (const key of ["name", "color", "icon"] as const) {
+          if (mergeScalar(meta, baseRec, currRec, key, row[key])) {
+            restApplied = true;
+          }
+        }
+      }, "hydrate");
+      return { restApplied };
+    }
+
+    if (parsed.kind === "project") {
+      const project = this.getProject(parsed.id);
+      if (!project) {
+        return { restApplied: false };
+      }
+      const workspace = this.getWorkspace(project.workspace_id);
+      if (!workspace || workspace.kind !== "team") {
+        return { restApplied: false };
+      }
+      const baseMeta = sharedMap(baselineDoc, "meta")
+        ? asRecord(sharedMap(baselineDoc, "meta"))
+        : null;
+      const currMeta = sharedMap(currentDoc, "meta")
+        ? asRecord(sharedMap(currentDoc, "meta"))
+        : null;
+      const baseBoard = sharedMap(baselineDoc, "board")
+        ? asRecord(sharedMap(baselineDoc, "board"))
+        : null;
+      const currBoard = sharedMap(currentDoc, "board")
+        ? asRecord(sharedMap(currentDoc, "board"))
+        : null;
+
+      const baseColsType = sharedArray(baselineDoc, "columns");
+      const currColsType = sharedArray(currentDoc, "columns");
+      const baseCols = baseColsType ? toPlain(baseColsType) : null;
+      const currCols = currColsType ? toPlain(currColsType) : null;
+      const wsChangedColumns = !valuesEqual(baseCols, currCols);
+      const wsChangedRoles =
+        readProjectRolesSnapshot(baselineDoc) !== readProjectRolesSnapshot(currentDoc);
+
+      const columns = wsChangedColumns ? null : this.readProjectColumnsPlain(parsed.id);
+      const roleRows =
+        !wsChangedRoles && baselineDoc.share.has("roles")
+          ? this.readProjectRolesRows(parsed.id)
+          : null;
+
+      mergedDoc.transact(() => {
+        const meta = mergedDoc.getMap("meta");
+        const archivedNorm = (value: unknown): unknown =>
+          typeof value === "boolean" ? (value ? project.archived_at : null) : value;
+        if (mergeScalar(meta, baseMeta, currMeta, "name", project.name)) {
+          restApplied = true;
+        }
+        if (mergeScalar(meta, baseMeta, currMeta, "color", project.color)) {
+          restApplied = true;
+        }
+        if (mergeScalar(meta, baseMeta, currMeta, "icon", project.icon)) {
+          restApplied = true;
+        }
+        if (mergeScalar(meta, baseMeta, currMeta, "prefix", project.prefix)) {
+          restApplied = true;
+        }
+        if (mergeScalar(meta, baseMeta, currMeta, "description", project.description)) {
+          restApplied = true;
+        }
+        if (mergeScalar(meta, baseMeta, currMeta, "background", project.background)) {
+          restApplied = true;
+        }
+        if (
+          mergeScalar(
+            meta,
+            baseMeta,
+            currMeta,
+            "archivedAt",
+            project.archived_at,
+            ["archived_at", "archived"],
+            archivedNorm,
+          )
+        ) {
+          restApplied = true;
+        }
+
+        if (baseBoard || currBoard) {
+          const board = mergedDoc.getMap("board");
+          if (
+            mergeScalar(
+              board,
+              baseBoard,
+              currBoard,
+              "defaultGroupField",
+              project.board_default_group_field,
+              ["boardDefaultGroupField"],
+            )
+          ) {
+            restApplied = true;
+          }
+          if (
+            mergeScalar(board, baseBoard, currBoard, "doneColumnId", project.board_done_column_id, [
+              "boardDoneColumnId",
+            ])
+          ) {
+            restApplied = true;
+          }
+        }
+
+        if (columns !== null) {
+          if ((baseColsType || columns.length > 0) && !valuesEqual(baseCols ?? [], columns)) {
+            this.writeColumnsArray(mergedDoc, columns);
+            restApplied = true;
+          }
+        }
+
+        if (roleRows !== null) {
+          if (this.syncRolesArrayFromRows(mergedDoc, roleRows)) {
+            restApplied = true;
+          }
+        }
+      }, "hydrate");
+
+      return {
+        restApplied,
+        skipProjectColumns: !wsChangedColumns,
+        skipProjectRoles: !wsChangedRoles,
+      };
+    }
+
+    if (parsed.kind === "task") {
+      const task = this.getTask(parsed.id);
+      if (!task) {
+        return { restApplied: false };
+      }
+      const workspace = this.getWorkspace(task.workspace_id);
+      if (!workspace || workspace.kind !== "team") {
+        return { restApplied: false };
+      }
+      const baseFields = sharedMap(baselineDoc, "fields")
+        ? asRecord(sharedMap(baselineDoc, "fields"))
+        : null;
+      const currFields = sharedMap(currentDoc, "fields")
+        ? asRecord(sharedMap(currentDoc, "fields"))
+        : null;
+      const children = this.readTaskChildren(parsed.id);
+
+      mergedDoc.transact(() => {
+        const fields = mergedDoc.getMap("fields");
+        const archivedNorm = (value: unknown): unknown =>
+          typeof value === "boolean" ? (value ? task.archived_at : null) : value;
+        const fieldSpecs: readonly [
+          string,
+          unknown,
+          readonly string[],
+          ((v: unknown) => unknown)?,
+        ][] = [
+          ["title", task.title, []],
+          ["description", task.description, []],
+          ["columnId", task.column_id, ["status", "column_id"]],
+          ["priority", task.priority, []],
+          ["dueDate", task.due_date, ["due_date"]],
+          ["dueTime", task.due_time, ["due_time"]],
+          ["completedAt", task.completed_at, ["completed_at"]],
+          ["archivedAt", task.archived_at, ["archived_at", "archived"], archivedNorm],
+          ["responsible", task.responsible_user_id, ["responsibleUserId", "responsible_user_id"]],
+          ["parentId", task.parent_id, ["parent_id"]],
+          ["position", Number(task.position), []],
+        ];
+        for (const [key, sqliteVal, aliases, norm] of fieldSpecs) {
+          if (mergeScalar(fields, baseFields, currFields, key, sqliteVal, aliases, norm)) {
+            restApplied = true;
+          }
+        }
+
+        const baseAssigneesType = sharedArray(baselineDoc, "assignees");
+        const currAssigneesType = sharedArray(currentDoc, "assignees");
+        const baseAssignees = baseAssigneesType ? parseStringList(baseAssigneesType) : null;
+        const currAssignees = currAssigneesType ? parseStringList(currAssigneesType) : null;
+        if (
+          (baseAssigneesType || children.assignees.length > 0) &&
+          valuesEqual(baseAssignees, currAssignees) &&
+          !valuesEqual(baseAssignees ?? [], children.assignees)
+        ) {
+          this.writeStringArray(mergedDoc, "assignees", children.assignees);
+          restApplied = true;
+        }
+
+        const baseTagName = baselineDoc.share.has("tagIds")
+          ? "tagIds"
+          : baselineDoc.share.has("tags")
+            ? "tags"
+            : null;
+        const currTagName = currentDoc.share.has("tagIds")
+          ? "tagIds"
+          : currentDoc.share.has("tags")
+            ? "tags"
+            : null;
+        const baseTagsType = baseTagName ? sharedArray(baselineDoc, baseTagName) : null;
+        const currTagsType = currTagName ? sharedArray(currentDoc, currTagName) : null;
+        const baseTags = baseTagsType ? parseStringList(baseTagsType) : null;
+        const currTags = currTagsType ? parseStringList(currTagsType) : null;
+        if (
+          (baseTagsType || children.tagIds.length > 0) &&
+          valuesEqual(baseTags, currTags) &&
+          !valuesEqual(baseTags ?? [], children.tagIds)
+        ) {
+          this.writeStringArray(mergedDoc, baseTagName ?? "tagIds", children.tagIds);
+          restApplied = true;
+        }
+
+        const baseChecklistsType = sharedArray(baselineDoc, "checklists");
+        const currChecklistsType = sharedArray(currentDoc, "checklists");
+        const baseChecklists = baseChecklistsType ? toPlain(baseChecklistsType) : null;
+        const currChecklists = currChecklistsType ? toPlain(currChecklistsType) : null;
+        if (
+          (baseChecklistsType || children.checklists.length > 0) &&
+          valuesEqual(baseChecklists, currChecklists) &&
+          !valuesEqual(baseChecklists ?? [], children.checklists)
+        ) {
+          this.writeChecklistsArray(mergedDoc, children.checklists);
+          restApplied = true;
+        }
+      }, "hydrate");
+
+      if (this.mergeRestCommentsIntoDoc(parsed.id, baselineDoc, currentDoc, mergedDoc)) {
+        restApplied = true;
+      }
+
+      return { restApplied };
+    }
+
+    return { restApplied: false };
+  }
+
+  applyDocument(
+    documentName: string,
+    document: Y.Doc,
+    timestamp: string = this.nowIso(),
+    options?: ApplyDocumentOptions,
+  ): MaterializeDocumentResult {
+    const parsed = parseDocumentName(documentName);
+    if (!parsed) {
+      return { documentName, kind: null, applied: false, reason: "invalid_document_name" };
+    }
+    const revocations: {
+      projectArchived?: string;
+      projectRoleUsers?: { projectId: string; userId: string }[];
+      taskUnassignedUsers?: { taskId: string; userId: string }[];
+    } = {};
+    let reason: string | null = null;
+    switch (parsed.kind) {
+      case "workspace":
+        reason = this.applyWorkspace(parsed.id, document);
+        break;
+      case "project":
+        reason = this.applyProject(parsed.id, document, timestamp, options, revocations);
+        break;
+      case "task":
+        reason = this.applyTask(parsed.id, document, timestamp, options, revocations);
+        break;
+      case "view":
+        reason = this.applyView(parsed.id, document, timestamp);
+        break;
+      case "note":
+        reason = "unsupported_document";
+        break;
+    }
+    if (reason !== null) {
+      return { documentName, kind: parsed.kind, applied: false, reason };
+    }
+    if (hasRevocations(revocations)) {
+      return { documentName, kind: parsed.kind, applied: true, revocations };
+    }
+    return { documentName, kind: parsed.kind, applied: true };
+  }
+
+  materializeDocument(
+    documentName: string,
+    documentOrState: Y.Doc | Uint8Array,
+    timestamp: string = this.nowIso(),
+    options?: ApplyDocumentOptions,
+  ): MaterializeDocumentResult {
+    let document: Y.Doc;
+    if (documentOrState instanceof Y.Doc) {
+      document = documentOrState;
+    } else {
+      document = new Y.Doc();
+      try {
+        Y.applyUpdate(document, documentOrState);
+      } catch {
+        document.destroy();
+        return {
+          documentName,
+          kind: parseDocumentName(documentName)?.kind ?? null,
+          applied: false,
+          reason: "invalid_state",
+        };
+      }
+    }
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const result = this.applyDocument(documentName, document, timestamp, options);
+        if (result.applied) {
+          this.db.exec("COMMIT");
+        } else {
+          this.db.exec("ROLLBACK");
+        }
+        return result;
+      } catch (error) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // rollback is best-effort
+        }
+        throw error;
+      }
+    } finally {
+      if (!(documentOrState instanceof Y.Doc)) {
+        document.destroy();
+      }
+    }
+  }
+
+  rebuildDocument(documentName: string, timestamp?: string): MaterializeDocumentResult {
+    const parsed = parseDocumentName(documentName);
+    if (!parsed) {
+      return { documentName, kind: null, applied: false, reason: "invalid_document_name" };
+    }
+    const row = this.db
+      .prepare(
+        "SELECT document_name, state, checksum, updated_at FROM yjs_documents " +
+          "WHERE document_name = ?",
+      )
+      .get(documentName) as unknown as YjsDocumentStateRow | undefined;
+    if (!row) {
+      return { documentName, kind: parsed.kind, applied: false, reason: "missing_entity" };
+    }
+    const decoded = this.decodeStoredState(row);
+    if (!decoded.ok) {
+      return { documentName, kind: parsed.kind, applied: false, reason: decoded.reason };
+    }
+    const effectiveTimestamp = timestamp ?? timestampValue(row.updated_at) ?? this.nowIso();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      try {
+        const result = this.applyDocument(documentName, decoded.document, effectiveTimestamp);
+        if (result.applied) {
+          this.db.exec("COMMIT");
+        } else {
+          this.db.exec("ROLLBACK");
+        }
+        return result;
+      } catch (error) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // rollback is best-effort
+        }
+        throw error;
+      }
+    } finally {
+      decoded.document.destroy();
+    }
+  }
+
+  rebuildAll(): RebuildResult {
+    const rows = this.db
+      .prepare("SELECT document_name, state, checksum, updated_at FROM yjs_documents")
+      .all() as unknown as YjsDocumentStateRow[];
+    const ordered = [...rows].sort((left, right) => {
+      const leftKind = parseDocumentName(left.document_name)?.kind ?? "";
+      const rightKind = parseDocumentName(right.document_name)?.kind ?? "";
+      const kindDiff = (DOCUMENT_ORDER[leftKind] ?? 9) - (DOCUMENT_ORDER[rightKind] ?? 9);
+      if (kindDiff !== 0) {
+        return kindDiff;
+      }
+      return left.document_name.localeCompare(right.document_name);
+    });
+    let applied = 0;
+    const skipped: RebuildSkip[] = [];
+    const pendingTaskParents: { taskId: string; parentId: string; timestamp: string }[] = [];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const row of ordered) {
+        const parsed = parseDocumentName(row.document_name);
+        if (!parsed) {
+          skipped.push({ documentName: row.document_name, reason: "invalid_document_name" });
+          continue;
+        }
+        const decoded = this.decodeStoredState(row);
+        if (!decoded.ok) {
+          skipped.push({ documentName: row.document_name, reason: decoded.reason });
+          continue;
+        }
+        const timestamp = timestampValue(row.updated_at) ?? this.nowIso();
+        this.db.exec("SAVEPOINT materialize_document");
+        try {
+          const result = this.applyDocument(row.document_name, decoded.document, timestamp);
+          if (result.applied) {
+            this.db.exec("RELEASE SAVEPOINT materialize_document");
+            applied += 1;
+            if (parsed.kind === "task") {
+              const parentId = extractPendingTaskParent(parsed.id, decoded.document);
+              if (parentId !== null) {
+                pendingTaskParents.push({ taskId: parsed.id, parentId, timestamp });
+              }
+            }
+          } else {
+            this.db.exec("ROLLBACK TO SAVEPOINT materialize_document");
+            this.db.exec("RELEASE SAVEPOINT materialize_document");
+            skipped.push({
+              documentName: row.document_name,
+              reason: result.reason ?? "skipped",
+            });
+          }
+        } catch {
+          this.db.exec("ROLLBACK TO SAVEPOINT materialize_document");
+          this.db.exec("RELEASE SAVEPOINT materialize_document");
+          skipped.push({ documentName: row.document_name, reason: "invalid_data" });
+        } finally {
+          decoded.document.destroy();
+        }
+      }
+      for (const pending of pendingTaskParents) {
+        const task = this.getTask(pending.taskId);
+        const parent = this.getTask(pending.parentId);
+        if (
+          task &&
+          parent &&
+          parent.project_id === task.project_id &&
+          task.parent_id !== pending.parentId &&
+          validateParent({
+            taskId: pending.taskId,
+            parentId: pending.parentId,
+            getParentId: (id) => this.getTask(id)?.parent_id ?? null,
+          }).ok
+        ) {
+          this.db
+            .prepare("UPDATE tasks SET parent_id = ?, updated_at = ? WHERE id = ?")
+            .run(pending.parentId, pending.timestamp, pending.taskId);
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // rollback is best-effort
+      }
+      throw error;
+    }
+    return { documents: ordered.length, applied, skipped };
+  }
+
+  private decodeStoredState(row: YjsDocumentStateRow): DecodedDocumentState {
+    if (!(row.state instanceof Uint8Array) || row.state.length === 0) {
+      return { ok: false, reason: "invalid_state" };
+    }
+    const state = new Uint8Array(row.state);
+    if (syncStateChecksum(state) !== row.checksum) {
+      return { ok: false, reason: "checksum_mismatch" };
+    }
+    const document = new Y.Doc();
+    try {
+      Y.applyUpdate(document, state);
+    } catch {
+      document.destroy();
+      return { ok: false, reason: "invalid_state" };
+    }
+    return { ok: true, document };
+  }
+
+  private applyWorkspace(workspaceId: string, doc: Y.Doc): string | null {
+    const row = this.getWorkspace(workspaceId);
+    if (!row) {
+      return "missing_entity";
+    }
+    if (row.kind !== "team") {
+      return "not_team";
+    }
+    const metaType = sharedMap(doc, "meta");
+    if (!metaType) {
+      return null;
+    }
+    const meta = asRecord(metaType);
+    if (!meta) {
+      return null;
+    }
+    const sets: string[] = [];
+    const values: SqlValue[] = [];
+    if (has(meta, "name")) {
+      const name = nonEmptyString(meta.name);
+      if (name !== undefined) {
+        sets.push("name = ?");
+        values.push(name);
+      }
+    }
+    if (has(meta, "color")) {
+      const color = nullableString(meta.color);
+      if (color !== undefined) {
+        sets.push("color = ?");
+        values.push(color);
+      }
+    }
+    if (has(meta, "icon")) {
+      const icon = nullableString(meta.icon);
+      if (icon !== undefined) {
+        sets.push("icon = ?");
+        values.push(icon);
+      }
+    }
+    if (sets.length === 0) {
+      return null;
+    }
+    this.db
+      .prepare(`UPDATE workspaces SET ${sets.join(", ")} WHERE id = ?`)
+      .run(...values, workspaceId);
+    return null;
+  }
+
+  private applyProject(
+    projectId: string,
+    doc: Y.Doc,
+    timestamp: string,
+    options?: ApplyDocumentOptions,
+    revocations?: {
+      projectArchived?: string;
+      projectRoleUsers?: { projectId: string; userId: string }[];
+    },
+  ): string | null {
+    const metaType = sharedMap(doc, "meta");
+    const meta = metaType ? (asRecord(metaType) ?? {}) : {};
+    const boardType = sharedMap(doc, "board");
+    const board = boardType ? (asRecord(boardType) ?? {}) : {};
+    const boardSettings = isRecord(meta.boardSettings) ? meta.boardSettings : null;
+
+    let project = this.getProject(projectId);
+    const wasArchived = project ? project.archived_at !== null : false;
+    if (!project) {
+      const workspaceId = nonEmptyString(pick(meta, "workspaceId", "workspace_id"));
+      if (!workspaceId) {
+        return "missing_entity";
+      }
+      const workspace = this.getWorkspace(workspaceId);
+      if (!workspace) {
+        return "missing_entity";
+      }
+      if (workspace.kind !== "team") {
+        return "not_team";
+      }
+      const name = nonEmptyString(meta.name);
+      const prefix = nonEmptyString(meta.prefix);
+      if (!name || !prefix) {
+        return "missing_entity";
+      }
+      const defaultGroupField =
+        nonEmptyString(
+          pick(board, "defaultGroupField", "boardDefaultGroupField") ??
+            (boardSettings ? pick(boardSettings, "defaultGroupField") : undefined) ??
+            pick(meta, "boardDefaultGroupField"),
+        ) ?? "status";
+      const doneColumnId = nullableString(
+        pick(board, "doneColumnId", "boardDoneColumnId") ??
+          (boardSettings ? pick(boardSettings, "doneColumnId") : undefined) ??
+          pick(meta, "boardDoneColumnId"),
+      );
+      const color = nullableString(meta.color) ?? null;
+      const icon = nullableString(meta.icon) ?? null;
+      const description = nullableString(meta.description) ?? null;
+      const background = nullableString(meta.background) ?? null;
+      const archivedAt = nullableString(pick(meta, "archivedAt", "archived_at")) ?? null;
+      this.db
+        .prepare(
+          "INSERT INTO projects (id, workspace_id, name, color, icon, prefix, description, " +
+            "background, archived_at, board_default_group_field, board_done_column_id, " +
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          projectId,
+          workspaceId,
+          name,
+          color,
+          icon,
+          prefix,
+          description,
+          background,
+          archivedAt,
+          defaultGroupField,
+          doneColumnId ?? null,
+          timestamp,
+          timestamp,
+        );
+      project = this.getProject(projectId);
+      if (!project) {
+        return "missing_entity";
+      }
+    } else {
+      const workspace = this.getWorkspace(project.workspace_id);
+      if (!workspace) {
+        return "missing_entity";
+      }
+      if (workspace.kind !== "team") {
+        return "not_team";
+      }
+    }
+
+    const sets: string[] = [];
+    const values: SqlValue[] = [];
+    if (has(meta, "name")) {
+      const name = nonEmptyString(meta.name);
+      if (name !== undefined) {
+        sets.push("name = ?");
+        values.push(name);
+      }
+    }
+    if (has(meta, "color")) {
+      const color = nullableString(meta.color);
+      if (color !== undefined) {
+        sets.push("color = ?");
+        values.push(color);
+      }
+    }
+    if (has(meta, "icon")) {
+      const icon = nullableString(meta.icon);
+      if (icon !== undefined) {
+        sets.push("icon = ?");
+        values.push(icon);
+      }
+    }
+    if (has(meta, "prefix")) {
+      const prefix = nonEmptyString(meta.prefix);
+      if (prefix !== undefined) {
+        sets.push("prefix = ?");
+        values.push(prefix);
+      }
+    }
+    if (has(meta, "description")) {
+      const description = nullableString(meta.description);
+      if (description !== undefined) {
+        sets.push("description = ?");
+        values.push(description);
+      }
+    }
+    if (has(meta, "background")) {
+      const background = nullableString(meta.background);
+      if (background !== undefined) {
+        sets.push("background = ?");
+        values.push(background);
+      }
+    }
+    const allowBoardChanges = options?.allowBoardChanges !== false;
+    if (allowBoardChanges) {
+      if (has(meta, "archivedAt") || has(meta, "archived_at")) {
+        const archivedAt = nullableString(pick(meta, "archivedAt", "archived_at"));
+        if (archivedAt !== undefined) {
+          sets.push("archived_at = ?");
+          values.push(archivedAt);
+        }
+      } else if (has(meta, "archived")) {
+        const archived = boolValue(meta.archived);
+        if (archived !== undefined) {
+          sets.push("archived_at = ?");
+          values.push(archived ? (project.archived_at ?? timestamp) : null);
+        }
+      }
+      const defaultGroupField = nonEmptyString(
+        pick(board, "defaultGroupField", "boardDefaultGroupField") ??
+          (boardSettings ? pick(boardSettings, "defaultGroupField") : undefined) ??
+          pick(meta, "boardDefaultGroupField"),
+      );
+      if (defaultGroupField !== undefined) {
+        sets.push("board_default_group_field = ?");
+        values.push(defaultGroupField);
+      }
+      if (
+        has(board, "doneColumnId") ||
+        has(board, "boardDoneColumnId") ||
+        (boardSettings !== null && has(boardSettings, "doneColumnId")) ||
+        has(meta, "boardDoneColumnId")
+      ) {
+        const doneColumnId = nullableString(
+          pick(board, "doneColumnId", "boardDoneColumnId") ??
+            (boardSettings ? pick(boardSettings, "doneColumnId") : undefined) ??
+            pick(meta, "boardDoneColumnId"),
+        );
+        if (doneColumnId !== undefined) {
+          sets.push("board_done_column_id = ?");
+          values.push(doneColumnId);
+        }
+      }
+    }
+    if (sets.length > 0) {
+      sets.push("updated_at = ?");
+      values.push(timestamp);
+      this.db
+        .prepare(`UPDATE projects SET ${sets.join(", ")} WHERE id = ?`)
+        .run(...values, projectId);
+    }
+
+    const syncColumns = allowBoardChanges && options?.syncProjectColumns !== false;
+    const syncRoles = options?.allowRoleChanges !== false && options?.syncProjectRoles !== false;
+    if (syncColumns) {
+      this.syncProjectColumns(project, doc, timestamp);
+    }
+    if (syncRoles) {
+      const affectedUsers = this.syncProjectRoles(project, doc, timestamp);
+      if (revocations && affectedUsers.length > 0) {
+        revocations.projectRoleUsers = affectedUsers.map((userId) => ({
+          projectId: project.id,
+          userId,
+        }));
+      }
+    }
+    if (allowBoardChanges) {
+      this.db
+        .prepare(
+          "UPDATE projects SET board_done_column_id = NULL, updated_at = ? " +
+            "WHERE id = ? AND board_done_column_id IS NOT NULL AND NOT EXISTS (" +
+            "SELECT 1 FROM columns WHERE id = projects.board_done_column_id AND project_id = projects.id)",
+        )
+        .run(timestamp, projectId);
+      const updatedProject = this.getProject(projectId);
+      if (revocations && !wasArchived && updatedProject && updatedProject.archived_at !== null) {
+        revocations.projectArchived = projectId;
+      }
+    }
+    return null;
+  }
+
+  private syncProjectColumns(project: ProjectRow, doc: Y.Doc, timestamp: string): void {
+    const array = sharedArray(doc, "columns");
+    if (!array) {
+      return;
+    }
+    const entries = array.toArray();
+    const seen = new Set<string>();
+    for (let index = 0; index < entries.length; index += 1) {
+      const record = asRecord(entries[index]);
+      if (!record) {
+        continue;
+      }
+      const id = nonEmptyString(pick(record, "id", "columnId"));
+      if (!id) {
+        continue;
+      }
+      const existing = this.db
+        .prepare(
+          "SELECT id, project_id, workspace_id, name, color, position, is_done_column, hidden, created_at " +
+            "FROM columns WHERE id = ?",
+        )
+        .get(id) as unknown as ColumnRow | undefined;
+      if (existing && existing.project_id !== project.id) {
+        continue;
+      }
+      const name = nonEmptyString(record.name) ?? existing?.name;
+      if (!name) {
+        continue;
+      }
+      const color = has(record, "color") ? nullableString(record.color) : (existing?.color ?? null);
+      const position = intValue(record.position) ?? existing?.position ?? index;
+      const isDone =
+        boolValue(pick(record, "isDoneColumn", "is_done_column", "isDone")) ??
+        Number(existing?.is_done_column ?? 0) === 1;
+      const hidden = boolValue(record.hidden) ?? Number(existing?.hidden ?? 0) === 1;
+      if (existing) {
+        this.db
+          .prepare(
+            "UPDATE columns SET name = ?, color = ?, position = ?, is_done_column = ?, " +
+              "hidden = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+          )
+          .run(
+            name,
+            color ?? null,
+            position,
+            isDone ? 1 : 0,
+            hidden ? 1 : 0,
+            timestamp,
+            id,
+            project.id,
+          );
+      } else {
+        this.db
+          .prepare(
+            "INSERT INTO columns (id, workspace_id, project_id, name, color, position, " +
+              "is_done_column, hidden, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            id,
+            project.workspace_id,
+            project.id,
+            name,
+            color ?? null,
+            position,
+            isDone ? 1 : 0,
+            hidden ? 1 : 0,
+            timestamp,
+            timestamp,
+          );
+      }
+      seen.add(id);
+    }
+    const rows = this.db
+      .prepare("SELECT id FROM columns WHERE project_id = ?")
+      .all(project.id) as unknown as { id: string }[];
+    const remove = this.db.prepare("DELETE FROM columns WHERE id = ? AND project_id = ?");
+    for (const row of rows) {
+      if (!seen.has(row.id)) {
+        remove.run(row.id, project.id);
+      }
+    }
+  }
+
+  private syncProjectRoles(project: ProjectRow, doc: Y.Doc, timestamp: string): string[] {
+    const array = sharedArray(doc, "roles");
+    if (!array) {
+      return [];
+    }
+    const entries = array.toArray();
+    const seen = new Set<string>();
+    const changedRoleIds = new Set<string>();
+    for (const entry of entries) {
+      const record = asRecord(entry);
+      if (!record) {
+        continue;
+      }
+      const id = nonEmptyString(record.id);
+      if (!id) {
+        continue;
+      }
+      const existing = this.db
+        .prepare(
+          "SELECT id, project_id, name, preset, builtin, view_project, edit_tasks, " +
+            "manage_board, manage_fields, manage_automations, manage_members, comment, own_only " +
+            "FROM project_roles WHERE id = ?",
+        )
+        .get(id) as unknown as RoleRow | undefined;
+      if (existing && existing.project_id !== project.id) {
+        continue;
+      }
+      const name = nonEmptyString(record.name) ?? existing?.name;
+      if (!name) {
+        continue;
+      }
+      let preset: string | null = null;
+      if (has(record, "preset")) {
+        const rawPreset = record.preset;
+        if (rawPreset !== null && rawPreset !== undefined) {
+          if (typeof rawPreset !== "string" || !ROLE_PRESETS.has(rawPreset)) {
+            continue;
+          }
+          preset = rawPreset;
+        }
+      } else if (existing && existing.preset !== null) {
+        preset = existing.preset;
+      }
+      if (boolValue(record.builtin) === true && preset === null) {
+        continue;
+      }
+      const builtin = preset !== null;
+      const flagsSource = isRecord(record.flags) ? record.flags : {};
+      const camelAliases: Record<string, string> = {
+        viewProject: "view_project",
+        editTasks: "edit_tasks",
+        manageBoard: "manage_board",
+        manageFields: "manage_fields",
+        manageAutomations: "manage_automations",
+        manageMembers: "manage_members",
+      };
+      const flagValues: SqlValue[] = [];
+      for (const flag of PROJECT_PERMISSION_COLUMNS) {
+        const camelKey = Object.entries(camelAliases).find(([, value]) => value === flag)?.[0];
+        const raw = pick(flagsSource, flag, ...(camelKey ? [camelKey] : []));
+        const fallback = pick(record, flag, ...(camelKey ? [camelKey] : []));
+        const existingFlag = existing !== undefined && Number(existing[flag]) === 1;
+        flagValues.push((boolValue(raw) ?? boolValue(fallback) ?? existingFlag) ? 1 : 0);
+      }
+      const visibility = plainString(record.visibility);
+      let ownOnly = boolValue(pick(record, "ownOnly", "own_only"));
+      if (ownOnly === undefined) {
+        if (visibility !== undefined) {
+          ownOnly = visibility === "own_tasks";
+        } else {
+          ownOnly = existing ? Number(existing.own_only) === 1 : false;
+        }
+      }
+      const conflictById = this.db
+        .prepare(
+          "SELECT id FROM project_roles WHERE project_id = ? AND id <> ? AND name = ? COLLATE NOCASE",
+        )
+        .get(project.id, id, name) as { id: string } | undefined;
+      if (conflictById) {
+        continue;
+      }
+      if (preset !== null) {
+        const conflictByPreset = this.db
+          .prepare("SELECT id FROM project_roles WHERE project_id = ? AND id <> ? AND preset = ?")
+          .get(project.id, id, preset) as { id: string } | undefined;
+        if (conflictByPreset) {
+          continue;
+        }
+      }
+      if (existing) {
+        const permChanged =
+          existing.preset !== preset ||
+          Number(existing.builtin) !== (builtin ? 1 : 0) ||
+          Number(existing.own_only) !== (ownOnly ? 1 : 0) ||
+          PROJECT_PERMISSION_COLUMNS.some(
+            (flag, idx) => Number(existing[flag]) !== Number(flagValues[idx]),
+          );
+        if (permChanged) {
+          changedRoleIds.add(id);
+        }
+        this.db
+          .prepare(
+            "UPDATE project_roles SET name = ?, preset = ?, builtin = ?, view_project = ?, " +
+              "edit_tasks = ?, manage_board = ?, manage_fields = ?, manage_automations = ?, " +
+              "manage_members = ?, comment = ?, own_only = ?, updated_at = ? " +
+              "WHERE id = ? AND project_id = ?",
+          )
+          .run(
+            name,
+            preset,
+            builtin ? 1 : 0,
+            ...flagValues,
+            ownOnly ? 1 : 0,
+            timestamp,
+            id,
+            project.id,
+          );
+      } else {
+        this.db
+          .prepare(
+            "INSERT INTO project_roles (id, workspace_id, project_id, name, preset, builtin, " +
+              "view_project, edit_tasks, manage_board, manage_fields, manage_automations, " +
+              "manage_members, comment, own_only, created_at, updated_at) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            id,
+            project.workspace_id,
+            project.id,
+            name,
+            preset,
+            builtin ? 1 : 0,
+            ...flagValues,
+            ownOnly ? 1 : 0,
+            timestamp,
+            timestamp,
+          );
+      }
+      seen.add(id);
+    }
+    const rows = this.db
+      .prepare("SELECT id, builtin FROM project_roles WHERE project_id = ?")
+      .all(project.id) as unknown as { id: string; builtin: number }[];
+    const referenced = this.db.prepare(
+      "SELECT 1 AS ok FROM project_members WHERE project_id = ? AND role_id = ?",
+    );
+    const remove = this.db.prepare("DELETE FROM project_roles WHERE id = ? AND project_id = ?");
+    for (const row of rows) {
+      if (seen.has(row.id) || Number(row.builtin) === 1) {
+        continue;
+      }
+      if (referenced.get(project.id, row.id) !== undefined) {
+        continue;
+      }
+      remove.run(row.id, project.id);
+    }
+    if (changedRoleIds.size === 0) {
+      return [];
+    }
+    const affectedUsers = new Set<string>();
+    const findUsers = this.db.prepare(
+      "SELECT DISTINCT user_id FROM project_members " +
+        "WHERE project_id = ? AND role_id = ? AND user_id IS NOT NULL " +
+        "UNION " +
+        "SELECT DISTINCT gm.user_id FROM project_members pm " +
+        "JOIN group_members gm ON gm.group_id = pm.group_id AND gm.workspace_id = pm.workspace_id " +
+        "WHERE pm.project_id = ? AND pm.role_id = ? AND pm.group_id IS NOT NULL",
+    );
+    for (const roleId of changedRoleIds) {
+      const userRows = findUsers.all(project.id, roleId, project.id, roleId) as unknown as {
+        user_id: string;
+      }[];
+      for (const userRow of userRows) {
+        affectedUsers.add(userRow.user_id);
+      }
+    }
+    return [...affectedUsers];
+  }
+
+  private applyTask(
+    taskId: string,
+    doc: Y.Doc,
+    timestamp: string,
+    options?: ApplyDocumentOptions,
+    revocations?: {
+      taskUnassignedUsers?: { taskId: string; userId: string }[];
+    },
+  ): string | null {
+    const fieldsType = sharedMap(doc, "fields");
+    const fields = fieldsType ? (asRecord(fieldsType) ?? {}) : {};
+    let task = this.getTask(taskId);
+    const previousAssignedUsers = new Set<string>();
+    if (task) {
+      if (task.responsible_user_id) {
+        previousAssignedUsers.add(task.responsible_user_id);
+      }
+      const existingAssignees = this.db
+        .prepare("SELECT user_id FROM task_assignees WHERE task_id = ?")
+        .all(taskId) as unknown as { user_id: string }[];
+      for (const row of existingAssignees) {
+        previousAssignedUsers.add(row.user_id);
+      }
+    }
+    if (!task) {
+      if (has(fields, "id") && fields.id !== undefined && nonEmptyString(fields.id) !== taskId) {
+        return "invalid_data";
+      }
+      const projectIdField = readConsistentImmutableString(fields, "projectId", "project_id");
+      if (!projectIdField.ok) {
+        return "invalid_data";
+      }
+      const projectId = projectIdField.value;
+      if (!projectId) {
+        return "missing_entity";
+      }
+      const project = this.getProject(projectId);
+      if (!project) {
+        return "missing_entity";
+      }
+      const declaredWorkspace = readConsistentImmutableString(
+        fields,
+        "workspaceId",
+        "workspace_id",
+      );
+      if (
+        !declaredWorkspace.ok ||
+        (declaredWorkspace.value !== undefined && declaredWorkspace.value !== project.workspace_id)
+      ) {
+        return "invalid_data";
+      }
+      const workspace = this.getWorkspace(project.workspace_id);
+      if (!workspace) {
+        return "missing_entity";
+      }
+      if (workspace.kind !== "team") {
+        return "not_team";
+      }
+      const humanIdField = readConsistentImmutableString(fields, "humanId", "human_id");
+      const createdByField = readConsistentImmutableString(fields, "createdBy", "created_by");
+      if (!humanIdField.ok || !createdByField.ok) {
+        return "invalid_data";
+      }
+      const humanId = humanIdField.value;
+      const title = nonEmptyString(fields.title);
+      const createdBy = createdByField.value;
+      if (!humanId || !title || !createdBy || !this.userExists(createdBy)) {
+        return "missing_entity";
+      }
+      const columnIdRaw = pick(fields, "columnId", "status", "column_id");
+      const columnId =
+        typeof columnIdRaw === "string" && this.columnBelongsToProject(projectId, columnIdRaw)
+          ? columnIdRaw
+          : null;
+      const priorityRaw = plainString(fields.priority);
+      const priority = priorityRaw && TASK_PRIORITIES.has(priorityRaw) ? priorityRaw : "none";
+      const responsibleRaw = pick(
+        fields,
+        "responsible",
+        "responsibleUserId",
+        "responsible_user_id",
+      );
+      const responsibleCandidate = typeof responsibleRaw === "string" ? responsibleRaw.trim() : "";
+      const responsible =
+        responsibleCandidate.length > 0 &&
+        this.isWorkspaceMember(project.workspace_id, responsibleCandidate)
+          ? responsibleCandidate
+          : null;
+      const parentRaw = pick(fields, "parentId", "parent_id");
+      let parentId: string | null = null;
+      if (typeof parentRaw === "string" && parentRaw !== taskId) {
+        const parentCandidate = parentRaw.trim();
+        const parent = this.getTask(parentCandidate);
+        if (
+          parent &&
+          parent.project_id === projectId &&
+          validateParent({
+            taskId,
+            parentId: parentCandidate,
+            getParentId: (id) => this.getTask(id)?.parent_id ?? null,
+          }).ok
+        ) {
+          parentId = parentCandidate;
+        }
+      }
+      const createdAt = timestampValue(pick(fields, "createdAt", "created_at")) ?? timestamp;
+      this.db
+        .prepare(
+          "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
+            "column_id, priority, due_date, due_time, completed_at, archived_at, created_by, " +
+            "responsible_user_id, parent_id, position, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          taskId,
+          project.workspace_id,
+          projectId,
+          humanId,
+          title,
+          plainString(fields.description) ?? "",
+          columnId,
+          priority,
+          nullableString(pick(fields, "dueDate", "due_date")) ?? null,
+          nullableString(pick(fields, "dueTime", "due_time")) ?? null,
+          nullableString(pick(fields, "completedAt", "completed_at")) ?? null,
+          nullableString(pick(fields, "archivedAt", "archived_at")) ?? null,
+          createdBy,
+          responsible,
+          parentId,
+          intValue(fields.position) ?? 0,
+          createdAt,
+          timestamp,
+        );
+      task = this.getTask(taskId);
+      if (!task) {
+        return "missing_entity";
+      }
+    } else {
+      const workspace = this.getWorkspace(task.workspace_id);
+      if (!workspace) {
+        return "missing_entity";
+      }
+      if (workspace.kind !== "team") {
+        return "not_team";
+      }
+    }
+
+    if (fieldsType) {
+      const sets: string[] = [];
+      const values: SqlValue[] = [];
+      if (has(fields, "title")) {
+        const title = nonEmptyString(fields.title);
+        if (title !== undefined) {
+          sets.push("title = ?");
+          values.push(title);
+        }
+      }
+      if (has(fields, "description")) {
+        const description = nullableString(fields.description);
+        if (description !== undefined) {
+          sets.push("description = ?");
+          values.push(description ?? "");
+        }
+      }
+      if (has(fields, "columnId") || has(fields, "status") || has(fields, "column_id")) {
+        const raw = pick(fields, "columnId", "status", "column_id");
+        let columnId: string | null = null;
+        if (typeof raw === "string" && raw.trim().length > 0) {
+          const trimmed = raw.trim();
+          if (this.columnBelongsToProject(task.project_id, trimmed)) {
+            columnId = trimmed;
+          }
+        }
+        sets.push("column_id = ?");
+        values.push(columnId);
+      }
+      if (has(fields, "priority")) {
+        const priority = plainString(fields.priority);
+        if (priority && TASK_PRIORITIES.has(priority)) {
+          sets.push("priority = ?");
+          values.push(priority);
+        }
+      }
+      if (has(fields, "dueDate") || has(fields, "due_date")) {
+        const dueDate = nullableString(pick(fields, "dueDate", "due_date"));
+        if (dueDate !== undefined) {
+          sets.push("due_date = ?");
+          values.push(dueDate);
+        }
+      }
+      if (has(fields, "dueTime") || has(fields, "due_time")) {
+        const dueTime = nullableString(pick(fields, "dueTime", "due_time"));
+        if (dueTime !== undefined) {
+          sets.push("due_time = ?");
+          values.push(dueTime);
+        }
+      }
+      if (has(fields, "completedAt") || has(fields, "completed_at")) {
+        const completedAt = nullableString(pick(fields, "completedAt", "completed_at"));
+        if (completedAt !== undefined) {
+          sets.push("completed_at = ?");
+          values.push(completedAt);
+        }
+      }
+      if (has(fields, "archivedAt") || has(fields, "archived_at")) {
+        const archivedAt = nullableString(pick(fields, "archivedAt", "archived_at"));
+        if (archivedAt !== undefined) {
+          sets.push("archived_at = ?");
+          values.push(archivedAt);
+        }
+      } else if (has(fields, "archived")) {
+        const archived = boolValue(fields.archived);
+        if (archived !== undefined) {
+          sets.push("archived_at = ?");
+          values.push(archived ? (task.archived_at ?? timestamp) : null);
+        }
+      }
+      if (
+        has(fields, "responsible") ||
+        has(fields, "responsibleUserId") ||
+        has(fields, "responsible_user_id")
+      ) {
+        const raw = pick(fields, "responsible", "responsibleUserId", "responsible_user_id");
+        let responsible: string | null = null;
+        if (typeof raw === "string" && raw.trim().length > 0) {
+          const candidate = raw.trim();
+          if (this.isWorkspaceMember(task.workspace_id, candidate)) {
+            responsible = candidate;
+          }
+        }
+        sets.push("responsible_user_id = ?");
+        values.push(responsible);
+      }
+      if (has(fields, "parentId") || has(fields, "parent_id")) {
+        const raw = pick(fields, "parentId", "parent_id");
+        let parentId: string | null = null;
+        if (typeof raw === "string" && raw.trim().length > 0 && raw.trim() !== taskId) {
+          const candidate = raw.trim();
+          const parent = this.getTask(candidate);
+          if (
+            parent &&
+            parent.project_id === task.project_id &&
+            validateParent({
+              taskId,
+              parentId: candidate,
+              getParentId: (id) => this.getTask(id)?.parent_id ?? null,
+            }).ok
+          ) {
+            parentId = candidate;
+          }
+        }
+        sets.push("parent_id = ?");
+        values.push(parentId);
+      }
+      if (has(fields, "position")) {
+        const position = intValue(fields.position);
+        if (position !== undefined) {
+          sets.push("position = ?");
+          values.push(position);
+        }
+      }
+      if (sets.length > 0) {
+        sets.push("updated_at = ?");
+        values.push(timestamp);
+        this.db.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`).run(...values, taskId);
+      }
+    }
+
+    this.syncTaskAssignees(task, doc, timestamp);
+    this.syncTaskTags(task, doc, timestamp);
+    this.syncTaskChecklists(task, doc, timestamp);
+    this.syncTaskComments(task, doc, timestamp, options);
+    if (revocations && previousAssignedUsers.size > 0) {
+      const updatedTask = this.getTask(taskId);
+      const nextAssignedUsers = new Set<string>();
+      if (updatedTask?.responsible_user_id) {
+        nextAssignedUsers.add(updatedTask.responsible_user_id);
+      }
+      const nextAssignees = this.db
+        .prepare("SELECT user_id FROM task_assignees WHERE task_id = ?")
+        .all(taskId) as unknown as { user_id: string }[];
+      for (const row of nextAssignees) {
+        nextAssignedUsers.add(row.user_id);
+      }
+      const unassigned: { taskId: string; userId: string }[] = [];
+      for (const prevUserId of previousAssignedUsers) {
+        if (!nextAssignedUsers.has(prevUserId)) {
+          unassigned.push({ taskId, userId: prevUserId });
+        }
+      }
+      if (unassigned.length > 0) {
+        revocations.taskUnassignedUsers = unassigned;
+      }
+    }
+    return null;
+  }
+
+  private syncTaskAssignees(task: TaskRow, doc: Y.Doc, timestamp: string): void {
+    const array = sharedArray(doc, "assignees");
+    if (!array) {
+      return;
+    }
+    const userIds = parseStringList(array);
+    this.db.prepare("DELETE FROM task_assignees WHERE task_id = ?").run(task.id);
+    const insert = this.db.prepare(
+      "INSERT OR IGNORE INTO task_assignees (task_id, user_id, created_at) VALUES (?, ?, ?)",
+    );
+    for (const userId of userIds) {
+      if (this.isWorkspaceMember(task.workspace_id, userId)) {
+        insert.run(task.id, userId, timestamp);
+      }
+    }
+  }
+
+  private syncTaskTags(task: TaskRow, doc: Y.Doc, timestamp: string): void {
+    const array = sharedArray(doc, "tagIds") ?? sharedArray(doc, "tags");
+    if (!array) {
+      return;
+    }
+    const tagIds = parseStringList(array);
+    this.db.prepare("DELETE FROM task_tags WHERE task_id = ?").run(task.id);
+    const insert = this.db.prepare(
+      "INSERT OR IGNORE INTO task_tags (task_id, tag_id, created_at) VALUES (?, ?, ?)",
+    );
+    const exists = this.db.prepare("SELECT 1 AS ok FROM tags WHERE id = ? AND workspace_id = ?");
+    for (const tagId of tagIds) {
+      if (exists.get(tagId, task.workspace_id) !== undefined) {
+        insert.run(task.id, tagId, timestamp);
+      }
+    }
+  }
+
+  private syncTaskChecklists(task: TaskRow, doc: Y.Doc, timestamp: string): void {
+    const array = sharedArray(doc, "checklists");
+    if (!array) {
+      return;
+    }
+    const seenChecklists = new Set<string>();
+    for (const entry of array.toArray()) {
+      const record = asRecord(entry);
+      if (!record) {
+        continue;
+      }
+      const id = nonEmptyString(record.id);
+      const title = nonEmptyString(record.title);
+      if (!id || !title) {
+        continue;
+      }
+      const existing = this.db
+        .prepare("SELECT id, task_id, title, position, created_at FROM checklists WHERE id = ?")
+        .get(id) as unknown as ChecklistRow | undefined;
+      if (existing && existing.task_id !== task.id) {
+        continue;
+      }
+      const position = intValue(record.position) ?? existing?.position ?? 0;
+      if (existing) {
+        this.db
+          .prepare(
+            "UPDATE checklists SET title = ?, position = ?, updated_at = ? " +
+              "WHERE id = ? AND task_id = ?",
+          )
+          .run(title, position, timestamp, id, task.id);
+      } else {
+        this.db
+          .prepare(
+            "INSERT INTO checklists (id, task_id, title, position, created_at, updated_at) " +
+              "VALUES (?, ?, ?, ?, ?, ?)",
+          )
+          .run(id, task.id, title, position, timestamp, timestamp);
+      }
+      seenChecklists.add(id);
+      this.syncChecklistItems(task, id, record.items, timestamp);
+    }
+    const rows = this.db
+      .prepare("SELECT id FROM checklists WHERE task_id = ?")
+      .all(task.id) as unknown as { id: string }[];
+    const remove = this.db.prepare("DELETE FROM checklists WHERE id = ? AND task_id = ?");
+    for (const row of rows) {
+      if (!seenChecklists.has(row.id)) {
+        remove.run(row.id, task.id);
+      }
+    }
+  }
+
+  private syncChecklistItems(
+    task: TaskRow,
+    checklistId: string,
+    rawItems: unknown,
+    timestamp: string,
+  ): void {
+    const items = toPlain(rawItems);
+    if (!Array.isArray(items)) {
+      return;
+    }
+    const seenItems = new Set<string>();
+    for (const rawItem of items) {
+      const record = asRecord(rawItem);
+      if (!record) {
+        continue;
+      }
+      const id = nonEmptyString(record.id);
+      const title = nonEmptyString(record.title);
+      if (!id || !title) {
+        continue;
+      }
+      const existing = this.db
+        .prepare(
+          "SELECT id, checklist_id, task_id, title, done, position, created_at " +
+            "FROM checklist_items WHERE id = ?",
+        )
+        .get(id) as unknown as ChecklistItemRow | undefined;
+      if (existing && (existing.task_id !== task.id || existing.checklist_id !== checklistId)) {
+        continue;
+      }
+      const done = boolValue(record.done) ?? Number(existing?.done ?? 0) === 1;
+      const position = intValue(record.position) ?? existing?.position ?? 0;
+      if (existing) {
+        this.db
+          .prepare(
+            "UPDATE checklist_items SET title = ?, done = ?, position = ?, updated_at = ? " +
+              "WHERE id = ? AND checklist_id = ? AND task_id = ?",
+          )
+          .run(title, done ? 1 : 0, position, timestamp, id, checklistId, task.id);
+      } else {
+        this.db
+          .prepare(
+            "INSERT INTO checklist_items (id, checklist_id, task_id, title, done, position, " +
+              "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(id, checklistId, task.id, title, done ? 1 : 0, position, timestamp, timestamp);
+      }
+      seenItems.add(id);
+    }
+    const rows = this.db
+      .prepare("SELECT id FROM checklist_items WHERE checklist_id = ? AND task_id = ?")
+      .all(checklistId, task.id) as unknown as { id: string }[];
+    const remove = this.db.prepare(
+      "DELETE FROM checklist_items WHERE id = ? AND checklist_id = ? AND task_id = ?",
+    );
+    for (const row of rows) {
+      if (!seenItems.has(row.id)) {
+        remove.run(row.id, checklistId, task.id);
+      }
+    }
+  }
+
+  private syncTaskComments(
+    task: TaskRow,
+    doc: Y.Doc,
+    timestamp: string,
+    options?: ApplyDocumentOptions,
+  ): void {
+    const array = sharedArray(doc, "comments");
+    if (!array) {
+      return;
+    }
+    const actorFor = (commentId: string): TaskCommentActor | undefined =>
+      options?.commentWriters?.get(commentId) ?? options?.commentActor;
+    const seen = new Set<string>();
+    for (const entry of array.toArray()) {
+      const record = asRecord(entry);
+      if (!record) {
+        continue;
+      }
+      const id = nonEmptyString(record.id);
+      const authorId = nonEmptyString(pick(record, "authorId", "author_id"));
+      const body = nonEmptyString(record.body);
+      if (!id || !authorId || !body || !this.userExists(authorId)) {
+        continue;
+      }
+      const existing = this.db
+        .prepare(
+          "SELECT id, task_id, author_id, body, mentions, created_at, edited_at " +
+            "FROM comments WHERE id = ?",
+        )
+        .get(id) as unknown as CommentRow | undefined;
+      if (existing && existing.task_id !== task.id) {
+        continue;
+      }
+      const rawMentions = record.mentions;
+      const mentions =
+        has(record, "mentions") || rawMentions !== undefined
+          ? jsonListText(rawMentions, "[]")
+          : (existing?.mentions ?? "[]");
+      const createdAt =
+        timestampValue(pick(record, "createdAt", "created_at")) ??
+        existing?.created_at ??
+        timestamp;
+      const editedAt =
+        has(record, "editedAt") || has(record, "edited_at")
+          ? (nullableString(pick(record, "editedAt", "edited_at")) ?? null)
+          : (existing?.edited_at ?? null);
+      const actor = actorFor(id);
+      if (existing) {
+        const existingMentionsNorm = normalizeMentionsText(existing.mentions);
+        const nextMentionsNorm = normalizeMentionsText(mentions);
+        const unchanged =
+          existing.body === body &&
+          existingMentionsNorm === nextMentionsNorm &&
+          (existing.edited_at ?? null) === editedAt;
+        if (unchanged) {
+          seen.add(id);
+          continue;
+        }
+        if (
+          actor &&
+          (!actor.canComment ||
+            existing.author_id !== actor.userId ||
+            authorId !== existing.author_id)
+        ) {
+          seen.add(id);
+          continue;
+        }
+        this.db
+          .prepare(
+            "UPDATE comments SET body = ?, mentions = ?, edited_at = ? " +
+              "WHERE id = ? AND task_id = ?",
+          )
+          .run(body, mentions, editedAt, id, task.id);
+      } else {
+        if (actor && (!actor.canComment || authorId !== actor.userId)) {
+          continue;
+        }
+        this.db
+          .prepare(
+            "INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, " +
+              "edited_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(id, task.id, authorId, body, mentions, createdAt, editedAt);
+      }
+      seen.add(id);
+    }
+    const rows = this.db
+      .prepare("SELECT id, author_id FROM comments WHERE task_id = ?")
+      .all(task.id) as unknown as { id: string; author_id: string }[];
+    const remove = this.db.prepare("DELETE FROM comments WHERE id = ? AND task_id = ?");
+    for (const row of rows) {
+      if (seen.has(row.id)) {
+        continue;
+      }
+      if (options?.deletableCommentIds && !options.deletableCommentIds.has(row.id)) {
+        continue;
+      }
+      const actor = actorFor(row.id);
+      if (
+        actor &&
+        (!actor.canComment || (row.author_id !== actor.userId && !actor.canModerateComments))
+      ) {
+        continue;
+      }
+      remove.run(row.id, task.id);
+    }
+  }
+
+  private applyView(viewId: string, doc: Y.Doc, timestamp: string): string | null {
+    const metaType = sharedMap(doc, "meta");
+    if (!metaType) {
+      return null;
+    }
+    const meta = asRecord(metaType);
+    if (!meta) {
+      return null;
+    }
+    const existing = this.db
+      .prepare(
+        "SELECT id, workspace_id, scope_kind, scope_project_ids, kind, name, grouping_field, " +
+          "filters, sort, hidden_columns, column_order, pinned, created_by, created_at, " +
+          "updated_at FROM saved_views WHERE id = ?",
+      )
+      .get(viewId) as unknown as SavedViewRow | undefined;
+    const workspaceId =
+      existing?.workspace_id ?? nonEmptyString(pick(meta, "workspaceId", "workspace_id"));
+    if (!workspaceId) {
+      return "missing_entity";
+    }
+    const workspace = this.getWorkspace(workspaceId);
+    if (!workspace) {
+      return "missing_entity";
+    }
+    if (workspace.kind !== "team") {
+      return "not_team";
+    }
+
+    if (!existing) {
+      const name = nonEmptyString(meta.name);
+      const kind = plainString(meta.kind);
+      const scopeKind = plainString(pick(meta, "scopeKind", "scope_kind"));
+      const createdBy = nonEmptyString(pick(meta, "createdBy", "created_by"));
+      if (
+        !name ||
+        !kind ||
+        !VIEW_KINDS.has(kind) ||
+        !scopeKind ||
+        !VIEW_SCOPE_KINDS.has(scopeKind) ||
+        !createdBy ||
+        !this.userExists(createdBy)
+      ) {
+        return "missing_entity";
+      }
+      const groupedRaw = pick(meta, "groupingField", "grouping_field");
+      const groupingField =
+        has(meta, "groupingField") || has(meta, "grouping_field")
+          ? (nullableString(groupedRaw) ?? null)
+          : null;
+      const pinned = boolValue(meta.pinned) ?? false;
+      this.db
+        .prepare(
+          "INSERT INTO saved_views (id, workspace_id, scope_kind, scope_project_ids, kind, " +
+            "name, grouping_field, filters, sort, hidden_columns, column_order, pinned, " +
+            "created_by, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          viewId,
+          workspaceId,
+          scopeKind,
+          jsonListText(pick(meta, "scopeProjectIds", "scope_project_ids"), "[]"),
+          kind,
+          name,
+          groupingField,
+          jsonObjectText(meta.filters, "{}"),
+          jsonListText(meta.sort, "[]"),
+          jsonListText(pick(meta, "hiddenColumns", "hidden_columns"), "[]"),
+          jsonListText(pick(meta, "columnOrder", "column_order"), "[]"),
+          pinned ? 1 : 0,
+          createdBy,
+          timestampValue(pick(meta, "createdAt", "created_at")) ?? timestamp,
+          timestamp,
+        );
+      return null;
+    }
+
+    const sets: string[] = [];
+    const values: SqlValue[] = [];
+    if (has(meta, "workspaceId") || has(meta, "workspace_id")) {
+      const nextWorkspaceId = nonEmptyString(pick(meta, "workspaceId", "workspace_id"));
+      if (nextWorkspaceId && this.getWorkspace(nextWorkspaceId)?.kind === "team") {
+        sets.push("workspace_id = ?");
+        values.push(nextWorkspaceId);
+      }
+    }
+    if (has(meta, "scopeKind") || has(meta, "scope_kind")) {
+      const scopeKind = plainString(pick(meta, "scopeKind", "scope_kind"));
+      if (scopeKind && VIEW_SCOPE_KINDS.has(scopeKind)) {
+        sets.push("scope_kind = ?");
+        values.push(scopeKind);
+      }
+    }
+    if (has(meta, "scopeProjectIds") || has(meta, "scope_project_ids")) {
+      sets.push("scope_project_ids = ?");
+      values.push(jsonListText(pick(meta, "scopeProjectIds", "scope_project_ids"), "[]"));
+    }
+    if (has(meta, "kind")) {
+      const kind = plainString(meta.kind);
+      if (kind && VIEW_KINDS.has(kind)) {
+        sets.push("kind = ?");
+        values.push(kind);
+      }
+    }
+    if (has(meta, "name")) {
+      const name = nonEmptyString(meta.name);
+      if (name !== undefined) {
+        sets.push("name = ?");
+        values.push(name);
+      }
+    }
+    if (has(meta, "groupingField") || has(meta, "grouping_field")) {
+      const groupingField = nullableString(pick(meta, "groupingField", "grouping_field"));
+      if (groupingField !== undefined) {
+        sets.push("grouping_field = ?");
+        values.push(groupingField);
+      }
+    }
+    if (has(meta, "filters")) {
+      sets.push("filters = ?");
+      values.push(jsonObjectText(meta.filters, "{}"));
+    }
+    if (has(meta, "sort")) {
+      sets.push("sort = ?");
+      values.push(jsonListText(meta.sort, "[]"));
+    }
+    if (has(meta, "hiddenColumns") || has(meta, "hidden_columns")) {
+      sets.push("hidden_columns = ?");
+      values.push(jsonListText(pick(meta, "hiddenColumns", "hidden_columns"), "[]"));
+    }
+    if (has(meta, "columnOrder") || has(meta, "column_order")) {
+      sets.push("column_order = ?");
+      values.push(jsonListText(pick(meta, "columnOrder", "column_order"), "[]"));
+    }
+    if (has(meta, "pinned")) {
+      const pinned = boolValue(meta.pinned);
+      if (pinned !== undefined) {
+        sets.push("pinned = ?");
+        values.push(pinned ? 1 : 0);
+      }
+    }
+    if (has(meta, "createdBy") || has(meta, "created_by")) {
+      const createdBy = nonEmptyString(pick(meta, "createdBy", "created_by"));
+      if (createdBy && this.userExists(createdBy)) {
+        sets.push("created_by = ?");
+        values.push(createdBy);
+      }
+    }
+    if (sets.length > 0) {
+      sets.push("updated_at = ?");
+      values.push(timestamp);
+      this.db
+        .prepare(`UPDATE saved_views SET ${sets.join(", ")} WHERE id = ?`)
+        .run(...values, viewId);
+    }
+    return null;
+  }
+}
+
+export const materializeDocument = (
+  db: DatabaseSync,
+  documentName: string,
+  documentOrState: Y.Doc | Uint8Array,
+  now?: () => Date,
+): MaterializeDocumentResult =>
+  new SyncMaterializer({ db, now }).materializeDocument(documentName, documentOrState);
+
+export const rebuildDocument = (
+  db: DatabaseSync,
+  documentName: string,
+  now?: () => Date,
+): MaterializeDocumentResult => new SyncMaterializer({ db, now }).rebuildDocument(documentName);
+
+export const rebuildAll = (db: DatabaseSync, now?: () => Date): RebuildResult =>
+  new SyncMaterializer({ db, now }).rebuildAll();
+
+export const syncDocumentFromReadModel = (
+  db: DatabaseSync,
+  documentName: string,
+  now?: () => Date,
+): boolean => new SyncMaterializer({ db, now }).syncDocumentFromReadModel(documentName);

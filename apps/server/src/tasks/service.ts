@@ -35,6 +35,7 @@ import {
 } from "@kanset/shared";
 import { HttpError } from "../errors";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
+import { SyncMaterializer } from "../sync/materializer";
 import type { SyncAccessRevoker } from "../sync/registry";
 
 export type TaskErrorCode =
@@ -476,12 +477,20 @@ export class TaskService {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
   private readonly revoker?: SyncAccessRevoker;
+  private readonly syncMaterializer: SyncMaterializer;
   private transactionDepth = 0;
 
   constructor({ db, now, revoker }: TaskServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
+    this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
+  }
+
+  private syncSnapshot(documentName: string): void {
+    if (this.transactionDepth === 0) {
+      this.syncMaterializer.syncDocumentFromReadModel(documentName);
+    }
   }
 
   private nowIso(): string {
@@ -1386,7 +1395,7 @@ export class TaskService {
     const hidden = input.hidden === undefined ? false : unwrap(validateBoolean(input.hidden));
     this.ensureDefaultColumns(projectId);
 
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const columnId = randomUUID();
       const createdAt = this.nowIso();
       const resolvedPosition = position ?? this.nextColumnPosition(projectId);
@@ -1425,6 +1434,8 @@ export class TaskService {
       const doneColumnId = this.findDoneColumn(projectId)?.id ?? null;
       return toColumnDto(row, doneColumnId);
     });
+    this.syncSnapshot(`project:${projectId}`);
+    return result;
   }
 
   updateColumn(
@@ -1456,7 +1467,7 @@ export class TaskService {
     }
     this.ensureDefaultColumns(projectId);
 
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const currentProject = this.getProjectRow(projectId);
       if (!currentProject) {
         throw new TaskError("project_not_found", 404);
@@ -1527,6 +1538,8 @@ export class TaskService {
       const nextDoneColumnId = this.findDoneColumn(projectId)?.id ?? null;
       return toColumnDto(this.assertColumn(projectId, columnId), nextDoneColumnId);
     });
+    this.syncSnapshot(`project:${projectId}`);
+    return result;
   }
 
   reorderColumns(userId: string, projectId: string, input: ReorderColumnsInput): ColumnDto[] {
@@ -1534,7 +1547,7 @@ export class TaskService {
     const columnIds = unwrap(validateIdList(input.columnIds));
     this.ensureDefaultColumns(projectId);
 
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const existing = this.loadColumnRows(projectId);
       const byId = new Map(existing.map((column) => [column.id, column]));
       const ordered: string[] = [];
@@ -1560,6 +1573,8 @@ export class TaskService {
       const doneColumnId = this.findDoneColumn(projectId)?.id ?? null;
       return this.loadColumnRows(projectId).map((column) => toColumnDto(column, doneColumnId));
     });
+    this.syncSnapshot(`project:${projectId}`);
+    return result;
   }
 
   deleteColumn(
@@ -1574,7 +1589,7 @@ export class TaskService {
       moveToRaw === undefined || moveToRaw === null ? null : parseRequiredId(moveToRaw);
     this.ensureDefaultColumns(projectId);
 
-    this.transaction(() => {
+    const movedTaskIds = this.transaction(() => {
       const { project, permissions } = this.requireBoardManager(userId, projectId);
       const column = this.getColumnRow(projectId, columnId);
       if (!column) {
@@ -1631,7 +1646,12 @@ export class TaskService {
           .prepare("UPDATE projects SET board_done_column_id = NULL, updated_at = ? WHERE id = ?")
           .run(now, projectId);
       }
+      return movedTasks.map((task) => task.id);
     });
+    this.syncSnapshot(`project:${projectId}`);
+    for (const taskId of movedTaskIds) {
+      this.syncSnapshot(`task:${taskId}`);
+    }
   }
 
   listTags(userId: string, workspaceId: string): TagDto[] {
@@ -1705,7 +1725,7 @@ export class TaskService {
     if (member.role !== "owner" && member.role !== "admin") {
       throw new TaskError("forbidden", 403);
     }
-    this.transaction(() => {
+    const affectedTaskIds = this.transaction(() => {
       const current = this.getTagRow(workspaceId, tagId);
       if (!current) {
         throw new TaskError("tag_not_found", 404);
@@ -1748,7 +1768,11 @@ export class TaskService {
           });
         }
       }
+      return updates.map((update) => update.taskId);
     });
+    for (const taskId of affectedTaskIds) {
+      this.syncSnapshot(`task:${taskId}`);
+    }
   }
 
   listTasks(
@@ -2144,6 +2168,7 @@ export class TaskService {
       });
       return this.getTaskDtoOrThrow(userId, taskId);
     });
+    this.syncSnapshot(`task:${taskId}`);
     for (const removedUserId of removedAssignedUserIds) {
       this.revoker?.revokeUserOnTask(taskId, removedUserId);
     }
@@ -2153,7 +2178,7 @@ export class TaskService {
   completeTask(userId: string, taskId: string): TaskDto {
     const initial = this.requireTaskEdit(userId, taskId);
     this.ensureDefaultColumns(initial.project.id);
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { task, project } = this.requireTaskEdit(userId, taskId);
       const now = this.nowIso();
       const doneColumn = this.findDoneColumn(project.id);
@@ -2182,12 +2207,14 @@ export class TaskService {
       });
       return this.getTaskDtoOrThrow(userId, taskId);
     });
+    this.syncSnapshot(`task:${taskId}`);
+    return result;
   }
 
   uncompleteTask(userId: string, taskId: string): TaskDto {
     const initial = this.requireTaskEdit(userId, taskId);
     this.ensureDefaultColumns(initial.project.id);
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { task, project } = this.requireTaskEdit(userId, taskId);
       const now = this.nowIso();
       let nextColumnId = task.column_id;
@@ -2226,10 +2253,12 @@ export class TaskService {
       });
       return this.getTaskDtoOrThrow(userId, taskId);
     });
+    this.syncSnapshot(`task:${taskId}`);
+    return result;
   }
 
   archiveTask(userId: string, taskId: string): TaskDto {
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { task, project } = this.requireTaskEdit(userId, taskId);
       if (task.archived_at !== null) {
         return this.toTaskDto(userId, task);
@@ -2248,10 +2277,12 @@ export class TaskService {
       });
       return this.getTaskDtoOrThrow(userId, taskId);
     });
+    this.syncSnapshot(`task:${taskId}`);
+    return result;
   }
 
   unarchiveTask(userId: string, taskId: string): TaskDto {
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { task, project } = this.requireTaskEdit(userId, taskId);
       if (task.archived_at === null) {
         return this.toTaskDto(userId, task);
@@ -2270,11 +2301,14 @@ export class TaskService {
       });
       return this.getTaskDtoOrThrow(userId, taskId);
     });
+    this.syncSnapshot(`task:${taskId}`);
+    return result;
   }
 
   deleteTask(userId: string, taskId: string, options: DeleteTaskOptions = {}): void {
     const hard = parseBooleanOption(options.hard) ?? false;
     let hardDeleted = false;
+    let detachedChildIds: string[] = [];
     this.transaction(() => {
       const { task, project, permissions, isAssigned } = this.requireTaskContext(userId, taskId);
       if (hard) {
@@ -2310,6 +2344,7 @@ export class TaskService {
               changes: { parentId: { from: taskId, to: null } },
             });
           }
+          detachedChildIds = childRows.map((child) => child.id);
         }
         this.recordActivity({
           workspaceId: project.workspace_id,
@@ -2349,6 +2384,10 @@ export class TaskService {
         },
       });
     });
+    this.syncSnapshot(`task:${taskId}`);
+    for (const childId of detachedChildIds) {
+      this.syncSnapshot(`task:${childId}`);
+    }
     if (hardDeleted) {
       this.revoker?.revokeTask(taskId);
     }
@@ -2369,7 +2408,7 @@ export class TaskService {
   }
 
   createChecklist(userId: string, taskId: string, input: CreateChecklistInput): ChecklistDto {
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { project } = this.requireTaskEdit(userId, taskId);
       const title = unwrap(validateChecklistTitle(input.title));
       const position =
@@ -2394,6 +2433,8 @@ export class TaskService {
       });
       return this.toChecklistDto(this.getChecklistRow(taskId, checklistId) as ChecklistRow);
     });
+    this.syncSnapshot(`task:${taskId}`);
+    return result;
   }
 
   updateChecklist(
@@ -2402,7 +2443,7 @@ export class TaskService {
     checklistId: string,
     input: UpdateChecklistInput,
   ): ChecklistDto {
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { project } = this.requireTaskEdit(userId, taskId);
       const current = this.getChecklistRow(taskId, checklistId);
       if (!current) {
@@ -2440,6 +2481,8 @@ export class TaskService {
       });
       return this.toChecklistDto(this.getChecklistRow(taskId, checklistId) as ChecklistRow);
     });
+    this.syncSnapshot(`task:${taskId}`);
+    return result;
   }
 
   deleteChecklist(userId: string, taskId: string, checklistId: string): void {
@@ -2461,6 +2504,7 @@ export class TaskService {
         .prepare("DELETE FROM checklists WHERE task_id = ? AND id = ?")
         .run(taskId, checklistId);
     });
+    this.syncSnapshot(`task:${taskId}`);
   }
 
   listChecklistItems(userId: string, taskId: string, checklistId: string): ChecklistItem[] {
@@ -2477,7 +2521,7 @@ export class TaskService {
     checklistId: string,
     input: CreateChecklistItemInput,
   ): ChecklistItem {
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { project } = this.requireTaskEdit(userId, taskId);
       if (!this.getChecklistRow(taskId, checklistId)) {
         throw new TaskError("checklist_not_found", 404);
@@ -2512,6 +2556,8 @@ export class TaskService {
         this.getChecklistItemRow(taskId, checklistId, itemId) as ChecklistItemRow,
       );
     });
+    this.syncSnapshot(`task:${taskId}`);
+    return result;
   }
 
   updateChecklistItem(
@@ -2521,7 +2567,7 @@ export class TaskService {
     itemId: string,
     input: UpdateChecklistItemInput,
   ): ChecklistItem {
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { project } = this.requireTaskEdit(userId, taskId);
       if (!this.getChecklistRow(taskId, checklistId)) {
         throw new TaskError("checklist_not_found", 404);
@@ -2569,6 +2615,8 @@ export class TaskService {
         this.getChecklistItemRow(taskId, checklistId, itemId) as ChecklistItemRow,
       );
     });
+    this.syncSnapshot(`task:${taskId}`);
+    return result;
   }
 
   deleteChecklistItem(userId: string, taskId: string, checklistId: string, itemId: string): void {
@@ -2593,6 +2641,7 @@ export class TaskService {
         .prepare("DELETE FROM checklist_items WHERE task_id = ? AND checklist_id = ? AND id = ?")
         .run(taskId, checklistId, itemId);
     });
+    this.syncSnapshot(`task:${taskId}`);
   }
 
   listComments(userId: string, taskId: string): CommentDto[] {
@@ -2607,7 +2656,7 @@ export class TaskService {
   }
 
   createComment(userId: string, taskId: string, input: CreateCommentInput): CommentDto {
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { project, permissions, isAssigned } = this.requireTaskContext(userId, taskId);
       if (!permissions.can("comment", isAssigned)) {
         throw new TaskError("forbidden", 403);
@@ -2635,6 +2684,8 @@ export class TaskService {
       });
       return this.toCommentDto(this.getCommentRow(taskId, commentId) as CommentRow);
     });
+    this.syncSnapshot(`task:${taskId}`);
+    return result;
   }
 
   updateComment(
@@ -2643,7 +2694,7 @@ export class TaskService {
     commentId: string,
     input: UpdateCommentInput,
   ): CommentDto {
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { project, permissions, isAssigned } = this.requireTaskContext(userId, taskId);
       const current = this.getCommentRow(taskId, commentId);
       if (!current) {
@@ -2684,6 +2735,8 @@ export class TaskService {
       });
       return this.toCommentDto(this.getCommentRow(taskId, commentId) as CommentRow);
     });
+    this.syncSnapshot(`task:${taskId}`);
+    return result;
   }
 
   deleteComment(userId: string, taskId: string, commentId: string): void {
@@ -2710,6 +2763,7 @@ export class TaskService {
       });
       this.db.prepare("DELETE FROM comments WHERE task_id = ? AND id = ?").run(taskId, commentId);
     });
+    this.syncSnapshot(`task:${taskId}`);
   }
 
   listTaskActivity(userId: string, taskId: string): ActivityEventDto[] {

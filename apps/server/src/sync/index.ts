@@ -9,7 +9,24 @@ export {
   type SyncDocumentAccessDenied,
 } from "./acl";
 export { SyncGateway, type SyncGatewayOptions } from "./gateway";
-export { InMemorySyncPersistence, type SyncPersistence } from "./persistence";
+export {
+  materializeDocument,
+  rebuildAll,
+  rebuildDocument,
+  syncDocumentFromReadModel,
+  SyncMaterializer,
+  type MaterializeDocumentResult,
+  type RebuildResult,
+  type RebuildSkip,
+  type SyncMaterializerOptions,
+} from "./materializer";
+export {
+  InMemorySyncPersistence,
+  SqliteSyncPersistence,
+  syncStateChecksum,
+  type SqliteSyncPersistenceOptions,
+  type SyncPersistence,
+} from "./persistence";
 export {
   ConnectionRegistry,
   type SyncAccessRevoker,

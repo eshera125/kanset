@@ -376,4 +376,19 @@ export const migrations: readonly Migration[] = [
       CREATE INDEX idx_saved_views_created_by ON saved_views (created_by);
     `,
   },
+  {
+    version: 7,
+    name: "yjs_document_store",
+    sql: `
+      CREATE TABLE yjs_documents (
+        document_name TEXT PRIMARY KEY,
+        state BLOB NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+        checksum TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+
+      CREATE INDEX idx_yjs_documents_updated_at ON yjs_documents (updated_at);
+    `,
+  },
 ];

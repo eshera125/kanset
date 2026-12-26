@@ -36,6 +36,7 @@ spec is normative; this log explains the reasoning.
 | D29 | Tasks: migration v5; lazy default columns; atomic PREFIX-N IDs; role and own_only checks.                                                                                                |
 | D30 | Views: migration v6 (saved_views, columns.hidden); subset multi-project view access; sub-project scope deferred; board move via updateTask; virtual My tasks.                            |
 | D31 | Sync: Hocuspocus on `/sync` (HTTP upgrade), per-entity docs, ACL (workspace/project/task, note/view reserved), read-only viewers, own_only, live revocation, persistence hook.           |
+| D32 | Phase 1.6b: SQLite Yjs store `yjs_documents` (v7), atomic `BEGIN IMMEDIATE` save+materialize, `SyncMaterializer` mappings and rebuild.                                                   |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -265,3 +266,62 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
   Hocuspocus `onLoadDocument`/`onStoreDocument` as the extension point for Phase 1.6b
   materializer/SQLite read models. No SQLite Yjs store, materializer, client IndexedDB,
   E2EE relay or UI is added in this phase.
+
+## D32: SQLite Yjs store, read-model materializer and rebuild
+
+- **Storage (migration v7)**: table `yjs_documents` with columns
+  `document_name TEXT PRIMARY KEY`, `state BLOB NOT NULL`,
+  `version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)`, `checksum TEXT NOT NULL`,
+  `updated_at TEXT NOT NULL`, plus an index on `updated_at`. `state` is the full Yjs state
+  (`Y.encodeStateAsUpdate(document)`), `checksum` is SHA-256 hex of the BLOB, `version`
+  increments on every save. `SqliteSyncPersistence` is the default gateway persistence;
+  `InMemorySyncPersistence` remains available through the `persistence` option. Loading a
+  missing row, a checksum mismatch, a non-BLOB/empty value or invalid Yjs bytes returns
+  `null`/is ignored instead of crashing document load. `clear()` removes one or all rows.
+- **Atomic save and materialize**: `SqliteSyncPersistence.saveWithCallback` executes the
+  `yjs_documents` upsert and the materializer on the same `DatabaseSync` connection inside
+  one manual `BEGIN IMMEDIATE`/`COMMIT` transaction (D25); a materialization failure rolls
+  back the saved state. The gateway persists on Hocuspocus `onStoreDocument` (default
+  `debounce=2000ms`, configurable via `debounce`/`maxDebounce`) and flushes pending dirty
+  documents in `destroy()`, so a new gateway instance on the same database reloads state.
+  Dirty tracking uses the authenticated writer context (`onChange`): read-only, unauthorized
+  and reserved `view:` connections never persist or materialize; the current ACL is
+  re-checked before saving. `view:` stays closed in WS ACL and is materialized only by the
+  materializer/rebuild API.
+- **Canonical Yjs document shapes** (camelCase map keys matching DTO/table fields):
+  - `workspace:<id>`: `meta` map with `name`, `color`, `icon`. Only existing **team**
+    workspaces are updated; owner/members/groups/invites are never touched.
+  - `project:<id>`: `meta` map with `name`, `color`, `icon`, `prefix`, `description`,
+    `background`, `archivedAt` (or `archived`), `workspaceId`/`boardDefaultGroupField`/
+    `boardDoneColumnId` (for creation/fallbacks); optional `board` map with
+    `defaultGroupField`, `doneColumnId`; `columns` Y.Array of maps with `id`, `name`,
+    `color`, `position`, `isDoneColumn`, `hidden`; `roles` Y.Array of maps with `id`,
+    `name`, `preset` (`manager|member|viewer` or `null`), `flags` (the snake_case
+    permission flags) and `ownOnly`. When a shared type is absent its SQLite rows are left
+    untouched; when present, its collection is upserted and extra child rows are removed
+    (columns by project; custom unreferenced roles only — referenced/builtin roles, members
+    and auth rows are preserved so `ON DELETE RESTRICT` and ACL reads stay intact).
+  - `task:<id>`: `fields` map with `title`, `description`, `columnId` (or `status`),
+    `priority`, `dueDate`, `dueTime`, `completedAt`, `archivedAt` (or `archived`),
+    `responsible`/`responsibleUserId`, `parentId`, `position` (plus `projectId`, `humanId`,
+    `createdBy`, `createdAt` to recreate a missing row); optional `assignees` Y.Array of user
+    ids; `tagIds` (or `tags`) Y.Array of tag ids; `checklists` Y.Array of maps with `id`,
+    `title`, `position`, nested `items` array/Y.Array of `id`, `title`, `done`, `position`;
+    `comments` Y.Array of maps with `id`, `authorId`, `body`, `mentions`, `createdAt`,
+    `editedAt`. Base fields upsert `tasks`; present child arrays replace/sync
+    `task_assignees`, `task_tags`, `checklists`, `checklist_items`, `comments` idempotently.
+    Unknown user/tag/column/parent references are skipped or nulled instead of violating
+    FKs.
+  - `view:<id>`: `meta` map with `workspaceId`, `scopeKind`, `scopeProjectIds`, `kind`,
+    `name`, `groupingField`, `filters`, `sort`, `hiddenColumns`, `columnOrder`, `pinned`,
+    `createdBy`. Upserts `saved_views` (team workspace only) with JSON-encoded list/object
+    columns.
+  - `note:<id>` is not materialized in this phase.
+- **Materializer/rebuild API**: `apps/server/src/sync/materializer.ts` exports
+  `SyncMaterializer` (also available as `gateway.materializer`) plus `materializeDocument`,
+  `rebuildDocument` and `rebuildAll`; gateway exposes `rebuildDocument`/`rebuildAll`.
+  `rebuildAll` replays stored `yjs_documents` in `workspace → project → task → view` order
+  (per-document savepoint), overwriting derived fields and syncing children idempotently
+  without deleting workspaces/projects or auth tables; corrupt/invalid documents are
+  reported in `skipped` and do not abort the rest. `rebuildDocument` replays one stored
+  document; `materializeDocument` applies an explicit Y.Doc/update (transactional).
