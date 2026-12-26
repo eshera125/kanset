@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type {
   BoardGroupDto,
-  BoardGroupField,
+  BoardGroupingField,
   ColumnDto,
   ProjectPermissionsDto,
   TaskDto,
@@ -16,7 +16,7 @@ import {
 
 interface BoardViewProps {
   groups: BoardGroupDto[];
-  groupBy: BoardGroupField;
+  groupBy: BoardGroupingField;
   members: WorkspaceMemberDto[];
   permissionsByProject: Readonly<Record<string, ProjectPermissionsDto | undefined>>;
   columnsByProject: Readonly<Record<string, readonly Pick<ColumnDto, "id">[] | undefined>>;

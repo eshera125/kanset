@@ -372,6 +372,33 @@ describe("view utils", () => {
       tags,
     });
     expect(tagOptions.map((option) => option.key)).toEqual(["tag-a", "tag-b", "none"]);
+
+    const customBoard: BoardDto = {
+      projectId: "p-1",
+      groupBy: "field:stage",
+      boardSettings: { defaultGroupField: "status", doneColumnId: null },
+      columns: [
+        makeGroup({ id: "value:low", key: "value:low", kind: "value", title: "Low" }),
+        makeGroup({ id: "none", key: "none", kind: "value", title: "No value" }),
+      ],
+    };
+    const customOptions = buildBoardHiddenColumnOptions({
+      groupBy: "field:stage",
+      activeBoard: customBoard,
+      columns,
+      members,
+      tags,
+    });
+    expect(customOptions.map((option) => option.key)).toEqual(["value:low", "none"]);
+    expect(
+      buildBoardHiddenColumnOptions({
+        groupBy: "field:stage",
+        activeBoard: statusBoard,
+        columns,
+        members,
+        tags,
+      }),
+    ).toEqual([]);
   });
 
   it("builds board/move requests for all grouping fields", () => {
@@ -416,6 +443,14 @@ describe("view utils", () => {
     expect(
       buildBoardMoveRequest(task, "responsible", "none", makeGroup({ key: "u-3", kind: "value" })),
     ).toEqual({ taskId: "t-1", groupBy: "responsible", responsibleUserId: "u-3" });
+    expect(
+      buildBoardMoveRequest(
+        task,
+        "field:stage",
+        "value:low",
+        makeGroup({ key: "value:high", kind: "value" }),
+      ),
+    ).toBeNull();
   });
 
   it("collects descendant ids and checks view management permissions", () => {

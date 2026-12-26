@@ -1,9 +1,11 @@
 import {
+  isCustomFieldGroupField,
   makeProjectPermissionFlags,
   TASK_PRIORITIES,
   type BoardDto,
   type BoardGroupDto,
   type BoardGroupField,
+  type BoardGroupingField,
   type BoardMoveRequest,
   type ColumnDto,
   type CreateSavedViewRequest,
@@ -619,7 +621,7 @@ export interface HiddenColumnOption {
 }
 
 export interface BoardHiddenColumnOptionsInput {
-  groupBy: BoardGroupField;
+  groupBy: BoardGroupingField;
   activeBoard: BoardDto | null;
   columns: readonly ColumnDto[];
   members: readonly WorkspaceMemberDto[];
@@ -642,6 +644,9 @@ export const buildBoardHiddenColumnOptions = (
     for (const group of activeBoard.columns) {
       add(group.key, group.title);
     }
+  }
+  if (isCustomFieldGroupField(groupBy)) {
+    return options;
   }
   if (groupBy === "status") {
     for (const column of columns) {
@@ -690,8 +695,8 @@ export const pruneHiddenColumns = (
 
 export interface ResolveDialogHiddenColumnsInput {
   kind: "board" | "table";
-  groupingField: BoardGroupField;
-  previousGroupingField: BoardGroupField | null;
+  groupingField: BoardGroupingField;
+  previousGroupingField: BoardGroupingField | null;
   hiddenColumns: readonly string[];
   options: readonly HiddenColumnOption[];
 }
@@ -730,11 +735,14 @@ export const resolveTaskFlagsByProject = (
 
 export const buildBoardMoveRequest = (
   task: TaskDto,
-  groupBy: BoardGroupField,
+  groupBy: BoardGroupingField,
   sourceKey: string,
   target: BoardGroupDto,
   columnsByProject?: Readonly<Record<string, readonly Pick<ColumnDto, "id">[] | undefined>>,
 ): BoardMoveRequest | null => {
+  if (isCustomFieldGroupField(groupBy)) {
+    return null;
+  }
   if (groupBy === "status") {
     if (target.kind !== "column") {
       return null;

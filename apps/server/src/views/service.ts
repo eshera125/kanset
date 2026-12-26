@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  customFieldIdFromGroupField,
   isBoardNoneKey,
+  isCustomFieldGroupField,
   validateBoardGroupField,
   validateColumnOrder,
+  validateFieldOptions,
   validateHiddenColumns,
   validateIdList,
   validatePinned,
@@ -18,6 +21,8 @@ import {
   type BoardDto,
   type BoardGroupDto,
   type BoardGroupField,
+  type BoardGroupingField,
+  type FieldType,
   type SavedViewDto,
   type SavedViewTasksResponse,
   type TaskDto,
@@ -142,6 +147,14 @@ interface SavedViewRow {
   updated_at: string;
 }
 
+interface CustomFieldRow {
+  id: string;
+  workspace_id: string;
+  name: string;
+  type: string;
+  options: string;
+}
+
 interface WorkspaceCaller {
   workspaceId: string;
   role: WorkspaceRole;
@@ -186,6 +199,14 @@ const PRIORITY_GROUPS: readonly {
   { key: "low", title: "Low", color: "#30a46c" },
   { key: "none", title: "No priority", color: null },
 ];
+
+const CUSTOM_FIELD_NONE_GROUP_KEY = "none";
+const CUSTOM_FIELD_VALUE_KEY_PREFIX = "value:";
+
+const toCustomFieldValueGroupKey = (rawKey: string): string =>
+  rawKey === CUSTOM_FIELD_NONE_GROUP_KEY || rawKey.startsWith(CUSTOM_FIELD_VALUE_KEY_PREFIX)
+    ? `${CUSTOM_FIELD_VALUE_KEY_PREFIX}${rawKey}`
+    : rawKey;
 
 const compareText = (left: string, right: string): number =>
   left < right ? -1 : left > right ? 1 : 0;
@@ -430,7 +451,7 @@ export class ViewsService {
     return parsed.ok ? parsed.value : [];
   }
 
-  private parseRowGroupingField(raw: string | null): BoardGroupField | null {
+  private parseRowGroupingField(raw: string | null): BoardGroupingField | null {
     if (raw === null) {
       return null;
     }
@@ -529,7 +550,7 @@ export class ViewsService {
       scopeProjectIds,
       kind: row.kind as ViewKind,
       name: row.name,
-      groupingField: this.parseRowGroupingField(row.grouping_field),
+      groupingField: this.parseRowGroupingField(row.grouping_field) as BoardGroupField | null,
       filters,
       sort: this.parseRowSort(row.sort),
       hiddenColumns: this.parseRowStringList(row.hidden_columns, "hiddenColumns"),
@@ -615,8 +636,8 @@ export class ViewsService {
   private validateGroupingField(
     kind: ViewKind,
     raw: unknown,
-    fallback: BoardGroupField | null,
-  ): BoardGroupField | null {
+    fallback: BoardGroupingField | null,
+  ): BoardGroupingField | null {
     if (raw === undefined) {
       return kind === "board" ? fallback : null;
     }
@@ -927,6 +948,19 @@ export class ViewsService {
     return names;
   }
 
+  private loadWorkspaceMemberIds(workspaceId: string, userIds: readonly string[]): Set<string> {
+    const members = new Set<string>();
+    const statement = this.db.prepare(
+      "SELECT 1 AS member FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+    );
+    for (const userId of userIds) {
+      if (statement.get(workspaceId, userId) !== undefined) {
+        members.add(userId);
+      }
+    }
+    return members;
+  }
+
   private loadWorkspaceTags(
     workspaceId: string,
     tagIds: readonly string[],
@@ -965,9 +999,171 @@ export class ViewsService {
     };
   }
 
-  private groupBoardTasks(input: {
+  private resolveCustomFieldForGrouping(
+    projectId: string,
+    workspaceId: string,
+    groupBy: BoardGroupingField,
+  ): CustomFieldRow | undefined {
+    const fieldId = customFieldIdFromGroupField(groupBy);
+    if (!fieldId) {
+      return undefined;
+    }
+    return this.db
+      .prepare(
+        "SELECT f.id, f.workspace_id, f.name, f.type, f.options FROM sticker_definitions f " +
+          "JOIN project_field_settings s ON s.field_id = f.id AND s.workspace_id = f.workspace_id " +
+          "WHERE f.id = ? AND f.workspace_id = ? AND s.project_id = ? AND f.archived_at IS NULL",
+      )
+      .get(fieldId, workspaceId, projectId) as unknown as CustomFieldRow | undefined;
+  }
+
+  private loadCustomFieldValues(projectId: string, fieldId: string): Map<string, unknown> {
+    const rows = this.db
+      .prepare(
+        "SELECT v.task_id, v.value FROM task_field_values v " +
+          "JOIN tasks t ON t.id = v.task_id WHERE t.project_id = ? AND v.field_id = ?",
+      )
+      .all(projectId, fieldId) as unknown as { task_id: string; value: string }[];
+    const values = new Map<string, unknown>();
+    for (const row of rows) {
+      const parsed = this.parseJsonValue(row.value);
+      if (parsed !== null && parsed !== undefined) {
+        values.set(row.task_id, parsed);
+      }
+    }
+    return values;
+  }
+
+  private groupBoardTasksByCustomField(input: {
     workspaceId: string;
-    groupBy: BoardGroupField;
+    field: CustomFieldRow;
+    tasks: readonly TaskDto[];
+    values: Map<string, unknown>;
+  }): BoardGroupDto[] {
+    const { workspaceId, field, tasks, values } = input;
+    const typeResult = validateFieldOptions(
+      this.parseJsonValue(field.options),
+      field.type as FieldType,
+    );
+    const options = typeResult.ok ? typeResult.value : [];
+    const groups: BoardGroupDto[] = [];
+    const noneTasks: TaskDto[] = [];
+    const valueOf = (task: TaskDto): unknown => values.get(task.id);
+    if (field.type === "select" || field.type === "multi_select") {
+      const byOption = new Map<string, TaskDto[]>();
+      for (const option of options) {
+        byOption.set(option.id, []);
+      }
+      for (const task of tasks) {
+        const value = valueOf(task);
+        if (field.type === "select") {
+          if (typeof value === "string" && byOption.has(value)) {
+            byOption.get(value)?.push(task);
+          } else {
+            noneTasks.push(task);
+          }
+          continue;
+        }
+        const selected = Array.isArray(value)
+          ? value.filter((item): item is string => typeof item === "string")
+          : [];
+        if (selected.length === 0) {
+          noneTasks.push(task);
+          continue;
+        }
+        let matched = false;
+        for (const optionId of selected) {
+          const bucket = byOption.get(optionId);
+          if (bucket) {
+            bucket.push(task);
+            matched = true;
+          }
+        }
+        if (!matched) {
+          noneTasks.push(task);
+        }
+      }
+      options.forEach((option, index) => {
+        groups.push(
+          this.valueGroup({
+            key: toCustomFieldValueGroupKey(option.id),
+            title: option.label,
+            color: option.color,
+            position: index,
+            tasks: byOption.get(option.id) ?? [],
+          }),
+        );
+      });
+      groups.push(
+        this.valueGroup({
+          key: CUSTOM_FIELD_NONE_GROUP_KEY,
+          title: "No value",
+          color: null,
+          position: groups.length,
+          tasks: noneTasks,
+        }),
+      );
+      return groups;
+    }
+    const distinct = new Map<string, TaskDto[]>();
+    for (const task of tasks) {
+      const value = valueOf(task);
+      if (value === null || value === undefined) {
+        noneTasks.push(task);
+        continue;
+      }
+      const key = String(value);
+      if (key.length === 0) {
+        noneTasks.push(task);
+        continue;
+      }
+      const bucket = distinct.get(key);
+      if (bucket) {
+        bucket.push(task);
+      } else {
+        distinct.set(key, [task]);
+      }
+    }
+    if (field.type === "person") {
+      const members = this.loadWorkspaceMemberIds(workspaceId, [...distinct.keys()]);
+      for (const [key, bucket] of distinct) {
+        if (!members.has(key)) {
+          noneTasks.push(...bucket);
+          distinct.delete(key);
+        }
+      }
+    }
+    const keys = [...distinct.keys()].sort(compareText);
+    const personNames =
+      field.type === "person" ? this.loadUserDisplayNames(keys) : new Map<string, string>();
+    keys.forEach((key, index) => {
+      groups.push(
+        this.valueGroup({
+          key: toCustomFieldValueGroupKey(key),
+          title: personNames.get(key) ?? key,
+          color: null,
+          position: index,
+          tasks: distinct.get(key) ?? [],
+        }),
+      );
+    });
+    groups.push(
+      this.valueGroup({
+        key: CUSTOM_FIELD_NONE_GROUP_KEY,
+        title: "No value",
+        color: null,
+        position: groups.length,
+        tasks: noneTasks,
+      }),
+    );
+    return groups;
+  }
+
+  private groupBoardTasks(input: {
+    projectId: string;
+    workspaceId: string;
+    groupBy: BoardGroupingField;
+    customField?: CustomFieldRow;
     columns: readonly {
       id: string;
       name: string;
@@ -978,7 +1174,15 @@ export class ViewsService {
     }[];
     tasks: readonly TaskDto[];
   }): BoardGroupDto[] {
-    const { workspaceId, groupBy, columns, tasks } = input;
+    const { projectId, workspaceId, groupBy, customField, columns, tasks } = input;
+    if (customField) {
+      return this.groupBoardTasksByCustomField({
+        workspaceId,
+        field: customField,
+        tasks,
+        values: this.loadCustomFieldValues(projectId, customField.id),
+      });
+    }
     if (groupBy === "status") {
       const groups: BoardGroupDto[] = columns.map((column) => ({
         id: column.id,
@@ -1170,12 +1374,24 @@ export class ViewsService {
     if (!project) {
       throw new ViewError("project_not_found", 404);
     }
-    let groupBy: BoardGroupField;
-    if (input.groupBy === undefined || input.groupBy === null || input.groupBy === "") {
+    const explicitGroup =
+      input.groupBy !== undefined && input.groupBy !== null && input.groupBy !== "";
+    let groupBy: BoardGroupingField;
+    if (!explicitGroup) {
       const savedGroupField = validateBoardGroupField(project.board_default_group_field);
       groupBy = savedGroupField.ok ? savedGroupField.value : "status";
     } else {
       groupBy = unwrap(validateBoardGroupField(input.groupBy));
+    }
+    let customField: CustomFieldRow | undefined;
+    if (isCustomFieldGroupField(groupBy)) {
+      customField = this.resolveCustomFieldForGrouping(projectId, project.workspace_id, groupBy);
+      if (!customField) {
+        if (explicitGroup) {
+          invalidInput();
+        }
+        groupBy = "status";
+      }
     }
     const tasks = this.taskService.listAllTasks(userId, projectId, {
       archived: input.archived,
@@ -1189,8 +1405,10 @@ export class ViewsService {
         doneColumnId: project.board_done_column_id,
       },
       columns: this.groupBoardTasks({
+        projectId,
         workspaceId: project.workspace_id,
         groupBy,
+        customField,
         columns,
         tasks,
       }),
@@ -1222,7 +1440,7 @@ export class ViewsService {
     if (input.responsible !== undefined || input.responsibleUserId !== undefined) {
       presentFields.add("responsible");
     }
-    let groupBy: BoardGroupField;
+    let groupBy: BoardGroupingField;
     if (input.groupBy !== undefined) {
       groupBy = unwrap(validateBoardGroupField(input.groupBy));
     } else if (presentFields.size === 1) {
@@ -1232,6 +1450,9 @@ export class ViewsService {
       }
       groupBy = onlyField;
     } else {
+      invalidInput();
+    }
+    if (isCustomFieldGroupField(groupBy)) {
       invalidInput();
     }
     if (input.mode !== undefined && input.mode !== "replace" && input.mode !== "swap") {

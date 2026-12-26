@@ -2576,3 +2576,782 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
     ).toEqual([owner.id]);
   });
 });
+
+describe("sync custom fields materialization and ACL", () => {
+  it("guards fieldSettings with manage_fields and materializes fieldValues", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const fieldManager = await register(context.app, "manager@example.com", "Manager");
+    const editor = await register(context.app, "editor@example.com", "Editor");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, fieldManager.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, editor.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Fields sync",
+      prefix: "FLD",
+    });
+    const managerRole = await createRole(context.app, owner.token, project.id, {
+      name: "Fields manager",
+      flags: { view_project: true, manage_fields: true },
+    });
+    const editorRole = await createRole(context.app, owner.token, project.id, {
+      name: "Editor",
+      flags: { view_project: true, edit_tasks: true },
+    });
+    await addProjectMember(context.app, owner.token, project.id, fieldManager.id, managerRole.id);
+    await addProjectMember(context.app, owner.token, project.id, editor.id, editorRole.id);
+
+    const fieldResponse = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Stage",
+          type: "select",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+        },
+        owner.token,
+      ),
+    );
+    expect(fieldResponse.status).toBe(201);
+    const field = ((await fieldResponse.json()) as { field: { id: string } }).field;
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Custom field task",
+      assignees: [owner.id],
+    });
+
+    const projectDocName = `project:${project.id}`;
+    const ownerProject = await connect(context, owner.token, projectDocName);
+    const settingMap = new Y.Map<unknown>();
+    settingMap.set("fieldId", field.id);
+    settingMap.set("position", 0);
+    settingMap.set("visible", true);
+    settingMap.set("label", "WS label");
+    settingMap.set("required", true);
+    settingMap.set("showOnCard", false);
+    ownerProject.doc.getArray("fieldSettings").push([settingMap]);
+    await waitFor(() =>
+      context.db
+        .prepare(
+          "SELECT label, required, show_on_card FROM project_field_settings " +
+            "WHERE project_id = ? AND field_id = ?",
+        )
+        .get(project.id, field.id),
+    );
+    expect(
+      context.db
+        .prepare(
+          "SELECT label, required, show_on_card FROM project_field_settings " +
+            "WHERE project_id = ? AND field_id = ?",
+        )
+        .get(project.id, field.id),
+    ).toEqual({ label: "WS label", required: 1, show_on_card: 0 });
+
+    const managerProject = await connect(context, fieldManager.token, projectDocName);
+    await waitFor(() => managerProject.doc.getArray("fieldSettings").length === 1);
+    (managerProject.doc.getArray("fieldSettings").get(0) as Y.Map<unknown>).set(
+      "label",
+      "Manager label",
+    );
+    await waitFor(() => {
+      const row = context.db
+        .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+        .get(project.id, field.id) as { label?: string } | undefined;
+      return row?.label === "Manager label";
+    });
+
+    const editorProject = await connect(context, editor.token, projectDocName);
+    await waitFor(() => editorProject.doc.getArray("fieldSettings").length === 1);
+    const editorDisconnected = waitForDisconnect(editorProject.provider);
+    (editorProject.doc.getArray("fieldSettings").get(0) as Y.Map<unknown>).set(
+      "label",
+      "Hacked label",
+    );
+    await editorDisconnected;
+    editorProject.provider.destroy();
+    editorProject.socket.destroy();
+    const editedSettingRow = context.db
+      .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+      .get(project.id, field.id) as { label: string };
+    expect(editedSettingRow.label).toBe("Manager label");
+
+    const managerBoardClient = await connect(context, fieldManager.token, projectDocName);
+    await waitFor(() => managerBoardClient.doc.getArray("columns").length > 0);
+    const boardDisconnected = waitForDisconnect(managerBoardClient.provider);
+    const evilColumn = new Y.Map<unknown>();
+    evilColumn.set("id", "c-evil");
+    evilColumn.set("name", "Unauthorized column");
+    evilColumn.set("position", 99);
+    managerBoardClient.doc.getArray("columns").push([evilColumn]);
+    await boardDisconnected;
+    managerBoardClient.provider.destroy();
+    managerBoardClient.socket.destroy();
+    expect(
+      context.db
+        .prepare("SELECT 1 AS ok FROM columns WHERE id = 'c-evil' AND project_id = ?")
+        .get(project.id),
+    ).toBeUndefined();
+
+    const taskDocName = `task:${task.id}`;
+    const ownerTask = await connect(context, owner.token, taskDocName);
+    ownerTask.doc.getMap("fieldValues").set(field.id, "low");
+    ownerTask.doc.getMap("fieldValues").set("missing-field", "ignored");
+    ownerTask.doc.getMap("fieldValues").set("invalid-value", { nested: true });
+    await waitFor(() =>
+      context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field.id),
+    );
+    expect(
+      context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field.id),
+    ).toEqual({ value: '"low"' });
+    expect(
+      context.db
+        .prepare("SELECT 1 AS ok FROM task_field_values WHERE field_id = 'missing-field'")
+        .get(),
+    ).toBeUndefined();
+
+    context.db.prepare("DELETE FROM task_field_values WHERE task_id = ?").run(task.id);
+    context.db.prepare("DELETE FROM project_field_settings WHERE project_id = ?").run(project.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(
+      context.db
+        .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+        .get(project.id, field.id),
+    ).toEqual({ label: "Manager label" });
+    expect(
+      context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field.id),
+    ).toEqual({ value: '"low"' });
+
+    ownerProject.provider.destroy();
+    ownerProject.socket.destroy();
+    managerProject.provider.destroy();
+    managerProject.socket.destroy();
+    ownerTask.provider.destroy();
+    ownerTask.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("merges REST fieldSettings and fieldValues changes into open WS docs", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Merge fields",
+      prefix: "MGF",
+    });
+    const fieldResponse = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Stage",
+          type: "select",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+        },
+        owner.token,
+      ),
+    );
+    expect(fieldResponse.status).toBe(201);
+    const field = ((await fieldResponse.json()) as { field: { id: string } }).field;
+    const putProjectRes = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ fields: [{ fieldId: field.id, label: "Initial label" }] }),
+    });
+    expect(putProjectRes.status).toBe(200);
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial title",
+      assignees: [owner.id],
+    });
+    const putTaskRes = await context.app.request(`/api/tasks/${task.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ values: { [field.id]: "low" } }),
+    });
+    expect(putTaskRes.status).toBe(200);
+
+    const projectClient = await connect(context, owner.token, `project:${project.id}`);
+    await waitFor(() => projectClient.doc.getArray("fieldSettings").length === 1);
+    const taskClient = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => taskClient.doc.getMap("fieldValues").get(field.id) === "low");
+
+    const restProjectPatch = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ fields: [{ fieldId: field.id, label: "REST merged label" }] }),
+    });
+    expect(restProjectPatch.status).toBe(200);
+    const restTaskPatch = await context.app.request(`/api/tasks/${task.id}/fields`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ [field.id]: "high" }),
+    });
+    expect(restTaskPatch.status).toBe(200);
+
+    projectClient.doc.getMap("meta").set("name", "WS renamed");
+    taskClient.doc.getMap("fields").set("title", "WS retitled");
+
+    await waitFor(() => {
+      const proj = context.db.prepare("SELECT name FROM projects WHERE id = ?").get(project.id) as
+        { name?: string } | undefined;
+      const tsk = context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+        { title?: string } | undefined;
+      return proj?.name === "WS renamed" && tsk?.title === "WS retitled";
+    });
+    expect(
+      context.db
+        .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+        .get(project.id, field.id),
+    ).toEqual({ label: "REST merged label" });
+    expect(
+      context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field.id),
+    ).toEqual({ value: '"high"' });
+    await waitFor(() => taskClient.doc.getMap("fieldValues").get(field.id) === "high");
+    await waitFor(() => {
+      const entry = projectClient.doc.getArray("fieldSettings").get(0) as
+        Y.Map<unknown> | undefined;
+      return entry?.get("label") === "REST merged label";
+    });
+
+    projectClient.provider.destroy();
+    projectClient.socket.destroy();
+    taskClient.provider.destroy();
+    taskClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("blocks manage_fields-only role from project meta while keeping editor rights", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const fieldManager = await register(context.app, "fields@example.com", "Fields");
+    const editor = await register(context.app, "editor@example.com", "Editor");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, fieldManager.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, editor.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Original name",
+      prefix: "ORG",
+      description: "Original description",
+    });
+    const managerRole = await createRole(context.app, owner.token, project.id, {
+      name: "Fields only",
+      flags: { view_project: true, manage_fields: true },
+    });
+    const editorRole = await createRole(context.app, owner.token, project.id, {
+      name: "Task editor",
+      flags: { view_project: true, edit_tasks: true },
+    });
+    await addProjectMember(context.app, owner.token, project.id, fieldManager.id, managerRole.id);
+    await addProjectMember(context.app, owner.token, project.id, editor.id, editorRole.id);
+
+    const projectDocName = `project:${project.id}`;
+    const ownerProject = await connect(context, owner.token, projectDocName);
+    await waitFor(() => ownerProject.doc.getMap("meta").get("name") === "Original name");
+
+    for (const [key, value] of [
+      ["name", "Renamed by fields role"],
+      ["prefix", "HACK"],
+      ["description", "Edited by fields role"],
+    ] as const) {
+      const client = await connect(context, fieldManager.token, projectDocName);
+      await waitFor(() => client.doc.getMap("meta").get("name") === "Original name");
+      const disconnected = waitForDisconnect(client.provider);
+      client.doc.getMap("meta").set(key, value);
+      await disconnected;
+      client.provider.destroy();
+      client.socket.destroy();
+    }
+
+    const extraClient = await connect(context, fieldManager.token, projectDocName);
+    await waitFor(() => extraClient.doc.getMap("meta").get("name") === "Original name");
+    const extraDisconnected = waitForDisconnect(extraClient.provider);
+    extraClient.doc.getMap("extra").set("key", "blocked");
+    await extraDisconnected;
+    extraClient.provider.destroy();
+    extraClient.socket.destroy();
+
+    expect(
+      context.db
+        .prepare("SELECT name, prefix, description FROM projects WHERE id = ?")
+        .get(project.id),
+    ).toEqual({
+      name: "Original name",
+      prefix: "ORG",
+      description: "Original description",
+    });
+
+    const editorClient = await connect(context, editor.token, projectDocName);
+    await waitFor(() => editorClient.doc.getMap("meta").get("name") === "Original name");
+    editorClient.doc.getMap("meta").set("name", "Editor renamed");
+    await waitFor(() => {
+      const row = context.db.prepare("SELECT name FROM projects WHERE id = ?").get(project.id) as
+        { name?: string } | undefined;
+      return row?.name === "Editor renamed";
+    });
+
+    ownerProject.provider.destroy();
+    ownerProject.socket.destroy();
+    editorClient.provider.destroy();
+    editorClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("merges concurrent REST and WS changes to different fields by fieldId", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Per-field merge",
+      prefix: "PFM",
+    });
+
+    const field1Res = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Stage",
+          type: "select",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+        },
+        owner.token,
+      ),
+    );
+    expect(field1Res.status).toBe(201);
+    const field1 = ((await field1Res.json()) as { field: { id: string } }).field;
+
+    const field2Res = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Group",
+          type: "select",
+          options: [
+            { id: "alpha", label: "Alpha" },
+            { id: "beta", label: "Beta" },
+          ],
+        },
+        owner.token,
+      ),
+    );
+    expect(field2Res.status).toBe(201);
+    const field2 = ((await field2Res.json()) as { field: { id: string } }).field;
+
+    const putProjectRes = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({
+        fields: [
+          { fieldId: field1.id, label: "Init 1" },
+          { fieldId: field2.id, label: "Init 2" },
+        ],
+      }),
+    });
+    expect(putProjectRes.status).toBe(200);
+
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Merge task",
+      assignees: [owner.id],
+    });
+    const putTaskRes = await context.app.request(`/api/tasks/${task.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ values: { [field1.id]: "low", [field2.id]: "alpha" } }),
+    });
+    expect(putTaskRes.status).toBe(200);
+
+    const projectClient = await connect(context, owner.token, `project:${project.id}`);
+    await waitFor(() => projectClient.doc.getArray("fieldSettings").length === 2);
+    const taskClient = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(
+      () =>
+        taskClient.doc.getMap("fieldValues").get(field1.id) === "low" &&
+        taskClient.doc.getMap("fieldValues").get(field2.id) === "alpha",
+    );
+
+    const restProjectPatch = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ fields: [{ fieldId: field1.id, label: "REST 1" }] }),
+    });
+    expect(restProjectPatch.status).toBe(200);
+    const restTaskPatch = await context.app.request(`/api/tasks/${task.id}/fields`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ [field1.id]: "high" }),
+    });
+    expect(restTaskPatch.status).toBe(200);
+
+    const wsSettings = projectClient.doc.getArray("fieldSettings");
+    const wsField2Entry = wsSettings
+      .toArray()
+      .find((entry) => entry instanceof Y.Map && entry.get("fieldId") === field2.id) as
+      Y.Map<unknown> | undefined;
+    expect(wsField2Entry).toBeDefined();
+    wsField2Entry?.set("label", "WS 2");
+    taskClient.doc.getMap("fieldValues").set(field2.id, "beta");
+
+    await waitFor(() => {
+      const f2Setting = context.db
+        .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+        .get(project.id, field2.id) as { label?: string } | undefined;
+      const f2Value = context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field2.id) as { value?: string } | undefined;
+      return f2Setting?.label === "WS 2" && f2Value?.value === '"beta"';
+    });
+
+    expect(
+      context.db
+        .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+        .get(project.id, field1.id),
+    ).toEqual({ label: "REST 1" });
+    expect(
+      context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field1.id),
+    ).toEqual({ value: '"high"' });
+    await waitFor(() => taskClient.doc.getMap("fieldValues").get(field1.id) === "high");
+    await waitFor(() => {
+      const f1Entry = projectClient.doc
+        .getArray("fieldSettings")
+        .toArray()
+        .find((entry) => entry instanceof Y.Map && entry.get("fieldId") === field1.id) as
+        Y.Map<unknown> | undefined;
+      return f1Entry?.get("label") === "REST 1";
+    });
+
+    projectClient.provider.destroy();
+    projectClient.socket.destroy();
+    taskClient.provider.destroy();
+    taskClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("preserves saved task field values when WS sends an invalid value", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Keep valid value",
+      prefix: "KVV",
+    });
+
+    const selectRes = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Stage",
+          type: "select",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+        },
+        owner.token,
+      ),
+    );
+    expect(selectRes.status).toBe(201);
+    const selectField = ((await selectRes.json()) as { field: { id: string } }).field;
+
+    const personRes = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest({ name: "Reviewer", type: "person" }, owner.token),
+    );
+    expect(personRes.status).toBe(201);
+    const personField = ((await personRes.json()) as { field: { id: string } }).field;
+
+    const emptyNumberRes = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest({ name: "Estimate", type: "number" }, owner.token),
+    );
+    expect(emptyNumberRes.status).toBe(201);
+    const emptyNumberField = ((await emptyNumberRes.json()) as { field: { id: string } }).field;
+
+    const putProjectRes = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({
+        fields: [
+          { fieldId: selectField.id },
+          { fieldId: personField.id },
+          { fieldId: emptyNumberField.id },
+        ],
+      }),
+    });
+    expect(putProjectRes.status).toBe(200);
+
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial",
+      assignees: [owner.id],
+    });
+    const putTaskRes = await context.app.request(`/api/tasks/${task.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({
+        values: { [selectField.id]: "low", [personField.id]: owner.id },
+      }),
+    });
+    expect(putTaskRes.status).toBe(200);
+
+    const taskClient = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(
+      () =>
+        taskClient.doc.getMap("fieldValues").get(selectField.id) === "low" &&
+        taskClient.doc.getMap("fieldValues").get(personField.id) === owner.id,
+    );
+
+    taskClient.doc.getMap("fieldValues").set(selectField.id, "not-an-option");
+    taskClient.doc.getMap("fieldValues").set(personField.id, "outsider-id");
+    taskClient.doc.getMap("fieldValues").set(emptyNumberField.id, "not-a-number");
+    taskClient.doc.getMap("fieldValues").set("unknown-field", "ignored");
+    taskClient.doc.getMap("fields").set("title", "Retitled");
+
+    await waitFor(() => {
+      const row = context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+        { title?: string } | undefined;
+      return row?.title === "Retitled";
+    });
+    await waitFor(
+      () =>
+        taskClient.doc.getMap("fieldValues").get(selectField.id) === "low" &&
+        taskClient.doc.getMap("fieldValues").get(personField.id) === owner.id &&
+        !taskClient.doc.getMap("fieldValues").has(emptyNumberField.id) &&
+        !taskClient.doc.getMap("fieldValues").has("unknown-field"),
+    );
+
+    const readTaskFieldValues = () =>
+      context.db
+        .prepare(
+          "SELECT field_id, value FROM task_field_values WHERE task_id = ? ORDER BY field_id",
+        )
+        .all(task.id) as { field_id: string; value: string }[];
+    const expectedValues = readTaskFieldValues();
+    expect(expectedValues).toEqual(
+      [
+        { field_id: selectField.id, value: '"low"' },
+        { field_id: personField.id, value: JSON.stringify(owner.id) },
+      ].sort((left, right) => left.field_id.localeCompare(right.field_id)),
+    );
+
+    const storedDocRow = context.db
+      .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+      .get(`task:${task.id}`) as { state: Uint8Array };
+    const storedDoc = new Y.Doc();
+    Y.applyUpdate(storedDoc, new Uint8Array(storedDocRow.state));
+    expect(storedDoc.getMap("fieldValues").toJSON()).toEqual({
+      [selectField.id]: "low",
+      [personField.id]: owner.id,
+    });
+    storedDoc.destroy();
+
+    context.db.prepare("DELETE FROM task_field_values WHERE task_id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(readTaskFieldValues()).toEqual(expectedValues);
+
+    taskClient.provider.destroy();
+    taskClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("normalizes invalid project fieldSettings before persisting and rebuilding", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const outsider = await register(context.app, "outsider@example.com", "Outsider");
+    const team = await createTeam(context.app, owner.token);
+    const outsiderTeam = await createTeam(context.app, outsider.token, "Outsider team");
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Normalize settings",
+      prefix: "NFS",
+    });
+
+    const createField = async (
+      token: string,
+      workspaceId: string,
+      body: Record<string, unknown>,
+    ): Promise<{ id: string }> => {
+      const response = await context.app.request(
+        `/api/workspaces/${workspaceId}/fields`,
+        jsonRequest(body, token),
+      );
+      expect(response.status).toBe(201);
+      return ((await response.json()) as { field: { id: string } }).field;
+    };
+    const stageA = await createField(owner.token, team.id, { name: "Stage A", type: "text" });
+    const stageB = await createField(owner.token, team.id, { name: "Stage B", type: "text" });
+    const archivedField = await createField(owner.token, team.id, {
+      name: "Archived",
+      type: "text",
+    });
+    const foreignField = await createField(outsider.token, outsiderTeam.id, {
+      name: "Foreign",
+      type: "text",
+    });
+    const archiveRes = await context.app.request(`/api/fields/${archivedField.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ archived: true }),
+    });
+    expect(archiveRes.status).toBe(200);
+
+    const putSettingsRes = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PUT",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({
+        fields: [
+          { fieldId: stageA.id, position: 0, label: "Saved A" },
+          { fieldId: stageB.id, position: 1, label: "Saved B" },
+        ],
+      }),
+    });
+    expect(putSettingsRes.status).toBe(200);
+
+    const projectDocName = `project:${project.id}`;
+    const projectClient = await connect(context, owner.token, projectDocName);
+    await waitFor(() => projectClient.doc.getArray("fieldSettings").length === 2);
+    const settings = projectClient.doc.getArray("fieldSettings");
+    const firstSetting = settings.get(0) as Y.Map<unknown>;
+    const unknownSetting = new Y.Map<unknown>();
+    unknownSetting.set("fieldId", "missing-field");
+    unknownSetting.set("position", 2);
+    const foreignSetting = new Y.Map<unknown>();
+    foreignSetting.set("fieldId", foreignField.id);
+    foreignSetting.set("position", 3);
+    const archivedSetting = new Y.Map<unknown>();
+    archivedSetting.set("fieldId", archivedField.id);
+    archivedSetting.set("position", 4);
+    const duplicateSetting = new Y.Map<unknown>();
+    duplicateSetting.set("fieldId", stageA.id);
+    duplicateSetting.set("label", "Duplicate");
+    projectClient.doc.transact(() => {
+      firstSetting.set("label", "x".repeat(101));
+      settings.push([unknownSetting, foreignSetting, archivedSetting, duplicateSetting]);
+    });
+
+    await waitFor(() => {
+      const current = settings.toJSON() as Record<string, unknown>[];
+      return (
+        current.length === 2 &&
+        current.some((entry) => entry.fieldId === stageA.id && entry.label === "Saved A") &&
+        current.some((entry) => entry.fieldId === stageB.id && entry.label === "Saved B")
+      );
+    });
+
+    const readSettings = () =>
+      context.db
+        .prepare(
+          "SELECT field_id, position, visible, label, color, icon, required, show_on_card " +
+            "FROM project_field_settings WHERE project_id = ? ORDER BY position, field_id",
+        )
+        .all(project.id) as {
+        field_id: string;
+        position: number;
+        visible: number;
+        label: string | null;
+        color: string | null;
+        icon: string | null;
+        required: number;
+        show_on_card: number;
+      }[];
+    const expectedSettings = [
+      {
+        field_id: stageA.id,
+        position: 0,
+        visible: 1,
+        label: "Saved A",
+        color: null,
+        icon: null,
+        required: 0,
+        show_on_card: 1,
+      },
+      {
+        field_id: stageB.id,
+        position: 1,
+        visible: 1,
+        label: "Saved B",
+        color: null,
+        icon: null,
+        required: 0,
+        show_on_card: 1,
+      },
+    ];
+    await waitFor(() => {
+      const rows = readSettings();
+      return (
+        rows.length === 2 &&
+        rows[0]?.field_id === stageA.id &&
+        rows[0]?.label === "Saved A" &&
+        rows[1]?.field_id === stageB.id &&
+        rows[1]?.label === "Saved B"
+      );
+    });
+    expect(readSettings()).toEqual(expectedSettings);
+
+    const storedDocRow = context.db
+      .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+      .get(projectDocName) as { state: Uint8Array };
+    const storedDoc = new Y.Doc();
+    Y.applyUpdate(storedDoc, new Uint8Array(storedDocRow.state));
+    const storedSettings = storedDoc.getArray("fieldSettings").toJSON() as Record<
+      string,
+      unknown
+    >[];
+    expect(storedSettings).toHaveLength(2);
+    expect(storedSettings.map((entry) => entry.fieldId)).toEqual([stageA.id, stageB.id]);
+    storedDoc.destroy();
+
+    context.db.prepare("DELETE FROM project_field_settings WHERE project_id = ?").run(project.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(readSettings()).toEqual(expectedSettings);
+
+    projectClient.provider.destroy();
+    projectClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+});

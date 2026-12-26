@@ -23,8 +23,10 @@ export interface SyncDocumentAccessAllowed {
   readonly projectIds: readonly string[];
   readonly readOnly: boolean;
   readonly ownOnly: boolean;
+  readonly canEditProject: boolean;
   readonly canManageBoard: boolean;
   readonly canManageRoles: boolean;
+  readonly canManageFields: boolean;
   readonly canComment: boolean;
   readonly canModerateComments: boolean;
 }
@@ -114,8 +116,10 @@ const resolveWorkspaceAccess = (
     projectIds: [],
     readOnly: row.role !== "owner",
     ownOnly: false,
+    canEditProject: false,
     canManageBoard: false,
     canManageRoles: false,
+    canManageFields: false,
     canComment: false,
     canModerateComments: false,
   };
@@ -149,11 +153,13 @@ const resolveProjectAccess = (
   if (!permissions || !permissions.canView()) {
     return denied("document_not_found");
   }
-  const canWrite =
-    !permissions.ownOnly &&
-    (permissions.can("edit_tasks", false) || permissions.canProject("manage_board"));
   const canManageBoard = !permissions.ownOnly && permissions.canProject("manage_board");
   const canManageRoles = !permissions.ownOnly && permissions.canProject("manage_members");
+  const canManageFields = !permissions.ownOnly && permissions.canProject("manage_fields");
+  const canEditProject =
+    !permissions.ownOnly &&
+    (permissions.can("edit_tasks", false) || permissions.canProject("manage_board"));
+  const canWrite = canEditProject || canManageFields;
   return {
     allowed: true,
     userId,
@@ -165,8 +171,10 @@ const resolveProjectAccess = (
     projectIds: [row.id],
     readOnly: !canWrite,
     ownOnly: permissions.ownOnly,
+    canEditProject,
     canManageBoard,
     canManageRoles,
+    canManageFields,
     canComment: false,
     canModerateComments: false,
   };
@@ -220,8 +228,10 @@ const resolveTaskAccess = (
     projectIds: [row.project_id],
     readOnly: !canWrite,
     ownOnly: permissions.ownOnly,
+    canEditProject: false,
     canManageBoard: false,
     canManageRoles: false,
+    canManageFields: false,
     canComment,
     canModerateComments,
   };

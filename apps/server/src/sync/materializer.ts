@@ -1,5 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
-import { validateParent } from "@kanset/shared";
+import {
+  validateFieldId,
+  validateFieldOptions,
+  validateFieldType,
+  validateFieldValue,
+  validateParent,
+  validateProjectFieldSettingInput,
+} from "@kanset/shared";
 import * as Y from "yjs";
 import { parseDocumentName } from "./acl";
 import { syncStateChecksum } from "./persistence";
@@ -39,13 +46,17 @@ export interface MergeRestChangesResult {
   readonly restApplied: boolean;
   readonly skipProjectColumns?: boolean;
   readonly skipProjectRoles?: boolean;
+  readonly skipProjectFieldSettings?: boolean;
 }
 
 export interface ApplyDocumentOptions {
+  readonly allowMetaChanges?: boolean;
   readonly allowRoleChanges?: boolean;
   readonly allowBoardChanges?: boolean;
+  readonly allowFieldChanges?: boolean;
   readonly syncProjectColumns?: boolean;
   readonly syncProjectRoles?: boolean;
+  readonly syncProjectFieldSettings?: boolean;
   readonly commentActor?: TaskCommentActor;
   readonly commentWriters?: ReadonlyMap<string, TaskCommentActor>;
   readonly deletableCommentIds?: ReadonlySet<string>;
@@ -92,6 +103,14 @@ const DOCUMENT_ORDER: Record<string, number> = {
   task: 2,
   view: 3,
   note: 4,
+};
+
+const parseJsonValue = (raw: string): unknown => {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return undefined;
+  }
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -282,6 +301,27 @@ interface RoleRow {
   manage_members: number;
   comment: number;
   own_only: number;
+}
+
+interface FieldRow {
+  id: string;
+  workspace_id: string;
+  type: string;
+  options: string;
+  archived_at: string | null;
+}
+
+interface ProjectFieldSettingRow {
+  workspace_id: string;
+  project_id: string;
+  field_id: string;
+  position: number;
+  visible: number;
+  label: string | null;
+  color: string | null;
+  icon: string | null;
+  required: number;
+  show_on_card: number;
 }
 
 interface TaskRow {
@@ -476,6 +516,42 @@ export const readProjectBoardSnapshot = (doc: Y.Doc): string => {
     }
   }
   return JSON.stringify({ columns, board, meta: boardMeta });
+};
+
+const PROJECT_KNOWN_SHARED_KEYS = new Set(["meta", "board", "columns", "roles", "fieldSettings"]);
+
+export const readProjectMetaSnapshot = (doc: Y.Doc): string => {
+  let meta: unknown = null;
+  if (doc.share.has("meta")) {
+    const map = sharedMap(doc, "meta");
+    meta = map ? canonicalizeValue(toPlain(map)) : { invalid: true };
+  }
+  const extras: Record<string, unknown> = {};
+  for (const key of [...doc.share.keys()].sort()) {
+    if (PROJECT_KNOWN_SHARED_KEYS.has(key)) {
+      continue;
+    }
+    const value = doc.share.get(key);
+    if (value instanceof Y.Map || value instanceof Y.Array) {
+      extras[key] = canonicalizeValue(toPlain(value));
+    } else if (value instanceof Y.Text) {
+      extras[key] = value.toString();
+    } else {
+      extras[key] = { present: true };
+    }
+  }
+  return JSON.stringify({ meta, extras });
+};
+
+export const readProjectFieldsSnapshot = (doc: Y.Doc): string | null => {
+  if (!doc.share.has("fieldSettings")) {
+    return null;
+  }
+  const array = sharedArray(doc, "fieldSettings");
+  if (!array) {
+    return JSON.stringify({ invalid: true });
+  }
+  return JSON.stringify(canonicalizeValue(toPlain(array)));
 };
 
 const parseMentionsArray = (raw: string): unknown[] => {
@@ -898,6 +974,245 @@ export class SyncMaterializer {
     return { valid: true, changed };
   }
 
+  normalizeProjectFieldSettings(projectId: string, doc: Y.Doc): { readonly changed: boolean } {
+    const project = this.getProject(projectId);
+    if (!project) {
+      return { changed: false };
+    }
+    const workspace = this.getWorkspace(project.workspace_id);
+    if (!workspace || workspace.kind !== "team") {
+      return { changed: false };
+    }
+    const array = sharedArray(doc, "fieldSettings");
+    if (!array) {
+      return { changed: false };
+    }
+    const saved = new Map<string, Record<string, unknown>>();
+    for (const row of this.readProjectFieldSettingsPlain(projectId)) {
+      const fieldId = nonEmptyString(row.fieldId);
+      if (fieldId) {
+        saved.set(fieldId, row);
+      }
+    }
+    const fieldStmt = this.db.prepare(
+      "SELECT 1 AS ok FROM sticker_definitions " +
+        "WHERE id = ? AND workspace_id = ? AND archived_at IS NULL",
+    );
+    const normalized: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    for (const rawEntry of array.toArray()) {
+      const record = asRecord(rawEntry);
+      if (!record) {
+        continue;
+      }
+      const rawFieldId = pick(record, "fieldId", "id", "field_id");
+      if (typeof rawFieldId !== "string") {
+        continue;
+      }
+      const fieldIdResult = validateFieldId(rawFieldId);
+      if (!fieldIdResult.ok || rawFieldId !== fieldIdResult.value) {
+        continue;
+      }
+      const fieldId = fieldIdResult.value;
+      if (seen.has(fieldId)) {
+        continue;
+      }
+      if (fieldStmt.get(fieldId, project.workspace_id) === undefined) {
+        continue;
+      }
+      const setting = this.resolveProjectFieldSetting(record, fieldId, normalized.length);
+      if (setting) {
+        normalized.push(setting);
+        seen.add(fieldId);
+        continue;
+      }
+      const savedSetting = saved.get(fieldId);
+      if (savedSetting) {
+        normalized.push({ ...savedSetting });
+        seen.add(fieldId);
+      }
+    }
+    if (valuesEqual(toPlain(array), normalized)) {
+      return { changed: false };
+    }
+    doc.transact(() => {
+      this.writeProjectFieldSettingsArray(doc, normalized);
+    }, "hydrate");
+    return { changed: true };
+  }
+
+  private resolveProjectFieldSetting(
+    record: Record<string, unknown>,
+    fieldId: string,
+    fallbackPosition: number,
+  ): Record<string, unknown> | null {
+    const allowedKeys = new Set([
+      "fieldId",
+      "id",
+      "field_id",
+      "position",
+      "visible",
+      "label",
+      "color",
+      "icon",
+      "required",
+      "showOnCard",
+      "show_on_card",
+    ]);
+    for (const key of Object.keys(record)) {
+      if (!allowedKeys.has(key)) {
+        return null;
+      }
+    }
+    const candidate: Record<string, unknown> = { fieldId };
+    if (has(record, "position")) {
+      candidate.position = record.position;
+    }
+    if (has(record, "visible")) {
+      candidate.visible = record.visible;
+    }
+    if (has(record, "label")) {
+      candidate.label = record.label;
+    }
+    if (has(record, "color")) {
+      candidate.color = record.color;
+    }
+    if (has(record, "icon")) {
+      candidate.icon = record.icon;
+    }
+    if (has(record, "required")) {
+      candidate.required = record.required;
+    }
+    if (has(record, "showOnCard")) {
+      candidate.showOnCard = record.showOnCard;
+    } else if (has(record, "show_on_card")) {
+      candidate.showOnCard = record.show_on_card;
+    }
+    const validated = validateProjectFieldSettingInput(candidate);
+    if (!validated.ok) {
+      return null;
+    }
+    const setting = validated.value;
+    return {
+      fieldId,
+      position: setting.position ?? fallbackPosition,
+      visible: setting.visible ?? true,
+      label: setting.label ?? null,
+      color: setting.color ?? null,
+      icon: setting.icon ?? null,
+      required: setting.required ?? false,
+      showOnCard: setting.showOnCard ?? true,
+    };
+  }
+
+  normalizeTaskFieldValues(taskId: string, doc: Y.Doc): { readonly changed: boolean } {
+    const task = this.getTask(taskId);
+    if (!task) {
+      return { changed: false };
+    }
+    const workspace = this.getWorkspace(task.workspace_id);
+    if (!workspace || workspace.kind !== "team") {
+      return { changed: false };
+    }
+    const map = sharedMap(doc, "fieldValues");
+    if (!map) {
+      return { changed: false };
+    }
+    const saved = this.readTaskFieldValuesMap(taskId);
+    const deletes: string[] = [];
+    const updates: [string, unknown][] = [];
+    for (const [rawFieldId, rawValue] of map.entries()) {
+      const fieldId = nonEmptyString(rawFieldId);
+      if (!fieldId || rawFieldId !== fieldId) {
+        deletes.push(rawFieldId);
+        continue;
+      }
+      const resolved = this.resolveTaskFieldValue(task, fieldId, rawValue);
+      if (resolved.status === "skip") {
+        deletes.push(fieldId);
+        continue;
+      }
+      if (resolved.status === "invalid") {
+        if (has(saved, fieldId)) {
+          const savedResolved = this.resolveTaskFieldValue(task, fieldId, saved[fieldId]);
+          if (savedResolved.status === "valid" && savedResolved.value !== null) {
+            updates.push([fieldId, savedResolved.value]);
+          } else {
+            deletes.push(fieldId);
+          }
+        } else {
+          deletes.push(fieldId);
+        }
+        continue;
+      }
+      if (resolved.value === null) {
+        deletes.push(fieldId);
+      } else if (!valuesEqual(toPlain(rawValue), resolved.value)) {
+        updates.push([fieldId, resolved.value]);
+      }
+    }
+    if (deletes.length === 0 && updates.length === 0) {
+      return { changed: false };
+    }
+    doc.transact(() => {
+      for (const key of deletes) {
+        map.delete(key);
+      }
+      for (const [key, value] of updates) {
+        map.set(key, value);
+      }
+    }, "hydrate");
+    return { changed: true };
+  }
+
+  private resolveTaskFieldValue(
+    task: TaskRow,
+    fieldId: string,
+    rawValue: unknown,
+  ):
+    | { readonly status: "skip" }
+    | { readonly status: "invalid" }
+    | { readonly status: "valid"; readonly value: unknown } {
+    const field = this.db
+      .prepare(
+        "SELECT id, workspace_id, type, options, archived_at FROM sticker_definitions WHERE id = ?",
+      )
+      .get(fieldId) as FieldRow | undefined;
+    if (!field || field.workspace_id !== task.workspace_id || field.archived_at !== null) {
+      return { status: "skip" };
+    }
+    const enabled = this.db
+      .prepare("SELECT 1 AS ok FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+      .get(task.project_id, fieldId);
+    if (enabled === undefined) {
+      return { status: "skip" };
+    }
+    const typeResult = validateFieldType(field.type);
+    if (!typeResult.ok) {
+      return { status: "invalid" };
+    }
+    const parsedOptions = validateFieldOptions(parseJsonValue(field.options), typeResult.value);
+    const options = parsedOptions.ok ? parsedOptions.value : [];
+    const validated = validateFieldValue({
+      type: typeResult.value,
+      options,
+      value: toPlain(rawValue),
+    });
+    if (!validated.ok) {
+      return { status: "invalid" };
+    }
+    if (
+      typeResult.value === "person" &&
+      validated.value !== null &&
+      validated.value !== undefined &&
+      (typeof validated.value !== "string" ||
+        !this.isWorkspaceMember(task.workspace_id, validated.value))
+    ) {
+      return { status: "invalid" };
+    }
+    return { status: "valid", value: validated.value ?? null };
+  }
+
   private columnBelongsToProject(projectId: string, columnId: string): boolean {
     const row = this.db
       .prepare("SELECT 1 AS ok FROM columns WHERE id = ? AND project_id = ?")
@@ -990,6 +1305,80 @@ export class SyncMaterializer {
           "FROM project_roles WHERE project_id = ? ORDER BY created_at, id",
       )
       .all(projectId) as unknown as RoleRow[];
+  }
+
+  private readProjectFieldSettingsRows(projectId: string): ProjectFieldSettingRow[] {
+    return this.db
+      .prepare(
+        "SELECT s.workspace_id, s.project_id, s.field_id, s.position, s.visible, s.label, " +
+          "s.color, s.icon, s.required, s.show_on_card FROM project_field_settings s " +
+          "JOIN sticker_definitions f ON f.id = s.field_id AND f.workspace_id = s.workspace_id " +
+          "WHERE s.project_id = ? AND f.archived_at IS NULL " +
+          "ORDER BY s.position ASC, s.created_at ASC, s.field_id ASC",
+      )
+      .all(projectId) as unknown as ProjectFieldSettingRow[];
+  }
+
+  private readProjectFieldSettingsPlain(projectId: string): Record<string, unknown>[] {
+    return this.readProjectFieldSettingsRows(projectId).map((row) => ({
+      fieldId: row.field_id,
+      position: Number(row.position),
+      visible: Number(row.visible) === 1,
+      label: row.label,
+      color: row.color,
+      icon: row.icon,
+      required: Number(row.required) === 1,
+      showOnCard: Number(row.show_on_card) === 1,
+    }));
+  }
+
+  private writeProjectFieldSettingsArray(
+    doc: Y.Doc,
+    settings: readonly Record<string, unknown>[],
+  ): void {
+    const array = sharedArray(doc, "fieldSettings") ?? doc.getArray("fieldSettings");
+    if (array.length > 0) {
+      array.delete(0, array.length);
+    }
+    if (settings.length > 0) {
+      array.push(
+        settings.map((setting) => {
+          const map = new Y.Map<unknown>();
+          for (const [key, value] of Object.entries(setting)) {
+            map.set(key, value);
+          }
+          return map;
+        }),
+      );
+    }
+  }
+
+  private readTaskFieldValuesMap(taskId: string): Record<string, unknown> {
+    const rows = this.db
+      .prepare(
+        "SELECT v.field_id, v.value FROM task_field_values v " +
+          "JOIN tasks t ON t.id = v.task_id " +
+          "JOIN sticker_definitions f ON f.id = v.field_id AND f.workspace_id = v.workspace_id " +
+          "JOIN project_field_settings s ON s.project_id = t.project_id AND s.field_id = v.field_id " +
+          "WHERE v.task_id = ? AND f.archived_at IS NULL",
+      )
+      .all(taskId) as unknown as { field_id: string; value: string }[];
+    const result: Record<string, unknown> = {};
+    for (const row of rows) {
+      const parsed = parseJsonValue(row.value);
+      if (parsed !== undefined && parsed !== null) {
+        result[row.field_id] = parsed;
+      }
+    }
+    return result;
+  }
+
+  private writeTaskFieldValuesMap(doc: Y.Doc, values: Record<string, unknown>): void {
+    const map = sharedMap(doc, "fieldValues") ?? doc.getMap("fieldValues");
+    map.clear();
+    for (const [fieldId, value] of Object.entries(values)) {
+      map.set(fieldId, value);
+    }
   }
 
   private roleRowToPlain(row: RoleRow): Record<string, unknown> {
@@ -1193,6 +1582,18 @@ export class SyncMaterializer {
 
       if (syncFromReadModel && doc.share.has("roles")) {
         this.syncRolesArrayFromRows(doc, roleRows);
+      }
+
+      const fieldSettings = this.readProjectFieldSettingsPlain(projectId);
+      if (!doc.share.has("fieldSettings")) {
+        if (fieldSettings.length > 0) {
+          this.writeProjectFieldSettingsArray(doc, fieldSettings);
+        }
+      } else if (syncFromReadModel) {
+        const currentFieldSettings = sharedArray(doc, "fieldSettings");
+        if (currentFieldSettings && !valuesEqual(toPlain(currentFieldSettings), fieldSettings)) {
+          this.writeProjectFieldSettingsArray(doc, fieldSettings);
+        }
       }
     }, "hydrate");
 
@@ -1523,6 +1924,18 @@ export class SyncMaterializer {
           this.writeCommentsArray(doc, children.comments);
         }
       }
+
+      const fieldValues = this.readTaskFieldValuesMap(taskId);
+      if (!doc.share.has("fieldValues")) {
+        if (Object.keys(fieldValues).length > 0) {
+          this.writeTaskFieldValuesMap(doc, fieldValues);
+        }
+      } else if (syncFromReadModel) {
+        const currentFieldValues = sharedMap(doc, "fieldValues");
+        if (currentFieldValues && !valuesEqual(toPlain(currentFieldValues), fieldValues)) {
+          this.writeTaskFieldValuesMap(doc, fieldValues);
+        }
+      }
     }, "hydrate");
 
     return true;
@@ -1775,12 +2188,20 @@ export class SyncMaterializer {
       const wsChangedColumns = !valuesEqual(baseCols, currCols);
       const wsChangedRoles =
         readProjectRolesSnapshot(baselineDoc) !== readProjectRolesSnapshot(currentDoc);
+      const baseFieldSettingsType = sharedArray(baselineDoc, "fieldSettings");
+      const currFieldSettingsType = sharedArray(currentDoc, "fieldSettings");
+      const baseFieldSettingsRaw = baseFieldSettingsType ? toPlain(baseFieldSettingsType) : null;
+      const currFieldSettingsRaw = currFieldSettingsType ? toPlain(currFieldSettingsType) : null;
+      const baseFieldSettingsList = Array.isArray(baseFieldSettingsRaw) ? baseFieldSettingsRaw : [];
+      const currFieldSettingsList = Array.isArray(currFieldSettingsRaw) ? currFieldSettingsRaw : [];
+      const wsChangedFieldSettings = !valuesEqual(baseFieldSettingsRaw, currFieldSettingsRaw);
 
       const columns = wsChangedColumns ? null : this.readProjectColumnsPlain(parsed.id);
       const roleRows =
         !wsChangedRoles && baselineDoc.share.has("roles")
           ? this.readProjectRolesRows(parsed.id)
           : null;
+      const sqliteFieldSettings = this.readProjectFieldSettingsPlain(parsed.id);
 
       mergedDoc.transact(() => {
         const meta = mergedDoc.getMap("meta");
@@ -1853,12 +2274,110 @@ export class SyncMaterializer {
             restApplied = true;
           }
         }
+
+        if (!wsChangedFieldSettings) {
+          if (
+            (baseFieldSettingsType || sqliteFieldSettings.length > 0) &&
+            !valuesEqual(baseFieldSettingsRaw ?? [], sqliteFieldSettings)
+          ) {
+            this.writeProjectFieldSettingsArray(mergedDoc, sqliteFieldSettings);
+            restApplied = true;
+          }
+        } else {
+          const normalizeSetting = (
+            raw: unknown,
+            fallbackPosition: number,
+          ): { fieldId: string; raw: unknown; normalized: Record<string, unknown> } | null => {
+            const record = asRecord(raw);
+            if (!record) {
+              return null;
+            }
+            const fieldId = nonEmptyString(pick(record, "fieldId", "id", "field_id"));
+            if (!fieldId) {
+              return null;
+            }
+            return {
+              fieldId,
+              raw: toPlain(raw),
+              normalized: {
+                fieldId,
+                position: intValue(record.position) ?? fallbackPosition,
+                visible: boolValue(record.visible) ?? true,
+                label: has(record, "label") ? (nullableString(record.label) ?? null) : null,
+                color: has(record, "color") ? (nullableString(record.color) ?? null) : null,
+                icon: has(record, "icon") ? (nullableString(record.icon) ?? null) : null,
+                required: boolValue(record.required) ?? false,
+                showOnCard: boolValue(pick(record, "showOnCard", "show_on_card")) ?? true,
+              },
+            };
+          };
+          const baseById = new Map<string, Record<string, unknown>>();
+          for (let i = 0; i < baseFieldSettingsList.length; i += 1) {
+            const entry = normalizeSetting(baseFieldSettingsList[i], i);
+            if (entry) {
+              baseById.set(entry.fieldId, entry.normalized);
+            }
+          }
+          const sqliteById = new Map<string, Record<string, unknown>>();
+          for (const row of sqliteFieldSettings) {
+            const fieldId = nonEmptyString(row.fieldId);
+            if (fieldId) {
+              sqliteById.set(fieldId, row);
+            }
+          }
+          const currIds = new Set<string>();
+          const currNormalizedById = new Map<string, Record<string, unknown>>();
+          for (let i = 0; i < currFieldSettingsList.length; i += 1) {
+            const entry = normalizeSetting(currFieldSettingsList[i], i);
+            if (entry) {
+              currIds.add(entry.fieldId);
+              currNormalizedById.set(entry.fieldId, entry.normalized);
+            }
+          }
+          let mergedChanged = false;
+          const mergedSettings: Record<string, unknown>[] = [];
+          for (let i = 0; i < currFieldSettingsList.length; i += 1) {
+            const entry = normalizeSetting(currFieldSettingsList[i], i);
+            if (!entry) {
+              const rec = asRecord(currFieldSettingsList[i]);
+              if (rec) {
+                mergedSettings.push(rec);
+              }
+              continue;
+            }
+            const baseNorm = baseById.get(entry.fieldId);
+            const currNorm = currNormalizedById.get(entry.fieldId) ?? entry.normalized;
+            const sqliteEntry = sqliteById.get(entry.fieldId);
+            const fieldWsChanged = !valuesEqual(baseNorm, currNorm);
+            const fieldRestChanged = !valuesEqual(baseNorm, sqliteEntry);
+            if (!fieldWsChanged && fieldRestChanged) {
+              mergedChanged = true;
+              if (sqliteEntry) {
+                mergedSettings.push(sqliteEntry);
+              }
+            } else {
+              mergedSettings.push(entry.raw as Record<string, unknown>);
+            }
+          }
+          for (const row of sqliteFieldSettings) {
+            const fieldId = nonEmptyString(row.fieldId);
+            if (fieldId && !currIds.has(fieldId) && !baseById.has(fieldId)) {
+              mergedChanged = true;
+              mergedSettings.push(row);
+            }
+          }
+          if (mergedChanged) {
+            this.writeProjectFieldSettingsArray(mergedDoc, mergedSettings);
+            restApplied = true;
+          }
+        }
       }, "hydrate");
 
       return {
         restApplied,
         skipProjectColumns: !wsChangedColumns,
         skipProjectRoles: !wsChangedRoles,
+        skipProjectFieldSettings: !wsChangedFieldSettings,
       };
     }
 
@@ -1877,6 +2396,11 @@ export class SyncMaterializer {
       const currFields = sharedMap(currentDoc, "fields")
         ? asRecord(sharedMap(currentDoc, "fields"))
         : null;
+      const baseFieldValuesType = sharedMap(baselineDoc, "fieldValues");
+      const currFieldValuesType = sharedMap(currentDoc, "fieldValues");
+      const baseFieldValues = baseFieldValuesType ? (asRecord(baseFieldValuesType) ?? {}) : {};
+      const currFieldValues = currFieldValuesType ? (asRecord(currFieldValuesType) ?? {}) : {};
+      const sqliteFieldValues = this.readTaskFieldValuesMap(parsed.id);
       const children = this.readTaskChildren(parsed.id);
 
       mergedDoc.transact(() => {
@@ -1953,6 +2477,38 @@ export class SyncMaterializer {
           !valuesEqual(baseChecklists ?? [], children.checklists)
         ) {
           this.writeChecklistsArray(mergedDoc, children.checklists);
+          restApplied = true;
+        }
+
+        const fieldValueKeys = new Set([
+          ...Object.keys(baseFieldValues),
+          ...Object.keys(currFieldValues),
+          ...Object.keys(sqliteFieldValues),
+        ]);
+        const normalizeTaskFieldVal = (value: unknown): unknown =>
+          value === undefined || value === null ? undefined : value;
+        for (const fieldId of fieldValueKeys) {
+          const baseVal = has(baseFieldValues, fieldId)
+            ? normalizeTaskFieldVal(baseFieldValues[fieldId])
+            : undefined;
+          const currVal = has(currFieldValues, fieldId)
+            ? normalizeTaskFieldVal(currFieldValues[fieldId])
+            : undefined;
+          const sqliteVal = has(sqliteFieldValues, fieldId)
+            ? normalizeTaskFieldVal(sqliteFieldValues[fieldId])
+            : undefined;
+          if (!valuesEqual(baseVal, currVal)) {
+            continue;
+          }
+          if (valuesEqual(baseVal, sqliteVal)) {
+            continue;
+          }
+          const fieldValuesMap = mergedDoc.getMap("fieldValues");
+          if (sqliteVal === undefined) {
+            fieldValuesMap.delete(fieldId);
+          } else {
+            fieldValuesMap.set(fieldId, sqliteVal);
+          }
           restApplied = true;
         }
       }, "hydrate");
@@ -2342,46 +2898,49 @@ export class SyncMaterializer {
 
     const sets: string[] = [];
     const values: SqlValue[] = [];
-    if (has(meta, "name")) {
-      const name = nonEmptyString(meta.name);
-      if (name !== undefined) {
-        sets.push("name = ?");
-        values.push(name);
+    const allowMetaChanges = options?.allowMetaChanges !== false;
+    if (allowMetaChanges) {
+      if (has(meta, "name")) {
+        const name = nonEmptyString(meta.name);
+        if (name !== undefined) {
+          sets.push("name = ?");
+          values.push(name);
+        }
       }
-    }
-    if (has(meta, "color")) {
-      const color = nullableString(meta.color);
-      if (color !== undefined) {
-        sets.push("color = ?");
-        values.push(color);
+      if (has(meta, "color")) {
+        const color = nullableString(meta.color);
+        if (color !== undefined) {
+          sets.push("color = ?");
+          values.push(color);
+        }
       }
-    }
-    if (has(meta, "icon")) {
-      const icon = nullableString(meta.icon);
-      if (icon !== undefined) {
-        sets.push("icon = ?");
-        values.push(icon);
+      if (has(meta, "icon")) {
+        const icon = nullableString(meta.icon);
+        if (icon !== undefined) {
+          sets.push("icon = ?");
+          values.push(icon);
+        }
       }
-    }
-    if (has(meta, "prefix")) {
-      const prefix = nonEmptyString(meta.prefix);
-      if (prefix !== undefined) {
-        sets.push("prefix = ?");
-        values.push(prefix);
+      if (has(meta, "prefix")) {
+        const prefix = nonEmptyString(meta.prefix);
+        if (prefix !== undefined) {
+          sets.push("prefix = ?");
+          values.push(prefix);
+        }
       }
-    }
-    if (has(meta, "description")) {
-      const description = nullableString(meta.description);
-      if (description !== undefined) {
-        sets.push("description = ?");
-        values.push(description);
+      if (has(meta, "description")) {
+        const description = nullableString(meta.description);
+        if (description !== undefined) {
+          sets.push("description = ?");
+          values.push(description);
+        }
       }
-    }
-    if (has(meta, "background")) {
-      const background = nullableString(meta.background);
-      if (background !== undefined) {
-        sets.push("background = ?");
-        values.push(background);
+      if (has(meta, "background")) {
+        const background = nullableString(meta.background);
+        if (background !== undefined) {
+          sets.push("background = ?");
+          values.push(background);
+        }
       }
     }
     const allowBoardChanges = options?.allowBoardChanges !== false;
@@ -2435,6 +2994,8 @@ export class SyncMaterializer {
 
     const syncColumns = allowBoardChanges && options?.syncProjectColumns !== false;
     const syncRoles = options?.allowRoleChanges !== false && options?.syncProjectRoles !== false;
+    const syncFieldSettings =
+      options?.allowFieldChanges !== false && options?.syncProjectFieldSettings !== false;
     if (syncColumns) {
       this.syncProjectColumns(project, doc, timestamp);
     }
@@ -2446,6 +3007,9 @@ export class SyncMaterializer {
           userId,
         }));
       }
+    }
+    if (syncFieldSettings) {
+      this.syncProjectFieldSettings(project, doc, timestamp);
     }
     if (allowBoardChanges) {
       this.db
@@ -2725,6 +3289,128 @@ export class SyncMaterializer {
     return [...affectedUsers];
   }
 
+  private syncProjectFieldSettings(project: ProjectRow, doc: Y.Doc, timestamp: string): void {
+    const array = sharedArray(doc, "fieldSettings");
+    if (!array) {
+      return;
+    }
+    const entries = array.toArray();
+    const seen = new Set<string>();
+    const fieldStmt = this.db.prepare(
+      "SELECT id, workspace_id, type, options, archived_at FROM sticker_definitions WHERE id = ?",
+    );
+    const existingStmt = this.db.prepare(
+      "SELECT 1 AS ok FROM project_field_settings WHERE project_id = ? AND field_id = ?",
+    );
+    for (let index = 0; index < entries.length; index += 1) {
+      const record = asRecord(entries[index]);
+      if (!record) {
+        continue;
+      }
+      const fieldIdResult = validateFieldId(pick(record, "fieldId", "id", "field_id"));
+      if (!fieldIdResult.ok) {
+        continue;
+      }
+      const fieldId = fieldIdResult.value;
+      if (seen.has(fieldId)) {
+        continue;
+      }
+      const field = fieldStmt.get(fieldId) as FieldRow | undefined;
+      if (!field || field.workspace_id !== project.workspace_id || field.archived_at !== null) {
+        continue;
+      }
+      seen.add(fieldId);
+      const candidate: Record<string, unknown> = { fieldId };
+      if (has(record, "position")) {
+        candidate.position = record.position;
+      }
+      if (has(record, "visible")) {
+        candidate.visible = record.visible;
+      }
+      if (has(record, "label")) {
+        candidate.label = record.label;
+      }
+      if (has(record, "color")) {
+        candidate.color = record.color;
+      }
+      if (has(record, "icon")) {
+        candidate.icon = record.icon;
+      }
+      if (has(record, "required")) {
+        candidate.required = record.required;
+      }
+      if (has(record, "showOnCard")) {
+        candidate.showOnCard = record.showOnCard;
+      } else if (has(record, "show_on_card")) {
+        candidate.showOnCard = record.show_on_card;
+      }
+      const validated = validateProjectFieldSettingInput(candidate);
+      if (!validated.ok) {
+        continue;
+      }
+      const setting = validated.value;
+      const position = setting.position ?? index;
+      const visible = setting.visible ?? true;
+      const label = setting.label ?? null;
+      const color = setting.color ?? null;
+      const icon = setting.icon ?? null;
+      const required = setting.required ?? false;
+      const showOnCard = setting.showOnCard ?? true;
+      if (existingStmt.get(project.id, fieldId) !== undefined) {
+        this.db
+          .prepare(
+            "UPDATE project_field_settings SET position = ?, visible = ?, label = ?, color = ?, " +
+              "icon = ?, required = ?, show_on_card = ?, updated_at = ? " +
+              "WHERE project_id = ? AND field_id = ?",
+          )
+          .run(
+            position,
+            visible ? 1 : 0,
+            label,
+            color,
+            icon,
+            required ? 1 : 0,
+            showOnCard ? 1 : 0,
+            timestamp,
+            project.id,
+            fieldId,
+          );
+      } else {
+        this.db
+          .prepare(
+            "INSERT INTO project_field_settings (workspace_id, project_id, field_id, position, " +
+              "visible, label, color, icon, required, show_on_card, created_at, updated_at) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            project.workspace_id,
+            project.id,
+            fieldId,
+            position,
+            visible ? 1 : 0,
+            label,
+            color,
+            icon,
+            required ? 1 : 0,
+            showOnCard ? 1 : 0,
+            timestamp,
+            timestamp,
+          );
+      }
+    }
+    const rows = this.db
+      .prepare("SELECT field_id FROM project_field_settings WHERE project_id = ?")
+      .all(project.id) as unknown as { field_id: string }[];
+    const remove = this.db.prepare(
+      "DELETE FROM project_field_settings WHERE project_id = ? AND field_id = ?",
+    );
+    for (const row of rows) {
+      if (!seen.has(row.field_id)) {
+        remove.run(project.id, row.field_id);
+      }
+    }
+  }
+
   private applyTask(
     taskId: string,
     doc: Y.Doc,
@@ -2997,6 +3683,7 @@ export class SyncMaterializer {
     this.syncTaskTags(task, doc, timestamp);
     this.syncTaskChecklists(task, doc, timestamp);
     this.syncTaskComments(task, doc, timestamp, options);
+    this.syncTaskFieldValues(task, doc, timestamp);
     if (revocations && previousAssignedUsers.size > 0) {
       const updatedTask = this.getTask(taskId);
       const nextAssignedUsers = new Set<string>();
@@ -3276,6 +3963,50 @@ export class SyncMaterializer {
         continue;
       }
       remove.run(row.id, task.id);
+    }
+  }
+
+  private syncTaskFieldValues(task: TaskRow, doc: Y.Doc, timestamp: string): void {
+    const map = sharedMap(doc, "fieldValues");
+    if (!map) {
+      return;
+    }
+    const seen = new Set<string>();
+    const upsert = this.db.prepare(
+      "INSERT INTO task_field_values (workspace_id, task_id, field_id, value, updated_at) " +
+        "VALUES (?, ?, ?, ?, ?) " +
+        "ON CONFLICT(task_id, field_id) DO UPDATE SET " +
+        "value = excluded.value, updated_at = excluded.updated_at",
+    );
+    const remove = this.db.prepare(
+      "DELETE FROM task_field_values WHERE task_id = ? AND field_id = ?",
+    );
+    for (const [rawFieldId, rawValue] of map.entries()) {
+      const fieldId = nonEmptyString(rawFieldId);
+      if (!fieldId || rawFieldId !== fieldId) {
+        continue;
+      }
+      const resolved = this.resolveTaskFieldValue(task, fieldId, rawValue);
+      if (resolved.status === "skip") {
+        continue;
+      }
+      seen.add(fieldId);
+      if (resolved.status === "invalid") {
+        continue;
+      }
+      if (resolved.value === null) {
+        remove.run(task.id, fieldId);
+      } else {
+        upsert.run(task.workspace_id, task.id, fieldId, JSON.stringify(resolved.value), timestamp);
+      }
+    }
+    const rows = this.db
+      .prepare("SELECT field_id FROM task_field_values WHERE task_id = ?")
+      .all(task.id) as unknown as { field_id: string }[];
+    for (const row of rows) {
+      if (!seen.has(row.field_id)) {
+        remove.run(task.id, row.field_id);
+      }
     }
   }
 

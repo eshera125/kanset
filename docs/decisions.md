@@ -39,6 +39,7 @@ spec is normative; this log explains the reasoning.
 | D32 | Phase 1.6b: SQLite Yjs store `yjs_documents` (v7), atomic `BEGIN IMMEDIATE` save+materialize, `SyncMaterializer` mappings and rebuild.                                                   |
 | D33 | Phase 1.6c: client sync (`apps/web/src/sync`): Yjs/Hocuspocus provider, IndexedDB offline store, revocation/logout cleanup, status indicator and `/sync` WS proxy.                       |
 | D34 | Phase 1.7: PWA shell (zero-dependency Vite SW plugin, hashed precache, `/api`/`/sync` bypass), `[data-theme]` themes, built-in wallpaper presets, basic calendar tab.                    |
+| D35 | Phase 2.1: migration v8 custom fields (workspace definitions, per-project enablement/order/overrides, typed task values), Yjs `fieldSettings`/`fieldValues`, `field:<id>` grouping.      |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -293,16 +294,18 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
 - **Canonical Yjs document shapes** (camelCase map keys matching DTO/table fields):
   - `workspace:<id>`: `meta` map with `name`, `color`, `icon`. Only existing **team**
     workspaces are updated; owner/members/groups/invites are never touched.
-  - `project:<id>`: `meta` map with `name`, `color`, `icon`, `prefix`, `description`,
-    `background`, `archivedAt` (or `archived`), `workspaceId`/`boardDefaultGroupField`/
-    `boardDoneColumnId` (for creation/fallbacks); optional `board` map with
-    `defaultGroupField`, `doneColumnId`; `columns` Y.Array of maps with `id`, `name`,
-    `color`, `position`, `isDoneColumn`, `hidden`; `roles` Y.Array of maps with `id`,
-    `name`, `preset` (`manager|member|viewer` or `null`), `flags` (the snake_case
-    permission flags) and `ownOnly`. When a shared type is absent its SQLite rows are left
-    untouched; when present, its collection is upserted and extra child rows are removed
-    (columns by project; custom unreferenced roles only — referenced/builtin roles, members
-    and auth rows are preserved so `ON DELETE RESTRICT` and ACL reads stay intact).
+  - `project:<id>`: `meta` map with `name`, `color`, `icon`, `prefix`,
+    `description`, `background`, `archivedAt` (or `archived`),
+    `workspaceId`/`boardDefaultGroupField`/`boardDoneColumnId` (for creation/fallbacks); optional
+    `board` map with `defaultGroupField`, `doneColumnId`; `columns` Y.Array of maps with `id`,
+    `name`, `color`, `position`, `isDoneColumn`, `hidden`; `roles` Y.Array of maps with `id`,
+    `name`, `preset` (`manager|member|viewer` or `null`), `flags` (the snake_case permission flags)
+    and `ownOnly`; `fieldSettings` Y.Array of maps with `fieldId`, `position`, `visible`,
+    `label`, `color`, `icon`, `required`, `showOnCard`. When a shared type is absent its SQLite
+    rows are left untouched; when present, its collection is upserted and extra child rows are
+    removed (columns by project; custom unreferenced roles only — referenced/builtin roles,
+    members and auth rows are preserved so `ON DELETE RESTRICT` and ACL reads stay intact).
+    Unknown/foreign/archived `fieldId` entries in `fieldSettings` are skipped (D35).
   - `task:<id>`: `fields` map with `title`, `description`, `columnId` (or `status`),
     `priority`, `dueDate`, `dueTime`, `completedAt`, `archivedAt` (or `archived`),
     `responsible`/`responsibleUserId`, `parentId`, `position` (plus `projectId`, `humanId`,
@@ -310,10 +313,11 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
     ids; `tagIds` (or `tags`) Y.Array of tag ids; `checklists` Y.Array of maps with `id`,
     `title`, `position`, nested `items` array/Y.Array of `id`, `title`, `done`, `position`;
     `comments` Y.Array of maps with `id`, `authorId`, `body`, `mentions`, `createdAt`,
-    `editedAt`. Base fields upsert `tasks`; present child arrays replace/sync
-    `task_assignees`, `task_tags`, `checklists`, `checklist_items`, `comments` idempotently.
-    Unknown user/tag/column/parent references are skipped or nulled instead of violating
-    FKs.
+    `editedAt`; `fieldValues` Y.Map of `fieldId → typed value` (D35). Base fields upsert `tasks`;
+    present child arrays replace/sync `task_assignees`, `task_tags`, `checklists`,
+    `checklist_items`, `comments`, `task_field_values` idempotently. Unknown
+    user/tag/column/parent/field references or invalid typed values are skipped instead of
+    violating FKs or corrupting values.
   - `view:<id>`: `meta` map with `workspaceId`, `scopeKind`, `scopeProjectIds`, `kind`,
     `name`, `groupingField`, `filters`, `sort`, `hiddenColumns`, `columnOrder`, `pinned`,
     `createdBy`. Upserts `saved_views` (team workspace only) with JSON-encoded list/object
@@ -401,3 +405,73 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
 - **Accessibility and layout**: tabs use `tablist`/`tab`/`tabpanel` with arrow-key navigation;
   dialogs close on Escape; mobile sidebar becomes an off-canvas drawer with a backdrop and
   accessible toggle; `TaskPanel` remains a full-width sheet on narrow screens.
+
+## D35: Phase 2.1 — Custom fields (stickers), board settings, task values and grouping
+
+- **Schema (migration v8)**: `sticker_definitions` (`id`, `workspace_id` FK cascade, `name`
+  unique per workspace case-insensitively, `type` CHECK in
+  `text|number|date|select|multi_select|checkbox|link|person`, `options` JSON for
+  `{id,label,color,icon}`, `created_by`, timestamps, `archived_at`);
+  `project_field_settings` (`workspace_id`, `project_id`, `field_id` PK pair, `position`,
+  `visible`, `label`/`color`/`icon` overrides, `required`, `show_on_card`, cascades via
+  workspace-scoped composite FKs to `projects` and `sticker_definitions`); `task_field_values`
+  (`workspace_id`, `task_id` FK cascade, `field_id` workspace-scoped FK cascade, `value` JSON,
+  `updated_at`, PK `(task_id, field_id)`). All three are `team`-only in the REST/service layer
+  (`workspace_not_team` for members, 404 for non-members).
+- **Shared validation**: `packages/shared/src/fields.ts` exports DTOs, `FIELD_TYPES` and
+  validators for definitions/options, typed values (`select` one option, `multi_select`
+  unique option array, `number` finite, `date` strict calendar ISO date/date-time without
+  `Date.parse`, `checkbox` boolean, `link` http(s) URL, `person` id string, `text` trimmed
+  with length limit), project setting inputs and task value maps. `views.ts` accepts
+  `field:<fieldId>` in `validateBoardGroupField` as an additional `BoardGroupingField` while
+  keeping `BoardGroupField` literals intact for existing consumers. Minimal `apps/web` edits
+  (`BoardView.tsx` prop type and `view-utils.ts` parameter types plus
+  `isCustomFieldGroupField` union-narrowing guards) are a **forced compatibility minimum** for
+  `BoardDto.groupBy: BoardGroupingField`: `buildBoardMoveRequest` returns `null` instead of
+  issuing a wrong PATCH, and `buildBoardHiddenColumnOptions` lists only active-board groups for
+  custom fields. This is type-only/defensive compatibility, not sticker UI; the full
+  custom-field board UI is deferred to Phase 2.2.
+- **REST routes**: `GET/POST /api/workspaces/:workspaceId/fields` (**all** workspace members
+  read; `owner`/`admin` create; personal rejected), `PATCH/DELETE /api/fields/:id`
+  (`owner`/`admin`; archive via `archived`, updating `options` cleans/normalizes affected
+  `task_field_values` in the same transaction and syncs affected task snapshots, delete
+  cascades settings/values),
+  `GET/PUT/PATCH /api/projects/:projectId/fields` (`view_project` reads settings filtered to
+  same-workspace non-archived fields; `canProject("manage_fields")` enables/reorders/patches
+  overrides, `visible`, `required`, `showOnCard`, rejecting unknown/foreign/archived
+  fields), `GET/PUT/PATCH /api/tasks/:taskId/fields` (visibility follows the task/`own_only`
+  rule; writes require `can("edit_tasks", isAssigned)`; only enabled, non-archived fields of
+  the task's workspace are accepted with type/options/workspace-member validation; reads
+  validate stored values with the same rules as Yjs/rebuild; `null` clears; PUT replaces,
+  PATCH merges). Task and field deletions cascade.
+- **Board grouping**: `GET /api/projects/:projectId/board` accepts
+  `groupBy=field:<fieldId>` for fields enabled on the board (and project default grouping),
+  and `BoardDto.groupBy` uses `BoardGroupingField` directly without casts.
+  `select`/`multi_select` produce option groups (with option label/color) plus `none`;
+  other types group by stringified values with `none` for missing values; `person` values
+  are resolved against current workspace membership so removed members move to `none`. Raw
+  option IDs or values equal to `none` or starting with `value:` are escaped with a `value:`
+  prefix so group keys never collide with the empty `none` group.
+  Disabled/unknown custom fields return 400 `invalid_input`; existing `status`, `priority`,
+  `assignee`, `tag`, `responsible` groupings and `own_only`/visibility behavior are unchanged.
+- **Yjs materialization and ACL**: `project:<id>` adds a `fieldSettings` Y.Array (maps with
+  `fieldId`, `position`, `visible`, overrides, `required`, `showOnCard`); `task:<id>` adds a
+  `fieldValues` Y.Map (`fieldId → typed value`). Hydration mirrors read-model rows into
+  documents, REST writes call `syncDocumentFromReadModel`, `mergeRestChangesIntoDoc` restores
+  unseen REST edits, `normalizeProjectFieldSettings` sanitizes `project:<id>` `fieldSettings`
+  before persisting (removing malformed/unknown/foreign/archived/duplicate entries and
+  reverting invalid entries to the saved valid project setting, matching REST validation so
+  `rebuildAll` matches live materialization), `normalizeTaskFieldValues` sanitizes `task:<id>`
+  `fieldValues` before persisting (removing unknown/foreign/archived/disabled/null entries and
+  reverting invalid values to the saved valid value so `rebuildAll` matches live
+  materialization), and `applyProject`/`applyTask` materialize into
+  `project_field_settings`/`task_field_values` (validating `fieldSettings` via
+  `validateProjectFieldSettingInput` so `label`/`color`/`icon` limits and normalization match
+  REST while skipping invalid entries without deleting valid rows, skipping unknown, foreign,
+  archived or invalid field/value pairs, and respecting `project_field_settings` enablement). `rebuildAll`
+  replays these shapes. ACL resolves `manage_fields` on project documents:
+  `canManageFields` lets a role without `manage_board` write only `fieldSettings`;
+  `beforeHandleMessage` rejects field snapshot changes without `manage_fields` (and still
+  rejects column/role changes without `manage_board`/`manage_members`). `fieldValues` are
+  gated by existing task-document `edit_tasks`/`own_only` ACL. Personal workspaces are not
+  materialized.

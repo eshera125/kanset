@@ -391,4 +391,70 @@ export const migrations: readonly Migration[] = [
       CREATE INDEX idx_yjs_documents_updated_at ON yjs_documents (updated_at);
     `,
   },
+  {
+    version: 8,
+    name: "custom_fields_and_task_values",
+    sql: `
+      CREATE TABLE sticker_definitions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        name TEXT NOT NULL COLLATE NOCASE,
+        type TEXT NOT NULL CHECK (
+          type IN ('text', 'number', 'date', 'select', 'multi_select', 'checkbox', 'link', 'person')
+        ),
+        options TEXT NOT NULL DEFAULT '[]',
+        created_by TEXT NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        archived_at TEXT,
+        UNIQUE (workspace_id, name),
+        UNIQUE (workspace_id, id)
+      );
+
+      CREATE INDEX idx_sticker_definitions_workspace_id ON sticker_definitions (workspace_id);
+
+      CREATE TABLE project_field_settings (
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        visible INTEGER NOT NULL DEFAULT 1 CHECK (visible IN (0, 1)),
+        label TEXT,
+        color TEXT,
+        icon TEXT,
+        required INTEGER NOT NULL DEFAULT 0 CHECK (required IN (0, 1)),
+        show_on_card INTEGER NOT NULL DEFAULT 1 CHECK (show_on_card IN (0, 1)),
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (project_id, field_id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_project_field_settings_project_position
+        ON project_field_settings (project_id, position);
+      CREATE INDEX idx_project_field_settings_field_id ON project_field_settings (field_id);
+
+      CREATE UNIQUE INDEX idx_tasks_workspace_id_id ON tasks (workspace_id, id);
+
+      CREATE TABLE task_field_values (
+        workspace_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT 'null',
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (task_id, field_id),
+        FOREIGN KEY (workspace_id, task_id)
+          REFERENCES tasks (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_task_field_values_field_id ON task_field_values (field_id);
+      CREATE INDEX idx_task_field_values_workspace_task
+        ON task_field_values (workspace_id, task_id);
+    `,
+  },
 ];

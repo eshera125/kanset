@@ -95,6 +95,9 @@ describe("migration runner", () => {
         "activity_events",
         "saved_views",
         "yjs_documents",
+        "sticker_definitions",
+        "project_field_settings",
+        "task_field_values",
       ]) {
         expect(tables).toContain(table);
       }
@@ -219,6 +222,39 @@ describe("migration runner", () => {
       expect(columnNames(db, "yjs_documents")).toEqual(
         expect.arrayContaining(["document_name", "state", "version", "checksum", "updated_at"]),
       );
+      expect(columnNames(db, "sticker_definitions")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "workspace_id",
+          "name",
+          "type",
+          "options",
+          "created_by",
+          "created_at",
+          "updated_at",
+          "archived_at",
+        ]),
+      );
+      expect(columnNames(db, "project_field_settings")).toEqual(
+        expect.arrayContaining([
+          "workspace_id",
+          "project_id",
+          "field_id",
+          "position",
+          "visible",
+          "label",
+          "color",
+          "icon",
+          "required",
+          "show_on_card",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(columnNames(db, "task_field_values")).toEqual(
+        expect.arrayContaining(["workspace_id", "task_id", "field_id", "value", "updated_at"]),
+      );
+      expect(migrations[migrations.length - 1]?.version).toBe(8);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -643,6 +679,103 @@ describe("migration runner", () => {
       ).run();
       run(db, "DELETE FROM users WHERE id = 'u2'");
       expect(count(db, "SELECT COUNT(*) AS count FROM saved_views")).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v8 custom field constraints and cascades", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w2', 'W2', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c1', 'w1', 'p1', 'To do', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t1', 'w1', 'p1', 'KAN-1', 'Task', 'c1', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO sticker_definitions (id, workspace_id, name, type, created_by) " +
+          "VALUES ('f1', 'w1', 'Stage', 'select', 'u1')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO sticker_definitions (id, workspace_id, name, type, created_by) " +
+            "VALUES ('f2', 'w1', 'stage', 'text', 'u1')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO sticker_definitions (id, workspace_id, name, type, created_by) " +
+            "VALUES ('f3', 'w1', 'Bad', 'custom', 'u1')",
+        ),
+      ).toThrow();
+      run(
+        db,
+        "INSERT INTO sticker_definitions (id, workspace_id, name, type, created_by) " +
+          "VALUES ('f4', 'w2', 'Foreign', 'text', 'u1')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO project_field_settings (workspace_id, project_id, field_id) " +
+            "VALUES ('w1', 'p1', 'f4')",
+        ),
+      ).toThrow();
+      run(
+        db,
+        "INSERT INTO project_field_settings (workspace_id, project_id, field_id, position) " +
+          "VALUES ('w1', 'p1', 'f1', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO task_field_values (workspace_id, task_id, field_id, value) " +
+          "VALUES ('w1', 't1', 'f1', '\"todo\"')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO task_field_values (workspace_id, task_id, field_id, value) " +
+            "VALUES ('w2', 't1', 'f4', '\"cross-workspace\"')",
+        ),
+      ).toThrow();
+      run(db, "DELETE FROM tasks WHERE id = 't1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM task_field_values")).toBe(0);
+
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t2', 'w1', 'p1', 'KAN-2', 'Task 2', 'c1', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO task_field_values (workspace_id, task_id, field_id, value) " +
+          "VALUES ('w1', 't2', 'f1', '\"done\"')",
+      );
+      run(db, "DELETE FROM sticker_definitions WHERE id = 'f1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM task_field_values")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM project_field_settings")).toBe(0);
     } finally {
       db.close();
     }

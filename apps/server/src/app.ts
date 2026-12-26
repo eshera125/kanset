@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import type { DatabaseSync } from "node:sqlite";
 import { APP_NAME, APP_VERSION, type HealthResponse } from "@kanset/shared";
 import { AuthService, registerAuthRoutes } from "./auth";
+import { FieldsService, registerFieldRoutes } from "./fields";
 import { ProjectService, registerProjectRoutes } from "./projects";
 import { TaskService, registerTaskRoutes } from "./tasks";
 import type { SyncAccessRevoker } from "./sync/registry";
@@ -45,6 +46,13 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         revoker: options.syncAccessRevoker,
       })
     : null;
+  const fieldsService = options.db
+    ? new FieldsService({
+        db: options.db,
+        now: options.now,
+        revoker: options.syncAccessRevoker,
+      })
+    : null;
   const viewsService =
     options.db && taskService
       ? new ViewsService({
@@ -72,6 +80,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
   registerProjectRoutes(app, { authService: service, projectService });
   registerTaskRoutes(app, { authService: service, taskService });
   registerViewRoutes(app, { authService: service, viewsService });
+  registerFieldRoutes(app, { authService: service, fieldsService });
 
   app.get("/", (c) => c.text(`${APP_NAME} server — pre-alpha`));
 

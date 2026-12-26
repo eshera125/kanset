@@ -24,6 +24,9 @@ export type ViewKind = (typeof VIEW_KINDS)[number];
 
 export const BOARD_GROUP_FIELDS = ["status", "priority", "assignee", "tag", "responsible"] as const;
 export type BoardGroupField = (typeof BOARD_GROUP_FIELDS)[number];
+export type CustomFieldGroupField = `field:${string}`;
+export type BoardGroupingField = BoardGroupField | CustomFieldGroupField;
+export const CUSTOM_FIELD_GROUP_PREFIX = "field:";
 
 export const TASK_SORT_FIELDS = [
   "position",
@@ -131,7 +134,7 @@ export interface BoardGroupDto {
 
 export interface BoardDto {
   projectId: string;
-  groupBy: BoardGroupField;
+  groupBy: BoardGroupingField;
   boardSettings: {
     defaultGroupField: string;
     doneColumnId: string | null;
@@ -236,9 +239,29 @@ export function validateViewKind(value: unknown): ValidationResult<ViewKind> {
   return ok(value as ViewKind);
 }
 
-export function validateBoardGroupField(value: unknown): ValidationResult<BoardGroupField> {
+export function isCustomFieldGroupField(value: string): value is CustomFieldGroupField {
+  return value.startsWith(CUSTOM_FIELD_GROUP_PREFIX);
+}
+
+export function customFieldIdFromGroupField(value: string): string | null {
+  if (!isCustomFieldGroupField(value)) {
+    return null;
+  }
+  const id = value.slice(CUSTOM_FIELD_GROUP_PREFIX.length).trim();
+  return id.length > 0 ? id : null;
+}
+
+export function validateBoardGroupField(value: unknown): ValidationResult<BoardGroupingField> {
   if (typeof value !== "string") {
     return fail("view_grouping_field_invalid");
+  }
+  const raw = value.trim();
+  if (isCustomFieldGroupField(raw)) {
+    const fieldId = customFieldIdFromGroupField(raw);
+    if (!fieldId || fieldId.length > VIEW_COLUMN_MAX_LENGTH) {
+      return fail("view_grouping_field_invalid");
+    }
+    return ok(`${CUSTOM_FIELD_GROUP_PREFIX}${fieldId}` as CustomFieldGroupField);
   }
   const normalized = value
     .trim()
