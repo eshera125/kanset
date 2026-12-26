@@ -1,0 +1,90 @@
+# Data Model
+
+Status: conceptual model for v1. Tables are materialized in SQLite for team workspaces;
+Yjs documents are the source of truth for content. Personal workspace content is
+encrypted on the client.
+
+## Core entities
+
+### Account and sessions
+
+- `User`: id, email, display name, password hash, state (active/disabled), created_at.
+- `Session`: token/session record, device label, last_seen.
+- `EncryptionKeyRecord` (personal E2EE): wrapped account key, passphrase salt/params,
+  wrapped recovery key; server cannot decrypt.
+
+### Workspaces
+
+- `Workspace`: id, name, color, icon, kind (`personal` | `team`), owner, created_at.
+- `WorkspaceMember`: workspace_id, user_id, role (`owner` | `admin` | `member`).
+- `Group`: workspace_id, name, members.
+- `Invite`: workspace_id, token hash, role, expires_at, created_by.
+
+### Projects and views
+
+- `Project`: workspace_id, name, color, icon, prefix (task ID), description, archived_at,
+  background (wallpaper reference), board settings (default group field, done column).
+- `ProjectMember`: project_id, user_id or group_id, role_id.
+- `ProjectRole`: project_id, name, permission flags, `own_only` visibility mode.
+- `SavedView`: workspace/project scope, kind (`board` | `table` | `calendar`), grouping
+  field, filters, sort, hidden columns, column order, pinned; shared visibility follows
+  scope permissions; `My tasks` is a virtual personal view.
+
+### Tasks
+
+- `Task`: id, project_id, human_id (`KAN-42`), title, description, status (column id),
+  priority, due_date, due_time (optional), completed_at, archived_at, created_by,
+  assignees, responsible, parent_id, position, created_at, updated_at.
+- `Column`: project_id, name, color, position, is_done_column.
+- `Checklist` / `ChecklistItem`: task_id, title, done, position.
+- `TaskFieldValue`: task_id, field_id, value (typed).
+- `StickerDefinition` / custom field: workspace-scoped: id, name, type (`text`, `number`,
+  `date`, `select`, `multi_select`, `checkbox`, `link`, `person`), options (label/color/
+  icon), visible_on_boards with order.
+- `Tag`: workspace_id, name, color; tasks reference tag ids.
+- `RecurrenceRule`: task_id, rule, next_occurrence; occurrences spawn tasks.
+- `TaskTemplate`: workspace/project scoped defaults.
+- `Comment`: task_id, author_id, body, mentions, created_at, edited_at.
+- `Attachment`: task/comment id, name, mime, size, sha256, storage key, encrypted flag.
+- `ActivityEvent`: task/project id, actor, field changes, timestamp; powers history and
+  undo.
+- `Place`: workspace_id, name, address, lat, lon, created_by.
+- `Reminder`: task_id, user_id, offset/at, dismissed_at (personal per user).
+- `Notification`: user_id, kind, task/comment reference, read_at (personal).
+
+### Notes
+
+- `Note`: workspace_id, project_id (optional), title, body doc, labels (optional), pinned,
+  created_by, timestamps.
+- Links/backlinks are derived from note bodies (`[[...]]`).
+
+### Automations
+
+- `BoardAutomationSetting`: per-project/board flags (auto-move on complete,
+  auto-complete on drop, auto-archive, auto-assign, required stickers).
+- `TransferRule`: source columns, target project/column, add/remove assignees/stickers,
+  watchers.
+- `OnDropRule`: column drop actions (status, stickers, due, assignee).
+- Custom rule builder is not part of v1.
+
+### Calendar, MCP, backups
+
+- `CalendarFeedToken`: user_id, token hash, created_at, revoked_at.
+- `McpToken`: user_id, scope (`read` | `agent`), workspace/project limits, created_at,
+  revoked_at, last_used.
+- `AuditEvent`: actor/token, action, target, outcome, no content for personal data.
+- `BackupJob`: target (`google_drive`), schedule, retention, last status, passphrase
+  verifier; no backup content stored locally.
+
+## Mapping to Yjs documents
+
+| Document         | Content                                                             | SQLite read model (team only)                  |
+| ---------------- | ------------------------------------------------------------------- | ---------------------------------------------- |
+| `project:<id>`   | project metadata, board config, field visibility                    | projects, columns, project_roles               |
+| `task:<id>`      | task fields, checklists, sticker values, comments, attachments refs | tasks, checklists, task_field_values, comments |
+| `note:<id>`      | note body and metadata                                              | notes, note_links                              |
+| `view:<id>`      | saved view definition                                               | saved_views                                    |
+| `workspace:<id>` | workspace settings and links                                        | workspaces, members, groups, places            |
+
+Personal workspace documents use the same Yjs shapes but are stored as ciphertext only;
+no server read models exist for them.

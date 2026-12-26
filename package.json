@@ -1,0 +1,28 @@
+{
+  "name": "kanset",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "Local-first, offline-first team task management.",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c blue,green \"npm run dev:server\" \"npm run dev:web\"",
+    "dev:server": "npm run dev -w @kanset/server",
+    "dev:web": "npm run dev -w @kanset/web",
+    "build": "npm run build -w @kanset/server && npm run build -w @kanset/web",
+    "typecheck": "npm run typecheck -w @kanset/shared && npm run typecheck -w @kanset/server && npm run typecheck -w @kanset/web",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0",
+    "prettier": "^3.10.3",
+    "typescript": "^5.9.3"
+  }
+}
