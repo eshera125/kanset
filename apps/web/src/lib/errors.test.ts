@@ -1,0 +1,29 @@
+import { describe, expect, it } from "vitest";
+import { ApiError, describeApiError, errorMessage } from "./errors";
+
+describe("api error helpers", () => {
+  it("maps known server error codes to Russian messages", () => {
+    expect(describeApiError(400, "workspace_not_team")).toContain("Личное пространство");
+    expect(describeApiError(401, "invalid_credentials")).toBe("Неверный email или пароль.");
+    expect(describeApiError(403, "forbidden")).toBe("Недостаточно прав для этого действия.");
+    expect(describeApiError(404, "task_not_found")).toBe("Задача не найдена или недоступна.");
+    expect(describeApiError(0, "network_error")).toBe("Сервер недоступен. Проверьте подключение.");
+  });
+
+  it("falls back by HTTP status for unknown codes", () => {
+    expect(describeApiError(401, "unknown_auth")).toBe("Требуется вход в аккаунт.");
+    expect(describeApiError(403, "unknown_perm")).toBe("Недостаточно прав для этого действия.");
+    expect(describeApiError(404, "missing")).toBe("Объект не найден или нет доступа.");
+    expect(describeApiError(502, "bad_gateway")).toBe("Ошибка сервера. Попробуйте ещё раз.");
+    expect(describeApiError(418, "teapot")).toBe("Ошибка запроса (teapot).");
+  });
+
+  it("formats ApiError, Error and unknown values", () => {
+    const apiError = new ApiError(403, "forbidden");
+    expect(apiError.status).toBe(403);
+    expect(apiError.code).toBe("forbidden");
+    expect(errorMessage(apiError)).toBe("Недостаточно прав для этого действия.");
+    expect(errorMessage(new Error("Custom error"))).toBe("Custom error");
+    expect(errorMessage("raw")).toBe("Неизвестная ошибка.");
+  });
+});

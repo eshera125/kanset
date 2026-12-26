@@ -1,0 +1,266 @@
+import type {
+  ActivityEventDto,
+  AuthResponse,
+  BoardDto,
+  BoardMoveRequest,
+  ChecklistDto,
+  ChecklistItem,
+  ColumnDto,
+  ColumnListResponse,
+  CommentDto,
+  CommentListResponse,
+  CreateChecklistItemRequest,
+  CreateChecklistRequest,
+  CreateCommentRequest,
+  CreateProjectRequest,
+  CreateSavedViewRequest,
+  CreateTaskRequest,
+  CreateWorkspaceRequest,
+  LoginRequest,
+  MeResponse,
+  ProjectDto,
+  ProjectListResponse,
+  ProjectPermissionsDto,
+  ProjectPermissionsResponse,
+  ProjectResponse,
+  RegisterRequest,
+  SavedViewDto,
+  SavedViewListResponse,
+  SavedViewResponse,
+  SavedViewTasksResponse,
+  TagDto,
+  TagListResponse,
+  TaskActivityResponse,
+  TaskDto,
+  TaskListResponse,
+  TaskResponse,
+  UpdateChecklistItemRequest,
+  UpdateSavedViewRequest,
+  UpdateTaskRequest,
+  UserDto,
+  WorkspaceDto,
+  WorkspaceListResponse,
+  WorkspaceMemberDto,
+  WorkspaceMembersResponse,
+  WorkspaceResponse,
+} from "@kanset/shared";
+import { ApiError } from "./lib/errors";
+
+interface RequestOptions {
+  readonly method?: "GET" | "POST" | "PATCH" | "DELETE";
+  readonly body?: unknown;
+  readonly query?: URLSearchParams;
+}
+
+const request = async <T>(path: string, options: RequestOptions = {}): Promise<T> => {
+  const query = options.query?.toString();
+  const url = query ? `${path}?${query}` : path;
+  const headers: Record<string, string> = { accept: "application/json" };
+  const init: RequestInit = {
+    method: options.method ?? "GET",
+    credentials: "include",
+    headers,
+  };
+  if (options.body !== undefined) {
+    headers["content-type"] = "application/json";
+    init.body = JSON.stringify(options.body);
+  }
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch {
+    throw new ApiError(0, "network_error");
+  }
+  if (!response.ok) {
+    let code = `http_${response.status}`;
+    try {
+      const payload: unknown = await response.json();
+      if (payload !== null && typeof payload === "object" && "error" in payload) {
+        const errorValue = (payload as { error?: unknown }).error;
+        if (typeof errorValue === "string" && errorValue.length > 0) {
+          code = errorValue;
+        }
+      }
+    } catch {
+      // keep the fallback code
+    }
+    throw new ApiError(response.status, code);
+  }
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+};
+
+const segment = (value: string): string => encodeURIComponent(value);
+
+const ok = <T>(path: string, body: unknown): Promise<T> =>
+  request<T>(path, { method: "POST", body });
+
+const patch = <T>(path: string, body: unknown): Promise<T> =>
+  request<T>(path, { method: "PATCH", body });
+
+const remove = <T>(path: string): Promise<T> => request<T>(path, { method: "DELETE" });
+
+export const api = {
+  authMe: (): Promise<UserDto> => request<MeResponse>("/api/auth/me").then((res) => res.user),
+  register: (input: RegisterRequest): Promise<AuthResponse> =>
+    ok<AuthResponse>("/api/auth/register", input),
+  login: (input: LoginRequest): Promise<AuthResponse> => ok<AuthResponse>("/api/auth/login", input),
+  logout: (): Promise<void> =>
+    request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }).then(() => undefined),
+
+  listWorkspaces: (): Promise<WorkspaceDto[]> =>
+    request<WorkspaceListResponse>("/api/workspaces").then((res) => res.workspaces),
+  createWorkspace: (input: CreateWorkspaceRequest): Promise<WorkspaceDto> =>
+    ok<WorkspaceResponse>("/api/workspaces", input).then((res) => res.workspace),
+  listWorkspaceMembers: (workspaceId: string): Promise<WorkspaceMemberDto[]> =>
+    request<WorkspaceMembersResponse>(`/api/workspaces/${segment(workspaceId)}/members`).then(
+      (res) => res.members,
+    ),
+  listTags: (workspaceId: string): Promise<TagDto[]> =>
+    request<TagListResponse>(`/api/workspaces/${segment(workspaceId)}/tags`).then(
+      (res) => res.tags,
+    ),
+
+  listProjects: (workspaceId: string): Promise<ProjectDto[]> =>
+    request<ProjectListResponse>(`/api/workspaces/${segment(workspaceId)}/projects`).then(
+      (res) => res.projects,
+    ),
+  createProject: (workspaceId: string, input: CreateProjectRequest): Promise<ProjectDto> =>
+    ok<ProjectResponse>(`/api/workspaces/${segment(workspaceId)}/projects`, input).then(
+      (res) => res.project,
+    ),
+  getPermissions: (projectId: string): Promise<ProjectPermissionsDto> =>
+    request<ProjectPermissionsResponse>(`/api/projects/${segment(projectId)}/permissions`).then(
+      (res) => res.permissions,
+    ),
+  listColumns: (projectId: string): Promise<ColumnDto[]> =>
+    request<ColumnListResponse>(`/api/projects/${segment(projectId)}/columns`).then(
+      (res) => res.columns,
+    ),
+
+  getBoard: (projectId: string, params: URLSearchParams): Promise<BoardDto> =>
+    request<{ board: BoardDto }>(`/api/projects/${segment(projectId)}/board`, {
+      query: params,
+    }).then((res) => res.board),
+  moveBoardTask: (projectId: string, body: BoardMoveRequest): Promise<TaskDto> =>
+    ok<TaskResponse>(`/api/projects/${segment(projectId)}/board/move`, body).then(
+      (res) => res.task,
+    ),
+
+  listTasks: (projectId: string, query: URLSearchParams): Promise<TaskListResponse> =>
+    request<TaskListResponse>(`/api/projects/${segment(projectId)}/tasks`, { query }),
+  getTask: (taskId: string): Promise<TaskDto> =>
+    request<TaskResponse>(`/api/tasks/${segment(taskId)}`).then((res) => res.task),
+  createTask: (projectId: string, input: CreateTaskRequest): Promise<TaskDto> =>
+    ok<TaskResponse>(`/api/projects/${segment(projectId)}/tasks`, input).then((res) => res.task),
+  updateTask: (taskId: string, input: UpdateTaskRequest): Promise<TaskDto> =>
+    patch<TaskResponse>(`/api/tasks/${segment(taskId)}`, input).then((res) => res.task),
+  deleteTask: (taskId: string, hard = false): Promise<void> => {
+    const query = new URLSearchParams();
+    if (hard) {
+      query.set("hard", "true");
+    }
+    return request<{ ok: boolean }>(`/api/tasks/${segment(taskId)}`, {
+      method: "DELETE",
+      query,
+    }).then(() => undefined);
+  },
+  completeTask: (taskId: string): Promise<TaskDto> =>
+    ok<TaskResponse>(`/api/tasks/${segment(taskId)}/complete`, {}).then((res) => res.task),
+  uncompleteTask: (taskId: string): Promise<TaskDto> =>
+    ok<TaskResponse>(`/api/tasks/${segment(taskId)}/uncomplete`, {}).then((res) => res.task),
+  archiveTask: (taskId: string): Promise<TaskDto> =>
+    ok<TaskResponse>(`/api/tasks/${segment(taskId)}/archive`, {}).then((res) => res.task),
+  unarchiveTask: (taskId: string): Promise<TaskDto> =>
+    ok<TaskResponse>(`/api/tasks/${segment(taskId)}/unarchive`, {}).then((res) => res.task),
+
+  createChecklist: (taskId: string, input: CreateChecklistRequest): Promise<ChecklistDto> =>
+    ok<{ checklist: ChecklistDto }>(`/api/tasks/${segment(taskId)}/checklists`, input).then(
+      (res) => res.checklist,
+    ),
+  deleteChecklist: (taskId: string, checklistId: string): Promise<void> =>
+    remove<{ ok: boolean }>(
+      `/api/tasks/${segment(taskId)}/checklists/${segment(checklistId)}`,
+    ).then(() => undefined),
+  createChecklistItem: (
+    taskId: string,
+    checklistId: string,
+    input: CreateChecklistItemRequest,
+  ): Promise<ChecklistItem> =>
+    ok<{ item: ChecklistItem }>(
+      `/api/tasks/${segment(taskId)}/checklists/${segment(checklistId)}/items`,
+      input,
+    ).then((res) => res.item),
+  updateChecklistItem: (
+    taskId: string,
+    checklistId: string,
+    itemId: string,
+    input: UpdateChecklistItemRequest,
+  ): Promise<ChecklistItem> =>
+    patch<{ item: ChecklistItem }>(
+      `/api/tasks/${segment(taskId)}/checklists/${segment(checklistId)}/items/${segment(itemId)}`,
+      input,
+    ).then((res) => res.item),
+  deleteChecklistItem: (taskId: string, checklistId: string, itemId: string): Promise<void> =>
+    remove<{ ok: boolean }>(
+      `/api/tasks/${segment(taskId)}/checklists/${segment(checklistId)}/items/${segment(itemId)}`,
+    ).then(() => undefined),
+
+  listComments: (taskId: string): Promise<CommentDto[]> =>
+    request<CommentListResponse>(`/api/tasks/${segment(taskId)}/comments`).then(
+      (res) => res.comments,
+    ),
+  createComment: (taskId: string, input: CreateCommentRequest): Promise<CommentDto> =>
+    ok<{ comment: CommentDto }>(`/api/tasks/${segment(taskId)}/comments`, input).then(
+      (res) => res.comment,
+    ),
+  updateComment: (
+    taskId: string,
+    commentId: string,
+    input: CreateCommentRequest,
+  ): Promise<CommentDto> =>
+    patch<{ comment: CommentDto }>(
+      `/api/tasks/${segment(taskId)}/comments/${segment(commentId)}`,
+      input,
+    ).then((res) => res.comment),
+  deleteComment: (taskId: string, commentId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/tasks/${segment(taskId)}/comments/${segment(commentId)}`).then(
+      () => undefined,
+    ),
+
+  listActivity: (taskId: string): Promise<ActivityEventDto[]> =>
+    request<TaskActivityResponse>(`/api/tasks/${segment(taskId)}/activity`).then(
+      (res) => res.activity,
+    ),
+
+  listProjectViews: (projectId: string): Promise<SavedViewDto[]> =>
+    request<SavedViewListResponse>(`/api/projects/${segment(projectId)}/views`).then(
+      (res) => res.views,
+    ),
+  listWorkspaceViews: (workspaceId: string): Promise<SavedViewDto[]> =>
+    request<SavedViewListResponse>(`/api/workspaces/${segment(workspaceId)}/views`).then(
+      (res) => res.views,
+    ),
+  createProjectView: (projectId: string, input: CreateSavedViewRequest): Promise<SavedViewDto> =>
+    ok<SavedViewResponse>(`/api/projects/${segment(projectId)}/views`, input).then(
+      (res) => res.view,
+    ),
+  createWorkspaceView: (
+    workspaceId: string,
+    input: CreateSavedViewRequest,
+  ): Promise<SavedViewDto> =>
+    ok<SavedViewResponse>(`/api/workspaces/${segment(workspaceId)}/views`, input).then(
+      (res) => res.view,
+    ),
+  updateView: (viewId: string, input: UpdateSavedViewRequest): Promise<SavedViewDto> =>
+    patch<SavedViewResponse>(`/api/views/${segment(viewId)}`, input).then((res) => res.view),
+  deleteView: (viewId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/views/${segment(viewId)}`).then(() => undefined),
+  getViewTasks: (viewId: string, query: URLSearchParams): Promise<SavedViewTasksResponse> =>
+    request<SavedViewTasksResponse>(`/api/views/${segment(viewId)}/tasks`, { query }),
+
+  myTasks: (query: URLSearchParams): Promise<TaskListResponse> =>
+    request<TaskListResponse>("/api/me/tasks", { query }),
+};

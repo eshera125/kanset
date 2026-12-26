@@ -1,0 +1,268 @@
+import { useState } from "react";
+import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
+import { errorMessage } from "../lib/errors";
+
+interface SidebarProps {
+  user: UserDto;
+  workspaces: WorkspaceDto[];
+  workspacesLoading: boolean;
+  workspaceError: string | null;
+  selectedWorkspaceId: string | null;
+  onSelectWorkspace: (workspaceId: string) => void;
+  onCreateWorkspace: (name: string) => Promise<void>;
+  projects: ProjectDto[];
+  projectsLoading: boolean;
+  projectsError: string | null;
+  selectedProjectId: string | null;
+  onSelectProject: (projectId: string) => void;
+  onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
+  navMode: "project" | "my-tasks";
+  onSelectMyTasks: () => void;
+  onLogout: () => void;
+}
+
+export function Sidebar({
+  user,
+  workspaces,
+  workspacesLoading,
+  workspaceError,
+  selectedWorkspaceId,
+  onSelectWorkspace,
+  onCreateWorkspace,
+  projects,
+  projectsLoading,
+  projectsError,
+  selectedProjectId,
+  onSelectProject,
+  onCreateProject,
+  navMode,
+  onSelectMyTasks,
+  onLogout,
+}: SidebarProps) {
+  const [workspaceFormOpen, setWorkspaceFormOpen] = useState(false);
+  const [workspaceName, setWorkspaceName] = useState("");
+  const [workspaceSubmitting, setWorkspaceSubmitting] = useState(false);
+  const [workspaceFormError, setWorkspaceFormError] = useState<string | null>(null);
+  const [projectFormOpen, setProjectFormOpen] = useState(false);
+  const [projectName, setProjectName] = useState("");
+  const [projectPrefix, setProjectPrefix] = useState("");
+  const [projectSubmitting, setProjectSubmitting] = useState(false);
+  const [projectFormError, setProjectFormError] = useState<string | null>(null);
+
+  const selectedWorkspace = workspaces.find((item) => item.id === selectedWorkspaceId) ?? null;
+
+  const handleCreateWorkspace = async () => {
+    const name = workspaceName.trim();
+    if (!name) {
+      setWorkspaceFormError("Укажите название пространства.");
+      return;
+    }
+    setWorkspaceSubmitting(true);
+    setWorkspaceFormError(null);
+    try {
+      await onCreateWorkspace(name);
+      setWorkspaceName("");
+      setWorkspaceFormOpen(false);
+    } catch (caught) {
+      setWorkspaceFormError(errorMessage(caught));
+    } finally {
+      setWorkspaceSubmitting(false);
+    }
+  };
+
+  const handleCreateProject = async () => {
+    const name = projectName.trim();
+    if (!name) {
+      setProjectFormError("Укажите название проекта.");
+      return;
+    }
+    setProjectSubmitting(true);
+    setProjectFormError(null);
+    try {
+      await onCreateProject(name, projectPrefix.trim() || undefined);
+      setProjectName("");
+      setProjectPrefix("");
+      setProjectFormOpen(false);
+    } catch (caught) {
+      setProjectFormError(errorMessage(caught));
+    } finally {
+      setProjectSubmitting(false);
+    }
+  };
+
+  return (
+    <aside className="sidebar">
+      <div className="brand">
+        <span className="brand-mark">K</span>
+        <div>
+          <strong>KanSet</strong>
+          <span className="brand-note">задачи команды</span>
+        </div>
+      </div>
+
+      <section className="sidebar-section">
+        <div className="section-head">
+          <h2>Пространства</h2>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Создать командное пространство"
+            onClick={() => setWorkspaceFormOpen((open) => !open)}
+          >
+            +
+          </button>
+        </div>
+        {workspaceFormOpen ? (
+          <form
+            className="compact-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleCreateWorkspace();
+            }}
+          >
+            <input
+              type="text"
+              value={workspaceName}
+              onChange={(event) => setWorkspaceName(event.target.value)}
+              placeholder="Название команды"
+              aria-label="Название командного пространства"
+            />
+            <div className="form-row">
+              <button type="submit" className="primary small" disabled={workspaceSubmitting}>
+                Создать
+              </button>
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => setWorkspaceFormOpen(false)}
+              >
+                Отмена
+              </button>
+            </div>
+            {workspaceFormError ? <p className="form-error">{workspaceFormError}</p> : null}
+          </form>
+        ) : null}
+        {workspacesLoading ? <p className="muted small">Загрузка…</p> : null}
+        {workspaceError ? <p className="form-error">{workspaceError}</p> : null}
+        <div className="item-list">
+          {workspaces.map((workspace) => (
+            <button
+              key={workspace.id}
+              type="button"
+              className={`sidebar-item ${workspace.id === selectedWorkspaceId ? "active" : ""}`}
+              onClick={() => onSelectWorkspace(workspace.id)}
+            >
+              <span className="item-title">{workspace.name}</span>
+              <span className={`badge kind-${workspace.kind}`}>
+                {workspace.kind === "team" ? "команда" : "личное"}
+              </span>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <section className="sidebar-section">
+        <div className="section-head">
+          <h2>Проекты</h2>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Создать проект"
+            disabled={!selectedWorkspace}
+            onClick={() => setProjectFormOpen((open) => !open)}
+          >
+            +
+          </button>
+        </div>
+        {projectFormOpen ? (
+          <form
+            className="compact-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleCreateProject();
+            }}
+          >
+            <input
+              type="text"
+              value={projectName}
+              onChange={(event) => setProjectName(event.target.value)}
+              placeholder="Название проекта"
+              aria-label="Название проекта"
+            />
+            <input
+              type="text"
+              value={projectPrefix}
+              onChange={(event) => setProjectPrefix(event.target.value)}
+              placeholder="Префикс (необязательно)"
+              aria-label="Префикс проекта"
+            />
+            <div className="form-row">
+              <button type="submit" className="primary small" disabled={projectSubmitting}>
+                Создать
+              </button>
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => setProjectFormOpen(false)}
+              >
+                Отмена
+              </button>
+            </div>
+            {projectFormError ? <p className="form-error">{projectFormError}</p> : null}
+          </form>
+        ) : null}
+        {projectsLoading ? <p className="muted small">Загрузка…</p> : null}
+        {projectsError ? <p className="form-error">{projectsError}</p> : null}
+        {!projectsLoading && projects.length === 0 ? (
+          <p className="muted small">Проектов пока нет.</p>
+        ) : null}
+        <div className="item-list">
+          {projects.map((project) => {
+            const isActive = project.id === selectedProjectId && navMode === "project";
+            const itemClass = isActive ? "sidebar-item active" : "sidebar-item";
+            return (
+              <button
+                key={project.id}
+                type="button"
+                className={itemClass}
+                onClick={() => onSelectProject(project.id)}
+              >
+                <span className="project-dot" style={{ background: project.color ?? undefined }} />
+                <span className="item-title">{project.name}</span>
+                <span className="item-prefix">{project.prefix}</span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      <nav className="sidebar-section">
+        <div className="section-head">
+          <h2>Представления</h2>
+        </div>
+        <button
+          type="button"
+          className={`sidebar-item ${navMode === "my-tasks" ? "active" : ""}`}
+          onClick={onSelectMyTasks}
+        >
+          <span className="item-title">Мои задачи</span>
+        </button>
+        {selectedWorkspace?.kind === "personal" ? (
+          <p className="muted small">
+            Личное пространство не поддерживает доски и задачи в этом этапе.
+          </p>
+        ) : null}
+      </nav>
+
+      <footer className="sidebar-footer">
+        <div className="user-block">
+          <strong>{user.displayName}</strong>
+          <span className="muted small">{user.email}</span>
+        </div>
+        <button type="button" className="ghost small" onClick={onLogout}>
+          Выйти
+        </button>
+      </footer>
+    </aside>
+  );
+}
