@@ -11,3 +11,15 @@ export interface HealthResponse {
   version: string;
   status: "ok";
 }
+
+export type {
+  Checklist,
+  ChecklistItem,
+  ParentValidationError,
+  ParentValidationInput,
+  ParentValidationResult,
+  Task,
+  TaskTitleError,
+  TaskTitleValidationResult,
+} from "./tasks";
+export { TASK_TITLE_MAX_LENGTH, validateParent, validateTaskTitle } from "./tasks";
