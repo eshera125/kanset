@@ -4,6 +4,7 @@ import { APP_NAME, APP_VERSION, type HealthResponse } from "@kanset/shared";
 import { AuthService, registerAuthRoutes } from "./auth";
 import { ProjectService, registerProjectRoutes } from "./projects";
 import { TaskService, registerTaskRoutes } from "./tasks";
+import type { SyncAccessRevoker } from "./sync/registry";
 import { ViewsService, registerViewRoutes } from "./views";
 import { WorkspaceService, registerWorkspaceRoutes } from "./workspaces";
 
@@ -11,21 +12,47 @@ export interface CreateAppOptions {
   readonly db?: DatabaseSync;
   readonly now?: () => Date;
   readonly secureCookies?: boolean;
+  readonly syncAccessRevoker?: SyncAccessRevoker;
 }
 
 export const createApp = (options: CreateAppOptions = {}): Hono => {
   const app = new Hono();
-  const service = options.db ? new AuthService({ db: options.db, now: options.now }) : null;
+  const service = options.db
+    ? new AuthService({
+        db: options.db,
+        now: options.now,
+        revoker: options.syncAccessRevoker,
+      })
+    : null;
   const workspaceService = options.db
-    ? new WorkspaceService({ db: options.db, now: options.now })
+    ? new WorkspaceService({
+        db: options.db,
+        now: options.now,
+        revoker: options.syncAccessRevoker,
+      })
     : null;
   const projectService = options.db
-    ? new ProjectService({ db: options.db, now: options.now })
+    ? new ProjectService({
+        db: options.db,
+        now: options.now,
+        revoker: options.syncAccessRevoker,
+      })
     : null;
-  const taskService = options.db ? new TaskService({ db: options.db, now: options.now }) : null;
+  const taskService = options.db
+    ? new TaskService({
+        db: options.db,
+        now: options.now,
+        revoker: options.syncAccessRevoker,
+      })
+    : null;
   const viewsService =
     options.db && taskService
-      ? new ViewsService({ db: options.db, taskService, now: options.now })
+      ? new ViewsService({
+          db: options.db,
+          taskService,
+          now: options.now,
+          revoker: options.syncAccessRevoker,
+        })
       : null;
 
   app.get("/api/health", (c) => {

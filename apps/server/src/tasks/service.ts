@@ -35,6 +35,7 @@ import {
 } from "@kanset/shared";
 import { HttpError } from "../errors";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
+import type { SyncAccessRevoker } from "../sync/registry";
 
 export type TaskErrorCode =
   | "invalid_input"
@@ -68,6 +69,7 @@ export class TaskError extends HttpError {
 export interface TaskServiceOptions {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
+  readonly revoker?: SyncAccessRevoker;
 }
 
 export interface CreateColumnInput {
@@ -473,11 +475,13 @@ const toChecklistItemDto = (row: ChecklistItemRow): ChecklistItem => ({
 export class TaskService {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
+  private readonly revoker?: SyncAccessRevoker;
   private transactionDepth = 0;
 
-  constructor({ db, now }: TaskServiceOptions) {
+  constructor({ db, now, revoker }: TaskServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
+    this.revoker = revoker;
   }
 
   private nowIso(): string {
@@ -1941,7 +1945,8 @@ export class TaskService {
   }
 
   updateTask(userId: string, taskId: string, input: UpdateTaskInput): TaskDto {
-    return this.transaction(() => {
+    const removedAssignedUserIds: string[] = [];
+    const result = this.transaction(() => {
       const { task, project, permissions } = this.requireTaskEdit(userId, taskId);
       const changes: ActivityChanges = {};
       let nextTitle = task.title;
@@ -1955,6 +1960,7 @@ export class TaskService {
       let nextPosition = Number(task.position);
       let nextArchivedAt = task.archived_at;
       let nextAssignees: string[] | undefined;
+      let previousAssignees: string[] | undefined;
       let nextTags: string[] | undefined;
       let hasChanges = false;
 
@@ -2062,6 +2068,7 @@ export class TaskService {
         nextAssignees = unwrap(validateIdList(rawAssignees));
         this.assertWorkspaceUsers(project.workspace_id, nextAssignees);
         const currentAssignees = this.loadTaskAssignees(taskId);
+        previousAssignees = currentAssignees;
         if (!sameStringArray(currentAssignees, nextAssignees)) {
           changes.assignees = { from: currentAssignees, to: nextAssignees };
           hasChanges = true;
@@ -2112,6 +2119,21 @@ export class TaskService {
       if (nextTags !== undefined) {
         this.syncTaskTags(taskId, nextTags);
       }
+      if (nextResponsible !== task.responsible_user_id || changes.assignees !== undefined) {
+        const previousUsers = new Set(previousAssignees ?? finalAssignees);
+        if (task.responsible_user_id !== null) {
+          previousUsers.add(task.responsible_user_id);
+        }
+        const nextUsers = new Set(finalAssignees);
+        if (nextResponsible !== null) {
+          nextUsers.add(nextResponsible);
+        }
+        for (const previousUserId of previousUsers) {
+          if (!nextUsers.has(previousUserId)) {
+            removedAssignedUserIds.push(previousUserId);
+          }
+        }
+      }
       this.recordActivity({
         workspaceId: project.workspace_id,
         projectId: project.id,
@@ -2122,6 +2144,10 @@ export class TaskService {
       });
       return this.getTaskDtoOrThrow(userId, taskId);
     });
+    for (const removedUserId of removedAssignedUserIds) {
+      this.revoker?.revokeUserOnTask(taskId, removedUserId);
+    }
+    return result;
   }
 
   completeTask(userId: string, taskId: string): TaskDto {
@@ -2248,6 +2274,7 @@ export class TaskService {
 
   deleteTask(userId: string, taskId: string, options: DeleteTaskOptions = {}): void {
     const hard = parseBooleanOption(options.hard) ?? false;
+    let hardDeleted = false;
     this.transaction(() => {
       const { task, project, permissions, isAssigned } = this.requireTaskContext(userId, taskId);
       if (hard) {
@@ -2297,6 +2324,7 @@ export class TaskService {
           },
         });
         this.db.prepare("DELETE FROM tasks WHERE id = ?").run(taskId);
+        hardDeleted = true;
         return;
       }
       if (!permissions.can("edit_tasks", isAssigned)) {
@@ -2321,6 +2349,9 @@ export class TaskService {
         },
       });
     });
+    if (hardDeleted) {
+      this.revoker?.revokeTask(taskId);
+    }
   }
 
   listChecklists(userId: string, taskId: string): ChecklistDto[] {

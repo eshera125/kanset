@@ -17,6 +17,7 @@ import {
 } from "@kanset/shared";
 import { HttpError } from "../errors";
 import { countProjectManagers } from "../projects/service";
+import type { SyncAccessRevoker } from "../sync/registry";
 
 export type WorkspaceErrorCode =
   | "invalid_input"
@@ -46,6 +47,7 @@ export class WorkspaceError extends HttpError {
 export interface WorkspaceServiceOptions {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
+  readonly revoker?: SyncAccessRevoker;
 }
 
 interface WorkspaceRow {
@@ -145,10 +147,12 @@ const toGroupMemberDto = (row: GroupMemberRow): GroupMemberDto => ({
 export class WorkspaceService {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
+  private readonly revoker?: SyncAccessRevoker;
 
-  constructor({ db, now }: WorkspaceServiceOptions) {
+  constructor({ db, now, revoker }: WorkspaceServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
+    this.revoker = revoker;
   }
 
   private nowIso(): string {
@@ -262,6 +266,22 @@ export class WorkspaceService {
       )
       .all(workspaceId, userId, userId) as unknown as { project_id: string }[];
     return rows.map((row) => row.project_id);
+  }
+
+  private getProjectIdsForGroup(workspaceId: string, groupId: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT DISTINCT pm.project_id FROM project_members pm " +
+          "WHERE pm.workspace_id = ? AND pm.group_id = ?",
+      )
+      .all(workspaceId, groupId) as unknown as { project_id: string }[];
+    return rows.map((row) => row.project_id);
+  }
+
+  private revokeUserInProjects(projectIds: readonly string[], userId: string): void {
+    for (const projectId of projectIds) {
+      this.revoker?.revokeUserInProject(projectId, userId);
+    }
   }
 
   private getManagedProjectIdsForGroup(workspaceId: string, groupId: string): string[] {
@@ -385,6 +405,7 @@ export class WorkspaceService {
     const row = this.requireWorkspaceAccess(userId, workspaceId);
     this.requireOwnerRole(row);
     this.db.prepare("DELETE FROM workspaces WHERE id = ?").run(workspaceId);
+    this.revoker?.revokeWorkspace(workspaceId);
   }
 
   listMembers(userId: string, workspaceId: string): WorkspaceMemberDto[] {
@@ -466,7 +487,7 @@ export class WorkspaceService {
       throw new WorkspaceError("invalid_input", 400);
     }
     const nextRole = roleResult.value;
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const workspace = this.requireWorkspaceAccess(userId, workspaceId);
       this.requireManagerRole(workspace);
       const target = this.getMemberRow(workspaceId, targetId.value);
@@ -477,7 +498,7 @@ export class WorkspaceService {
         throw new WorkspaceError("forbidden", 403);
       }
       if (target.role === nextRole) {
-        return toMemberDto(target);
+        return { member: toMemberDto(target), changed: false };
       }
       if (target.role === "owner" && nextRole !== "owner" && this.countOwners(workspaceId) <= 1) {
         throw new WorkspaceError("last_owner", 409);
@@ -492,8 +513,12 @@ export class WorkspaceService {
       ) {
         this.transferOwnerId(workspaceId, targetId.value);
       }
-      return { ...toMemberDto(target), role: nextRole };
+      return { member: { ...toMemberDto(target), role: nextRole }, changed: true };
     });
+    if (result.changed) {
+      this.revoker?.revokeUserInWorkspace(workspaceId, targetId.value);
+    }
+    return result.member;
   }
 
   removeMember(userId: string, workspaceId: string, targetUserId: string): void {
@@ -523,6 +548,7 @@ export class WorkspaceService {
         this.transferOwnerId(workspaceId, targetId.value);
       }
     });
+    this.revoker?.revokeUserInWorkspace(workspaceId, targetId.value);
   }
 
   listGroups(userId: string, workspaceId: string): GroupDto[] {
@@ -581,17 +607,25 @@ export class WorkspaceService {
   }
 
   deleteGroup(userId: string, workspaceId: string, groupId: string): void {
-    this.transaction(() => {
+    const result = this.transaction(() => {
       const workspace = this.requireWorkspaceAccess(userId, workspaceId);
       this.requireManagerRole(workspace);
       this.requireTeamKind(workspace);
       const group = this.requireGroup(workspaceId, groupId);
       const managerProjects = this.getManagedProjectIdsForGroup(workspaceId, group.id);
+      const projectIds = this.getProjectIdsForGroup(workspaceId, group.id);
+      const groupMembers = this.db
+        .prepare("SELECT user_id FROM group_members WHERE group_id = ? AND workspace_id = ?")
+        .all(group.id, workspaceId) as unknown as { user_id: string }[];
       this.db
         .prepare("DELETE FROM groups WHERE id = ? AND workspace_id = ?")
         .run(group.id, workspaceId);
       this.ensureProjectsHaveManager(managerProjects);
+      return { groupMembers, projectIds };
     });
+    for (const member of result.groupMembers) {
+      this.revokeUserInProjects(result.projectIds, member.user_id);
+    }
   }
 
   listGroupMembers(userId: string, workspaceId: string, groupId: string): GroupMemberDto[] {
@@ -618,7 +652,7 @@ export class WorkspaceService {
     if (!targetId.ok) {
       throw new WorkspaceError("invalid_input", 400);
     }
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const workspace = this.requireWorkspaceAccess(userId, workspaceId);
       this.requireManagerRole(workspace);
       this.requireTeamKind(workspace);
@@ -641,13 +675,18 @@ export class WorkspaceService {
         )
         .run(group.id, workspaceId, targetId.value, createdAt);
       return {
-        groupId: group.id,
-        userId: target.user_id,
-        email: target.email,
-        displayName: target.display_name,
-        createdAt,
+        member: {
+          groupId: group.id,
+          userId: target.user_id,
+          email: target.email,
+          displayName: target.display_name,
+          createdAt,
+        },
+        projectIds: this.getProjectIdsForGroup(workspaceId, group.id),
       };
     });
+    this.revokeUserInProjects(result.projectIds, targetId.value);
+    return result.member;
   }
 
   removeGroupMember(
@@ -656,15 +695,15 @@ export class WorkspaceService {
     groupId: string,
     targetUserId: string,
   ): void {
-    this.transaction(() => {
+    const targetId = validateUserId(targetUserId);
+    if (!targetId.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    const projectIds = this.transaction(() => {
       const workspace = this.requireWorkspaceAccess(userId, workspaceId);
       this.requireManagerRole(workspace);
       this.requireTeamKind(workspace);
       const group = this.requireGroup(workspaceId, groupId);
-      const targetId = validateUserId(targetUserId);
-      if (!targetId.ok) {
-        throw new WorkspaceError("invalid_input", 400);
-      }
       const existing = this.db
         .prepare(
           "SELECT user_id FROM group_members " +
@@ -675,12 +714,15 @@ export class WorkspaceService {
         throw new WorkspaceError("group_member_not_found", 404);
       }
       const managerProjects = this.getManagedProjectIdsForGroup(workspaceId, group.id);
+      const groupProjectIds = this.getProjectIdsForGroup(workspaceId, group.id);
       this.db
         .prepare(
           "DELETE FROM group_members WHERE group_id = ? AND workspace_id = ? AND user_id = ?",
         )
         .run(group.id, workspaceId, targetId.value);
       this.ensureProjectsHaveManager(managerProjects);
+      return groupProjectIds;
     });
+    this.revokeUserInProjects(projectIds, targetId.value);
   }
 }

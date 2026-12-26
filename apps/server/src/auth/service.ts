@@ -15,6 +15,7 @@ import {
   type WorkspaceRole,
 } from "@kanset/shared";
 import { HttpError } from "../errors";
+import type { SyncAccessRevoker } from "../sync/registry";
 import {
   dummyPasswordCheck,
   generateOpaqueToken,
@@ -54,6 +55,7 @@ export class AuthError extends HttpError {
 export interface AuthServiceOptions {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
+  readonly revoker?: SyncAccessRevoker;
 }
 
 interface UserRow {
@@ -118,10 +120,12 @@ const isUniqueConstraintError = (error: unknown): boolean =>
 export class AuthService {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
+  private readonly revoker?: SyncAccessRevoker;
 
-  constructor({ db, now }: AuthServiceOptions) {
+  constructor({ db, now, revoker }: AuthServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
+    this.revoker = revoker;
   }
 
   private nowIso(): string {
@@ -251,21 +255,17 @@ export class AuthService {
     if (!token) {
       return;
     }
-    this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token));
+    const tokenHash = hashToken(token);
+    const session = this.db
+      .prepare("SELECT id FROM sessions WHERE token_hash = ?")
+      .get(tokenHash) as { id: string } | undefined;
+    this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+    if (session) {
+      this.revoker?.revokeSession(session.id);
+    }
   }
 
-  getUserBySessionToken(token: string | null): UserDto | null {
-    if (!token) {
-      return null;
-    }
-    const row = this.db
-      .prepare(
-        "SELECT u.id, u.email, u.display_name, u.password_hash, u.state, u.created_at, " +
-          "s.id AS session_id, s.expires_at AS session_expires_at " +
-          "FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
-      )
-      .get(hashToken(token)) as SessionUserRow | undefined;
-
+  private validateSessionRow(row: SessionUserRow | undefined): SessionUserRow | null {
     if (!row) {
       return null;
     }
@@ -276,7 +276,58 @@ export class AuthService {
     if (row.state !== "active") {
       return null;
     }
-    return toUserDto(row);
+    return row;
+  }
+
+  private getActiveSessionByToken(token: string | null): SessionUserRow | null {
+    if (!token) {
+      return null;
+    }
+    const row = this.db
+      .prepare(
+        "SELECT u.id, u.email, u.display_name, u.password_hash, u.state, u.created_at, " +
+          "s.id AS session_id, s.expires_at AS session_expires_at " +
+          "FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
+      )
+      .get(hashToken(token)) as SessionUserRow | undefined;
+    return this.validateSessionRow(row);
+  }
+
+  getUserBySessionToken(token: string | null): UserDto | null {
+    const row = this.getActiveSessionByToken(token);
+    return row ? toUserDto(row) : null;
+  }
+
+  getSessionIdByToken(token: string | null): string | null {
+    return this.getActiveSessionByToken(token)?.session_id ?? null;
+  }
+
+  getActiveSessionById(
+    sessionId: string | null,
+  ): { user: UserDto; sessionId: string; expiresAt: string | null } | null {
+    if (!sessionId) {
+      return null;
+    }
+    const row = this.db
+      .prepare(
+        "SELECT u.id, u.email, u.display_name, u.password_hash, u.state, u.created_at, " +
+          "s.id AS session_id, s.expires_at AS session_expires_at " +
+          "FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?",
+      )
+      .get(sessionId) as SessionUserRow | undefined;
+    const active = this.validateSessionRow(row);
+    if (!active) {
+      return null;
+    }
+    return {
+      user: toUserDto(active),
+      sessionId: active.session_id,
+      expiresAt: active.session_expires_at,
+    };
+  }
+
+  getActiveUserBySessionId(sessionId: string | null): UserDto | null {
+    return this.getActiveSessionById(sessionId)?.user ?? null;
   }
 
   createInvite(input: {

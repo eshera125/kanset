@@ -32,6 +32,7 @@ import {
 } from "@kanset/shared";
 import { HttpError } from "../errors";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
+import type { SyncAccessRevoker } from "../sync/registry";
 import { TaskService, type TaskListFilterInput, type UpdateTaskInput } from "../tasks";
 
 export type ViewErrorCode =
@@ -59,6 +60,7 @@ export interface ViewsServiceOptions {
   readonly db: DatabaseSync;
   readonly taskService: TaskService;
   readonly now?: () => Date;
+  readonly revoker?: SyncAccessRevoker;
 }
 
 export interface BoardQueryInput {
@@ -187,6 +189,9 @@ const PRIORITY_GROUPS: readonly {
 const compareText = (left: string, right: string): number =>
   left < right ? -1 : left > right ? 1 : 0;
 
+const sameStringArray = (left: readonly string[], right: readonly string[]): boolean =>
+  left.length === right.length && left.every((value, index) => value === right[index]);
+
 const parseTargetId = (value: unknown): string | null | undefined => {
   if (value === undefined) {
     return undefined;
@@ -217,11 +222,13 @@ export class ViewsService {
   private readonly db: DatabaseSync;
   private readonly taskService: TaskService;
   private readonly now: () => Date;
+  private readonly revoker?: SyncAccessRevoker;
 
-  constructor({ db, taskService, now }: ViewsServiceOptions) {
+  constructor({ db, taskService, now, revoker }: ViewsServiceOptions) {
     this.db = db;
     this.taskService = taskService;
     this.now = now ?? (() => new Date());
+    this.revoker = revoker;
   }
 
   private nowIso(): string {
@@ -787,6 +794,13 @@ export class ViewsService {
     if (!updated) {
       throw new ViewError("view_not_found", 404);
     }
+    const previousScopeProjectIds = currentScopeKind === "workspace" ? [] : currentScopeProjectIds;
+    const scopeChanged =
+      nextScope.scopeKind !== currentScopeKind ||
+      !sameStringArray(previousScopeProjectIds, nextScope.scopeProjectIds);
+    if (scopeChanged) {
+      this.revoker?.revokeView(viewId);
+    }
     return this.toSavedViewDto(
       userId,
       updated,
@@ -797,6 +811,7 @@ export class ViewsService {
   deleteView(userId: string, viewId: string): void {
     const access = this.requireViewForManage(userId, viewId);
     this.db.prepare("DELETE FROM saved_views WHERE id = ?").run(access.row.id);
+    this.revoker?.revokeView(access.row.id);
   }
 
   listWorkspaceViews(userId: string, workspaceId: string): SavedViewDto[] {

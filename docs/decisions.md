@@ -35,6 +35,7 @@ spec is normative; this log explains the reasoning.
 | D28 | Projects: migration v4 (projects, project_roles, project_members); private by default; per-role permission resolver for own_only; built-in manager/member/viewer presets; migrate v4.    |
 | D29 | Tasks: migration v5; lazy default columns; atomic PREFIX-N IDs; role and own_only checks.                                                                                                |
 | D30 | Views: migration v6 (saved_views, columns.hidden); subset multi-project view access; sub-project scope deferred; board move via updateTask; virtual My tasks.                            |
+| D31 | Sync: Hocuspocus on `/sync` (HTTP upgrade), per-entity docs, ACL (workspace/project/task, note/view reserved), read-only viewers, own_only, live revocation, persistence hook.           |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -216,3 +217,51 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
   `/api/projects/:projectId/views`, `/api/workspaces/:workspaceId/views`,
   `/api/workspaces/:workspaceId/tasks`, `/api/views/:id` (+ `/tasks`), `/api/me/tasks` and
   `/api/views/my-tasks` (registered before `/api/views/:id`).
+
+## D31: Sync gateway — Hocuspocus, per-document ACL and revocation
+
+- **Transport**: `@hocuspocus/server` (`Hocuspocus`) with `ws` `WebSocketServer({ noServer: true })`
+  is embedded in the existing Node HTTP server; upgrades on `/sync` are handed to the gateway,
+  while the Hono REST API and `createApp` tests remain port-free. `SyncGateway` owns a
+  `handleUpgrade` method and an async `destroy`, so tests can attach it to an HTTP server on an
+  ephemeral port.
+- **Document names**: one Yjs document per entity with prefix routing:
+  `workspace:<id>`, `project:<id>`, `task:<id>`, and reserved `note:<id>`/`view:<id>`.
+  Invalid prefixes, missing entities and inaccessible documents all fail with the same
+  `document_not_found` reason so private IDs are not disclosed. `note:` and `view:` are reserved
+  and denied with `document_not_found` in 1.6a (`note:` until the notes store exists; `view:`
+  until per-user scope/filter redaction exists — REST saved views continue to work via
+  `/api/.../views`).
+- **Authentication**: the WebSocket session is authenticated in `onAuthenticate` through
+  `AuthService.getUserBySessionToken`, reusing the opaque session cookie/Bearer scheme.
+  The gateway prefers the Hocuspocus auth payload or `Authorization`/Cookie headers,
+  does not parse tokens from its own query handling, and never logs tokens. Invalid or
+  expired sessions fail with `unauthorized`.
+- **ACL**: `workspace:<id>` requires workspace membership and allows writes only for workspace
+  `owner` (`admin` and `member` get `readOnly = true`); `project:<id>` requires
+  project view permission (direct, group, or workspace owner/admin) and write requires
+  `!ownOnly && (can("edit_tasks", false) || canProject("manage_board"))` (so `own_only` stays
+  read-only on the project document even when combined with `manage_board`); `task:<id>` resolves
+  the task's project and checks `can(flag, isAssigned)` where `isAssigned` is assignee or
+  responsible. Archived projects (`archived_at IS NOT NULL`) are excluded from `project:` and
+  `task:` visibility/permissions. Under `own_only`, a task document
+  is visible/writable only when that assignment test passes. Viewer/read-only roles get
+  `connectionConfig.readOnly = true` in `onAuthenticate` (and `connection.readOnly = true` on
+  live downgrade), so Hocuspocus rejects writes from that connection.
+- **Personal/E2EE**: any document in a `personal` workspace is refused with
+  `workspace_not_team` for members (and hidden for non-members); the encrypted channel
+  arrives in Phase 3.
+- **Live revocation**: services share a `ConnectionRegistry`/`SyncAccessRevoker` passed
+  through `createApp`. Active connections are registered idempotently on first authorization
+  in `beforeHandleMessage` (for Hocuspocus 3.4.4 queued messages emitted before `connected`)
+  or in `connected`, using `context.syncConnectionId` returned from `onAuthenticate`, and
+  cleaned up in `onDisconnect`; session expiry timers close passive connections at `expires_at`.
+  Workspace membership/role changes, group changes, project membership/role edits, role
+  flag/`own_only` edits, project archive/delete, view scope/delete (hook retained while `view:`
+  stays reserved) and workspace removal close
+  only the affected user/document connections. `beforeHandleMessage` re-checks ACL on every
+  incoming message as a safety net and downgrades or closes stale read-only/own-only connections.
+- **Persistence**: `SyncPersistence` with an in-memory implementation is wired through
+  Hocuspocus `onLoadDocument`/`onStoreDocument` as the extension point for Phase 1.6b
+  materializer/SQLite read models. No SQLite Yjs store, materializer, client IndexedDB,
+  E2EE relay or UI is added in this phase.

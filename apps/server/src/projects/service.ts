@@ -30,6 +30,7 @@ import {
   type WorkspaceRole,
 } from "@kanset/shared";
 import { HttpError } from "../errors";
+import type { SyncAccessRevoker } from "../sync/registry";
 import { resolveProjectPermissions, type ProjectPermissions } from "./permissions";
 
 export type ProjectErrorCode =
@@ -63,6 +64,7 @@ export class ProjectError extends HttpError {
 export interface ProjectServiceOptions {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
+  readonly revoker?: SyncAccessRevoker;
 }
 
 export interface CreateProjectInput {
@@ -361,10 +363,12 @@ export const countProjectManagers = (db: DatabaseSync, projectId: string): numbe
 export class ProjectService {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
+  private readonly revoker?: SyncAccessRevoker;
 
-  constructor({ db, now }: ProjectServiceOptions) {
+  constructor({ db, now, revoker }: ProjectServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
+    this.revoker = revoker;
   }
 
   private nowIso(): string {
@@ -527,6 +531,34 @@ export class ProjectService {
 
   private countManagers(projectId: string): number {
     return countProjectManagers(this.db, projectId);
+  }
+
+  private getRoleAffectedUserIds(projectId: string, roleId: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT pm.user_id AS user_id FROM project_members pm " +
+          "WHERE pm.project_id = ? AND pm.role_id = ? AND pm.user_id IS NOT NULL " +
+          "UNION " +
+          "SELECT gm.user_id AS user_id FROM project_members pm " +
+          "JOIN group_members gm ON gm.group_id = pm.group_id " +
+          "AND gm.workspace_id = pm.workspace_id " +
+          "WHERE pm.project_id = ? AND pm.role_id = ? AND pm.group_id IS NOT NULL",
+      )
+      .all(projectId, roleId, projectId, roleId) as unknown as { user_id: string }[];
+    return rows.map((row) => row.user_id);
+  }
+
+  private getMemberAffectedUserIds(member: ProjectMemberRow): string[] {
+    if (member.user_id !== null) {
+      return [member.user_id];
+    }
+    if (member.group_id === null) {
+      return [];
+    }
+    const rows = this.db
+      .prepare("SELECT user_id FROM group_members WHERE group_id = ? AND workspace_id = ?")
+      .all(member.group_id, member.workspace_id) as unknown as { user_id: string }[];
+    return rows.map((row) => row.user_id);
   }
 
   listProjects(userId: string, workspaceId: string): ProjectDto[] {
@@ -692,7 +724,7 @@ export class ProjectService {
       hasChanges = true;
     }
 
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       if (nextPrefix !== project.prefix) {
         if (this.hasPrefixConflict(project.workspace_id, nextPrefix, projectId)) {
           throw new ProjectError("prefix_taken", 409);
@@ -722,6 +754,10 @@ export class ProjectService {
         );
       return this.getProjectDtoOrThrow(projectId);
     });
+    if (project.archived_at === null && result.archivedAt !== null) {
+      this.revoker?.revokeProject(projectId);
+    }
+    return result;
   }
 
   archiveProject(userId: string, projectId: string): ProjectDto {
@@ -733,6 +769,7 @@ export class ProjectService {
     this.db
       .prepare("UPDATE projects SET archived_at = ?, updated_at = ? WHERE id = ?")
       .run(now, now, projectId);
+    this.revoker?.revokeProject(projectId);
     return this.getProjectDtoOrThrow(projectId);
   }
 
@@ -755,6 +792,7 @@ export class ProjectService {
       this.db.prepare("DELETE FROM project_roles WHERE project_id = ?").run(projectId);
       this.db.prepare("DELETE FROM projects WHERE id = ?").run(projectId);
     });
+    this.revoker?.revokeProject(projectId);
   }
 
   getPermissions(userId: string, projectId: string): ProjectPermissionsDto {
@@ -847,7 +885,8 @@ export class ProjectService {
       return toRoleDto(existing);
     }
 
-    return this.transaction(() => {
+    let affectedUserIds: string[] = [];
+    const result = this.transaction(() => {
       const { permissions } = this.requireProjectFlag(userId, projectId, "manage_members");
       const current = this.getRoleRow(projectId, roleId);
       if (!current) {
@@ -856,6 +895,7 @@ export class ProjectService {
       if (Number(current.builtin) === 1) {
         throw new ProjectError("role_immutable", 403);
       }
+      affectedUserIds = this.getRoleAffectedUserIds(projectId, roleId);
       const currentFlags = rowFlags(current);
       const currentOwnOnly = Number(current.own_only) === 1;
       if (!canGrantRole(permissions, nextFlags, nextOwnOnly)) {
@@ -889,6 +929,10 @@ export class ProjectService {
         );
       return this.getRoleDtoOrThrow(projectId, roleId);
     });
+    for (const affectedUserId of affectedUserIds) {
+      this.revoker?.revokeUserInProject(projectId, affectedUserId);
+    }
+    return result;
   }
 
   deleteRole(userId: string, projectId: string, roleId: string): void {
@@ -939,7 +983,8 @@ export class ProjectService {
     const now = this.nowIso();
     const memberId = randomUUID();
 
-    return this.transaction(() => {
+    let affectedUserIds: string[] = [];
+    const result = this.transaction(() => {
       const { project, permissions } = this.requireProjectFlag(userId, projectId, "manage_members");
       const role = this.getRoleRow(projectId, roleId);
       if (!role) {
@@ -964,6 +1009,7 @@ export class ProjectService {
         if (existing) {
           throw new ProjectError("project_member_exists", 409);
         }
+        affectedUserIds = [target.id];
       } else {
         const group = this.db
           .prepare("SELECT id FROM groups WHERE id = ? AND workspace_id = ?")
@@ -988,6 +1034,10 @@ export class ProjectService {
         if (existing) {
           throw new ProjectError("project_member_exists", 409);
         }
+        const rows = this.db
+          .prepare("SELECT user_id FROM group_members WHERE group_id = ? AND workspace_id = ?")
+          .all(target.id, project.workspace_id) as unknown as { user_id: string }[];
+        affectedUserIds = rows.map((row) => row.user_id);
       }
       this.db
         .prepare(
@@ -1006,6 +1056,10 @@ export class ProjectService {
         );
       return this.getMemberDtoOrThrow(projectId, memberId);
     });
+    for (const affectedUserId of affectedUserIds) {
+      this.revoker?.revokeUserInProject(projectId, affectedUserId);
+    }
+    return result;
   }
 
   updateMember(
@@ -1016,8 +1070,9 @@ export class ProjectService {
   ): ProjectMemberDto {
     this.requireProjectFlag(userId, projectId, "manage_members");
     const roleId = requireId(input.roleId);
+    let affectedUserIds: string[] = [];
 
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const { permissions } = this.requireProjectFlag(userId, projectId, "manage_members");
       const member = this.getMemberRow(projectId, memberId);
       if (!member) {
@@ -1049,6 +1104,7 @@ export class ProjectService {
       ) {
         throw new ProjectError("forbidden", 403);
       }
+      affectedUserIds = this.getMemberAffectedUserIds(member);
       this.db
         .prepare(
           "UPDATE project_members SET role_id = ?, updated_at = ? " +
@@ -1065,15 +1121,21 @@ export class ProjectService {
       }
       return this.getMemberDtoOrThrow(projectId, memberId);
     });
+    for (const affectedUserId of affectedUserIds) {
+      this.revoker?.revokeUserInProject(projectId, affectedUserId);
+    }
+    return result;
   }
 
   removeMember(userId: string, projectId: string, memberId: string): void {
     this.requireProjectFlag(userId, projectId, "manage_members");
+    let affectedUserIds: string[] = [];
     this.transaction(() => {
       const member = this.getMemberRow(projectId, memberId);
       if (!member) {
         throw new ProjectError("project_member_not_found", 404);
       }
+      affectedUserIds = this.getMemberAffectedUserIds(member);
       const role = this.getRoleRow(projectId, member.role_id);
       this.db
         .prepare("DELETE FROM project_members WHERE project_id = ? AND id = ?")
@@ -1082,5 +1144,8 @@ export class ProjectService {
         throw new ProjectError("last_manager", 409);
       }
     });
+    for (const affectedUserId of affectedUserIds) {
+      this.revoker?.revokeUserInProject(projectId, affectedUserId);
+    }
   }
 }
