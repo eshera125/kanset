@@ -1,0 +1,1004 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import type {
+  CreateInviteResponse,
+  GroupDto,
+  GroupMemberDto,
+  WorkspaceDto,
+  WorkspaceInviteDto,
+  WorkspaceListResponse,
+  WorkspaceMemberDto,
+  WorkspaceRole,
+} from "@kanset/shared";
+import { afterEach, describe, expect, it } from "vitest";
+import { createApp } from "../app";
+import { hashToken } from "../auth";
+import { openDatabase, runMigrations } from "../db";
+
+type App = ReturnType<typeof createApp>;
+
+const openDatabases: { db: DatabaseSync; dir: string }[] = [];
+
+const setup = (): { app: App; db: DatabaseSync; clock: { current: Date } } => {
+  const dir = mkdtempSync(join(tmpdir(), "kanset-workspaces-"));
+  const db = openDatabase(join(dir, "kanset.db"));
+  openDatabases.push({ db, dir });
+  runMigrations(db);
+  const clock = { current: new Date("2026-01-01T00:00:00.000Z") };
+  const app = createApp({ db, now: () => clock.current });
+  return { app, db, clock };
+};
+
+afterEach(() => {
+  while (openDatabases.length > 0) {
+    const entry = openDatabases.pop();
+    if (entry) {
+      entry.db.close();
+      rmSync(entry.dir, { recursive: true, force: true });
+    }
+  }
+});
+
+const authHeaders = (token: string): Record<string, string> => ({
+  authorization: `Bearer ${token}`,
+});
+
+const jsonRequest = (body: unknown, token?: string): RequestInit => ({
+  method: "POST",
+  headers: {
+    "content-type": "application/json",
+    ...(token ? authHeaders(token) : {}),
+  },
+  body: JSON.stringify(body),
+});
+
+const methodRequest = (
+  method: "PATCH" | "DELETE",
+  token?: string,
+  body?: unknown,
+): RequestInit => ({
+  method,
+  headers: {
+    ...(body === undefined ? {} : { "content-type": "application/json" }),
+    ...(token ? authHeaders(token) : {}),
+  },
+  ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+});
+
+interface RegisteredUser {
+  id: string;
+  token: string;
+  email: string;
+}
+
+const register = async (app: App, email: string, displayName = "User"): Promise<RegisteredUser> => {
+  const response = await app.request(
+    "/api/auth/register",
+    jsonRequest({ email, password: "correct-horse-battery", displayName }),
+  );
+  expect(response.status).toBe(201);
+  const body = (await response.json()) as { user: { id: string }; token: string };
+  return { id: body.user.id, token: body.token, email };
+};
+
+const createTeam = async (app: App, token: string, name = "Team"): Promise<WorkspaceDto> => {
+  const response = await app.request("/api/workspaces", jsonRequest({ name }, token));
+  expect(response.status).toBe(201);
+  const body = (await response.json()) as { workspace: WorkspaceDto };
+  return body.workspace;
+};
+
+const listWorkspaces = async (app: App, token: string): Promise<WorkspaceDto[]> => {
+  const response = await app.request("/api/workspaces", {
+    headers: authHeaders(token),
+  });
+  expect(response.status).toBe(200);
+  const body = (await response.json()) as WorkspaceListResponse;
+  return body.workspaces;
+};
+
+const addWorkspaceMember = (
+  app: App,
+  token: string,
+  workspaceId: string,
+  userId: string,
+  role?: WorkspaceRole,
+) =>
+  app.request(
+    `/api/workspaces/${workspaceId}/members`,
+    jsonRequest({ userId, ...(role ? { role } : {}) }, token),
+  );
+
+const listMembers = async (
+  app: App,
+  token: string,
+  workspaceId: string,
+): Promise<WorkspaceMemberDto[]> => {
+  const response = await app.request(`/api/workspaces/${workspaceId}/members`, {
+    headers: authHeaders(token),
+  });
+  expect(response.status).toBe(200);
+  const body = (await response.json()) as { members: WorkspaceMemberDto[] };
+  return body.members;
+};
+
+describe("personal workspace and workspace CRUD", () => {
+  it("creates a personal workspace with owner membership on registration", async () => {
+    const { app, db } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+
+    const workspaces = await listWorkspaces(app, owner.token);
+    expect(workspaces).toHaveLength(1);
+    expect(workspaces[0]).toMatchObject({
+      name: "Personal",
+      kind: "personal",
+      ownerId: owner.id,
+      role: "owner",
+    });
+    const personal = workspaces[0] as WorkspaceDto;
+
+    const members = await listMembers(app, owner.token, personal.id);
+    expect(members).toHaveLength(1);
+    expect(members[0]).toMatchObject({
+      workspaceId: personal.id,
+      userId: owner.id,
+      role: "owner",
+    });
+
+    const stored = db
+      .prepare("SELECT kind, owner_id FROM workspaces WHERE id = ? AND kind = 'personal'")
+      .get(personal.id) as { kind: string; owner_id: string } | undefined;
+    expect(stored?.owner_id).toBe(owner.id);
+
+    const other = await register(app, "other@example.com", "Other");
+    const addToPersonal = await addWorkspaceMember(app, owner.token, personal.id, other.id);
+    expect(addToPersonal.status).toBe(400);
+    expect(await addToPersonal.json()).toEqual({ error: "workspace_not_team" });
+
+    const createGroup = await app.request(
+      `/api/workspaces/${personal.id}/groups`,
+      jsonRequest({ name: "Private" }, owner.token),
+    );
+    expect(createGroup.status).toBe(400);
+    expect(await createGroup.json()).toEqual({ error: "workspace_not_team" });
+
+    const createInvite = await app.request(
+      `/api/workspaces/${personal.id}/invites`,
+      jsonRequest({ role: "member" }, owner.token),
+    );
+    expect(createInvite.status).toBe(400);
+    expect(await createInvite.json()).toEqual({ error: "workspace_not_team" });
+
+    const listPersonalInvites = await app.request(`/api/workspaces/${personal.id}/invites`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(listPersonalInvites.status).toBe(400);
+    expect(await listPersonalInvites.json()).toEqual({ error: "workspace_not_team" });
+
+    const revokePersonalInvite = await app.request(
+      `/api/workspaces/${personal.id}/invites/any-invite`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(revokePersonalInvite.status).toBe(400);
+    expect(await revokePersonalInvite.json()).toEqual({ error: "workspace_not_team" });
+
+    const updated = await app.request(
+      `/api/workspaces/${personal.id}`,
+      methodRequest("PATCH", owner.token, { name: "My space", color: "#123456" }),
+    );
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({
+      workspace: { id: personal.id, name: "My space", color: "#123456", kind: "personal" },
+    });
+
+    const outsiderDeletePersonal = await app.request(
+      `/api/workspaces/${personal.id}`,
+      methodRequest("DELETE", other.token),
+    );
+    expect(outsiderDeletePersonal.status).toBe(403);
+
+    const deletePersonal = await app.request(
+      `/api/workspaces/${personal.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(deletePersonal.status).toBe(200);
+    expect(await deletePersonal.json()).toEqual({ ok: true });
+
+    const afterDeletePersonal = await app.request(`/api/workspaces/${personal.id}`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(afterDeletePersonal.status).toBe(404);
+  });
+
+  it("creates, lists, updates and deletes team workspaces for members only", async () => {
+    const { app, db } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const other = await register(app, "other@example.com", "Other");
+
+    const created = await app.request(
+      "/api/workspaces",
+      jsonRequest({ name: "  Team  ", color: "#aabbcc", icon: "briefcase" }, owner.token),
+    );
+    expect(created.status).toBe(201);
+    const createdBody = (await created.json()) as { workspace: WorkspaceDto };
+    const team = createdBody.workspace;
+    expect(team).toMatchObject({
+      name: "Team",
+      color: "#aabbcc",
+      icon: "briefcase",
+      kind: "team",
+      ownerId: owner.id,
+      role: "owner",
+    });
+
+    const admin = await register(app, "admin@example.com", "Admin");
+    const member = await register(app, "member@example.com", "Member");
+    expect((await addWorkspaceMember(app, owner.token, team.id, admin.id, "admin")).status).toBe(
+      201,
+    );
+    expect((await addWorkspaceMember(app, owner.token, team.id, member.id)).status).toBe(201);
+
+    const ownerList = await listWorkspaces(app, owner.token);
+    expect(ownerList.map((workspace) => workspace.id)).toEqual([expect.any(String), team.id]);
+    const otherList = await listWorkspaces(app, other.token);
+    expect(otherList).toHaveLength(1);
+    expect(otherList[0]?.kind).toBe("personal");
+
+    const invalid = await app.request("/api/workspaces", jsonRequest({ name: "   " }, owner.token));
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toEqual({ error: "invalid_input" });
+
+    const fetched = await app.request(`/api/workspaces/${team.id}`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(fetched.status).toBe(200);
+    expect(await fetched.json()).toMatchObject({ workspace: { id: team.id } });
+
+    const byOther = await app.request(`/api/workspaces/${team.id}`, {
+      headers: authHeaders(other.token),
+    });
+    expect(byOther.status).toBe(403);
+
+    const unknown = await app.request("/api/workspaces/missing", {
+      headers: authHeaders(owner.token),
+    });
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toEqual({ error: "workspace_not_found" });
+
+    const unauthenticated = await app.request("/api/workspaces");
+    expect(unauthenticated.status).toBe(401);
+
+    const updated = await app.request(
+      `/api/workspaces/${team.id}`,
+      methodRequest("PATCH", owner.token, { name: "Renamed", color: null, icon: null }),
+    );
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({
+      workspace: { id: team.id, name: "Renamed", color: null, icon: null },
+    });
+
+    const outsiderUpdate = await app.request(
+      `/api/workspaces/${team.id}`,
+      methodRequest("PATCH", other.token, { name: "Hijack" }),
+    );
+    expect(outsiderUpdate.status).toBe(403);
+    const adminUpdate = await app.request(
+      `/api/workspaces/${team.id}`,
+      methodRequest("PATCH", admin.token, { name: "Hijack" }),
+    );
+    expect(adminUpdate.status).toBe(403);
+    const memberUpdate = await app.request(
+      `/api/workspaces/${team.id}`,
+      methodRequest("PATCH", member.token, { name: "Hijack" }),
+    );
+    expect(memberUpdate.status).toBe(403);
+
+    const group = await app.request(
+      `/api/workspaces/${team.id}/groups`,
+      jsonRequest({ name: "Design" }, owner.token),
+    );
+    expect(group.status).toBe(201);
+    const invite = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "member" }, owner.token),
+    );
+    expect(invite.status).toBe(201);
+
+    const outsiderDelete = await app.request(
+      `/api/workspaces/${team.id}`,
+      methodRequest("DELETE", other.token),
+    );
+    expect(outsiderDelete.status).toBe(403);
+    const adminDelete = await app.request(
+      `/api/workspaces/${team.id}`,
+      methodRequest("DELETE", admin.token),
+    );
+    expect(adminDelete.status).toBe(403);
+    const memberDelete = await app.request(
+      `/api/workspaces/${team.id}`,
+      methodRequest("DELETE", member.token),
+    );
+    expect(memberDelete.status).toBe(403);
+
+    const deleted = await app.request(
+      `/api/workspaces/${team.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toEqual({ ok: true });
+
+    const afterDelete = await app.request(`/api/workspaces/${team.id}`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(afterDelete.status).toBe(404);
+
+    const remainingMembers = db
+      .prepare("SELECT COUNT(*) AS count FROM workspace_members WHERE workspace_id = ?")
+      .get(team.id);
+    expect(Number(remainingMembers?.count)).toBe(0);
+    const remainingGroups = db
+      .prepare("SELECT COUNT(*) AS count FROM groups WHERE workspace_id = ?")
+      .get(team.id);
+    expect(Number(remainingGroups?.count)).toBe(0);
+    const remainingInvites = db
+      .prepare("SELECT COUNT(*) AS count FROM invites WHERE workspace_id = ?")
+      .get(team.id);
+    expect(Number(remainingInvites?.count)).toBe(0);
+  });
+});
+
+describe("workspace members and role matrix", () => {
+  it("enforces owner, admin and member permissions", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const admin = await register(app, "admin@example.com", "Admin");
+    const member = await register(app, "member@example.com", "Member");
+    const outsider = await register(app, "outsider@example.com", "Outsider");
+    const extra = await register(app, "extra@example.com", "Extra");
+    const extraAdmin = await register(app, "extra-admin@example.com", "Extra Admin");
+
+    const team = await createTeam(app, owner.token);
+
+    expect((await addWorkspaceMember(app, owner.token, team.id, admin.id, "admin")).status).toBe(
+      201,
+    );
+    expect((await addWorkspaceMember(app, owner.token, team.id, member.id)).status).toBe(201);
+
+    const members = await listMembers(app, member.token, team.id);
+    expect(members.map((entry) => entry.userId).sort()).toEqual(
+      [owner.id, admin.id, member.id].sort(),
+    );
+
+    const outsiderList = await app.request(`/api/workspaces/${team.id}/members`, {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderList.status).toBe(403);
+
+    const memberAdd = await addWorkspaceMember(app, member.token, team.id, extra.id);
+    expect(memberAdd.status).toBe(403);
+    const memberUpdate = await app.request(
+      `/api/workspaces/${team.id}/members/${admin.id}`,
+      methodRequest("PATCH", member.token, { role: "member" }),
+    );
+    expect(memberUpdate.status).toBe(403);
+    const memberRemove = await app.request(
+      `/api/workspaces/${team.id}/members/${admin.id}`,
+      methodRequest("DELETE", member.token),
+    );
+    expect(memberRemove.status).toBe(403);
+
+    const adminAddsMember = await addWorkspaceMember(app, admin.token, team.id, extra.id);
+    expect(adminAddsMember.status).toBe(201);
+    expect(await adminAddsMember.json()).toMatchObject({
+      member: { userId: extra.id, role: "member" },
+    });
+
+    const adminAddsAdminRole = await addWorkspaceMember(
+      app,
+      admin.token,
+      team.id,
+      extraAdmin.id,
+      "admin",
+    );
+    expect(adminAddsAdminRole.status).toBe(403);
+
+    const adminAddsOwnerRole = await addWorkspaceMember(
+      app,
+      admin.token,
+      team.id,
+      extraAdmin.id,
+      "owner",
+    );
+    expect(adminAddsOwnerRole.status).toBe(403);
+
+    const ownerAddsAdmin = await addWorkspaceMember(
+      app,
+      owner.token,
+      team.id,
+      extraAdmin.id,
+      "admin",
+    );
+    expect(ownerAddsAdmin.status).toBe(201);
+    const adminDemotesAdmin = await app.request(
+      `/api/workspaces/${team.id}/members/${extraAdmin.id}`,
+      methodRequest("PATCH", admin.token, { role: "member" }),
+    );
+    expect(adminDemotesAdmin.status).toBe(403);
+    const adminRemovesAdmin = await app.request(
+      `/api/workspaces/${team.id}/members/${extraAdmin.id}`,
+      methodRequest("DELETE", admin.token),
+    );
+    expect(adminRemovesAdmin.status).toBe(403);
+
+    const adminPromotes = await app.request(
+      `/api/workspaces/${team.id}/members/${member.id}`,
+      methodRequest("PATCH", admin.token, { role: "admin" }),
+    );
+    expect(adminPromotes.status).toBe(403);
+
+    const adminDemotesOwner = await app.request(
+      `/api/workspaces/${team.id}/members/${owner.id}`,
+      methodRequest("PATCH", admin.token, { role: "member" }),
+    );
+    expect(adminDemotesOwner.status).toBe(403);
+
+    const adminRemovesOwner = await app.request(
+      `/api/workspaces/${team.id}/members/${owner.id}`,
+      methodRequest("DELETE", admin.token),
+    );
+    expect(adminRemovesOwner.status).toBe(403);
+
+    const adminNoopMember = await app.request(
+      `/api/workspaces/${team.id}/members/${member.id}`,
+      methodRequest("PATCH", admin.token, { role: "member" }),
+    );
+    expect(adminNoopMember.status).toBe(200);
+
+    const adminRemovesMember = await app.request(
+      `/api/workspaces/${team.id}/members/${member.id}`,
+      methodRequest("DELETE", admin.token),
+    );
+    expect(adminRemovesMember.status).toBe(200);
+
+    const ownerPromotes = await app.request(
+      `/api/workspaces/${team.id}/members/${extra.id}`,
+      methodRequest("PATCH", owner.token, { role: "admin" }),
+    );
+    expect(ownerPromotes.status).toBe(200);
+    expect(await ownerPromotes.json()).toMatchObject({
+      member: { userId: extra.id, role: "admin" },
+    });
+
+    const ownerDemotes = await app.request(
+      `/api/workspaces/${team.id}/members/${extra.id}`,
+      methodRequest("PATCH", owner.token, { role: "member" }),
+    );
+    expect(ownerDemotes.status).toBe(200);
+
+    const duplicate = await addWorkspaceMember(app, owner.token, team.id, admin.id, "member");
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toEqual({ error: "member_exists" });
+
+    const missingUser = await addWorkspaceMember(app, owner.token, team.id, "missing-user");
+    expect(missingUser.status).toBe(404);
+    expect(await missingUser.json()).toEqual({ error: "user_not_found" });
+
+    const invalidRole = await app.request(
+      `/api/workspaces/${team.id}/members/${admin.id}`,
+      methodRequest("PATCH", owner.token, { role: "guest" }),
+    );
+    expect(invalidRole.status).toBe(400);
+
+    const updateMissing = await app.request(
+      `/api/workspaces/${team.id}/members/missing-user`,
+      methodRequest("PATCH", owner.token, { role: "member" }),
+    );
+    expect(updateMissing.status).toBe(404);
+    expect(await updateMissing.json()).toEqual({ error: "member_not_found" });
+
+    const removeMissing = await app.request(
+      `/api/workspaces/${team.id}/members/missing-user`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(removeMissing.status).toBe(404);
+    expect(await removeMissing.json()).toEqual({ error: "member_not_found" });
+
+    const outsiderRemove = await app.request(
+      `/api/workspaces/${team.id}/members/${extra.id}`,
+      methodRequest("DELETE", outsider.token),
+    );
+    expect(outsiderRemove.status).toBe(403);
+  });
+
+  it("prevents demoting or removing the last owner and transfers owner_id", async () => {
+    const { app, db } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const second = await register(app, "second@example.com", "Second");
+    const team = await createTeam(app, owner.token);
+
+    expect((await addWorkspaceMember(app, owner.token, team.id, second.id, "owner")).status).toBe(
+      201,
+    );
+
+    const demoteSecond = await app.request(
+      `/api/workspaces/${team.id}/members/${second.id}`,
+      methodRequest("PATCH", owner.token, { role: "admin" }),
+    );
+    expect(demoteSecond.status).toBe(200);
+    const demoteSelfLast = await app.request(
+      `/api/workspaces/${team.id}/members/${owner.id}`,
+      methodRequest("PATCH", owner.token, { role: "admin" }),
+    );
+    expect(demoteSelfLast.status).toBe(409);
+    expect(await demoteSelfLast.json()).toEqual({ error: "last_owner" });
+    const removeSelfLast = await app.request(
+      `/api/workspaces/${team.id}/members/${owner.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(removeSelfLast.status).toBe(409);
+    expect(await removeSelfLast.json()).toEqual({ error: "last_owner" });
+
+    expect((await addWorkspaceMember(app, owner.token, team.id, second.id, "owner")).status).toBe(
+      409,
+    );
+    const promoteSecond = await app.request(
+      `/api/workspaces/${team.id}/members/${second.id}`,
+      methodRequest("PATCH", owner.token, { role: "owner" }),
+    );
+    expect(promoteSecond.status).toBe(200);
+
+    const demoteOwner = await app.request(
+      `/api/workspaces/${team.id}/members/${owner.id}`,
+      methodRequest("PATCH", owner.token, { role: "member" }),
+    );
+    expect(demoteOwner.status).toBe(200);
+    const storedOwner = db.prepare("SELECT owner_id FROM workspaces WHERE id = ?").get(team.id) as
+      { owner_id: string } | undefined;
+    expect(storedOwner?.owner_id).toBe(second.id);
+
+    const fetched = await app.request(`/api/workspaces/${team.id}`, {
+      headers: authHeaders(second.token),
+    });
+    expect(fetched.status).toBe(200);
+    expect(await fetched.json()).toMatchObject({
+      workspace: { id: team.id, ownerId: second.id, role: "owner" },
+    });
+
+    const lastOwnerDemote = await app.request(
+      `/api/workspaces/${team.id}/members/${second.id}`,
+      methodRequest("PATCH", second.token, { role: "admin" }),
+    );
+    expect(lastOwnerDemote.status).toBe(409);
+    const lastOwnerRemove = await app.request(
+      `/api/workspaces/${team.id}/members/${second.id}`,
+      methodRequest("DELETE", second.token),
+    );
+    expect(lastOwnerRemove.status).toBe(409);
+  });
+
+  it("transfers owner_id when the owning member removes themselves", async () => {
+    const { app, db } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const second = await register(app, "second@example.com", "Second");
+    const team = await createTeam(app, owner.token);
+
+    expect((await addWorkspaceMember(app, owner.token, team.id, second.id, "owner")).status).toBe(
+      201,
+    );
+
+    const leave = await app.request(
+      `/api/workspaces/${team.id}/members/${owner.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(leave.status).toBe(200);
+
+    const storedOwner = db.prepare("SELECT owner_id FROM workspaces WHERE id = ?").get(team.id) as
+      { owner_id: string } | undefined;
+    expect(storedOwner?.owner_id).toBe(second.id);
+
+    const formerOwner = await app.request(`/api/workspaces/${team.id}`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(formerOwner.status).toBe(403);
+  });
+});
+
+describe("workspace groups", () => {
+  it("manages groups and group memberships with owner/admin permissions", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const admin = await register(app, "admin@example.com", "Admin");
+    const member = await register(app, "member@example.com", "Member");
+    const outsider = await register(app, "outsider@example.com", "Outsider");
+
+    const team = await createTeam(app, owner.token);
+    expect((await addWorkspaceMember(app, owner.token, team.id, admin.id, "admin")).status).toBe(
+      201,
+    );
+    expect((await addWorkspaceMember(app, owner.token, team.id, member.id)).status).toBe(201);
+
+    const memberCreate = await app.request(
+      `/api/workspaces/${team.id}/groups`,
+      jsonRequest({ name: "Nope" }, member.token),
+    );
+    expect(memberCreate.status).toBe(403);
+    const outsiderCreate = await app.request(
+      `/api/workspaces/${team.id}/groups`,
+      jsonRequest({ name: "Nope" }, outsider.token),
+    );
+    expect(outsiderCreate.status).toBe(403);
+    const invalidCreate = await app.request(
+      `/api/workspaces/${team.id}/groups`,
+      jsonRequest({ name: "  " }, owner.token),
+    );
+    expect(invalidCreate.status).toBe(400);
+
+    const createdByOwner = await app.request(
+      `/api/workspaces/${team.id}/groups`,
+      jsonRequest({ name: "  Design  " }, owner.token),
+    );
+    expect(createdByOwner.status).toBe(201);
+    const design = ((await createdByOwner.json()) as { group: GroupDto }).group;
+    expect(design).toMatchObject({ workspaceId: team.id, name: "Design", memberCount: 0 });
+
+    const createdByAdmin = await app.request(
+      `/api/workspaces/${team.id}/groups`,
+      jsonRequest({ name: "Ops" }, admin.token),
+    );
+    expect(createdByAdmin.status).toBe(201);
+    const ops = ((await createdByAdmin.json()) as { group: GroupDto }).group;
+
+    const memberList = await app.request(`/api/workspaces/${team.id}/groups`, {
+      headers: authHeaders(member.token),
+    });
+    expect(memberList.status).toBe(200);
+    const listed = (await memberList.json()) as { groups: GroupDto[] };
+    expect(listed.groups.map((group) => group.id).sort()).toEqual([design.id, ops.id].sort());
+
+    const outsiderList = await app.request(`/api/workspaces/${team.id}/groups`, {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderList.status).toBe(403);
+
+    const renameByAdmin = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}`,
+      methodRequest("PATCH", admin.token, { name: "Product Design" }),
+    );
+    expect(renameByAdmin.status).toBe(200);
+    expect(await renameByAdmin.json()).toMatchObject({
+      group: { id: design.id, name: "Product Design" },
+    });
+    const renameByMember = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}`,
+      methodRequest("PATCH", member.token, { name: "Nope" }),
+    );
+    expect(renameByMember.status).toBe(403);
+    const renameMissing = await app.request(
+      `/api/workspaces/${team.id}/groups/missing`,
+      methodRequest("PATCH", owner.token, { name: "Nope" }),
+    );
+    expect(renameMissing.status).toBe(404);
+    expect(await renameMissing.json()).toEqual({ error: "group_not_found" });
+
+    const addMember = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members`,
+      jsonRequest({ userId: member.id }, owner.token),
+    );
+    expect(addMember.status).toBe(201);
+    expect(await addMember.json()).toMatchObject({
+      member: { groupId: design.id, userId: member.id },
+    });
+
+    const addDuplicate = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members`,
+      jsonRequest({ userId: member.id }, admin.token),
+    );
+    expect(addDuplicate.status).toBe(409);
+    expect(await addDuplicate.json()).toEqual({ error: "group_member_exists" });
+
+    const addOutsider = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members`,
+      jsonRequest({ userId: outsider.id }, owner.token),
+    );
+    expect(addOutsider.status).toBe(404);
+    expect(await addOutsider.json()).toEqual({ error: "member_not_found" });
+
+    const addByMember = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members`,
+      jsonRequest({ userId: admin.id }, member.token),
+    );
+    expect(addByMember.status).toBe(403);
+
+    const addAdminByAdmin = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members`,
+      jsonRequest({ userId: admin.id }, admin.token),
+    );
+    expect(addAdminByAdmin.status).toBe(201);
+
+    const groupMembers = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members`,
+      { headers: authHeaders(member.token) },
+    );
+    expect(groupMembers.status).toBe(200);
+    const groupMemberBody = (await groupMembers.json()) as { members: GroupMemberDto[] };
+    expect(groupMemberBody.members.map((entry) => entry.userId).sort()).toEqual(
+      [member.id, admin.id].sort(),
+    );
+
+    const outsiderGroupMembers = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members`,
+      { headers: authHeaders(outsider.token) },
+    );
+    expect(outsiderGroupMembers.status).toBe(403);
+
+    const removeMissing = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members/${owner.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(removeMissing.status).toBe(404);
+    expect(await removeMissing.json()).toEqual({ error: "group_member_not_found" });
+
+    const removeByMember = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members/${member.id}`,
+      methodRequest("DELETE", member.token),
+    );
+    expect(removeByMember.status).toBe(403);
+
+    const removeByAdmin = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members/${member.id}`,
+      methodRequest("DELETE", admin.token),
+    );
+    expect(removeByAdmin.status).toBe(200);
+
+    const reAddForCascade = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members`,
+      jsonRequest({ userId: member.id }, owner.token),
+    );
+    expect(reAddForCascade.status).toBe(201);
+    const removeFromWorkspace = await app.request(
+      `/api/workspaces/${team.id}/members/${member.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(removeFromWorkspace.status).toBe(200);
+    const groupMembersAfterRemove = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members`,
+      { headers: authHeaders(owner.token) },
+    );
+    const afterBody = (await groupMembersAfterRemove.json()) as {
+      members: GroupMemberDto[];
+    };
+    expect(afterBody.members.map((entry) => entry.userId)).toEqual([admin.id]);
+
+    const deleteByMember = await app.request(
+      `/api/workspaces/${team.id}/groups/${ops.id}`,
+      methodRequest("DELETE", member.token),
+    );
+    expect(deleteByMember.status).toBe(403);
+    const deleteByAdmin = await app.request(
+      `/api/workspaces/${team.id}/groups/${ops.id}`,
+      methodRequest("DELETE", admin.token),
+    );
+    expect(deleteByAdmin.status).toBe(200);
+
+    const otherTeam = await createTeam(app, owner.token, "Other Team");
+    const crossWorkspaceDeleteGroup = await app.request(
+      `/api/workspaces/${otherTeam.id}/groups/${design.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(crossWorkspaceDeleteGroup.status).toBe(404);
+    expect(await crossWorkspaceDeleteGroup.json()).toEqual({ error: "group_not_found" });
+
+    const deleteDesign = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(deleteDesign.status).toBe(200);
+    const deletedMembers = await app.request(
+      `/api/workspaces/${team.id}/groups/${design.id}/members`,
+      { headers: authHeaders(owner.token) },
+    );
+    expect(deletedMembers.status).toBe(404);
+  });
+});
+
+describe("workspace invite flow", () => {
+  it("creates, lists and revokes invites without exposing token hashes", async () => {
+    const { app, db } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const admin = await register(app, "admin@example.com", "Admin");
+    const member = await register(app, "member@example.com", "Member");
+    const outsider = await register(app, "outsider@example.com", "Outsider");
+
+    const team = await createTeam(app, owner.token);
+    expect((await addWorkspaceMember(app, owner.token, team.id, admin.id, "admin")).status).toBe(
+      201,
+    );
+    expect((await addWorkspaceMember(app, owner.token, team.id, member.id)).status).toBe(201);
+
+    const created = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "member", expiresInHours: 24 }, owner.token),
+    );
+    expect(created.status).toBe(201);
+    const invite = (await created.json()) as CreateInviteResponse;
+    expect(invite).toMatchObject({
+      workspaceId: team.id,
+      role: "member",
+      expiresAt: "2026-01-02T00:00:00.000Z",
+      inviteUrl: `/invite/${invite.token}`,
+    });
+    expect(invite.token.length).toBeGreaterThan(20);
+
+    const stored = db.prepare("SELECT token_hash FROM invites WHERE id = ?").get(invite.id) as
+      { token_hash: string } | undefined;
+    expect(stored?.token_hash).toBe(hashToken(invite.token));
+    expect(JSON.stringify(db.prepare("SELECT * FROM invites").all())).not.toContain(invite.token);
+    expect(JSON.stringify(db.prepare("SELECT * FROM sessions").all())).not.toContain(owner.token);
+
+    const adminDeniedWorkspace = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "admin" }, admin.token),
+    );
+    expect(adminDeniedWorkspace.status).toBe(403);
+    expect(await adminDeniedWorkspace.json()).toEqual({ error: "forbidden" });
+
+    const adminDeniedLegacy = await app.request(
+      "/api/invites",
+      jsonRequest({ workspaceId: team.id, role: "admin" }, admin.token),
+    );
+    expect(adminDeniedLegacy.status).toBe(403);
+    expect(await adminDeniedLegacy.json()).toEqual({ error: "forbidden" });
+
+    const createdByAdmin = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "member" }, admin.token),
+    );
+    expect(createdByAdmin.status).toBe(201);
+    const adminMemberInvite = (await createdByAdmin.json()) as CreateInviteResponse;
+    expect(adminMemberInvite.role).toBe("member");
+
+    const createdAdminInviteByOwner = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "admin" }, owner.token),
+    );
+    expect(createdAdminInviteByOwner.status).toBe(201);
+    const ownerAdminInvite = (await createdAdminInviteByOwner.json()) as CreateInviteResponse;
+    expect(ownerAdminInvite.role).toBe("admin");
+
+    const memberCreate = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "member" }, member.token),
+    );
+    expect(memberCreate.status).toBe(403);
+    const outsiderCreate = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "member" }, outsider.token),
+    );
+    expect(outsiderCreate.status).toBe(403);
+    const invalidRole = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "owner" }, owner.token),
+    );
+    expect(invalidRole.status).toBe(400);
+
+    const list = await app.request(`/api/workspaces/${team.id}/invites`, {
+      headers: authHeaders(admin.token),
+    });
+    expect(list.status).toBe(200);
+    const listBody = (await list.json()) as { invites: WorkspaceInviteDto[] };
+    expect(listBody.invites.map((entry) => entry.id).sort()).toEqual(
+      [invite.id, adminMemberInvite.id, ownerAdminInvite.id].sort(),
+    );
+    const listJson = JSON.stringify(listBody);
+    expect(listJson).not.toContain(invite.token);
+    expect(listJson).not.toContain(hashToken(invite.token));
+    expect(listJson).not.toContain("token_hash");
+
+    const memberList = await app.request(`/api/workspaces/${team.id}/invites`, {
+      headers: authHeaders(member.token),
+    });
+    expect(memberList.status).toBe(403);
+    const outsiderList = await app.request(`/api/workspaces/${team.id}/invites`, {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderList.status).toBe(403);
+
+    const revoke = await app.request(
+      `/api/workspaces/${team.id}/invites/${invite.id}`,
+      methodRequest("DELETE", admin.token),
+    );
+    expect(revoke.status).toBe(200);
+    const revokedBody = (await revoke.json()) as { invite: WorkspaceInviteDto };
+    expect(revokedBody.invite.revokedAt).toBe("2026-01-01T00:00:00.000Z");
+    expect(revokedBody.invite.usedAt).toBeNull();
+
+    const revokeAgain = await app.request(
+      `/api/workspaces/${team.id}/invites/${invite.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(revokeAgain.status).toBe(200);
+    expect(((await revokeAgain.json()) as { invite: WorkspaceInviteDto }).invite.revokedAt).toBe(
+      "2026-01-01T00:00:00.000Z",
+    );
+
+    const invitee = await register(app, "invitee@example.com", "Invitee");
+    const acceptRevoked = await app.request(
+      "/api/invites/accept",
+      jsonRequest({ token: invite.token }, invitee.token),
+    );
+    expect(acceptRevoked.status).toBe(410);
+    expect(await acceptRevoked.json()).toEqual({ error: "invite_revoked" });
+
+    const acceptActive = await app.request(
+      "/api/invites/accept",
+      jsonRequest({ token: adminMemberInvite.token }, invitee.token),
+    );
+    expect(acceptActive.status).toBe(200);
+    expect(await acceptActive.json()).toEqual({ workspaceId: team.id, role: "member" });
+
+    const inviteeMembership = await listMembers(app, invitee.token, team.id);
+    expect(inviteeMembership.find((entry) => entry.userId === invitee.id)?.role).toBe("member");
+
+    const memberRevoke = await app.request(
+      `/api/workspaces/${team.id}/invites/${ownerAdminInvite.id}`,
+      methodRequest("DELETE", member.token),
+    );
+    expect(memberRevoke.status).toBe(403);
+    const missingRevoke = await app.request(
+      `/api/workspaces/${team.id}/invites/missing`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(missingRevoke.status).toBe(404);
+    expect(await missingRevoke.json()).toEqual({ error: "invite_not_found" });
+
+    const otherTeam = await createTeam(app, owner.token, "Other Team");
+    const crossWorkspaceRevoke = await app.request(
+      `/api/workspaces/${otherTeam.id}/invites/${invite.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(crossWorkspaceRevoke.status).toBe(404);
+    expect(await crossWorkspaceRevoke.json()).toEqual({ error: "invite_not_found" });
+
+    const personal = (await listWorkspaces(app, owner.token)).find(
+      (workspace) => workspace.kind === "personal",
+    ) as WorkspaceDto;
+    const personalCreate = await app.request(
+      `/api/workspaces/${personal.id}/invites`,
+      jsonRequest({ role: "member" }, owner.token),
+    );
+    expect(personalCreate.status).toBe(400);
+    expect(await personalCreate.json()).toEqual({ error: "workspace_not_team" });
+  });
+
+  it("keeps the legacy /api/invites create and accept endpoints working", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const invitee = await register(app, "invitee@example.com", "Invitee");
+    const team = await createTeam(app, owner.token);
+
+    const created = await app.request(
+      "/api/invites",
+      jsonRequest({ workspaceId: team.id, role: "member", expiresInHours: 24 }, owner.token),
+    );
+    expect(created.status).toBe(201);
+    const invite = (await created.json()) as CreateInviteResponse;
+    expect(invite.workspaceId).toBe(team.id);
+
+    const accepted = await app.request(
+      "/api/invites/accept",
+      jsonRequest({ token: invite.token }, invitee.token),
+    );
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toEqual({ workspaceId: team.id, role: "member" });
+
+    const fetched = await app.request(`/api/workspaces/${team.id}`, {
+      headers: authHeaders(invitee.token),
+    });
+    expect(fetched.status).toBe(200);
+    expect(await fetched.json()).toMatchObject({
+      workspace: { id: team.id, role: "member" },
+    });
+  });
+});

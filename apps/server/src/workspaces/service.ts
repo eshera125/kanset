@@ -1,0 +1,636 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  validateGroupName,
+  validateRequiredWorkspaceRole,
+  validateUserId,
+  validateWorkspaceColor,
+  validateWorkspaceIcon,
+  validateWorkspaceName,
+  validateWorkspaceRole,
+  type GroupDto,
+  type GroupMemberDto,
+  type WorkspaceDto,
+  type WorkspaceKind,
+  type WorkspaceMemberDto,
+  type WorkspaceRole,
+} from "@kanset/shared";
+import { HttpError } from "../errors";
+
+export type WorkspaceErrorCode =
+  | "invalid_input"
+  | "workspace_not_found"
+  | "workspace_not_team"
+  | "forbidden"
+  | "member_exists"
+  | "member_not_found"
+  | "last_owner"
+  | "user_not_found"
+  | "group_not_found"
+  | "group_member_exists"
+  | "group_member_not_found"
+  | "service_unavailable";
+
+export class WorkspaceError extends HttpError {
+  readonly code: WorkspaceErrorCode;
+
+  constructor(code: WorkspaceErrorCode, status: number) {
+    super(code, status);
+    this.name = "WorkspaceError";
+    this.code = code;
+  }
+}
+
+export interface WorkspaceServiceOptions {
+  readonly db: DatabaseSync;
+  readonly now?: () => Date;
+}
+
+interface WorkspaceRow {
+  id: string;
+  name: string;
+  color: string | null;
+  icon: string | null;
+  kind: WorkspaceKind;
+  owner_id: string;
+  created_at: string;
+  role: WorkspaceRole;
+}
+
+interface UserRow {
+  id: string;
+  email: string;
+  display_name: string;
+}
+
+interface MemberRow {
+  workspace_id: string;
+  user_id: string;
+  role: WorkspaceRole;
+  created_at: string;
+  email: string;
+  display_name: string;
+}
+
+interface GroupBaseRow {
+  id: string;
+  workspace_id: string;
+  name: string;
+  created_at: string;
+}
+
+interface GroupRow {
+  id: string;
+  workspace_id: string;
+  name: string;
+  created_at: string;
+  member_count: number;
+}
+
+interface GroupMemberRow {
+  group_id: string;
+  user_id: string;
+  created_at: string;
+  email: string;
+  display_name: string;
+}
+
+const WORKSPACE_SELECT =
+  "SELECT w.id, w.name, w.color, w.icon, w.kind, w.owner_id, w.created_at, wm.role " +
+  "FROM workspaces w JOIN workspace_members wm ON wm.workspace_id = w.id " +
+  "AND wm.user_id = ? ";
+
+const MEMBER_SELECT =
+  "SELECT wm.workspace_id, wm.user_id, wm.role, wm.created_at, u.email, u.display_name " +
+  "FROM workspace_members wm JOIN users u ON u.id = wm.user_id ";
+
+const toWorkspaceDto = (row: WorkspaceRow): WorkspaceDto => ({
+  id: row.id,
+  name: row.name,
+  color: row.color,
+  icon: row.icon,
+  kind: row.kind,
+  ownerId: row.owner_id,
+  createdAt: row.created_at,
+  role: row.role,
+});
+
+const toMemberDto = (row: MemberRow): WorkspaceMemberDto => ({
+  workspaceId: row.workspace_id,
+  userId: row.user_id,
+  email: row.email,
+  displayName: row.display_name,
+  role: row.role,
+  createdAt: row.created_at,
+});
+
+const toGroupDto = (row: GroupRow): GroupDto => ({
+  id: row.id,
+  workspaceId: row.workspace_id,
+  name: row.name,
+  createdAt: row.created_at,
+  memberCount: Number(row.member_count),
+});
+
+const toGroupMemberDto = (row: GroupMemberRow): GroupMemberDto => ({
+  groupId: row.group_id,
+  userId: row.user_id,
+  email: row.email,
+  displayName: row.display_name,
+  createdAt: row.created_at,
+});
+
+export class WorkspaceService {
+  private readonly db: DatabaseSync;
+  private readonly now: () => Date;
+
+  constructor({ db, now }: WorkspaceServiceOptions) {
+    this.db = db;
+    this.now = now ?? (() => new Date());
+  }
+
+  private nowIso(): string {
+    return this.now().toISOString();
+  }
+
+  private transaction<T>(action: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = action();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private requireWorkspaceAccess(userId: string, workspaceId: string): WorkspaceRow {
+    const row = this.db
+      .prepare(`${WORKSPACE_SELECT}WHERE w.id = ?`)
+      .get(userId, workspaceId) as unknown as WorkspaceRow | undefined;
+    if (row) {
+      return row;
+    }
+    const exists = this.db.prepare("SELECT id FROM workspaces WHERE id = ?").get(workspaceId);
+    if (!exists) {
+      throw new WorkspaceError("workspace_not_found", 404);
+    }
+    throw new WorkspaceError("forbidden", 403);
+  }
+
+  private requireManagerRole(row: WorkspaceRow): void {
+    if (row.role !== "owner" && row.role !== "admin") {
+      throw new WorkspaceError("forbidden", 403);
+    }
+  }
+
+  private requireOwnerRole(row: WorkspaceRow): void {
+    if (row.role !== "owner") {
+      throw new WorkspaceError("forbidden", 403);
+    }
+  }
+
+  private requireTeamKind(row: WorkspaceRow): void {
+    if (row.kind !== "team") {
+      throw new WorkspaceError("workspace_not_team", 400);
+    }
+  }
+
+  private countOwners(workspaceId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM workspace_members " +
+          "WHERE workspace_id = ? AND role = 'owner'",
+      )
+      .get(workspaceId);
+    return Number(row?.count ?? 0);
+  }
+
+  private transferOwnerId(workspaceId: string, previousOwnerId: string): void {
+    const replacement = this.db
+      .prepare(
+        "SELECT user_id FROM workspace_members WHERE workspace_id = ? AND role = 'owner' " +
+          "AND user_id != ? ORDER BY created_at ASC, user_id ASC LIMIT 1",
+      )
+      .get(workspaceId, previousOwnerId) as unknown as { user_id: string } | undefined;
+    if (!replacement) {
+      throw new WorkspaceError("last_owner", 409);
+    }
+    this.db
+      .prepare("UPDATE workspaces SET owner_id = ? WHERE id = ?")
+      .run(replacement.user_id, workspaceId);
+  }
+
+  private getMemberRow(workspaceId: string, userId: string): MemberRow | undefined {
+    return this.db
+      .prepare(`${MEMBER_SELECT}WHERE wm.workspace_id = ? AND wm.user_id = ?`)
+      .get(workspaceId, userId) as unknown as MemberRow | undefined;
+  }
+
+  private requireGroup(workspaceId: string, groupId: string): GroupBaseRow {
+    const row = this.db
+      .prepare(
+        "SELECT id, workspace_id, name, created_at FROM groups " +
+          "WHERE id = ? AND workspace_id = ?",
+      )
+      .get(groupId, workspaceId) as unknown as GroupBaseRow | undefined;
+    if (!row) {
+      throw new WorkspaceError("group_not_found", 404);
+    }
+    return row;
+  }
+
+  private groupMemberCount(groupId: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS count FROM group_members WHERE group_id = ?")
+      .get(groupId);
+    return Number(row?.count ?? 0);
+  }
+
+  listWorkspaces(userId: string): WorkspaceDto[] {
+    const rows = this.db
+      .prepare(
+        `${WORKSPACE_SELECT}` +
+          "ORDER BY CASE w.kind WHEN 'personal' THEN 0 ELSE 1 END, w.created_at ASC, w.id ASC",
+      )
+      .all(userId) as unknown as WorkspaceRow[];
+    return rows.map(toWorkspaceDto);
+  }
+
+  createWorkspace(
+    userId: string,
+    input: { name: unknown; color: unknown; icon: unknown },
+  ): WorkspaceDto {
+    const name = validateWorkspaceName(input.name);
+    if (!name.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    const color = validateWorkspaceColor(input.color);
+    if (!color.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    const icon = validateWorkspaceIcon(input.icon);
+    if (!icon.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    const id = randomUUID();
+    const createdAt = this.nowIso();
+    this.transaction(() => {
+      this.db
+        .prepare(
+          "INSERT INTO workspaces (id, name, color, icon, kind, owner_id, created_at) " +
+            "VALUES (?, ?, ?, ?, 'team', ?, ?)",
+        )
+        .run(id, name.value, color.value, icon.value, userId, createdAt);
+      this.db
+        .prepare(
+          "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) " +
+            "VALUES (?, ?, 'owner', ?)",
+        )
+        .run(id, userId, createdAt);
+    });
+    return {
+      id,
+      name: name.value,
+      color: color.value,
+      icon: icon.value,
+      kind: "team",
+      ownerId: userId,
+      createdAt,
+      role: "owner",
+    };
+  }
+
+  getWorkspace(userId: string, workspaceId: string): WorkspaceDto {
+    return toWorkspaceDto(this.requireWorkspaceAccess(userId, workspaceId));
+  }
+
+  updateWorkspace(
+    userId: string,
+    workspaceId: string,
+    input: { name?: unknown; color?: unknown; icon?: unknown },
+  ): WorkspaceDto {
+    const row = this.requireWorkspaceAccess(userId, workspaceId);
+    this.requireOwnerRole(row);
+    let nextName = row.name;
+    let nextColor = row.color;
+    let nextIcon = row.icon;
+    if (input.name !== undefined) {
+      const name = validateWorkspaceName(input.name);
+      if (!name.ok) {
+        throw new WorkspaceError("invalid_input", 400);
+      }
+      nextName = name.value;
+    }
+    if (input.color !== undefined) {
+      const color = validateWorkspaceColor(input.color);
+      if (!color.ok) {
+        throw new WorkspaceError("invalid_input", 400);
+      }
+      nextColor = color.value;
+    }
+    if (input.icon !== undefined) {
+      const icon = validateWorkspaceIcon(input.icon);
+      if (!icon.ok) {
+        throw new WorkspaceError("invalid_input", 400);
+      }
+      nextIcon = icon.value;
+    }
+    this.db
+      .prepare("UPDATE workspaces SET name = ?, color = ?, icon = ? WHERE id = ?")
+      .run(nextName, nextColor, nextIcon, workspaceId);
+    return { ...toWorkspaceDto(row), name: nextName, color: nextColor, icon: nextIcon };
+  }
+
+  deleteWorkspace(userId: string, workspaceId: string): void {
+    const row = this.requireWorkspaceAccess(userId, workspaceId);
+    this.requireOwnerRole(row);
+    this.db.prepare("DELETE FROM workspaces WHERE id = ?").run(workspaceId);
+  }
+
+  listMembers(userId: string, workspaceId: string): WorkspaceMemberDto[] {
+    this.requireWorkspaceAccess(userId, workspaceId);
+    const rows = this.db
+      .prepare(
+        `${MEMBER_SELECT}` +
+          "WHERE wm.workspace_id = ? " +
+          "ORDER BY CASE wm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, " +
+          "wm.created_at ASC, wm.user_id ASC",
+      )
+      .all(workspaceId) as unknown as MemberRow[];
+    return rows.map(toMemberDto);
+  }
+
+  addMember(
+    userId: string,
+    workspaceId: string,
+    input: { userId: unknown; role: unknown },
+  ): WorkspaceMemberDto {
+    const targetId = validateUserId(input.userId);
+    if (!targetId.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    const roleResult = validateWorkspaceRole(input.role);
+    if (!roleResult.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    const role = roleResult.value;
+    return this.transaction(() => {
+      const workspace = this.requireWorkspaceAccess(userId, workspaceId);
+      this.requireManagerRole(workspace);
+      this.requireTeamKind(workspace);
+      if (workspace.role === "admin" && role !== "member") {
+        throw new WorkspaceError("forbidden", 403);
+      }
+      const target = this.db
+        .prepare("SELECT id, email, display_name FROM users WHERE id = ?")
+        .get(targetId.value) as unknown as UserRow | undefined;
+      if (!target) {
+        throw new WorkspaceError("user_not_found", 404);
+      }
+      const existing = this.db
+        .prepare("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
+        .get(workspaceId, targetId.value);
+      if (existing) {
+        throw new WorkspaceError("member_exists", 409);
+      }
+      const createdAt = this.nowIso();
+      this.db
+        .prepare(
+          "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) " +
+            "VALUES (?, ?, ?, ?)",
+        )
+        .run(workspaceId, targetId.value, role, createdAt);
+      return {
+        workspaceId,
+        userId: target.id,
+        email: target.email,
+        displayName: target.display_name,
+        role,
+        createdAt,
+      };
+    });
+  }
+
+  updateMemberRole(
+    userId: string,
+    workspaceId: string,
+    targetUserId: string,
+    input: { role: unknown },
+  ): WorkspaceMemberDto {
+    const targetId = validateUserId(targetUserId);
+    if (!targetId.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    const roleResult = validateRequiredWorkspaceRole(input.role);
+    if (!roleResult.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    const nextRole = roleResult.value;
+    return this.transaction(() => {
+      const workspace = this.requireWorkspaceAccess(userId, workspaceId);
+      this.requireManagerRole(workspace);
+      const target = this.getMemberRow(workspaceId, targetId.value);
+      if (!target) {
+        throw new WorkspaceError("member_not_found", 404);
+      }
+      if (workspace.role === "admin" && (target.role !== "member" || nextRole !== "member")) {
+        throw new WorkspaceError("forbidden", 403);
+      }
+      if (target.role === nextRole) {
+        return toMemberDto(target);
+      }
+      if (target.role === "owner" && nextRole !== "owner" && this.countOwners(workspaceId) <= 1) {
+        throw new WorkspaceError("last_owner", 409);
+      }
+      this.db
+        .prepare("UPDATE workspace_members SET role = ? WHERE workspace_id = ? AND user_id = ?")
+        .run(nextRole, workspaceId, targetId.value);
+      if (
+        target.role === "owner" &&
+        nextRole !== "owner" &&
+        workspace.owner_id === targetId.value
+      ) {
+        this.transferOwnerId(workspaceId, targetId.value);
+      }
+      return { ...toMemberDto(target), role: nextRole };
+    });
+  }
+
+  removeMember(userId: string, workspaceId: string, targetUserId: string): void {
+    const targetId = validateUserId(targetUserId);
+    if (!targetId.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    this.transaction(() => {
+      const workspace = this.requireWorkspaceAccess(userId, workspaceId);
+      this.requireManagerRole(workspace);
+      const target = this.getMemberRow(workspaceId, targetId.value);
+      if (!target) {
+        throw new WorkspaceError("member_not_found", 404);
+      }
+      if (workspace.role === "admin" && target.role !== "member") {
+        throw new WorkspaceError("forbidden", 403);
+      }
+      if (target.role === "owner" && this.countOwners(workspaceId) <= 1) {
+        throw new WorkspaceError("last_owner", 409);
+      }
+      this.db
+        .prepare("DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
+        .run(workspaceId, targetId.value);
+      if (target.role === "owner" && workspace.owner_id === targetId.value) {
+        this.transferOwnerId(workspaceId, targetId.value);
+      }
+    });
+  }
+
+  listGroups(userId: string, workspaceId: string): GroupDto[] {
+    this.requireWorkspaceAccess(userId, workspaceId);
+    const rows = this.db
+      .prepare(
+        "SELECT g.id, g.workspace_id, g.name, g.created_at, COUNT(gm.user_id) AS member_count " +
+          "FROM groups g LEFT JOIN group_members gm ON gm.group_id = g.id " +
+          "WHERE g.workspace_id = ? GROUP BY g.id, g.workspace_id, g.name, g.created_at " +
+          "ORDER BY g.created_at ASC, g.name ASC, g.id ASC",
+      )
+      .all(workspaceId) as unknown as GroupRow[];
+    return rows.map(toGroupDto);
+  }
+
+  createGroup(userId: string, workspaceId: string, input: { name: unknown }): GroupDto {
+    const workspace = this.requireWorkspaceAccess(userId, workspaceId);
+    this.requireManagerRole(workspace);
+    this.requireTeamKind(workspace);
+    const name = validateGroupName(input.name);
+    if (!name.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    const id = randomUUID();
+    const createdAt = this.nowIso();
+    this.db
+      .prepare("INSERT INTO groups (id, workspace_id, name, created_at) VALUES (?, ?, ?, ?)")
+      .run(id, workspaceId, name.value, createdAt);
+    return { id, workspaceId, name: name.value, createdAt, memberCount: 0 };
+  }
+
+  updateGroup(
+    userId: string,
+    workspaceId: string,
+    groupId: string,
+    input: { name: unknown },
+  ): GroupDto {
+    const workspace = this.requireWorkspaceAccess(userId, workspaceId);
+    this.requireManagerRole(workspace);
+    this.requireTeamKind(workspace);
+    const group = this.requireGroup(workspaceId, groupId);
+    const name = validateGroupName(input.name);
+    if (!name.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    this.db
+      .prepare("UPDATE groups SET name = ? WHERE id = ? AND workspace_id = ?")
+      .run(name.value, group.id, workspaceId);
+    return {
+      id: group.id,
+      workspaceId: group.workspace_id,
+      name: name.value,
+      createdAt: group.created_at,
+      memberCount: this.groupMemberCount(group.id),
+    };
+  }
+
+  deleteGroup(userId: string, workspaceId: string, groupId: string): void {
+    const workspace = this.requireWorkspaceAccess(userId, workspaceId);
+    this.requireManagerRole(workspace);
+    this.requireTeamKind(workspace);
+    const group = this.requireGroup(workspaceId, groupId);
+    this.db
+      .prepare("DELETE FROM groups WHERE id = ? AND workspace_id = ?")
+      .run(group.id, workspaceId);
+  }
+
+  listGroupMembers(userId: string, workspaceId: string, groupId: string): GroupMemberDto[] {
+    this.requireWorkspaceAccess(userId, workspaceId);
+    const group = this.requireGroup(workspaceId, groupId);
+    const rows = this.db
+      .prepare(
+        "SELECT gm.group_id, gm.user_id, gm.created_at, u.email, u.display_name " +
+          "FROM group_members gm JOIN users u ON u.id = gm.user_id " +
+          "WHERE gm.group_id = ? AND gm.workspace_id = ? " +
+          "ORDER BY gm.created_at ASC, gm.user_id ASC",
+      )
+      .all(group.id, workspaceId) as unknown as GroupMemberRow[];
+    return rows.map(toGroupMemberDto);
+  }
+
+  addGroupMember(
+    userId: string,
+    workspaceId: string,
+    groupId: string,
+    input: { userId: unknown },
+  ): GroupMemberDto {
+    const targetId = validateUserId(input.userId);
+    if (!targetId.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    return this.transaction(() => {
+      const workspace = this.requireWorkspaceAccess(userId, workspaceId);
+      this.requireManagerRole(workspace);
+      this.requireTeamKind(workspace);
+      const group = this.requireGroup(workspaceId, groupId);
+      const target = this.getMemberRow(workspaceId, targetId.value);
+      if (!target) {
+        throw new WorkspaceError("member_not_found", 404);
+      }
+      const existing = this.db
+        .prepare("SELECT user_id FROM group_members WHERE group_id = ? AND user_id = ?")
+        .get(group.id, targetId.value);
+      if (existing) {
+        throw new WorkspaceError("group_member_exists", 409);
+      }
+      const createdAt = this.nowIso();
+      this.db
+        .prepare(
+          "INSERT INTO group_members (group_id, workspace_id, user_id, created_at) " +
+            "VALUES (?, ?, ?, ?)",
+        )
+        .run(group.id, workspaceId, targetId.value, createdAt);
+      return {
+        groupId: group.id,
+        userId: target.user_id,
+        email: target.email,
+        displayName: target.display_name,
+        createdAt,
+      };
+    });
+  }
+
+  removeGroupMember(
+    userId: string,
+    workspaceId: string,
+    groupId: string,
+    targetUserId: string,
+  ): void {
+    const workspace = this.requireWorkspaceAccess(userId, workspaceId);
+    this.requireManagerRole(workspace);
+    this.requireTeamKind(workspace);
+    const group = this.requireGroup(workspaceId, groupId);
+    const targetId = validateUserId(targetUserId);
+    if (!targetId.ok) {
+      throw new WorkspaceError("invalid_input", 400);
+    }
+    const existing = this.db
+      .prepare(
+        "SELECT user_id FROM group_members " +
+          "WHERE group_id = ? AND workspace_id = ? AND user_id = ?",
+      )
+      .get(group.id, workspaceId, targetId.value);
+    if (!existing) {
+      throw new WorkspaceError("group_member_not_found", 404);
+    }
+    this.db
+      .prepare("DELETE FROM group_members WHERE group_id = ? AND workspace_id = ? AND user_id = ?")
+      .run(group.id, workspaceId, targetId.value);
+  }
+}

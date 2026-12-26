@@ -75,4 +75,35 @@ export const migrations: readonly Migration[] = [
       ALTER TABLE invites ADD COLUMN used_by TEXT REFERENCES users (id) ON DELETE SET NULL;
     `,
   },
+  {
+    version: 3,
+    name: "workspace_groups_and_invite_revocation",
+    sql: `
+      ALTER TABLE invites ADD COLUMN revoked_at TEXT;
+
+      CREATE TABLE groups (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (workspace_id, id)
+      );
+
+      CREATE INDEX idx_groups_workspace_id ON groups (workspace_id);
+
+      CREATE TABLE group_members (
+        group_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (group_id, user_id),
+        FOREIGN KEY (workspace_id, group_id)
+          REFERENCES groups (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, user_id)
+          REFERENCES workspace_members (workspace_id, user_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_group_members_workspace_user ON group_members (workspace_id, user_id);
+    `,
+  },
 ];

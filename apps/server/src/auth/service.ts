@@ -11,8 +11,10 @@ import {
   type CreateInviteResponse,
   type InviteRole,
   type UserDto,
+  type WorkspaceInviteDto,
   type WorkspaceRole,
 } from "@kanset/shared";
+import { HttpError } from "../errors";
 import {
   dummyPasswordCheck,
   generateOpaqueToken,
@@ -33,19 +35,19 @@ export type AuthErrorCode =
   | "workspace_not_team"
   | "forbidden"
   | "invite_invalid"
+  | "invite_not_found"
   | "invite_expired"
   | "invite_used"
+  | "invite_revoked"
   | "service_unavailable";
 
-export class AuthError extends Error {
+export class AuthError extends HttpError {
   readonly code: AuthErrorCode;
-  readonly status: number;
 
   constructor(code: AuthErrorCode, status: number) {
-    super(code);
+    super(code, status);
     this.name = "AuthError";
     this.code = code;
-    this.status = status;
   }
 }
 
@@ -76,6 +78,19 @@ interface InviteRow {
   used_at: string | null;
   created_by: string;
   workspace_kind: string;
+  revoked_at: string | null;
+}
+
+interface InviteListRow {
+  id: string;
+  workspace_id: string;
+  role: WorkspaceRole;
+  expires_at: string;
+  used_at: string | null;
+  used_by: string | null;
+  created_by: string;
+  created_at: string;
+  revoked_at: string | null;
 }
 
 const toUserDto = (row: UserRow): UserDto => ({
@@ -83,6 +98,18 @@ const toUserDto = (row: UserRow): UserDto => ({
   email: row.email,
   displayName: row.display_name,
   createdAt: row.created_at,
+});
+
+const toInviteDto = (row: InviteListRow): WorkspaceInviteDto => ({
+  id: row.id,
+  workspaceId: row.workspace_id,
+  role: row.role,
+  createdBy: row.created_by,
+  createdAt: row.created_at,
+  expiresAt: row.expires_at,
+  usedAt: row.used_at,
+  usedBy: row.used_by,
+  revokedAt: row.revoked_at,
 });
 
 const isUniqueConstraintError = (error: unknown): boolean =>
@@ -126,7 +153,14 @@ export class AuthService {
 
     const passwordHash = await hashPassword(password.value);
     const id = randomUUID();
-    const createdAt = this.nowIso();
+    const nowDate = this.now();
+    const createdAt = nowDate.toISOString();
+    const personalWorkspaceId = randomUUID();
+    const token = generateOpaqueToken();
+    const sessionId = randomUUID();
+    const expiresAt = new Date(nowDate.getTime() + SESSION_TTL_MS).toISOString();
+
+    this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db
         .prepare(
@@ -134,14 +168,33 @@ export class AuthService {
             "VALUES (?, ?, ?, ?, 'active', ?)",
         )
         .run(id, email.value, displayName.value, passwordHash, createdAt);
+      this.db
+        .prepare(
+          "INSERT INTO workspaces (id, name, color, icon, kind, owner_id, created_at) " +
+            "VALUES (?, 'Personal', NULL, NULL, 'personal', ?, ?)",
+        )
+        .run(personalWorkspaceId, id, createdAt);
+      this.db
+        .prepare(
+          "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) " +
+            "VALUES (?, ?, 'owner', ?)",
+        )
+        .run(personalWorkspaceId, id, createdAt);
+      this.db
+        .prepare(
+          "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) " +
+            "VALUES (?, ?, ?, ?, ?)",
+        )
+        .run(sessionId, id, hashToken(token), expiresAt, createdAt);
+      this.db.exec("COMMIT");
     } catch (error) {
+      this.db.exec("ROLLBACK");
       if (isUniqueConstraintError(error)) {
         throw new AuthError("email_taken", 409);
       }
       throw error;
     }
 
-    const token = this.createSession(id);
     return {
       user: { id, email: email.value, displayName: displayName.value, createdAt },
       token,
@@ -244,28 +297,12 @@ export class AuthService {
       throw new AuthError("invalid_input", 400);
     }
 
-    const workspace = this.db
-      .prepare("SELECT id, kind FROM workspaces WHERE id = ?")
-      .get(input.workspaceId) as { id: string; kind: string } | undefined;
-    if (!workspace) {
-      throw new AuthError("workspace_not_found", 404);
-    }
-
-    const membership = this.db
-      .prepare("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
-      .get(input.workspaceId, input.userId) as { role: string } | undefined;
-    if (!membership) {
-      throw new AuthError("forbidden", 403);
-    }
-    if (membership.role !== "owner" && membership.role !== "admin") {
-      throw new AuthError("forbidden", 403);
-    }
-
-    if (workspace.kind !== "team") {
-      throw new AuthError("workspace_not_team", 400);
-    }
-
+    const manager = this.requireInviteManager(input.userId, input.workspaceId);
     const invitedRole: InviteRole = roleResult.value;
+    if (manager.role === "admin" && invitedRole !== "member") {
+      throw new AuthError("forbidden", 403);
+    }
+    const workspaceId = manager.workspaceId;
     const token = generateOpaqueToken();
     const id = randomUUID();
     const expiresAt = new Date(
@@ -276,24 +313,91 @@ export class AuthService {
         "INSERT INTO invites (id, workspace_id, token_hash, role, expires_at, created_by, created_at) " +
           "VALUES (?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(
-        id,
-        input.workspaceId,
-        hashToken(token),
-        invitedRole,
-        expiresAt,
-        input.userId,
-        this.nowIso(),
-      );
+      .run(id, workspaceId, hashToken(token), invitedRole, expiresAt, input.userId, this.nowIso());
 
     return {
       id,
-      workspaceId: input.workspaceId,
+      workspaceId,
       role: invitedRole,
       expiresAt,
       token,
       inviteUrl: `/invite/${token}`,
     };
+  }
+
+  listInvites(input: { userId: string; workspaceId: unknown }): WorkspaceInviteDto[] {
+    const { workspaceId } = this.requireInviteManager(input.userId, input.workspaceId);
+    const rows = this.db
+      .prepare(
+        "SELECT id, workspace_id, role, expires_at, used_at, used_by, created_by, created_at, " +
+          "revoked_at FROM invites WHERE workspace_id = ? " +
+          "ORDER BY created_at DESC, id DESC",
+      )
+      .all(workspaceId) as unknown as InviteListRow[];
+    return rows.map(toInviteDto);
+  }
+
+  revokeInvite(input: {
+    userId: string;
+    workspaceId: unknown;
+    inviteId: unknown;
+  }): WorkspaceInviteDto {
+    const { workspaceId } = this.requireInviteManager(input.userId, input.workspaceId);
+    if (typeof input.inviteId !== "string" || input.inviteId.length === 0) {
+      throw new AuthError("invalid_input", 400);
+    }
+    const existing = this.getInviteRow(workspaceId, input.inviteId);
+    if (!existing) {
+      throw new AuthError("invite_not_found", 404);
+    }
+    if (existing.revoked_at !== null) {
+      return toInviteDto(existing);
+    }
+    this.db
+      .prepare(
+        "UPDATE invites SET revoked_at = ? WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL",
+      )
+      .run(this.nowIso(), input.inviteId, workspaceId);
+    const updated = this.getInviteRow(workspaceId, input.inviteId);
+    if (!updated) {
+      throw new AuthError("invite_not_found", 404);
+    }
+    return toInviteDto(updated);
+  }
+
+  private getInviteRow(workspaceId: string, inviteId: string): InviteListRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT id, workspace_id, role, expires_at, used_at, used_by, created_by, created_at, " +
+          "revoked_at FROM invites WHERE id = ? AND workspace_id = ?",
+      )
+      .get(inviteId, workspaceId) as unknown as InviteListRow | undefined;
+  }
+
+  private requireInviteManager(
+    userId: string,
+    workspaceId: unknown,
+  ): { workspaceId: string; role: "owner" | "admin" } {
+    if (typeof workspaceId !== "string" || workspaceId.length === 0) {
+      throw new AuthError("invalid_input", 400);
+    }
+    const workspace = this.db
+      .prepare("SELECT id, kind FROM workspaces WHERE id = ?")
+      .get(workspaceId) as { id: string; kind: string } | undefined;
+    if (!workspace) {
+      throw new AuthError("workspace_not_found", 404);
+    }
+    const membership = this.db
+      .prepare("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
+      .get(workspaceId, userId) as { role: WorkspaceRole } | undefined;
+    const role = membership?.role;
+    if (role !== "owner" && role !== "admin") {
+      throw new AuthError("forbidden", 403);
+    }
+    if (workspace.kind !== "team") {
+      throw new AuthError("workspace_not_team", 400);
+    }
+    return { workspaceId: workspace.id, role };
   }
 
   acceptInvite(input: { userId: string; token: unknown }): AcceptInviteResponse {
@@ -307,7 +411,7 @@ export class AuthService {
       const invite = this.db
         .prepare(
           "SELECT i.id, i.workspace_id, i.role, i.expires_at, i.used_at, i.created_by, " +
-            "w.kind AS workspace_kind " +
+            "i.revoked_at, w.kind AS workspace_kind " +
             "FROM invites i JOIN workspaces w ON w.id = i.workspace_id WHERE i.token_hash = ?",
         )
         .get(tokenHash) as InviteRow | undefined;
@@ -318,6 +422,9 @@ export class AuthService {
       if (invite.workspace_kind !== "team") {
         throw new AuthError("workspace_not_team", 400);
       }
+      if (invite.revoked_at !== null) {
+        throw new AuthError("invite_revoked", 410);
+      }
       if (invite.used_at !== null) {
         throw new AuthError("invite_used", 410);
       }
@@ -326,7 +433,10 @@ export class AuthService {
       }
 
       const result = this.db
-        .prepare("UPDATE invites SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL")
+        .prepare(
+          "UPDATE invites SET used_at = ?, used_by = ? " +
+            "WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL",
+        )
         .run(this.nowIso(), input.userId, invite.id);
       if (Number(result.changes) !== 1) {
         throw new AuthError("invite_used", 410);

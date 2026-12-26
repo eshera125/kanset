@@ -78,6 +78,8 @@ describe("migration runner", () => {
         "workspaces",
         "workspace_members",
         "invites",
+        "groups",
+        "group_members",
       ]) {
         expect(tables).toContain(table);
       }
@@ -118,7 +120,16 @@ describe("migration runner", () => {
           "expires_at",
           "created_by",
           "created_at",
+          "used_at",
+          "used_by",
+          "revoked_at",
         ]),
+      );
+      expect(columnNames(db, "groups")).toEqual(
+        expect.arrayContaining(["id", "workspace_id", "name", "created_at"]),
+      );
+      expect(columnNames(db, "group_members")).toEqual(
+        expect.arrayContaining(["group_id", "workspace_id", "user_id", "created_at"]),
       );
 
       const applied = db
@@ -184,6 +195,67 @@ describe("migration runner", () => {
         "VALUES (?, 'w1', 'token-hash', '2099-01-01T00:00:00.000Z', 'u1')";
       db.prepare(inviteSql).run("i1");
       expect(() => db.prepare(inviteSql).run("i2")).toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("cascades group memberships from groups and workspace memberships", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u2', 'b@example.com', 'B', 'ph')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ('w1', 'u1', 'owner')",
+      );
+      run(db, "INSERT INTO groups (id, workspace_id, name) VALUES ('g1', 'w1', 'Design')");
+      run(
+        db,
+        "INSERT INTO group_members (group_id, workspace_id, user_id) VALUES ('g1', 'w1', 'u1')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO group_members (group_id, workspace_id, user_id) " +
+            "VALUES ('g1', 'w1', 'u2')",
+        ),
+      ).toThrow();
+
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ('w1', 'u2', 'member')",
+      );
+      run(
+        db,
+        "INSERT INTO group_members (group_id, workspace_id, user_id) VALUES ('g1', 'w1', 'u2')",
+      );
+      expect(count(db, "SELECT COUNT(*) AS count FROM group_members")).toBe(2);
+
+      run(db, "DELETE FROM workspace_members WHERE workspace_id = 'w1' AND user_id = 'u2'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM group_members")).toBe(1);
+
+      run(db, "DELETE FROM groups WHERE id = 'g1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM group_members")).toBe(0);
+
+      run(db, "INSERT INTO groups (id, workspace_id, name) VALUES ('g2', 'w1', 'Ops')");
+      run(
+        db,
+        "INSERT INTO group_members (group_id, workspace_id, user_id) VALUES ('g2', 'w1', 'u1')",
+      );
+      run(db, "DELETE FROM workspaces WHERE id = 'w1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM groups")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM group_members")).toBe(0);
     } finally {
       db.close();
     }

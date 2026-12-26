@@ -31,6 +31,7 @@ spec is normative; this log explains the reasoning.
 | D24 | Deferred: dev-project agent workspace (VibeKanban-like claim/lease), summary query columns, reports, Gantt, time tracking, SSO, guests, issue-tracker sync, webhooks, S3/WebDAV backups. |
 | D25 | SQLite driver: built-in `node:sqlite` (DatabaseSync) instead of better-sqlite3; rationale below.                                                                                         |
 | D26 | Auth: `crypto.scrypt` password hashing, opaque 32-byte tokens hashed with SHA-256 in DB, httpOnly SameSite=Lax session cookie (plus Bearer header), single-use invite links.             |
+| D27 | Workspaces: auto Personal on register; owner manages settings/deletion and all roles, admin manages members (member role only), groups and invites; revocable invites; migration v3.     |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -55,3 +56,22 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
   create invites (per `permissions-and-privacy.md`); personal workspaces cannot be invited
   into. Accepted invites insert a `workspace_members` row with the invite role
   (`member`/`admin`).
+
+## D27: Workspaces, roles, groups and invite management
+
+- Registration atomically creates the user's `personal` workspace (`kind=personal`,
+  `owner_id` set to the user, plus an `owner` row in `workspace_members`).
+- Workspace role matrix: `owner` manages settings/deletion and may assign any role;
+  `admin` manages members, groups and invites but may only assign/manage `member` roles
+  (no promotion, no editing/removing owners or other admins). The last `owner` cannot be
+  demoted or removed; `workspaces.owner_id` is transferred transactionally to another
+  owner when the current owner is demoted, removed or leaves.
+- Personal workspaces reject member additions, groups and invites. Groups are team-only;
+  `group_members` references `workspace_members (workspace_id, user_id)` with
+  `ON DELETE CASCADE`, so removing a workspace member also removes their group
+  memberships.
+- Workspace invite routes reuse the existing hashed-token, single-use flow. Listing
+  omits token material; plaintext tokens are returned only on creation. Revocation sets
+  `invites.revoked_at` (migration v3), keeping history and making the link unusable
+  (`invite_revoked`, 410).
+- Migration v3 adds `groups`, `group_members` and `invites.revoked_at`.
