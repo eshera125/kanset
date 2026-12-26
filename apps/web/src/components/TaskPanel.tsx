@@ -14,6 +14,8 @@ import {
 } from "@kanset/shared";
 import { api } from "../api";
 import { errorMessage } from "../lib/errors";
+import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import { attachFocusTrap } from "../lib/focus-trap";
 import { activityLabel, formatDateTime, summarizeActivityChanges } from "../lib/format";
 import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/view-utils";
@@ -93,6 +95,7 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
   const [editingCommentBody, setEditingCommentBody] = useState("");
   const mountedRef = useRef(true);
   const taskIdRef = useRef(taskId);
+  const panelRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -105,17 +108,27 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
   const isCurrent = (targetTaskId: string): boolean =>
     mountedRef.current && taskIdRef.current === targetTaskId;
 
+  const onCloseRef = useRef(onClose);
+
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-    };
+    onCloseRef.current = onClose;
   }, [onClose]);
+
+  useEffect(() => {
+    return registerEscapeLayer(() => onCloseRef.current(), ESCAPE_LAYER_PRIORITY.modal);
+  }, []);
+
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) {
+      return;
+    }
+    return attachFocusTrap({
+      container: panel,
+      priority: ESCAPE_LAYER_PRIORITY.modal,
+      initialFocusSelector: ".task-panel-header .icon-button",
+    });
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -824,7 +837,14 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
         }
       }}
     >
-      <aside className="task-panel" role="dialog" aria-modal="true" aria-label="Задача">
+      <aside
+        ref={panelRef}
+        className="task-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Задача"
+        tabIndex={-1}
+      >
         <header className="task-panel-header">
           <div>
             <p className="eyebrow">{task ? task.humanId : "Задача"}</p>

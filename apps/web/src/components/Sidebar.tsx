@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useState, type RefObject } from "react";
 import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { errorMessage } from "../lib/errors";
+import type { ThemePreference } from "../lib/theme";
 import type { SyncStatus } from "../sync/client";
+import { ThemeSwitcher } from "./ThemeSwitcher";
 
 const SYNC_STATUS_LABELS: Record<SyncStatus, string> = {
   offline: "Офлайн",
@@ -28,6 +30,13 @@ interface SidebarProps {
   navMode: "project" | "my-tasks";
   onSelectMyTasks: () => void;
   onLogout: () => void;
+  open?: boolean;
+  onClose?: () => void;
+  drawerRef?: RefObject<HTMLElement | null>;
+  themePreference: ThemePreference;
+  onThemeChange: (preference: ThemePreference) => void;
+  hideWallpaper: boolean;
+  onToggleHideWallpaper: (hidden: boolean) => void;
 }
 
 export function Sidebar({
@@ -48,6 +57,13 @@ export function Sidebar({
   navMode,
   onSelectMyTasks,
   onLogout,
+  open = false,
+  onClose,
+  drawerRef,
+  themePreference,
+  onThemeChange,
+  hideWallpaper,
+  onToggleHideWallpaper,
 }: SidebarProps) {
   const [workspaceFormOpen, setWorkspaceFormOpen] = useState(false);
   const [workspaceName, setWorkspaceName] = useState("");
@@ -101,13 +117,30 @@ export function Sidebar({
   };
 
   return (
-    <aside className="sidebar">
+    <aside
+      ref={drawerRef}
+      id="app-sidebar"
+      className={`sidebar ${open ? "open" : ""}`}
+      role={open ? "dialog" : undefined}
+      aria-modal={open ? "true" : undefined}
+      aria-label="Боковая панель"
+    >
       <div className="brand">
         <span className="brand-mark">K</span>
-        <div>
+        <div className="brand-text">
           <strong>KanSet</strong>
           <span className="brand-note">задачи команды</span>
         </div>
+        {onClose ? (
+          <button
+            type="button"
+            className="icon-button sidebar-close"
+            aria-label="Закрыть боковую панель"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        ) : null}
       </div>
       <div className={`sync-pill sync-${syncStatus}`} role="status" aria-live="polite">
         <span className="sync-dot" aria-hidden="true" />
@@ -267,6 +300,21 @@ export function Sidebar({
           </p>
         ) : null}
       </nav>
+
+      <section className="sidebar-section">
+        <div className="section-head">
+          <h2>Оформление</h2>
+        </div>
+        <ThemeSwitcher value={themePreference} onChange={onThemeChange} />
+        <label className="checkbox">
+          <input
+            type="checkbox"
+            checked={hideWallpaper}
+            onChange={(event) => onToggleHideWallpaper(event.target.checked)}
+          />
+          <span>Скрыть обои</span>
+        </label>
+      </section>
 
       <footer className="sidebar-footer">
         <div className="user-block">

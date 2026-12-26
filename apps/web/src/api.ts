@@ -35,6 +35,7 @@ import type {
   TaskListResponse,
   TaskResponse,
   UpdateChecklistItemRequest,
+  UpdateProjectRequest,
   UpdateSavedViewRequest,
   UpdateTaskRequest,
   UserDto,
@@ -131,6 +132,8 @@ export const api = {
     ok<ProjectResponse>(`/api/workspaces/${segment(workspaceId)}/projects`, input).then(
       (res) => res.project,
     ),
+  updateProject: (projectId: string, input: UpdateProjectRequest): Promise<ProjectDto> =>
+    patch<ProjectResponse>(`/api/projects/${segment(projectId)}`, input).then((res) => res.project),
   getPermissions: (projectId: string): Promise<ProjectPermissionsDto> =>
     request<ProjectPermissionsResponse>(`/api/projects/${segment(projectId)}/permissions`).then(
       (res) => res.permissions,

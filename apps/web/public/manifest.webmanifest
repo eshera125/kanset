@@ -1,15 +1,34 @@
 {
-  "name": "KanSet",
+  "id": "/",
+  "name": "KanSet — local-first team task management",
   "short_name": "KanSet",
+  "description": "Local-first, offline-first team task management: boards, tables, calendar and sync.",
+  "lang": "ru",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#0f172a",
+  "orientation": "any",
   "theme_color": "#0f172a",
+  "background_color": "#0f172a",
+  "categories": ["productivity", "business"],
   "icons": [
     {
-      "src": "/favicon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml"
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

@@ -7,12 +7,27 @@ import { PersonalNotice } from "./components/PersonalNotice";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { Sidebar } from "./components/Sidebar";
 import { TaskPanel } from "./components/TaskPanel";
-import { ApiError, errorMessage } from "./lib/errors";
+import { ThemeSwitcher } from "./components/ThemeSwitcher";
+import { errorMessage } from "./lib/errors";
+import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "./lib/escape-stack";
+import { attachFocusTrap } from "./lib/focus-trap";
+import { isBrowserOffline, resolveBootFailure } from "./lib/offline";
+import {
+  applyTheme,
+  readThemePreference,
+  resolveTheme,
+  subscribeSystemTheme,
+  systemPrefersDark,
+  writeThemePreference,
+  type ThemePreference,
+} from "./lib/theme";
+import { readWallpaperHidden, wallpaperBackground, writeWallpaperHidden } from "./lib/wallpapers";
 import { SyncClient, type SyncStatus } from "./sync/client";
 import { projectDocumentName } from "./sync/documents";
 
 const SELECTED_WORKSPACE_KEY = "kanset.selectedWorkspace";
 const SELECTED_PROJECT_KEY = "kanset.selectedProject";
+const MOBILE_DRAWER_QUERY = "(max-width: 900px)";
 
 const readStored = (key: string): string | null => {
   try {
@@ -44,6 +59,7 @@ export function App() {
   const [booting, setBooting] = useState(true);
   const [bootAttempt, setBootAttempt] = useState(0);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
   const [user, setUser] = useState<UserDto | null>(null);
   const [workspaces, setWorkspaces] = useState<WorkspaceDto[]>([]);
   const [workspacesLoading, setWorkspacesLoading] = useState(false);
@@ -57,8 +73,77 @@ export function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
+    readThemePreference(),
+  );
+  const [systemDark, setSystemDark] = useState<boolean>(() => systemPrefersDark());
+  const [hideWallpaper, setHideWallpaper] = useState<boolean>(() => readWallpaperHidden());
+  const resolvedTheme = resolveTheme(themePreference, systemDark);
   const authTokenRef = useRef<string | null>(null);
   const syncClientRef = useRef<SyncClient | null>(null);
+  const sidebarToggleRef = useRef<HTMLButtonElement | null>(null);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    applyTheme(resolvedTheme);
+  }, [resolvedTheme]);
+
+  useEffect(() => subscribeSystemTheme((prefersDark) => setSystemDark(prefersDark)), []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const query = window.matchMedia(MOBILE_DRAWER_QUERY);
+    const handleChange = (event: MediaQueryListEvent) => {
+      if (!event.matches) {
+        setSidebarOpen(false);
+      }
+    };
+    if (!query.matches) {
+      setSidebarOpen(false);
+    }
+    query.addEventListener("change", handleChange);
+    return () => {
+      query.removeEventListener("change", handleChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    const sidebar = sidebarRef.current;
+    if (!sidebarOpen || !sidebar) {
+      return;
+    }
+
+    const unregisterEscape = registerEscapeLayer(
+      () => setSidebarOpen(false),
+      ESCAPE_LAYER_PRIORITY.drawer,
+    );
+    const detachTrap = attachFocusTrap({
+      container: sidebar,
+      priority: ESCAPE_LAYER_PRIORITY.drawer,
+      initialFocusSelector: ".sidebar-close",
+      restoreFocusElement: sidebarToggleRef.current,
+      shouldIgnoreFocusIn: (target) =>
+        target instanceof HTMLElement && target.classList.contains("sidebar-backdrop"),
+    });
+
+    return () => {
+      unregisterEscape();
+      detachTrap();
+    };
+  }, [sidebarOpen]);
+
+  const handleThemeChange = (preference: ThemePreference) => {
+    setThemePreference(preference);
+    writeThemePreference(preference);
+  };
+
+  const handleToggleHideWallpaper = (hidden: boolean) => {
+    setHideWallpaper(hidden);
+    writeWallpaperHidden(hidden);
+  };
 
   const loadWorkspaces = useCallback(async (preferredId?: string) => {
     setWorkspacesLoading(true);
@@ -85,7 +170,17 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     setBooting(true);
+    setOffline(false);
     const boot = async () => {
+      if (isBrowserOffline()) {
+        if (!cancelled) {
+          setUser(null);
+          setBootError(null);
+          setOffline(true);
+          setBooting(false);
+        }
+        return;
+      }
       try {
         const me = await api.authMe();
         if (cancelled) {
@@ -93,17 +188,23 @@ export function App() {
         }
         setUser(me);
         setBootError(null);
+        setOffline(false);
         await loadWorkspaces();
       } catch (error) {
         if (cancelled) {
           return;
         }
-        if (error instanceof ApiError && error.status === 401) {
-          setUser(null);
+        const failure = resolveBootFailure(error);
+        setUser(null);
+        if (failure.kind === "unauthorized") {
           setBootError(null);
+          setOffline(false);
+        } else if (failure.kind === "offline") {
+          setBootError(null);
+          setOffline(true);
         } else {
-          setUser(null);
-          setBootError(errorMessage(error));
+          setOffline(false);
+          setBootError(failure.message);
         }
       } finally {
         if (!cancelled) {
@@ -205,6 +306,10 @@ export function App() {
 
   const selectedWorkspace = workspaces.find((item) => item.id === selectedWorkspaceId) ?? null;
   const selectedProject = projects.find((item) => item.id === selectedProjectId) ?? null;
+  const wallpaperImage =
+    navMode === "project" && selectedProject && !hideWallpaper
+      ? wallpaperBackground(selectedProject.background, resolvedTheme)
+      : undefined;
   const teamWorkspaces = workspaces.filter((item) => item.kind === "team");
 
   useEffect(() => {
@@ -226,6 +331,7 @@ export function App() {
     authTokenRef.current = token ?? null;
     setUser(nextUser);
     setBootError(null);
+    setOffline(false);
     setBooting(false);
     await loadWorkspaces();
   };
@@ -254,6 +360,7 @@ export function App() {
     setSelectedProjectId(null);
     setSelectedTaskId(null);
     setNavMode("project");
+    setSidebarOpen(false);
     removeStored(SELECTED_WORKSPACE_KEY);
   };
 
@@ -261,6 +368,7 @@ export function App() {
     setSelectedWorkspaceId(workspaceId);
     setSelectedTaskId(null);
     setNavMode("project");
+    setSidebarOpen(false);
   };
 
   const handleCreateWorkspace = async (name: string) => {
@@ -274,6 +382,13 @@ export function App() {
     setSelectedProjectId(projectId);
     setNavMode("project");
     setSelectedTaskId(null);
+    setSidebarOpen(false);
+  };
+
+  const handleProjectUpdated = (updated: ProjectDto) => {
+    setProjects((current) =>
+      current.map((project) => (project.id === updated.id ? updated : project)),
+    );
   };
 
   const handleCreateProject = async (name: string, prefix: string | undefined) => {
@@ -291,6 +406,7 @@ export function App() {
   const handleSelectMyTasks = () => {
     setNavMode("my-tasks");
     setSelectedTaskId(null);
+    setSidebarOpen(false);
   };
 
   const handleOpenTask = (taskId: string) => {
@@ -301,16 +417,60 @@ export function App() {
     setRefreshToken((value) => value + 1);
   };
 
-  const handleRetryBoot = () => {
+  const handleRetryBoot = useCallback(() => {
     setBootError(null);
+    setOffline(false);
     setBooting(true);
     setBootAttempt((value) => value + 1);
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!offline || user) {
+      return;
+    }
+    const onOnline = () => {
+      handleRetryBoot();
+    };
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+    };
+  }, [offline, user, handleRetryBoot]);
 
   if (booting) {
     return (
       <div className="screen-center">
         <div className="state-card">Загрузка…</div>
+      </div>
+    );
+  }
+
+  if (offline && !user) {
+    return (
+      <div className="screen-center">
+        <section className="state-card offline-shell" aria-label="Офлайн-режим">
+          <div className="brand">
+            <span className="brand-mark">K</span>
+            <div className="brand-text">
+              <strong>KanSet</strong>
+              <span className="brand-note">офлайн-оболочка</span>
+            </div>
+          </div>
+          <div className="sync-pill sync-offline" role="status" aria-live="polite">
+            <span className="sync-dot" aria-hidden="true" />
+            Нет подключения к сети
+          </div>
+          <p className="muted">
+            Оболочка приложения загружена локально. Данные аккаунта и задачи не кэшируются и станут
+            доступны после восстановления связи с сервером.
+          </p>
+          <ThemeSwitcher value={themePreference} onChange={handleThemeChange} />
+          <div className="button-row">
+            <button type="button" className="primary" onClick={handleRetryBoot}>
+              Повторить подключение
+            </button>
+          </div>
+        </section>
       </div>
     );
   }
@@ -404,13 +564,40 @@ export function App() {
         projects={projects}
         workspace={selectedWorkspace}
         refreshToken={refreshToken}
+        theme={resolvedTheme}
         onOpenTask={handleOpenTask}
+        onProjectUpdated={handleProjectUpdated}
       />
     );
   };
 
   return (
-    <div className="app-shell">
+    <div
+      className={`app-shell ${wallpaperImage ? "has-wallpaper" : ""}`}
+      style={wallpaperImage ? { backgroundImage: wallpaperImage } : undefined}
+    >
+      <header className="mobile-topbar">
+        <button
+          ref={sidebarToggleRef}
+          type="button"
+          className="icon-button"
+          aria-label="Открыть боковую панель"
+          aria-expanded={sidebarOpen}
+          aria-controls="app-sidebar"
+          onClick={() => setSidebarOpen(true)}
+        >
+          ☰
+        </button>
+        <strong>KanSet</strong>
+      </header>
+      {sidebarOpen ? (
+        <button
+          type="button"
+          className="sidebar-backdrop"
+          aria-label="Закрыть боковую панель"
+          onClick={() => setSidebarOpen(false)}
+        />
+      ) : null}
       <Sidebar
         user={user}
         workspaces={workspaces}
@@ -431,6 +618,13 @@ export function App() {
         onLogout={() => {
           void handleLogout();
         }}
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        drawerRef={sidebarRef}
+        themePreference={themePreference}
+        onThemeChange={handleThemeChange}
+        hideWallpaper={hideWallpaper}
+        onToggleHideWallpaper={handleToggleHideWallpaper}
       />
       <main className="app-main">{renderMain()}</main>
       {selectedTaskId ? (

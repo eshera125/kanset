@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   ARCHIVED_FILTERS,
   BOARD_GROUP_FIELDS,
@@ -25,6 +32,7 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { api } from "../api";
+import { calendarScopeKey } from "../lib/calendar";
 import { errorMessage } from "../lib/errors";
 import { BOARD_GROUP_LABELS, TASK_SORT_LABELS } from "../lib/format";
 import {
@@ -47,17 +55,30 @@ import {
   resolveDialogHiddenColumns,
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
+import type { ResolvedTheme } from "../lib/theme";
 import { BoardView } from "./BoardView";
+import { CalendarView } from "./CalendarView";
 import { NewTaskModal } from "./NewTaskModal";
 import { SavedViewDialog, type SavedViewDialogData } from "./SavedViewDialog";
 import { TableView } from "./TableView";
+import { WallpaperPanel } from "./WallpaperPanel";
+
+type WorkspaceTab = "board" | "table" | "calendar";
+
+const WORKSPACE_TABS: readonly { value: WorkspaceTab; label: string }[] = [
+  { value: "board", label: "Доска" },
+  { value: "table", label: "Таблица" },
+  { value: "calendar", label: "Календарь" },
+];
 
 interface ProjectWorkspaceProps {
   project: ProjectDto;
   projects?: ProjectDto[];
   workspace: WorkspaceDto;
   refreshToken: number;
+  theme?: ResolvedTheme;
   onOpenTask: (taskId: string) => void;
+  onProjectUpdated?: (project: ProjectDto) => void;
 }
 
 const defaultFilters = (): ViewFiltersDto => ({ archived: "active" });
@@ -71,11 +92,13 @@ export function ProjectWorkspace({
   projects,
   workspace,
   refreshToken,
+  theme = "dark",
   onOpenTask,
+  onProjectUpdated,
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
   const defaultGroupField = defaultBoardGroupField(project.boardSettings.defaultGroupField);
-  const [tab, setTab] = useState<"board" | "table">("board");
+  const [tab, setTab] = useState<WorkspaceTab>("board");
   const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
   const [tags, setTags] = useState<TagDto[]>([]);
   const [columns, setColumns] = useState<ColumnDto[]>([]);
@@ -107,11 +130,20 @@ export function ProjectWorkspace({
   const [tableResult, setTableResult] = useState<TaskListResponse | null>(null);
   const [tableLoading, setTableLoading] = useState(false);
   const [tableError, setTableError] = useState<string | null>(null);
+  const [calendarTasks, setCalendarTasks] = useState<TaskDto[]>([]);
+  const [calendarTasksScopeKey, setCalendarTasksScopeKey] = useState<string | null>(null);
+  const [calendarLoading, setCalendarLoading] = useState(false);
+  const [calendarLoaded, setCalendarLoaded] = useState(false);
+  const [calendarError, setCalendarError] = useState<string | null>(null);
+  const calendarScopeKeyRef = useRef<string | null>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
   const [actionError, setActionError] = useState<string | null>(null);
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
   const [showNewTask, setShowNewTask] = useState(false);
   const [dialogMode, setDialogMode] = useState<"create" | "edit" | null>(null);
+  const [wallpaperOpen, setWallpaperOpen] = useState(false);
+  const [wallpaperSaving, setWallpaperSaving] = useState(false);
+  const [wallpaperError, setWallpaperError] = useState<string | null>(null);
 
   const loadViews = useCallback(async () => {
     try {
@@ -221,6 +253,9 @@ export function ProjectWorkspace({
   const boardArchivedFilter = boardFilters.archived;
   const activeViewId = activeView?.id ?? null;
   const activeViewUpdatedAt = activeView?.updatedAt ?? null;
+  const activeCalendarView = activeView?.kind === "calendar" ? activeView : null;
+  const activeCalendarViewId = activeCalendarView?.id ?? null;
+  const activeCalendarScopeKey = calendarScopeKey(project.id, activeCalendarView);
 
   useEffect(() => {
     if (tab !== "board" || !permissionsReady) {
@@ -339,6 +374,67 @@ export function ProjectWorkspace({
     refreshToken,
   ]);
 
+  useEffect(() => {
+    if (tab !== "calendar" || !permissionsReady) {
+      return;
+    }
+    let cancelled = false;
+    if (calendarScopeKeyRef.current !== activeCalendarScopeKey) {
+      calendarScopeKeyRef.current = activeCalendarScopeKey;
+      setCalendarTasks([]);
+      setCalendarTasksScopeKey(null);
+    }
+    setCalendarLoading(true);
+    setCalendarLoaded(false);
+    setCalendarError(null);
+    const request = activeCalendarViewId
+      ? fetchAllPaginatedTasks((limit, offset) =>
+          api.getViewTasks(activeCalendarViewId, buildPaginationParams(limit, offset)),
+        )
+      : fetchAllPaginatedTasks((limit, offset) =>
+          api.listTasks(
+            project.id,
+            buildTaskListParams(
+              { archived: "active" },
+              [{ field: "dueDate", direction: "asc" }],
+              limit,
+              offset,
+            ),
+          ),
+        );
+    request
+      .then((tasks) => {
+        if (!cancelled) {
+          setCalendarTasks(tasks);
+          setCalendarTasksScopeKey(activeCalendarScopeKey);
+        }
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setCalendarTasks([]);
+          setCalendarTasksScopeKey(activeCalendarScopeKey);
+          setCalendarError(errorMessage(caught));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setCalendarLoading(false);
+          setCalendarLoaded(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    project.id,
+    tab,
+    permissionsReady,
+    activeCalendarViewId,
+    activeCalendarScopeKey,
+    localRefresh,
+    refreshToken,
+  ]);
+
   const applyView = (view: SavedViewDto) => {
     setActionError(null);
     if (view.kind === "board") {
@@ -360,7 +456,12 @@ export function ProjectWorkspace({
       setTableOffset(0);
       return;
     }
-    setActionError("Календарные представления не входят в этот этап интерфейса.");
+    if (view.kind === "calendar") {
+      setActiveView(view);
+      setTab("calendar");
+      return;
+    }
+    setActionError("Неизвестный тип представления.");
   };
 
   const clearActiveView = () => {
@@ -377,15 +478,10 @@ export function ProjectWorkspace({
     setActionError(null);
   };
 
-  const switchTab = (nextTab: "board" | "table") => {
+  const switchTab = (nextTab: WorkspaceTab) => {
     setTab(nextTab);
-    if (activeView) {
-      if (
-        (activeView.kind === "board" && nextTab !== "board") ||
-        (activeView.kind === "table" && nextTab !== "table")
-      ) {
-        setActiveView(null);
-      }
+    if (activeView && activeView.kind !== nextTab) {
+      setActiveView(null);
     }
   };
 
@@ -696,6 +792,58 @@ export function ProjectWorkspace({
     canManageSavedView(view, currentUserId, workspace.role, canManageProjectBoard);
   const canManageActiveView = activeView ? canManageViewItem(activeView) : false;
   const boardPrimarySort: ViewSortDto = boardSort[0] ?? { field: "position", direction: "asc" };
+  const currentWallpaperId = project.background ?? null;
+
+  const handleSelectWallpaper = async (background: string | null) => {
+    if (!canManageProjectBoard) {
+      return;
+    }
+    if (currentWallpaperId === background) {
+      setWallpaperOpen(false);
+      return;
+    }
+    setWallpaperSaving(true);
+    setWallpaperError(null);
+    try {
+      const updated = await api.updateProject(project.id, { background });
+      onProjectUpdated?.(updated);
+      setWallpaperOpen(false);
+    } catch (caught) {
+      setWallpaperError(errorMessage(caught));
+    } finally {
+      setWallpaperSaving(false);
+    }
+  };
+
+  const handleTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    currentTab: WorkspaceTab,
+  ) => {
+    const currentIndex = WORKSPACE_TABS.findIndex((item) => item.value === currentTab);
+    let nextIndex = -1;
+    if (event.key === "ArrowRight") {
+      nextIndex = (currentIndex + 1) % WORKSPACE_TABS.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (currentIndex - 1 + WORKSPACE_TABS.length) % WORKSPACE_TABS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = WORKSPACE_TABS.length - 1;
+    }
+    if (nextIndex < 0) {
+      return;
+    }
+    event.preventDefault();
+    const nextTab = WORKSPACE_TABS[nextIndex];
+    if (!nextTab) {
+      return;
+    }
+    switchTab(nextTab.value);
+    const target = event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(
+      `button[role="tab"][data-tab="${nextTab.value}"]`,
+    );
+    target?.focus();
+  };
 
   const updateBoardFilters = (patch: Partial<ViewFiltersDto>) => {
     setBoardFilters((current) => ({ ...current, ...patch }));
@@ -781,10 +929,18 @@ export function ProjectWorkspace({
         ) : null}
       </div>
       <div className="view-actions">
-        <button type="button" className="ghost small" onClick={() => setDialogMode("create")}>
+        <button
+          type="button"
+          className="ghost small"
+          disabled={tab === "calendar"}
+          title={
+            tab === "calendar" ? "Сохранение календарных представлений пока недоступно." : undefined
+          }
+          onClick={() => setDialogMode("create")}
+        >
           Сохранить представление
         </button>
-        {activeView && canManageActiveView ? (
+        {activeView && activeView.kind !== "calendar" && canManageActiveView ? (
           <button type="button" className="ghost small" onClick={() => setDialogMode("edit")}>
             Обновить
           </button>
@@ -1093,6 +1249,30 @@ export function ProjectWorkspace({
     </>
   );
 
+  const calendarMatchesScope = calendarTasksScopeKey === activeCalendarScopeKey;
+
+  const renderCalendar = () => (
+    <>
+      {multiProject && activeView ? (
+        <div className="banner muted-banner">
+          <span>
+            Область: {scopeLabel(activeView)}. Показаны задачи со сроками из всех доступных проектов
+            области.
+          </span>
+        </div>
+      ) : null}
+      <CalendarView
+        tasks={calendarMatchesScope ? calendarTasks : []}
+        loading={calendarLoading || !calendarLoaded || !calendarMatchesScope}
+        error={calendarMatchesScope ? calendarError : null}
+        projects={projectList}
+        multiProject={multiProject}
+        onOpenTask={onOpenTask}
+        onRetry={() => setLocalRefresh((value) => value + 1)}
+      />
+    </>
+  );
+
   return (
     <section className="project-workspace">
       <header className="topbar">
@@ -1103,25 +1283,39 @@ export function ProjectWorkspace({
           <h1 className="project-title">{project.name}</h1>
         </div>
         <div className="topbar-actions">
+          <button
+            type="button"
+            className="ghost"
+            aria-expanded={wallpaperOpen}
+            aria-controls="project-wallpaper-panel"
+            onClick={() => {
+              setWallpaperError(null);
+              setWallpaperOpen((open) => !open);
+            }}
+          >
+            Обои
+          </button>
           <div className="tabs" role="tablist" aria-label="Вид проекта">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "board"}
-              className={`tab ${tab === "board" ? "active" : ""}`}
-              onClick={() => switchTab("board")}
-            >
-              Доска
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "table"}
-              className={`tab ${tab === "table" ? "active" : ""}`}
-              onClick={() => switchTab("table")}
-            >
-              Таблица
-            </button>
+            {WORKSPACE_TABS.map((item) => {
+              const active = tab === item.value;
+              return (
+                <button
+                  key={item.value}
+                  type="button"
+                  role="tab"
+                  id={`workspace-tab-${item.value}`}
+                  data-tab={item.value}
+                  aria-selected={active}
+                  aria-controls="workspace-tabpanel"
+                  tabIndex={active ? 0 : -1}
+                  className={`tab ${active ? "active" : ""}`}
+                  onClick={() => switchTab(item.value)}
+                  onKeyDown={(event) => handleTabKeyDown(event, item.value)}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
           </div>
           <button
             type="button"
@@ -1136,6 +1330,20 @@ export function ProjectWorkspace({
           </button>
         </div>
       </header>
+
+      {wallpaperOpen ? (
+        <WallpaperPanel
+          currentId={currentWallpaperId}
+          theme={theme}
+          canEdit={canManageProjectBoard}
+          saving={wallpaperSaving}
+          error={wallpaperError}
+          onSelect={(id) => {
+            void handleSelectWallpaper(id);
+          }}
+          onClose={() => setWallpaperOpen(false)}
+        />
+      ) : null}
 
       {metaLoading && !permissions ? (
         <div className="state-wrap">
@@ -1167,7 +1375,14 @@ export function ProjectWorkspace({
             </div>
           ) : null}
           {renderViewsBar()}
-          {tab === "board" ? renderBoard() : renderTable()}
+          <div
+            role="tabpanel"
+            id="workspace-tabpanel"
+            aria-labelledby={`workspace-tab-${tab}`}
+            className="tab-panel"
+          >
+            {tab === "board" ? renderBoard() : tab === "table" ? renderTable() : renderCalendar()}
+          </div>
         </>
       )}
 

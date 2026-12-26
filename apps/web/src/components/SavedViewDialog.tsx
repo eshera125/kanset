@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ARCHIVED_FILTERS,
   BOARD_GROUP_FIELDS,
@@ -18,6 +18,8 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { errorMessage } from "../lib/errors";
+import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import { attachFocusTrap } from "../lib/focus-trap";
 import { BOARD_GROUP_LABELS, TASK_SORT_LABELS } from "../lib/format";
 import {
   ARCHIVED_LABELS,
@@ -98,6 +100,29 @@ export function SavedViewDialog({
   const [pinned, setPinned] = useState(initialPinned);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const onCloseRef = useRef(onClose);
+  const dialogRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    return registerEscapeLayer(() => onCloseRef.current(), ESCAPE_LAYER_PRIORITY.modal);
+  }, []);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) {
+      return;
+    }
+    return attachFocusTrap({
+      container: dialog,
+      priority: ESCAPE_LAYER_PRIORITY.modal,
+      initialFocusSelector: 'input[type="text"]',
+    });
+  }, []);
 
   const boardOptionsForGroup = (nextGroupBy: BoardGroupField): HiddenColumnOption[] =>
     buildBoardHiddenColumnOptions({
@@ -189,10 +214,12 @@ export function SavedViewDialog({
       }}
     >
       <section
+        ref={dialogRef}
         className="modal"
         role="dialog"
         aria-modal="true"
         aria-label="Сохранение представления"
+        tabIndex={-1}
       >
         <header className="modal-header">
           <h2>{mode === "create" ? "Сохранить представление" : "Обновить представление"}</h2>
@@ -214,7 +241,6 @@ export function SavedViewDialog({
               value={name}
               onChange={(event) => setName(event.target.value)}
               placeholder="Например, Срочные задачи"
-              autoFocus
             />
           </label>
           <div className="field-grid">

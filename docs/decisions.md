@@ -38,6 +38,7 @@ spec is normative; this log explains the reasoning.
 | D31 | Sync: Hocuspocus on `/sync` (HTTP upgrade), per-entity docs, ACL (workspace/project/task, note/view reserved), read-only viewers, own_only, live revocation, persistence hook.           |
 | D32 | Phase 1.6b: SQLite Yjs store `yjs_documents` (v7), atomic `BEGIN IMMEDIATE` save+materialize, `SyncMaterializer` mappings and rebuild.                                                   |
 | D33 | Phase 1.6c: client sync (`apps/web/src/sync`): Yjs/Hocuspocus provider, IndexedDB offline store, revocation/logout cleanup, status indicator and `/sync` WS proxy.                       |
+| D34 | Phase 1.7: PWA shell (zero-dependency Vite SW plugin, hashed precache, `/api`/`/sync` bypass), `[data-theme]` themes, built-in wallpaper presets, basic calendar tab.                    |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -369,3 +370,34 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
   cleanup and logout cleanup. Server-side REST and gateway behavior remain unchanged; no
   document-list endpoint was added because the minimal UI opens the selected project
   document directly.
+
+## D34: PWA shell, themes, wallpapers and basic calendar tab
+
+- **Service worker**: a small Vite plugin in `apps/web/vite.config.ts` runs on build only and
+  emits `dist/sw.js` from the emitted bundle plus the static `public/` assets
+  (`manifest.webmanifest`, favicon, PNG icons). Precache entries are content-hashed into the
+  cache name, static assets are served cache-first, navigation requests fall back to the
+  cached `/index.html`, and `/api*`, `/sync*`, non-GET and cross-origin requests bypass the
+  service worker entirely. This avoids `vite-plugin-pwa` dependency risk with Vite 8 and
+  keeps `package-lock.json` unchanged. Registration happens in `main.tsx` only in production
+  builds.
+- **Manifest and icons**: `display: standalone`, full name/description/scope/start_url,
+  theme/background colors, and PNG icons 192x192, 512x512 plus a maskable 512x512 icon
+  generated locally (no uploads, no external services).
+- **Themes**: `data-theme="dark" | "light"` on `<html>` drives CSS variables; the
+  `prefers-color-scheme` media blocks were replaced by `[data-theme="light"]`. Preference is
+  stored in `localStorage` (`kanset.theme`) with `light`/`dark`/`system` options; `system`
+  subscribes to the media query, and `meta[name="theme-color"]` is updated with the theme.
+- **Wallpapers**: built-in gradient presets are referenced by ID in the existing
+  `projects.background` field through `PATCH /api/projects/:id` (`updateProject`, requires
+  `manage_board`). No file uploads and no Unsplash. The local "hide wallpapers" toggle is
+  persisted in `localStorage` (`kanset.hideWallpaper`); glass panels render over the chosen
+  background with `backdrop-filter`.
+- **Calendar tab**: a third `calendar` tab next to `board`/`table` renders a month grid
+  grouped by `dueDate` with `dueTime` ordering, month navigation and "today", plus an
+  unscheduled tasks list; tasks open in the existing `TaskPanel`. It uses the active project
+  or a saved calendar view's tasks. Saved calendar creation and ICS feeds are deferred to
+  Phase 2.
+- **Accessibility and layout**: tabs use `tablist`/`tab`/`tabpanel` with arrow-key navigation;
+  dialogs close on Escape; mobile sidebar becomes an off-canvas drawer with a backdrop and
+  accessible toggle; `TaskPanel` remains a full-width sheet on narrow screens.

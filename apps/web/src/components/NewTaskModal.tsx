@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { TASK_PRIORITIES, type ColumnDto, type TaskDto, type TaskPriority } from "@kanset/shared";
 import { api } from "../api";
 import { errorMessage } from "../lib/errors";
+import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import { attachFocusTrap } from "../lib/focus-trap";
 import { PRIORITY_LABELS } from "../lib/view-utils";
 
 interface NewTaskModalProps {
@@ -20,6 +22,29 @@ export function NewTaskModal({ projectId, columns, onClose, onCreated }: NewTask
   const [dueTime, setDueTime] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const onCloseRef = useRef(onClose);
+  const dialogRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    return registerEscapeLayer(() => onCloseRef.current(), ESCAPE_LAYER_PRIORITY.modal);
+  }, []);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) {
+      return;
+    }
+    return attachFocusTrap({
+      container: dialog,
+      priority: ESCAPE_LAYER_PRIORITY.modal,
+      initialFocusSelector: 'input[type="text"]',
+    });
+  }, []);
 
   const handleSubmit = async () => {
     if (!title.trim()) {
@@ -59,7 +84,14 @@ export function NewTaskModal({ projectId, columns, onClose, onCreated }: NewTask
         }
       }}
     >
-      <section className="modal" role="dialog" aria-modal="true" aria-label="Новая задача">
+      <section
+        ref={dialogRef}
+        className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Новая задача"
+        tabIndex={-1}
+      >
         <header className="modal-header">
           <h2>Новая задача</h2>
           <button type="button" className="icon-button" aria-label="Закрыть" onClick={onClose}>
@@ -80,7 +112,6 @@ export function NewTaskModal({ projectId, columns, onClose, onCreated }: NewTask
               value={title}
               onChange={(event) => setTitle(event.target.value)}
               placeholder="Что нужно сделать?"
-              autoFocus
             />
           </label>
           <label className="field">
