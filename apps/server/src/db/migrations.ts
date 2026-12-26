@@ -67,4 +67,12 @@ export const migrations: readonly Migration[] = [
       CREATE INDEX idx_invites_workspace_id ON invites (workspace_id);
     `,
   },
+  {
+    version: 2,
+    name: "invite_single_use",
+    sql: `
+      ALTER TABLE invites ADD COLUMN used_at TEXT;
+      ALTER TABLE invites ADD COLUMN used_by TEXT REFERENCES users (id) ON DELETE SET NULL;
+    `,
+  },
 ];

@@ -1,0 +1,353 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  PASSWORD_MAX_LENGTH,
+  validateDisplayName,
+  validateEmail,
+  validateInviteRole,
+  validateInviteTtlHours,
+  validatePassword,
+  type AcceptInviteResponse,
+  type CreateInviteResponse,
+  type InviteRole,
+  type UserDto,
+  type WorkspaceRole,
+} from "@kanset/shared";
+import {
+  dummyPasswordCheck,
+  generateOpaqueToken,
+  hashPassword,
+  hashToken,
+  verifyPassword,
+} from "./crypto";
+
+export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+export type AuthErrorCode =
+  | "invalid_input"
+  | "email_taken"
+  | "invalid_credentials"
+  | "unauthorized"
+  | "account_disabled"
+  | "workspace_not_found"
+  | "workspace_not_team"
+  | "forbidden"
+  | "invite_invalid"
+  | "invite_expired"
+  | "invite_used"
+  | "service_unavailable";
+
+export class AuthError extends Error {
+  readonly code: AuthErrorCode;
+  readonly status: number;
+
+  constructor(code: AuthErrorCode, status: number) {
+    super(code);
+    this.name = "AuthError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export interface AuthServiceOptions {
+  readonly db: DatabaseSync;
+  readonly now?: () => Date;
+}
+
+interface UserRow {
+  id: string;
+  email: string;
+  display_name: string;
+  password_hash: string;
+  state: string;
+  created_at: string;
+}
+
+interface SessionUserRow extends UserRow {
+  session_id: string;
+  session_expires_at: string | null;
+}
+
+interface InviteRow {
+  id: string;
+  workspace_id: string;
+  role: WorkspaceRole;
+  expires_at: string;
+  used_at: string | null;
+  created_by: string;
+  workspace_kind: string;
+}
+
+const toUserDto = (row: UserRow): UserDto => ({
+  id: row.id,
+  email: row.email,
+  displayName: row.display_name,
+  createdAt: row.created_at,
+});
+
+const isUniqueConstraintError = (error: unknown): boolean =>
+  error instanceof Error && /UNIQUE constraint failed/i.test(error.message);
+
+export class AuthService {
+  private readonly db: DatabaseSync;
+  private readonly now: () => Date;
+
+  constructor({ db, now }: AuthServiceOptions) {
+    this.db = db;
+    this.now = now ?? (() => new Date());
+  }
+
+  private nowIso(): string {
+    return this.now().toISOString();
+  }
+
+  async register(input: {
+    email: unknown;
+    password: unknown;
+    displayName: unknown;
+  }): Promise<{ user: UserDto; token: string }> {
+    const email = validateEmail(input.email);
+    if (!email.ok) {
+      throw new AuthError("invalid_input", 400);
+    }
+    const password = validatePassword(input.password);
+    if (!password.ok) {
+      throw new AuthError("invalid_input", 400);
+    }
+    const displayName = validateDisplayName(input.displayName);
+    if (!displayName.ok) {
+      throw new AuthError("invalid_input", 400);
+    }
+
+    const existing = this.db.prepare("SELECT id FROM users WHERE email = ?").get(email.value);
+    if (existing) {
+      throw new AuthError("email_taken", 409);
+    }
+
+    const passwordHash = await hashPassword(password.value);
+    const id = randomUUID();
+    const createdAt = this.nowIso();
+    try {
+      this.db
+        .prepare(
+          "INSERT INTO users (id, email, display_name, password_hash, state, created_at) " +
+            "VALUES (?, ?, ?, ?, 'active', ?)",
+        )
+        .run(id, email.value, displayName.value, passwordHash, createdAt);
+    } catch (error) {
+      if (isUniqueConstraintError(error)) {
+        throw new AuthError("email_taken", 409);
+      }
+      throw error;
+    }
+
+    const token = this.createSession(id);
+    return {
+      user: { id, email: email.value, displayName: displayName.value, createdAt },
+      token,
+    };
+  }
+
+  async login(input: {
+    email: unknown;
+    password: unknown;
+  }): Promise<{ user: UserDto; token: string }> {
+    const email = validateEmail(input.email);
+    const password = typeof input.password === "string" ? input.password : "";
+    if (!email.ok || password.length === 0 || password.length > PASSWORD_MAX_LENGTH) {
+      throw new AuthError("invalid_credentials", 401);
+    }
+
+    const row = this.db
+      .prepare(
+        "SELECT id, email, display_name, password_hash, state, created_at FROM users WHERE email = ?",
+      )
+      .get(email.value) as UserRow | undefined;
+
+    if (!row) {
+      await dummyPasswordCheck(password);
+      throw new AuthError("invalid_credentials", 401);
+    }
+
+    const valid = await verifyPassword(password, row.password_hash);
+    if (!valid) {
+      throw new AuthError("invalid_credentials", 401);
+    }
+    if (row.state !== "active") {
+      throw new AuthError("account_disabled", 403);
+    }
+
+    const token = this.createSession(row.id);
+    return { user: toUserDto(row), token };
+  }
+
+  private createSession(userId: string): string {
+    const token = generateOpaqueToken();
+    const id = randomUUID();
+    const expiresAt = new Date(this.now().getTime() + SESSION_TTL_MS).toISOString();
+    this.db
+      .prepare(
+        "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) " +
+          "VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(id, userId, hashToken(token), expiresAt, this.nowIso());
+    return token;
+  }
+
+  logout(token: string | null): void {
+    if (!token) {
+      return;
+    }
+    this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token));
+  }
+
+  getUserBySessionToken(token: string | null): UserDto | null {
+    if (!token) {
+      return null;
+    }
+    const row = this.db
+      .prepare(
+        "SELECT u.id, u.email, u.display_name, u.password_hash, u.state, u.created_at, " +
+          "s.id AS session_id, s.expires_at AS session_expires_at " +
+          "FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
+      )
+      .get(hashToken(token)) as SessionUserRow | undefined;
+
+    if (!row) {
+      return null;
+    }
+    if (row.session_expires_at !== null && row.session_expires_at <= this.nowIso()) {
+      this.db.prepare("DELETE FROM sessions WHERE id = ?").run(row.session_id);
+      return null;
+    }
+    if (row.state !== "active") {
+      return null;
+    }
+    return toUserDto(row);
+  }
+
+  createInvite(input: {
+    userId: string;
+    workspaceId: unknown;
+    role: unknown;
+    expiresInHours: unknown;
+  }): CreateInviteResponse {
+    if (typeof input.workspaceId !== "string" || input.workspaceId.length === 0) {
+      throw new AuthError("invalid_input", 400);
+    }
+    const roleResult = validateInviteRole(input.role);
+    if (!roleResult.ok) {
+      throw new AuthError("invalid_input", 400);
+    }
+    const ttlResult = validateInviteTtlHours(input.expiresInHours);
+    if (!ttlResult.ok) {
+      throw new AuthError("invalid_input", 400);
+    }
+
+    const workspace = this.db
+      .prepare("SELECT id, kind FROM workspaces WHERE id = ?")
+      .get(input.workspaceId) as { id: string; kind: string } | undefined;
+    if (!workspace) {
+      throw new AuthError("workspace_not_found", 404);
+    }
+
+    const membership = this.db
+      .prepare("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
+      .get(input.workspaceId, input.userId) as { role: string } | undefined;
+    if (!membership) {
+      throw new AuthError("forbidden", 403);
+    }
+    if (membership.role !== "owner" && membership.role !== "admin") {
+      throw new AuthError("forbidden", 403);
+    }
+
+    if (workspace.kind !== "team") {
+      throw new AuthError("workspace_not_team", 400);
+    }
+
+    const invitedRole: InviteRole = roleResult.value;
+    const token = generateOpaqueToken();
+    const id = randomUUID();
+    const expiresAt = new Date(
+      this.now().getTime() + ttlResult.value * 60 * 60 * 1000,
+    ).toISOString();
+    this.db
+      .prepare(
+        "INSERT INTO invites (id, workspace_id, token_hash, role, expires_at, created_by, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        id,
+        input.workspaceId,
+        hashToken(token),
+        invitedRole,
+        expiresAt,
+        input.userId,
+        this.nowIso(),
+      );
+
+    return {
+      id,
+      workspaceId: input.workspaceId,
+      role: invitedRole,
+      expiresAt,
+      token,
+      inviteUrl: `/invite/${token}`,
+    };
+  }
+
+  acceptInvite(input: { userId: string; token: unknown }): AcceptInviteResponse {
+    if (typeof input.token !== "string" || input.token.trim().length === 0) {
+      throw new AuthError("invite_invalid", 404);
+    }
+    const tokenHash = hashToken(input.token.trim());
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const invite = this.db
+        .prepare(
+          "SELECT i.id, i.workspace_id, i.role, i.expires_at, i.used_at, i.created_by, " +
+            "w.kind AS workspace_kind " +
+            "FROM invites i JOIN workspaces w ON w.id = i.workspace_id WHERE i.token_hash = ?",
+        )
+        .get(tokenHash) as InviteRow | undefined;
+
+      if (!invite) {
+        throw new AuthError("invite_invalid", 404);
+      }
+      if (invite.workspace_kind !== "team") {
+        throw new AuthError("workspace_not_team", 400);
+      }
+      if (invite.used_at !== null) {
+        throw new AuthError("invite_used", 410);
+      }
+      if (invite.expires_at <= this.nowIso()) {
+        throw new AuthError("invite_expired", 410);
+      }
+
+      const result = this.db
+        .prepare("UPDATE invites SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL")
+        .run(this.nowIso(), input.userId, invite.id);
+      if (Number(result.changes) !== 1) {
+        throw new AuthError("invite_used", 410);
+      }
+
+      this.db
+        .prepare(
+          "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) " +
+            "VALUES (?, ?, ?, ?) ON CONFLICT (workspace_id, user_id) DO NOTHING",
+        )
+        .run(invite.workspace_id, input.userId, invite.role, this.nowIso());
+
+      const membership = this.db
+        .prepare("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
+        .get(invite.workspace_id, input.userId) as { role: WorkspaceRole };
+
+      this.db.exec("COMMIT");
+      return { workspaceId: invite.workspace_id, role: membership.role };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+}

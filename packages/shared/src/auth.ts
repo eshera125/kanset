@@ -1,0 +1,145 @@
+import type { WorkspaceRole } from "./index";
+
+export const EMAIL_MAX_LENGTH = 254;
+export const PASSWORD_MIN_LENGTH = 8;
+export const PASSWORD_MAX_LENGTH = 128;
+export const DISPLAY_NAME_MAX_LENGTH = 100;
+
+export const INVITE_ROLES = ["admin", "member"] as const;
+export type InviteRole = (typeof INVITE_ROLES)[number];
+
+export const INVITE_DEFAULT_TTL_HOURS = 168;
+export const INVITE_MIN_TTL_HOURS = 1;
+export const INVITE_MAX_TTL_HOURS = 720;
+
+export interface UserDto {
+  id: string;
+  email: string;
+  displayName: string;
+  createdAt: string;
+}
+
+export interface AuthResponse {
+  user: UserDto;
+  token: string;
+}
+
+export interface MeResponse {
+  user: UserDto;
+}
+
+export interface CreateInviteRequest {
+  workspaceId: string;
+  role?: InviteRole;
+  expiresInHours?: number;
+}
+
+export interface CreateInviteResponse {
+  id: string;
+  workspaceId: string;
+  role: WorkspaceRole;
+  expiresAt: string;
+  token: string;
+  inviteUrl: string;
+}
+
+export interface AcceptInviteRequest {
+  token: string;
+}
+
+export interface AcceptInviteResponse {
+  workspaceId: string;
+  role: WorkspaceRole;
+}
+
+export interface RegisterRequest {
+  email: string;
+  password: string;
+  displayName: string;
+}
+
+export interface LoginRequest {
+  email: string;
+  password: string;
+}
+
+export interface ApiErrorResponse {
+  error: string;
+}
+
+export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function validateEmail(email: unknown): ValidationResult<string> {
+  if (typeof email !== "string") {
+    return { ok: false, error: "email_required" };
+  }
+  const value = normalizeEmail(email);
+  if (value.length === 0) {
+    return { ok: false, error: "email_required" };
+  }
+  if (value.length > EMAIL_MAX_LENGTH) {
+    return { ok: false, error: "email_too_long" };
+  }
+  if (!EMAIL_PATTERN.test(value)) {
+    return { ok: false, error: "email_invalid" };
+  }
+  return { ok: true, value };
+}
+
+export function validatePassword(password: unknown): ValidationResult<string> {
+  if (typeof password !== "string" || password.length === 0) {
+    return { ok: false, error: "password_required" };
+  }
+  if (password.length < PASSWORD_MIN_LENGTH) {
+    return { ok: false, error: "password_too_short" };
+  }
+  if (password.length > PASSWORD_MAX_LENGTH) {
+    return { ok: false, error: "password_too_long" };
+  }
+  return { ok: true, value: password };
+}
+
+export function validateDisplayName(displayName: unknown): ValidationResult<string> {
+  if (typeof displayName !== "string") {
+    return { ok: false, error: "display_name_required" };
+  }
+  const value = displayName.trim();
+  if (value.length === 0) {
+    return { ok: false, error: "display_name_required" };
+  }
+  if (value.length > DISPLAY_NAME_MAX_LENGTH) {
+    return { ok: false, error: "display_name_too_long" };
+  }
+  return { ok: true, value };
+}
+
+export function validateInviteRole(role: unknown): ValidationResult<InviteRole> {
+  if (role === undefined) {
+    return { ok: true, value: "member" };
+  }
+  if (role === "admin" || role === "member") {
+    return { ok: true, value: role };
+  }
+  return { ok: false, error: "invite_role_invalid" };
+}
+
+export function validateInviteTtlHours(hours: unknown): ValidationResult<number> {
+  if (hours === undefined) {
+    return { ok: true, value: INVITE_DEFAULT_TTL_HOURS };
+  }
+  if (
+    typeof hours !== "number" ||
+    !Number.isFinite(hours) ||
+    hours < INVITE_MIN_TTL_HOURS ||
+    hours > INVITE_MAX_TTL_HOURS
+  ) {
+    return { ok: false, error: "invite_ttl_invalid" };
+  }
+  return { ok: true, value: Math.floor(hours) };
+}

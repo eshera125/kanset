@@ -1,8 +1,17 @@
 import { Hono } from "hono";
+import type { DatabaseSync } from "node:sqlite";
 import { APP_NAME, APP_VERSION, type HealthResponse } from "@kanset/shared";
+import { AuthService, registerAuthRoutes } from "./auth";
 
-export const createApp = (): Hono => {
+export interface CreateAppOptions {
+  readonly db?: DatabaseSync;
+  readonly now?: () => Date;
+  readonly secureCookies?: boolean;
+}
+
+export const createApp = (options: CreateAppOptions = {}): Hono => {
   const app = new Hono();
+  const service = options.db ? new AuthService({ db: options.db, now: options.now }) : null;
 
   app.get("/api/health", (c) => {
     const body: HealthResponse = {
@@ -11,6 +20,11 @@ export const createApp = (): Hono => {
       status: "ok",
     };
     return c.json(body);
+  });
+
+  registerAuthRoutes(app, {
+    service,
+    secureCookies: options.secureCookies ?? process.env.NODE_ENV === "production",
   });
 
   app.get("/", (c) => c.text(`${APP_NAME} server — pre-alpha`));

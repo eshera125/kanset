@@ -30,9 +30,28 @@ spec is normative; this log explains the reasoning.
 | D23 | Migration from OpenTodo is a one-off CLI, not a product feature.                                                                                                                         |
 | D24 | Deferred: dev-project agent workspace (VibeKanban-like claim/lease), summary query columns, reports, Gantt, time tracking, SSO, guests, issue-tracker sync, webhooks, S3/WebDAV backups. |
 | D25 | SQLite driver: built-in `node:sqlite` (DatabaseSync) instead of better-sqlite3; rationale below.                                                                                         |
+| D26 | Auth: `crypto.scrypt` password hashing, opaque 32-byte tokens hashed with SHA-256 in DB, httpOnly SameSite=Lax session cookie (plus Bearer header), single-use invite links.             |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
 its types ship with `@types/node`. Trade-offs: marked experimental in Node 22 (API may change
 in future Node versions) and no `.transaction()` helper, so migrations use explicit
 `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK` with a forward-only runner.
+
+## D26: Authentication and invite links
+
+- **Passwords**: `node:crypto` scrypt (N=16384, r=8, p=1, 64-byte key, 16-byte random salt),
+  stored as `scrypt$N$r$p$salt$key`; verification uses `timingSafeEqual`. scrypt is built
+  into Node (no native dependency or lockfile change) and is a memory-hard KDF.
+- **Sessions**: opaque 32-byte random token (`base64url`). Only its SHA-256 hex hash is
+  stored in `sessions.token_hash`; plaintext never reaches the database or logs. The token
+  is delivered in an httpOnly, SameSite=Lax cookie (`kanset_session`, `Secure` when
+  `NODE_ENV=production`, 30-day TTL) and is also accepted via `Authorization: Bearer`.
+  Logout deletes the session row and clears the cookie.
+- **Invite links**: same token/hash approach (`invites.token_hash` is UNIQUE); plaintext is
+  returned only once to the creator. Migration v2 adds `used_at`/`used_by`; acceptance is
+  transactional and marks the link used atomically, so it is single-use. Expiry is checked
+  against `expires_at`. Only workspace `owner`/`admin` members of a `team` workspace may
+  create invites (per `permissions-and-privacy.md`); personal workspaces cannot be invited
+  into. Accepted invites insert a `workspace_members` row with the invite role
+  (`member`/`admin`).
