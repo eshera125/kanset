@@ -83,6 +83,21 @@ const ERROR_MESSAGES: Record<string, string> = {
   due_time_invalid: "Некорректное время срока.",
   rule_conflict: "Правило для этой колонки уже существует.",
   rule_not_found: "Правило не найдено или недоступно.",
+  place_name_required: "Укажите название места.",
+  place_name_too_long: "Название места слишком длинное.",
+  place_address_invalid: "Некорректный адрес места.",
+  place_address_too_long: "Адрес места слишком длинный.",
+  place_id_required: "Укажите место.",
+  place_id_too_long: "Идентификатор места слишком длинный.",
+  place_not_found: "Место не найдено или недоступно.",
+  latitude_invalid: "Широта должна быть числом от -90 до 90.",
+  longitude_invalid: "Долгота должна быть числом от -180 до 180.",
+  coordinates_incomplete: "Укажите и широту, и долготу.",
+  maps_disabled: "Карты и геокодер отключены на сервере.",
+  geocoder_unavailable: "Геокодер временно недоступен. Попробуйте позже.",
+  geocode_query_required: "Укажите адрес или место для поиска.",
+  geocode_query_too_long: "Строка поиска слишком длинная.",
+  geocode_limit_invalid: "Некорректный лимит результатов поиска.",
 };
 
 export const describeApiError = (status: number, code: string): string => {

@@ -5,6 +5,7 @@ import { AuthScreen } from "./components/AuthScreen";
 import { MyTasksView } from "./components/MyTasksView";
 import { NotesPanel } from "./components/NotesPanel";
 import { PersonalNotice } from "./components/PersonalNotice";
+import { PlacesPanel } from "./components/PlacesPanel";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { Sidebar } from "./components/Sidebar";
 import { TaskPanel } from "./components/TaskPanel";
@@ -60,7 +61,7 @@ const removeStored = (key: string): void => {
   }
 };
 
-type NavMode = "project" | "my-tasks" | "notes";
+type NavMode = "project" | "my-tasks" | "notes" | "places";
 
 export function App() {
   const [booting, setBooting] = useState(true);
@@ -512,6 +513,20 @@ export function App() {
     setSidebarOpen(false);
   };
 
+  const handleSelectPlaces = () => {
+    const switchesHost = navMode !== "places";
+    if (
+      switchesHost &&
+      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к местам?")
+    ) {
+      return;
+    }
+    setNavMode("places");
+    setSelectedTaskId(null);
+    setNotesFocus(null);
+    setSidebarOpen(false);
+  };
+
   const handleOpenTask = (taskId: string) => {
     setSelectedTaskId(taskId);
   };
@@ -687,6 +702,42 @@ export function App() {
         />
       );
     }
+    if (navMode === "places") {
+      if (!selectedWorkspace) {
+        return (
+          <div className="state-wrap">
+            <div className="state-card">Выберите пространство.</div>
+          </div>
+        );
+      }
+      if (selectedWorkspace.kind === "personal") {
+        return (
+          <PersonalNotice
+            workspace={selectedWorkspace}
+            teamWorkspaces={teamWorkspaces}
+            onSelectWorkspace={handleSelectWorkspace}
+            heading="Места"
+          />
+        );
+      }
+      return (
+        <section className="project-workspace notes-workspace places-workspace">
+          <header className="topbar">
+            <div>
+              <p className="breadcrumb">{selectedWorkspace.name}</p>
+              <h1 className="project-title">Места</h1>
+            </div>
+          </header>
+          <PlacesPanel
+            key={selectedWorkspace.id}
+            workspace={selectedWorkspace}
+            currentUserId={user.id}
+            refreshToken={refreshToken}
+            onOpenTask={handleOpenTask}
+          />
+        </section>
+      );
+    }
     if (!selectedWorkspace) {
       return (
         <div className="state-wrap">
@@ -785,6 +836,7 @@ export function App() {
         syncStatus={syncStatus}
         onSelectMyTasks={handleSelectMyTasks}
         onSelectNotes={handleSelectNotes}
+        onSelectPlaces={handleSelectPlaces}
         onLogout={() => {
           void handleLogout();
         }}

@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  PLACE_ADDRESS_MAX_LENGTH,
   TASK_PRIORITIES,
   type ActivityEventDto,
   type ChecklistDto,
   type ColumnDto,
   type CommentDto,
+  type GeocodeResultDto,
+  type MapsConfigDto,
   type NoteDto,
   type NoteLinkDto,
+  type PlaceDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
   type TagDto,
@@ -30,9 +34,23 @@ import {
 import { attachFocusTrap } from "../lib/focus-trap";
 import { activityLabel, formatDateTime, summarizeActivityChanges } from "../lib/format";
 import { backlinkLabel, groupBacklinks } from "../lib/notes";
+import {
+  applyGeocodeResultToTaskLocationDraft,
+  buildPlacesQuery,
+  buildTaskLocationPayload,
+  fetchAllPaginatedPlaces,
+  formatCoordinateValue,
+  formatCoordinates,
+  parseCoordinatesInput,
+  placeSummary,
+  taskLocationDraftFromTask,
+  validateTaskLocationDraft,
+  type Coordinates,
+} from "../lib/places";
 import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/view-utils";
 import { FieldChips } from "./FieldChips";
+import { PlaceLocationPicker } from "./PlaceLocationPicker";
 
 interface TaskPanelProps {
   taskId: string;
@@ -54,6 +72,10 @@ interface TaskDraft {
   responsible: string;
   tagIds: string[];
   parentId: string;
+  placeId: string;
+  address: string;
+  latitude: string;
+  longitude: string;
 }
 
 const createEmptyDraft = (): TaskDraft => ({
@@ -67,6 +89,10 @@ const createEmptyDraft = (): TaskDraft => ({
   responsible: "",
   tagIds: [],
   parentId: "",
+  placeId: "",
+  address: "",
+  latitude: "",
+  longitude: "",
 });
 
 const toDraft = (task: TaskDto): TaskDraft => ({
@@ -80,6 +106,7 @@ const toDraft = (task: TaskDto): TaskDraft => ({
   responsible: task.responsible ?? "",
   tagIds: task.tagIds,
   parentId: task.parentId ?? "",
+  ...taskLocationDraftFromTask(task),
 });
 
 export function TaskPanel({
@@ -101,6 +128,13 @@ export function TaskPanel({
   const [columns, setColumns] = useState<ColumnDto[]>([]);
   const [tags, setTags] = useState<TagDto[]>([]);
   const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
+  const [places, setPlaces] = useState<PlaceDto[]>([]);
+  const [placesLoading, setPlacesLoading] = useState(false);
+  const [placesError, setPlacesError] = useState<string | null>(null);
+  const [locationError, setLocationError] = useState<string | null>(null);
+  const [mapsConfig, setMapsConfig] = useState<MapsConfigDto | null>(null);
+  const [mapsConfigLoading, setMapsConfigLoading] = useState(true);
+  const [mapsConfigError, setMapsConfigError] = useState<string | null>(null);
   const [projectTasks, setProjectTasks] = useState<TaskDto[]>([]);
   const [comments, setComments] = useState<CommentDto[]>([]);
   const [commentsError, setCommentsError] = useState<string | null>(null);
@@ -173,6 +207,10 @@ export function TaskPanel({
     setColumns([]);
     setTags([]);
     setMembers([]);
+    setPlaces([]);
+    setPlacesLoading(false);
+    setPlacesError(null);
+    setLocationError(null);
     setProjectTasks([]);
     setComments([]);
     setCommentsError(null);
@@ -217,6 +255,33 @@ export function TaskPanel({
       cancelled = true;
     };
   }, [taskId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setMapsConfigLoading(true);
+    setMapsConfigError(null);
+    api
+      .getMapsConfig()
+      .then((config) => {
+        if (!cancelled) {
+          setMapsConfig(config);
+        }
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setMapsConfig(null);
+          setMapsConfigError(errorMessage(caught));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setMapsConfigLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const targetTaskId = task?.id;
@@ -330,6 +395,38 @@ export function TaskPanel({
       cancelled = true;
     };
   }, [task?.projectId, metaVersion]);
+
+  useEffect(() => {
+    const workspaceId = permissions?.workspaceId;
+    if (!workspaceId) {
+      return;
+    }
+    let cancelled = false;
+    setPlacesLoading(true);
+    setPlacesError(null);
+    fetchAllPaginatedPlaces((limit, offset) =>
+      api.listPlaces(workspaceId, buildPlacesQuery({ limit, offset })),
+    )
+      .then((loaded) => {
+        if (!cancelled) {
+          setPlaces(loaded);
+        }
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setPlaces([]);
+          setPlacesError(errorMessage(caught));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setPlacesLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [permissions?.workspaceId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -448,9 +545,47 @@ export function TaskPanel({
   );
   const parentOptions = projectTasks.filter((candidate) => !descendants.has(candidate.id));
   const subtasks = task ? projectTasks.filter((candidate) => candidate.parentId === task.id) : [];
+  const selectedPlace = places.find((place) => place.id === draft.placeId) ?? null;
+  const parsedLocationCoordinates = parseCoordinatesInput(draft.latitude, draft.longitude);
+  const locationCoordinates = parsedLocationCoordinates.ok ? parsedLocationCoordinates.value : null;
 
   const patchDraft = (patch: Partial<TaskDraft>) => {
     setDraft((current) => ({ ...current, ...patch }));
+    setLocationError(null);
+  };
+
+  const handlePlaceSelect = (placeId: string) => {
+    if (!placeId) {
+      patchDraft({ placeId: "" });
+      return;
+    }
+    const place = places.find((item) => item.id === placeId) ?? null;
+    if (!place) {
+      patchDraft({ placeId });
+      return;
+    }
+    patchDraft({
+      placeId: place.id,
+      address: place.address ?? "",
+      latitude: place.lat === null ? "" : formatCoordinateValue(place.lat),
+      longitude: place.lon === null ? "" : formatCoordinateValue(place.lon),
+    });
+  };
+
+  const handleClearLocation = () => {
+    patchDraft({ placeId: "", address: "", latitude: "", longitude: "" });
+  };
+
+  const handleTaskCoordinatesChange = (next: Coordinates) => {
+    patchDraft({
+      latitude: formatCoordinateValue(next.lat),
+      longitude: formatCoordinateValue(next.lon),
+    });
+  };
+
+  const handleTaskGeocodeResult = (result: GeocodeResultDto) => {
+    setDraft((current) => applyGeocodeResultToTaskLocationDraft(current, result));
+    setLocationError(null);
   };
 
   const refreshTask = async (targetTaskId = taskId) => {
@@ -478,6 +613,17 @@ export function TaskPanel({
       setActionError("Укажите дату, чтобы задать время срока.");
       return;
     }
+    const location = validateTaskLocationDraft({
+      placeId: draft.placeId,
+      address: draft.address,
+      latitude: draft.latitude,
+      longitude: draft.longitude,
+    });
+    if (!location.ok) {
+      setLocationError(describeApiError(400, location.error));
+      return;
+    }
+    setLocationError(null);
     const currentTaskId = task.id;
     setBusy(true);
     setActionError(null);
@@ -491,6 +637,7 @@ export function TaskPanel({
         assignees: draft.assignees,
         responsible: draft.responsible || null,
         tagIds: draft.tagIds,
+        ...buildTaskLocationPayload(location.value, task, draft),
       };
       if (draft.columnId) {
         payload.columnId = draft.columnId;
@@ -1409,6 +1556,106 @@ export function TaskPanel({
                   ))}
                 </select>
               </label>
+            </fieldset>
+            <fieldset className="task-form task-location-form" disabled={!canEdit || busy}>
+              <legend>Место</legend>
+              <label className="field">
+                <span>Сохранённое место</span>
+                <select
+                  value={draft.placeId}
+                  onChange={(event) => handlePlaceSelect(event.target.value)}
+                >
+                  <option value="">Не выбрано</option>
+                  {draft.placeId && !places.some((place) => place.id === draft.placeId) ? (
+                    <option value={draft.placeId}>
+                      {placesLoading ? "Загрузка места…" : draft.placeId}
+                    </option>
+                  ) : null}
+                  {places.map((place) => (
+                    <option key={place.id} value={place.id}>
+                      {place.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {placesError ? (
+                <p className="banner warning">Список мест недоступен: {placesError}</p>
+              ) : null}
+              {selectedPlace ? (
+                <p className="muted small">
+                  Выбрано место: <strong>{selectedPlace.name}</strong> ·{" "}
+                  {placeSummary(selectedPlace)}
+                </p>
+              ) : draft.placeId ? (
+                <p className="muted small">
+                  Выбрано место: <strong>{draft.placeId}</strong>
+                </p>
+              ) : (
+                <p className="muted small">Место не выбрано.</p>
+              )}
+              <label className="field">
+                <span>Адрес (ad-hoc)</span>
+                <input
+                  type="text"
+                  value={draft.address}
+                  maxLength={PLACE_ADDRESS_MAX_LENGTH}
+                  placeholder="Адрес или описание местоположения"
+                  onChange={(event) => patchDraft({ address: event.target.value })}
+                />
+              </label>
+              <div className="field-grid">
+                <label className="field">
+                  <span>Широта</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={draft.latitude}
+                    placeholder="55.7558"
+                    onChange={(event) => patchDraft({ latitude: event.target.value })}
+                  />
+                </label>
+                <label className="field">
+                  <span>Долгота</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={draft.longitude}
+                    placeholder="37.6173"
+                    onChange={(event) => patchDraft({ longitude: event.target.value })}
+                  />
+                </label>
+              </div>
+              <div className="place-coordinate-row">
+                <span className="chip place-coordinate-chip">
+                  {formatCoordinates(
+                    locationCoordinates?.lat ?? null,
+                    locationCoordinates?.lon ?? null,
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="ghost small"
+                  disabled={!canEdit || busy}
+                  onClick={handleClearLocation}
+                >
+                  Очистить место и адрес
+                </button>
+              </div>
+              <PlaceLocationPicker
+                config={mapsConfig}
+                configLoading={mapsConfigLoading}
+                configError={mapsConfigError}
+                coordinates={locationCoordinates}
+                disabled={!canEdit || busy}
+                compactMap
+                onCoordinatesChange={handleTaskCoordinatesChange}
+                onGeocodeResult={handleTaskGeocodeResult}
+              />
+              {locationError ? (
+                <p className="field-error small" role="alert">
+                  {locationError}
+                </p>
+              ) : null}
             </fieldset>
             <div className="button-row end">
               <button

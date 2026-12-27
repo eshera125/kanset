@@ -18,6 +18,7 @@ import type {
   CreateCommentRequest,
   CreateFieldRequest,
   CreateNoteRequest,
+  CreatePlaceRequest,
   CreateProjectRequest,
   CreateSavedViewRequest,
   CreateTaskRequest,
@@ -25,7 +26,12 @@ import type {
   FieldDefinitionDto,
   FieldDefinitionListResponse,
   FieldDefinitionResponse,
+  GeocodeResultDto,
+  GeocodeReverseResponse,
+  GeocodeSearchResponse,
   LoginRequest,
+  MapsConfigDto,
+  MapsConfigResponse,
   MeResponse,
   NoteDto,
   NoteLinkDto,
@@ -37,6 +43,10 @@ import type {
   OnDropRuleListResponse,
   OnDropRulePatch,
   OnDropRuleResponse,
+  PlaceDto,
+  PlaceListResponse,
+  PlaceResponse,
+  PlaceTasksResponse,
   ProjectDto,
   ProjectFieldSettingDto,
   ProjectFieldSettingsRequest,
@@ -66,6 +76,7 @@ import type {
   UpdateChecklistItemRequest,
   UpdateFieldRequest,
   UpdateNoteRequest,
+  UpdatePlaceRequest,
   UpdateProjectRequest,
   UpdateSavedViewRequest,
   UpdateTaskRequest,
@@ -454,6 +465,44 @@ export const api = {
     request<NoteLinksResponse>(`/api/projects/${segment(projectId)}/backlinks`).then(
       (res) => res.links,
     ),
+
+  getMapsConfig: (): Promise<MapsConfigDto> => request<MapsConfigResponse>("/api/maps/config"),
+  listPlaces: (workspaceId: string, query?: URLSearchParams): Promise<PlaceListResponse> =>
+    request<PlaceListResponse>(
+      `/api/workspaces/${segment(workspaceId)}/places`,
+      query && query.toString().length > 0 ? { query } : {},
+    ),
+  createPlace: (workspaceId: string, input: CreatePlaceRequest): Promise<PlaceDto> =>
+    ok<PlaceResponse>(`/api/workspaces/${segment(workspaceId)}/places`, input).then(
+      (res) => res.place,
+    ),
+  updatePlace: (placeId: string, input: UpdatePlaceRequest): Promise<PlaceDto> =>
+    patch<PlaceResponse>(`/api/places/${segment(placeId)}`, input).then((res) => res.place),
+  deletePlace: (placeId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/places/${segment(placeId)}`).then(() => undefined),
+  getPlaceTasks: (placeId: string, query?: URLSearchParams): Promise<PlaceTasksResponse> =>
+    request<PlaceTasksResponse>(
+      `/api/places/${segment(placeId)}/tasks`,
+      query && query.toString().length > 0 ? { query } : {},
+    ),
+  geocodeSearch: (q: string, limit?: number): Promise<GeocodeResultDto[]> => {
+    const query = new URLSearchParams();
+    query.set("q", q);
+    if (limit !== undefined) {
+      query.set("limit", String(limit));
+    }
+    return request<GeocodeSearchResponse>("/api/geocode/search", { query }).then(
+      (res) => res.results,
+    );
+  },
+  geocodeReverse: (lat: number, lon: number): Promise<GeocodeResultDto | null> => {
+    const query = new URLSearchParams();
+    query.set("lat", String(lat));
+    query.set("lon", String(lon));
+    return request<GeocodeReverseResponse>("/api/geocode/reverse", { query }).then(
+      (res) => res.result,
+    );
+  },
 
   myTasks: (query: URLSearchParams): Promise<TaskListResponse> =>
     request<TaskListResponse>("/api/me/tasks", { query }),

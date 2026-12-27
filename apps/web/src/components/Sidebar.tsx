@@ -27,9 +27,10 @@ interface SidebarProps {
   selectedProjectId: string | null;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
-  navMode: "project" | "my-tasks" | "notes";
+  navMode: "project" | "my-tasks" | "notes" | "places";
   onSelectMyTasks: () => void;
   onSelectNotes: () => void;
+  onSelectPlaces: () => void;
   onLogout: () => void;
   open?: boolean;
   onClose?: () => void;
@@ -58,6 +59,7 @@ export function Sidebar({
   navMode,
   onSelectMyTasks,
   onSelectNotes,
+  onSelectPlaces,
   onLogout,
   open = false,
   onClose,
@@ -297,17 +299,26 @@ export function Sidebar({
           <span className="item-title">Мои задачи</span>
         </button>
         {selectedWorkspace?.kind === "team" ? (
-          <button
-            type="button"
-            className={`sidebar-item ${navMode === "notes" ? "active" : ""}`}
-            onClick={onSelectNotes}
-          >
-            <span className="item-title">Заметки</span>
-          </button>
+          <>
+            <button
+              type="button"
+              className={`sidebar-item ${navMode === "notes" ? "active" : ""}`}
+              onClick={onSelectNotes}
+            >
+              <span className="item-title">Заметки</span>
+            </button>
+            <button
+              type="button"
+              className={`sidebar-item ${navMode === "places" ? "active" : ""}`}
+              onClick={onSelectPlaces}
+            >
+              <span className="item-title">Места</span>
+            </button>
+          </>
         ) : null}
         {selectedWorkspace?.kind === "personal" ? (
           <p className="muted small">
-            Личное пространство не поддерживает доски, задачи и заметки в этом этапе.
+            Личное пространство не поддерживает доски, задачи, заметки и места в этом этапе.
           </p>
         ) : null}
       </nav>
