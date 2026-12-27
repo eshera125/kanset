@@ -3,8 +3,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { APP_NAME, APP_VERSION, type HealthResponse } from "@kanset/shared";
 import { AuthService, registerAuthRoutes } from "./auth";
 import { AutomationsService, registerAutomationRoutes } from "./automations";
+import { loadMapsConfig, type MapsConfig } from "./config";
 import { FieldsService, registerFieldRoutes } from "./fields";
 import { NotesService, registerNoteRoutes } from "./notes";
+import { GeocoderService, PlacesService, registerPlaceRoutes } from "./places";
 import { ProjectService, registerProjectRoutes } from "./projects";
 import { TaskService, registerTaskRoutes } from "./tasks";
 import type { SyncAccessRevoker } from "./sync/registry";
@@ -16,6 +18,8 @@ export interface CreateAppOptions {
   readonly now?: () => Date;
   readonly secureCookies?: boolean;
   readonly syncAccessRevoker?: SyncAccessRevoker;
+  readonly onTaskPlaceChanged?: (documentName: string) => void;
+  readonly mapsConfig?: MapsConfig;
 }
 
 export const createApp = (options: CreateAppOptions = {}): Hono => {
@@ -77,6 +81,16 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         revoker: options.syncAccessRevoker,
       })
     : null;
+  const placesService = options.db
+    ? new PlacesService({
+        db: options.db,
+        now: options.now,
+        revoker: options.syncAccessRevoker,
+        onTaskPlaceChanged: options.onTaskPlaceChanged,
+      })
+    : null;
+  const mapsConfig = options.mapsConfig ?? loadMapsConfig(process.env);
+  const geocoderService = new GeocoderService({ config: mapsConfig });
 
   app.get("/api/health", (c) => {
     const body: HealthResponse = {
@@ -98,6 +112,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
   registerFieldRoutes(app, { authService: service, fieldsService });
   registerAutomationRoutes(app, { authService: service, automationsService });
   registerNoteRoutes(app, { authService: service, notesService });
+  registerPlaceRoutes(app, { authService: service, placesService, geocoderService });
 
   app.get("/", (c) => c.text(`${APP_NAME} server — pre-alpha`));
 

@@ -82,7 +82,10 @@ export {
   validatePosition,
   validateTagColor,
   validateTagName,
+  validateTaskAddress,
+  validateTaskCoordinates,
   validateTaskDescription,
+  validateTaskPlaceId,
   validateTaskPriority,
   validateTaskTitle,
 } from "./tasks";
@@ -356,6 +359,45 @@ export {
   validateTransferRuleInput,
   validateTransferRulePatch,
 } from "./automations";
+
+export type {
+  CreatePlaceRequest,
+  GeocodeResultDto,
+  GeocodeReverseResponse,
+  GeocodeSearchResponse,
+  MapsConfigDto,
+  MapsConfigResponse,
+  PlaceDto,
+  PlaceListResponse,
+  PlaceResponse,
+  PlaceTasksResponse,
+  UpdatePlaceRequest,
+} from "./places";
+export {
+  GEOCODE_LIMIT_DEFAULT,
+  GEOCODE_LIMIT_MAX,
+  GEOCODE_QUERY_MAX_LENGTH,
+  LATITUDE_MAX,
+  LATITUDE_MIN,
+  LONGITUDE_MAX,
+  LONGITUDE_MIN,
+  PLACE_ADDRESS_MAX_LENGTH,
+  PLACE_ID_MAX_LENGTH,
+  PLACE_LIST_DEFAULT_LIMIT,
+  PLACE_LIST_MAX_LIMIT,
+  PLACE_NAME_MAX_LENGTH,
+  validateCoordinatePair,
+  validateGeocodeLatitude,
+  validateGeocodeLimit,
+  validateGeocodeLongitude,
+  validateGeocodeQuery,
+  validateLatitude,
+  validateLongitude,
+  validatePlaceAddress,
+  validatePlaceCoordinates,
+  validatePlaceId,
+  validatePlaceName,
+} from "./places";
 
 export type {
   CreateNoteRequest,

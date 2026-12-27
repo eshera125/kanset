@@ -839,3 +839,90 @@ project_id, id)`). `set_column_id` is `ON DELETE SET NULL` and `BEFORE INSERT`/`
   `validateNotePinned`, `validateNoteSearch`, `validateNoteId`,
   `validateNoteLinkTargetKind`, `parseNoteWikiLinks`, `noteTitleMatchKey`, limit
   constants and `NOTE_LINK_TARGET_KINDS`.
+
+## D39: Phase 2.8 — Places, task locations and geocoder/map proxy
+
+- **Storage (schema v12, forward-only)**: `places` table is team-workspace scoped:
+  `id`, `workspace_id` (FK workspaces ON DELETE CASCADE), `name` (trimmed, 1..200),
+  `address` (nullable, <=500), `lat`/`lon` (nullable REAL, CHECK ranges [-90, 90] /
+  [-180, 180], pair CHECK both-or-neither), `created_by` (FK users RESTRICT),
+  `created_at`, `updated_at`, UNIQUE `(workspace_id, id)`. Indexes on `workspace_id`,
+  `(workspace_id, created_at, id)` and `created_by`. `tasks` gains nullable `place_id`
+  (FK `places(id) ON DELETE SET NULL`), `address` (nullable, <=500), `latitude` (REAL,
+  [-90, 90]) and `longitude` (REAL, [-180, 180]) with SQLite column CHECKs plus
+  triggers enforcing same-workspace place references and the latitude/longitude
+  pair on INSERT/UPDATE (ALTER TABLE cannot add a composite FK, matching the notes
+  approach). Places live in SQLite/REST, not in `workspace:<id>` Yjs docs; new team
+  members immediately see the same places and referenced tasks.
+- **Validation (shared)**: `packages/shared/src/places.ts` adds `PlaceDto` (`lat`/`lon`),
+  `CreatePlaceRequest`, `UpdatePlaceRequest`, `PlaceListResponse`, `PlaceResponse`,
+  `PlaceTasksResponse`, `MapsConfigDto`, `GeocodeResultDto` (`name`, `address`, `lat`,
+  `lon`), `GeocodeSearchResponse`, `GeocodeReverseResponse`, and validators
+  `validatePlaceName`, `validatePlaceAddress`, `validateLatitude`,
+  `validateLongitude`, `validatePlaceId`, `validateCoordinatePair`,
+  `validatePlaceCoordinates`, `validateGeocodeQuery`, `validateGeocodeLimit`,
+  `validateGeocodeLatitude`, `validateGeocodeLongitude`. `Task`/`CreateTaskRequest`/
+  `UpdateTaskRequest` gain optional `placeId`, `address`, `latitude`, `longitude`
+  (optional so existing web literals stay valid); task validators
+  `validateTaskPlaceId`, `validateTaskAddress`, `validateTaskCoordinates` treat
+  empty/null as cleared and require latitude+longitude together. Latitudes must be
+  finite in [-90, 90], longitudes finite in [-180, 180], address <=500 chars.
+- **REST contract**: `GET/POST /api/workspaces/:workspaceId/places` (team-only list
+  `{ places, total, limit, offset }` sorted `name COLLATE NOCASE, created_at, id`
+  with `limit` default 50 max 100 and `offset`; POST returns `{ place }` 201),
+  `GET/PATCH/DELETE /api/places/:id` (`{ place }`, delete `{ ok: true }`),
+  `GET /api/places/:id/tasks` returns `{ tasks, total, limit, offset }` of visible,
+  non-archived tasks in non-archived projects (`place_id` match) using the same
+  project visibility and `own_only` assignment rules as task lists; absent/foreign
+  place -> `404 place_not_found`, missing workspace -> `404 workspace_not_found`,
+  non-member on an existing team workspace -> `403 forbidden`, personal workspace ->
+  `400 workspace_not_team`. Any team member may list/read/create places; update and
+  delete require the place creator or a workspace `owner`/`admin` (`403 forbidden`
+  otherwise). Tasks accept `placeId` (must exist in the same workspace; otherwise
+  `404 place_not_found`), ad-hoc `address`, `latitude`/`longitude` in create/patch
+  and task DTOs; invalid input -> `400 invalid_input`; changes are recorded in task
+  activity (`placeId`, `address`, `latitude`, `longitude`). Task lists and saved
+  view filters accept optional `placeId`/`place`. Deleting a place relies on
+  `ON DELETE SET NULL`, bumps linked tasks' `updated_at`, and re-syncs each affected
+  `task:<id>` snapshot so connected clients observe the cleared reference.
+- **Map/geocoder proxy contract**: `GET /api/maps/config` (authenticated) returns
+  `{ enabled, geocoderEnabled, tilesUrl }` (`tilesUrl` is `null` while maps are
+  disabled; no URLs with secrets are exposed); unauthenticated requests -> `401`.
+  `GET /api/geocode/search?q=&limit=` returns `{ results: GeocodeResultDto[] }`;
+  `GET /api/geocode/reverse?lat=&lon=` returns `{ result: GeocodeResultDto | null }`.
+  All require authentication. Validation: trimmed non-empty `q` <=200, `limit`
+  integer 1..20 (default 5), `lat`/`lon` numeric in range; invalid input ->
+  `400 invalid_input`. Provider disabled -> `503 maps_disabled`. Upstream
+  errors (non-2xx, timeout, oversized body >1 MB, malformed JSON/shape) ->
+  `502 geocoder_unavailable` with only `{ error }`, never internal URLs or provider
+  details. Browser clients never call the geocoder directly.
+- **Geocoder config (env, opt-in)**: `KANSET_GEOCODER_URL` (http/https base URL),
+  `KANSET_MAP_TILES_URL` (http/https, may contain `{z}/{x}/{y}` placeholders),
+  `KANSET_GEOCODER_PROVIDER` (`photon` default or `nominatim`),
+  `KANSET_MAPS_ENABLED` (explicit boolean override; default is enabled only when
+  either URL is set, so maps/geocoder are off by default for privacy),
+  `KANSET_GEOCODER_TIMEOUT_MS` (default 4000, range 100..30000),
+  `KANSET_GEOCODER_CACHE_TTL_MS` (default 300000; 0 disables cache),
+  `KANSET_GEOCODER_CACHE_MAX_ENTRIES` (default 200). `geocoderEnabled` is true
+  only when maps are enabled and `KANSET_GEOCODER_URL` is set. Invalid values throw
+  at startup. The proxy sends `Accept: application/json` and a `KanSet/<version>`
+  User-Agent, uses `globalThis.fetch` with `AbortController`, bounds response size,
+  normalizes Photon GeoJSON features (lon/lat order) and Nominatim JSON
+  (`jsonv2` search/reverse) into `GeocodeResultDto`, and keeps an in-memory TTL
+  cache keyed by provider+query+limit (or lat/lon) with simple LRU eviction.
+  Photon URLs are built as `<base>/api/?q=...` (search) and `<base>/reverse?...`
+  (reverse), accepting a base ending in `/api`; Nominatim uses `<base>/search` and
+  `<base>/reverse`.
+- **`task:<id>` Yjs form and sync**: canonical camelCase `fields` keys gain
+  `placeId` (nullable; alias `place_id`), `address` (nullable), `latitude`
+  (nullable number; alias `lat`), `longitude` (nullable number; alias `lon`).
+  `hydrateTask` writes all four keys from the read model even when null (including
+  REST-created/updated snapshots); `mergeRestChangesIntoDoc` merges them as REST
+  scalars; `applyTask` accepts them on insert/update and rebuild, normalizing an
+  unknown/foreign `placeId` to `null`, invalid address/coordinates to safe values,
+  and incomplete coordinate pairs to ignored/null so FK/CHECK constraints never
+  fail a rebuild. Deleting `placeId`/`address`/`latitude`/`longitude` via Yjs
+  `fields.delete()` restores the saved SQLite value in `normalizeTaskLocationFields`
+  (explicit clearing uses `null`), keeping the live doc, persisted snapshot and
+  `rebuildAll` consistent. `deletePlace` triggers FK `SET NULL` and snapshot sync as
+  above. Shared `packages/shared` exports all new place/geocoder types and validators.

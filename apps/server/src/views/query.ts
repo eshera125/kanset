@@ -18,6 +18,7 @@ export const taskListFilterInputFromQuery = (c: Context): TaskListFilterInput =>
   responsibleIds: queryValue(c, ["responsibleIds", "responsibleId", "responsible"]),
   tagIds: queryValue(c, ["tagIds", "tagId", "tag", "tags"]),
   parentId: queryValue(c, ["parentId", "parent"]),
+  placeId: queryValue(c, ["placeId", "place"]),
   archived: queryValue(c, ["archived"]),
   includeArchived: queryValue(c, ["includeArchived"]),
   dueFrom: queryValue(c, ["dueFrom", "dueDateFrom", "dueFromDate", "dueAfter"]),

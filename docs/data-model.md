@@ -34,7 +34,8 @@ encrypted on the client.
 
 - `Task`: id, project_id, human_id (`KAN-42`), title, description, status (column id),
   priority, due_date, due_time (optional), completed_at, archived_at, created_by,
-  assignees, responsible, parent_id, position, created_at, updated_at.
+  assignees, responsible, parent_id, place_id (optional), ad-hoc address/latitude/
+  longitude, position, created_at, updated_at.
 - `Column`: project_id, name, color, position, is_done_column.
 - `Checklist` / `ChecklistItem`: task_id, title, done, position.
 - `TaskFieldValue`: task_id, field_id, value (typed).
@@ -84,7 +85,10 @@ encrypted on the client.
 | `task:<id>`      | task fields, checklists, sticker values, comments, attachments refs | tasks, checklists, task_field_values, comments |
 | `note:<id>`      | note body and metadata                                              | notes, note_links                              |
 | `view:<id>`      | saved view definition                                               | saved_views                                    |
-| `workspace:<id>` | workspace settings and links                                        | workspaces, members, groups, places            |
+| `workspace:<id>` | workspace settings and links                                        | workspaces, members, groups                    |
+
+Team `places` are stored in SQLite and exposed over REST (not inside `workspace:<id>` Yjs
+documents); tasks carry `placeId`, `address`, `latitude` and `longitude` in `task:<id>`.
 
 Personal workspace documents use the same Yjs shapes but are stored as ciphertext only;
 no server read models exist for them.

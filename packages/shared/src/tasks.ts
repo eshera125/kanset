@@ -1,5 +1,6 @@
 import type { ValidationResult } from "./auth";
 import type { TaskPriority } from "./index";
+import { validatePlaceAddress, validatePlaceCoordinates, validatePlaceId } from "./places";
 
 export interface Task {
   id: string;
@@ -20,6 +21,10 @@ export interface Task {
   position: number;
   createdAt: string;
   updatedAt: string;
+  placeId?: string | null;
+  address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   tags?: TagDto[];
   tagIds?: string[];
   checklists?: ChecklistDto[];
@@ -131,6 +136,10 @@ export interface CreateTaskRequest {
   responsible?: string | null;
   responsibleUserId?: string | null;
   parentId?: string | null;
+  placeId?: string | null;
+  address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   tags?: string[];
   tagIds?: string[];
   position?: number;
@@ -152,6 +161,10 @@ export interface UpdateTaskRequest {
   responsible?: string | null;
   responsibleUserId?: string | null;
   parentId?: string | null;
+  placeId?: string | null;
+  address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   tags?: string[];
   tagIds?: string[];
   position?: number;
@@ -516,6 +529,31 @@ export function validateCommentBody(body: unknown): ValidationResult<string> {
     return { ok: false, error: "comment_body_too_long" };
   }
   return { ok: true, value };
+}
+
+export function validateTaskPlaceId(value: unknown): ValidationResult<string | null> {
+  if (value === undefined || value === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof value === "string" && value.trim().length === 0) {
+    return { ok: true, value: null };
+  }
+  return validatePlaceId(value);
+}
+
+export function validateTaskAddress(value: unknown): ValidationResult<string | null> {
+  return validatePlaceAddress(value);
+}
+
+export function validateTaskCoordinates(
+  latitude: unknown,
+  longitude: unknown,
+): ValidationResult<{ latitude: number | null; longitude: number | null }> {
+  const result = validatePlaceCoordinates(latitude, longitude);
+  if (!result.ok) {
+    return result;
+  }
+  return { ok: true, value: { latitude: result.value.lat, longitude: result.value.lon } };
 }
 
 export interface ParentValidationInput {

@@ -56,6 +56,7 @@ export interface ViewFiltersDto {
   responsibleIds?: string[];
   tagIds?: string[];
   parentId?: string;
+  placeId?: string;
   rootOnly?: boolean;
   archived?: ArchivedFilter;
   dueFrom?: string;
@@ -696,6 +697,8 @@ export function validateViewFilters(input: unknown): ValidationResult<ViewFilter
     "tags",
     "parent",
     "parentId",
+    "place",
+    "placeId",
     "rootOnly",
     "archived",
     "includeArchived",
@@ -834,6 +837,19 @@ export function validateViewFilters(input: unknown): ValidationResult<ViewFilter
         return fail("filters_invalid");
       }
       const set = setField("parentId", trimmed);
+      if (!set.ok) {
+        return set;
+      }
+    }
+  }
+
+  for (const key of ["place", "placeId"]) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const parsed = parseTrimmedString(input[key], VIEW_ID_MAX_LENGTH);
+      if (parsed === INVALID_STRING) {
+        return fail("filters_invalid");
+      }
+      const set = setField("placeId", parsed === null ? undefined : parsed);
       if (!set.ok) {
         return set;
       }

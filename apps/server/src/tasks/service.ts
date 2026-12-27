@@ -14,7 +14,10 @@ import {
   validatePosition,
   validateTagColor,
   validateTagName,
+  validateTaskAddress,
+  validateTaskCoordinates,
   validateTaskDescription,
+  validateTaskPlaceId,
   validateTaskPriority,
   validateTaskTitle,
   validateViewFilters,
@@ -45,6 +48,7 @@ export type TaskErrorCode =
   | "workspace_not_team"
   | "project_not_found"
   | "task_not_found"
+  | "place_not_found"
   | "column_not_found"
   | "column_in_use"
   | "checklist_not_found"
@@ -130,6 +134,8 @@ export interface TaskListFilterInput {
   readonly tags?: unknown;
   readonly parent?: unknown;
   readonly parentId?: unknown;
+  readonly place?: unknown;
+  readonly placeId?: unknown;
   readonly archived?: unknown;
   readonly includeArchived?: unknown;
   readonly dueFrom?: unknown;
@@ -169,6 +175,10 @@ export interface CreateTaskInput {
   readonly responsible?: unknown;
   readonly responsibleUserId?: unknown;
   readonly parentId?: unknown;
+  readonly placeId?: unknown;
+  readonly address?: unknown;
+  readonly latitude?: unknown;
+  readonly longitude?: unknown;
   readonly tags?: unknown;
   readonly tagIds?: unknown;
   readonly position?: unknown;
@@ -188,6 +198,10 @@ export interface UpdateTaskInput {
   readonly responsible?: unknown;
   readonly responsibleUserId?: unknown;
   readonly parentId?: unknown;
+  readonly placeId?: unknown;
+  readonly address?: unknown;
+  readonly latitude?: unknown;
+  readonly longitude?: unknown;
   readonly tags?: unknown;
   readonly tagIds?: unknown;
   readonly position?: unknown;
@@ -273,6 +287,10 @@ interface TaskRow {
   created_by: string;
   responsible_user_id: string | null;
   parent_id: string | null;
+  place_id: string | null;
+  address: string | null;
+  latitude: number | null;
+  longitude: number | null;
   position: number;
   created_at: string;
   updated_at: string;
@@ -353,7 +371,8 @@ const COLUMN_SELECT =
 const TASK_SELECT =
   "SELECT t.id, t.workspace_id, t.project_id, t.human_id, t.title, t.description, t.column_id, " +
   "t.priority, t.due_date, t.due_time, t.completed_at, t.archived_at, t.created_by, " +
-  "t.responsible_user_id, t.parent_id, t.position, t.created_at, t.updated_at FROM tasks t ";
+  "t.responsible_user_id, t.parent_id, t.place_id, t.address, t.latitude, t.longitude, " +
+  "t.position, t.created_at, t.updated_at FROM tasks t ";
 
 const TAG_SELECT = "SELECT id, workspace_id, name, color, created_at, updated_at FROM tags ";
 
@@ -785,6 +804,15 @@ export class TaskService {
     }
   }
 
+  private assertWorkspacePlace(workspaceId: string, placeId: string): void {
+    const row = this.db
+      .prepare("SELECT 1 AS ok FROM places WHERE id = ? AND workspace_id = ?")
+      .get(placeId, workspaceId);
+    if (!row) {
+      throw new TaskError("place_not_found", 404);
+    }
+  }
+
   private assertColumn(projectId: string, columnId: string): ColumnRow {
     const column = this.getColumnRow(projectId, columnId);
     if (!column) {
@@ -1006,6 +1034,10 @@ export class TaskService {
       assignees: this.loadTaskAssignees(row.id),
       responsible: row.responsible_user_id,
       parentId: this.visibleParentId(userId, row.parent_id),
+      placeId: row.place_id,
+      address: row.address,
+      latitude: row.latitude === null ? null : Number(row.latitude),
+      longitude: row.longitude === null ? null : Number(row.longitude),
       position: Number(row.position),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -1359,6 +1391,9 @@ export class TaskService {
       return false;
     }
     if (filters.parentId !== undefined && row.parent_id !== filters.parentId) {
+      return false;
+    }
+    if (filters.placeId !== undefined && row.place_id !== filters.placeId) {
       return false;
     }
     const archived = filters.archived ?? "active";
@@ -1944,6 +1979,29 @@ export class TaskService {
     };
   }
 
+  listTasksByPlace(
+    userId: string,
+    placeId: string,
+    options: { readonly limit: number; readonly offset: number },
+  ): TaskListResponse {
+    const rows = this.db
+      .prepare(
+        `${TASK_SELECT}JOIN projects p ON p.id = t.project_id ` +
+          "WHERE t.place_id = ? AND t.archived_at IS NULL AND p.archived_at IS NULL " +
+          "ORDER BY t.created_at ASC, t.id ASC",
+      )
+      .all(placeId) as unknown as TaskRow[];
+    const visible = rows.filter((row) => this.taskVisibleToUser(userId, row));
+    const total = visible.length;
+    const page = visible.slice(options.offset, options.offset + options.limit);
+    return {
+      tasks: page.map((row) => this.toTaskDto(userId, row)),
+      total,
+      limit: options.limit,
+      offset: options.offset,
+    };
+  }
+
   createTask(userId: string, projectId: string, input: CreateTaskInput): TaskDto {
     const title = unwrap(validateTaskTitle(input.title));
     const description = unwrap(validateTaskDescription(input.description));
@@ -1965,6 +2023,11 @@ export class TaskService {
     const responsible = rawResponsible === undefined ? null : parseNullableId(rawResponsible);
     const rawParent = input.parentId;
     const parentId = rawParent === undefined ? null : parseNullableId(rawParent);
+    const placeId = input.placeId === undefined ? null : unwrap(validateTaskPlaceId(input.placeId));
+    const address = input.address === undefined ? null : unwrap(validateTaskAddress(input.address));
+    const coordinates = unwrap(validateTaskCoordinates(input.latitude, input.longitude));
+    const latitude = coordinates.latitude;
+    const longitude = coordinates.longitude;
     const rawTags = aliasValue(input.tags, input.tagIds);
     const tagIds = rawTags === undefined ? [] : unwrap(validateIdList(rawTags));
 
@@ -2007,6 +2070,9 @@ export class TaskService {
         this.assertWorkspaceUsers(reloadedProject.workspace_id, [responsible]);
       }
       this.assertWorkspaceTags(reloadedProject.workspace_id, tagIds);
+      if (placeId !== null) {
+        this.assertWorkspacePlace(reloadedProject.workspace_id, placeId);
+      }
       const taskId = randomUUID();
       const humanId = this.nextHumanId(reloadedProject);
       const position = positionInput ?? this.nextTaskPosition(projectId, column.id);
@@ -2015,8 +2081,9 @@ export class TaskService {
         .prepare(
           "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
             "column_id, priority, due_date, due_time, completed_at, archived_at, created_by, " +
-            "responsible_user_id, parent_id, position, created_at, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)",
+            "responsible_user_id, parent_id, place_id, address, latitude, longitude, position, " +
+            "created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .run(
           taskId,
@@ -2032,6 +2099,10 @@ export class TaskService {
           userId,
           responsible,
           parentId,
+          placeId,
+          address,
+          latitude,
+          longitude,
           position,
           now,
           now,
@@ -2059,6 +2130,10 @@ export class TaskService {
         assignees: { from: [], to: onCreate.finalAssigneeIds },
         responsible: { from: null, to: responsible },
         parentId: { from: null, to: parentId },
+        placeId: { from: null, to: placeId },
+        address: { from: null, to: address },
+        latitude: { from: null, to: latitude },
+        longitude: { from: null, to: longitude },
         tags: { from: [], to: tagIds },
       };
       if (Object.keys(onCreate.fieldValues).length > 0) {
@@ -2110,6 +2185,10 @@ export class TaskService {
       let nextDueTime = task.due_time;
       let nextResponsible = task.responsible_user_id;
       let nextParentId = task.parent_id;
+      let nextPlaceId = task.place_id;
+      let nextAddress = task.address;
+      let nextLatitude = task.latitude === null ? null : Number(task.latitude);
+      let nextLongitude = task.longitude === null ? null : Number(task.longitude);
       let nextPosition = Number(task.position);
       let nextArchivedAt = task.archived_at;
       let nextAssignees: string[] | undefined;
@@ -2201,6 +2280,41 @@ export class TaskService {
           hasChanges = true;
         }
       }
+      if (input.placeId !== undefined) {
+        const placeId = unwrap(validateTaskPlaceId(input.placeId));
+        if (placeId !== null) {
+          this.assertWorkspacePlace(project.workspace_id, placeId);
+        }
+        nextPlaceId = placeId;
+        if (nextPlaceId !== task.place_id) {
+          changes.placeId = { from: task.place_id, to: nextPlaceId };
+          hasChanges = true;
+        }
+      }
+      if (input.address !== undefined) {
+        const address = unwrap(validateTaskAddress(input.address));
+        if (address !== task.address) {
+          changes.address = { from: task.address, to: address };
+          nextAddress = address;
+          hasChanges = true;
+        }
+      }
+      if (input.latitude !== undefined || input.longitude !== undefined) {
+        const rawLatitude = input.latitude === undefined ? nextLatitude : input.latitude;
+        const rawLongitude = input.longitude === undefined ? nextLongitude : input.longitude;
+        const coordinates = unwrap(validateTaskCoordinates(rawLatitude, rawLongitude));
+        if (coordinates.latitude !== nextLatitude || coordinates.longitude !== nextLongitude) {
+          if (coordinates.latitude !== nextLatitude) {
+            changes.latitude = { from: nextLatitude, to: coordinates.latitude };
+          }
+          if (coordinates.longitude !== nextLongitude) {
+            changes.longitude = { from: nextLongitude, to: coordinates.longitude };
+          }
+          nextLatitude = coordinates.latitude;
+          nextLongitude = coordinates.longitude;
+          hasChanges = true;
+        }
+      }
       if (input.position !== undefined) {
         nextPosition = unwrap(validatePosition(input.position));
         if (nextPosition !== Number(task.position)) {
@@ -2258,8 +2372,9 @@ export class TaskService {
       this.db
         .prepare(
           "UPDATE tasks SET title = ?, description = ?, column_id = ?, priority = ?, " +
-            "due_date = ?, due_time = ?, responsible_user_id = ?, parent_id = ?, position = ?, " +
-            "archived_at = ?, updated_at = ? WHERE id = ?",
+            "due_date = ?, due_time = ?, responsible_user_id = ?, parent_id = ?, place_id = ?, " +
+            "address = ?, latitude = ?, longitude = ?, position = ?, archived_at = ?, " +
+            "updated_at = ? WHERE id = ?",
         )
         .run(
           nextTitle,
@@ -2270,6 +2385,10 @@ export class TaskService {
           nextDueTime,
           nextResponsible,
           nextParentId,
+          nextPlaceId,
+          nextAddress,
+          nextLatitude,
+          nextLongitude,
           nextPosition,
           nextArchivedAt,
           now,

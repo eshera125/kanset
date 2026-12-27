@@ -11,8 +11,12 @@ const config = loadServerConfig();
 const db = openDatabase(config.databasePath);
 runMigrations(db);
 const registry = new ConnectionRegistry();
-const app = createApp({ db, syncAccessRevoker: registry });
 const gateway = new SyncGateway({ db, registry });
+const app = createApp({
+  db,
+  syncAccessRevoker: registry,
+  onTaskPlaceChanged: (documentName) => gateway.refreshTaskPlace(documentName),
+});
 
 const automationSweepIntervalMs = 60_000;
 const automationsService = new AutomationsService({ db });

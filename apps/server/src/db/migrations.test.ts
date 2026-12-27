@@ -112,6 +112,7 @@ describe("migration runner", () => {
         "task_idempotency_keys",
         "notes",
         "note_links",
+        "places",
       ]) {
         expect(tables).toContain(table);
       }
@@ -393,7 +394,23 @@ describe("migration runner", () => {
           "created_at",
         ]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(11);
+      expect(columnNames(db, "places")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "workspace_id",
+          "name",
+          "address",
+          "lat",
+          "lon",
+          "created_by",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(columnNames(db, "tasks")).toEqual(
+        expect.arrayContaining(["place_id", "address", "latitude", "longitude"]),
+      );
+      expect(migrations[migrations.length - 1]?.version).toBe(12);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -1544,7 +1561,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([10, 11]);
+      expect(upgraded.applied).toEqual([10, 11, 12]);
       expect(
         db
           .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
@@ -1712,6 +1729,147 @@ describe("migration runner", () => {
       expect(count(db, "SELECT COUNT(*) AS count FROM note_links WHERE workspace_id = 'w1'")).toBe(
         0,
       );
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v12 place and task location constraints, cascades and SET NULL references", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W1', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w2', 'W2', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p2', 'w2', 'Two', 'TWO')",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c1', 'w1', 'p1', 'Todo', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c2', 'w2', 'p2', 'Todo', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t1', 'w1', 'p1', 'KAN-1', 'Task', 'c1', 'u1')",
+      );
+
+      run(
+        db,
+        "INSERT INTO places (id, workspace_id, name, address, lat, lon, created_by) " +
+          "VALUES ('pl1', 'w1', 'Office', 'Main street 1', 55.75, 37.62, 'u1')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO places (id, workspace_id, name, lat, lon, created_by) " +
+            "VALUES ('pl-bad-lat', 'w1', 'Bad', 91, 0, 'u1')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO places (id, workspace_id, name, lat, lon, created_by) " +
+            "VALUES ('pl-bad-lon', 'w1', 'Bad', 0, 181, 'u1')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO places (id, workspace_id, name, lat, created_by) " +
+            "VALUES ('pl-bad-pair', 'w1', 'Bad', 10, 'u1')",
+        ),
+      ).toThrow();
+      const longAddress = "a".repeat(501);
+      const longAddressSql =
+        "INSERT INTO places (id, workspace_id, name, address, created_by) " +
+        `VALUES ('pl-bad-address', 'w1', 'Bad', '${longAddress}', 'u1')`;
+      expect(() => run(db, longAddressSql)).toThrow();
+
+      run(
+        db,
+        "INSERT INTO places (id, workspace_id, name, created_by) " +
+          "VALUES ('pl2', 'w2', 'Other', 'u1')",
+      );
+
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+            "created_by, place_id) VALUES ('t-bad', 'w1', 'p1', 'KAN-BAD', 'Bad', 'c1', " +
+            "'u1', 'pl2')",
+        ),
+      ).toThrow(/FOREIGN KEY constraint failed/);
+      expect(() => run(db, "UPDATE tasks SET place_id = 'pl2' WHERE id = 't1'")).toThrow(
+        /FOREIGN KEY constraint failed/,
+      );
+      expect(() => run(db, "UPDATE tasks SET latitude = 10 WHERE id = 't1'")).toThrow();
+      expect(() =>
+        run(db, "UPDATE tasks SET latitude = 91, longitude = 0 WHERE id = 't1'"),
+      ).toThrow();
+      const updateLongAddressSql =
+        "UPDATE tasks SET address = '" + longAddress + "' WHERE id = 't1'";
+      expect(() => run(db, updateLongAddressSql)).toThrow();
+
+      run(
+        db,
+        "UPDATE tasks SET place_id = 'pl1', address = 'Main street 1', latitude = 55.75, " +
+          "longitude = 37.62 WHERE id = 't1'",
+      );
+      const locatedRow = db
+        .prepare("SELECT place_id, address, latitude, longitude FROM tasks WHERE id = 't1'")
+        .get();
+      expect(locatedRow).toEqual({
+        place_id: "pl1",
+        address: "Main street 1",
+        latitude: 55.75,
+        longitude: 37.62,
+      });
+
+      expect(() => run(db, "UPDATE places SET workspace_id = 'w2' WHERE id = 'pl1'")).toThrow(
+        /FOREIGN KEY constraint failed/,
+      );
+      expect(db.prepare("SELECT workspace_id FROM places WHERE id = 'pl1'").get()).toEqual({
+        workspace_id: "w1",
+      });
+
+      run(db, "UPDATE places SET workspace_id = 'w1' WHERE id = 'pl2'");
+      expect(db.prepare("SELECT workspace_id FROM places WHERE id = 'pl2'").get()).toEqual({
+        workspace_id: "w1",
+      });
+
+      run(db, "DELETE FROM places WHERE id = 'pl1'");
+      const clearedRow = db.prepare("SELECT place_id FROM tasks WHERE id = 't1'").get();
+      expect(clearedRow).toEqual({ place_id: null });
+
+      run(
+        db,
+        "INSERT INTO places (id, workspace_id, name, created_by) " +
+          "VALUES ('pl3', 'w1', 'Kept', 'u1')",
+      );
+      run(db, "DELETE FROM workspaces WHERE id = 'w1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM places WHERE workspace_id = 'w1'")).toBe(0);
     } finally {
       db.close();
     }

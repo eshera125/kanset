@@ -1,14 +1,143 @@
 import { loadDatabaseConfig } from "./db/config";
 
+export type GeocoderProvider = "photon" | "nominatim";
+
+export interface MapsConfig {
+  readonly enabled: boolean;
+  readonly geocoderEnabled: boolean;
+  readonly geocoderUrl: string | null;
+  readonly geocoderProvider: GeocoderProvider;
+  readonly tilesUrl: string | null;
+  readonly geocoderTimeoutMs: number;
+  readonly geocoderCacheTtlMs: number;
+  readonly geocoderCacheMaxEntries: number;
+}
+
 export interface ServerConfig {
   readonly port: number;
   readonly databasePath: string;
+  readonly maps: MapsConfig;
 }
+
+export const DEFAULT_GEOCODER_TIMEOUT_MS = 4000;
+export const DEFAULT_GEOCODER_CACHE_TTL_MS = 300_000;
+export const DEFAULT_GEOCODER_CACHE_MAX_ENTRIES = 200;
+
+const parseBooleanEnv = (raw: string | undefined, name: string): boolean | undefined => {
+  if (raw === undefined || raw.trim().length === 0) {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1" || normalized === "yes") {
+    return true;
+  }
+  if (normalized === "false" || normalized === "0" || normalized === "no") {
+    return false;
+  }
+  throw new Error(`Invalid ${name}: ${raw}`);
+};
+
+const parseOptionalUrl = (raw: string | undefined, name: string): string | null => {
+  if (raw === undefined || raw.trim().length === 0) {
+    return null;
+  }
+  const value = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`Invalid ${name}: invalid URL`);
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.hostname.length === 0
+  ) {
+    throw new Error(`Invalid ${name}: expected http or https URL`);
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new Error(`Invalid ${name}: URL must not include credentials`);
+  }
+  if (
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0 ||
+    value.includes("?") ||
+    value.includes("#")
+  ) {
+    throw new Error(`Invalid ${name}: URL must not include query or fragment`);
+  }
+  return value.replace(/\/+$/, "");
+};
+
+const parseIntegerEnv = (
+  raw: string | undefined,
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number => {
+  if (raw === undefined || raw.trim().length === 0) {
+    return fallback;
+  }
+  if (!/^-?\d+$/.test(raw.trim())) {
+    throw new Error(`Invalid ${name}: ${raw}`);
+  }
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`Invalid ${name}: ${raw}`);
+  }
+  return value;
+};
+
+const parseGeocoderProvider = (raw: string | undefined): GeocoderProvider => {
+  if (raw === undefined || raw.trim().length === 0) {
+    return "photon";
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "photon" || normalized === "nominatim") {
+    return normalized;
+  }
+  throw new Error(`Invalid KANSET_GEOCODER_PROVIDER: ${raw}`);
+};
+
+export const loadMapsConfig = (env: NodeJS.ProcessEnv = process.env): MapsConfig => {
+  const geocoderUrl = parseOptionalUrl(env.KANSET_GEOCODER_URL, "KANSET_GEOCODER_URL");
+  const tilesUrl = parseOptionalUrl(env.KANSET_MAP_TILES_URL, "KANSET_MAP_TILES_URL");
+  const explicitEnabled = parseBooleanEnv(env.KANSET_MAPS_ENABLED, "KANSET_MAPS_ENABLED");
+  const enabled = explicitEnabled ?? (geocoderUrl !== null || tilesUrl !== null);
+  return {
+    enabled,
+    geocoderEnabled: enabled && geocoderUrl !== null,
+    geocoderUrl,
+    geocoderProvider: parseGeocoderProvider(env.KANSET_GEOCODER_PROVIDER),
+    tilesUrl,
+    geocoderTimeoutMs: parseIntegerEnv(
+      env.KANSET_GEOCODER_TIMEOUT_MS,
+      "KANSET_GEOCODER_TIMEOUT_MS",
+      DEFAULT_GEOCODER_TIMEOUT_MS,
+      100,
+      30_000,
+    ),
+    geocoderCacheTtlMs: parseIntegerEnv(
+      env.KANSET_GEOCODER_CACHE_TTL_MS,
+      "KANSET_GEOCODER_CACHE_TTL_MS",
+      DEFAULT_GEOCODER_CACHE_TTL_MS,
+      0,
+      86_400_000,
+    ),
+    geocoderCacheMaxEntries: parseIntegerEnv(
+      env.KANSET_GEOCODER_CACHE_MAX_ENTRIES,
+      "KANSET_GEOCODER_CACHE_MAX_ENTRIES",
+      DEFAULT_GEOCODER_CACHE_MAX_ENTRIES,
+      1,
+      10_000,
+    ),
+  };
+};
 
 export const loadServerConfig = (env: NodeJS.ProcessEnv = process.env): ServerConfig => {
   const port = Number(env.PORT ?? 3000);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new Error(`Invalid PORT: ${env.PORT}`);
   }
-  return { port, databasePath: loadDatabaseConfig(env).path };
+  return { port, databasePath: loadDatabaseConfig(env).path, maps: loadMapsConfig(env) };
 };

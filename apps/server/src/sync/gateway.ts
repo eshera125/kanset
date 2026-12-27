@@ -506,6 +506,43 @@ export class SyncGateway {
     return result;
   }
 
+  refreshTaskPlace(documentName: string): boolean {
+    if (this.destroyed) {
+      return false;
+    }
+    const parsed = parseDocumentName(documentName);
+    if (!parsed || parsed.kind !== "task") {
+      return false;
+    }
+    const document = this.hocuspocus.documents.get(documentName);
+    if (!document) {
+      return false;
+    }
+    const changed = this.materializer.normalizeTaskPlaceId(parsed.id, document).changed;
+    if (!changed) {
+      return false;
+    }
+    if (!this.pendingWrites.has(documentName)) {
+      this.acceptedDocumentStates.set(documentName, Y.encodeStateAsUpdate(document));
+      return true;
+    }
+    const accepted = this.acceptedDocumentStates.get(documentName);
+    if (accepted && accepted.length > 0) {
+      const baseline = new Y.Doc();
+      try {
+        Y.applyUpdate(baseline, accepted);
+        if (this.materializer.normalizeTaskPlaceId(parsed.id, baseline).changed) {
+          this.acceptedDocumentStates.set(documentName, Y.encodeStateAsUpdate(baseline));
+        }
+      } catch {
+        // ignore corrupted cached baseline
+      } finally {
+        baseline.destroy();
+      }
+    }
+    return true;
+  }
+
   private async authenticate(payload: AuthenticatePayload): Promise<SyncConnectionContext> {
     const resolved = resolveSessionToken(payload.token, payload.requestHeaders);
     if (!resolved) {
@@ -1051,7 +1088,11 @@ export class SyncGateway {
           this.clearPendingWrite(documentName, pending);
           return;
         }
-        taskFieldsNormalized = normalized.changed;
+        const locationNormalized = this.materializer.normalizeTaskLocationFields(
+          access.documentId,
+          mergedDoc,
+        ).changed;
+        taskFieldsNormalized = normalized.changed || locationNormalized;
         taskFieldValuesNormalized = this.materializer.normalizeTaskFieldValues(
           access.documentId,
           mergedDoc,

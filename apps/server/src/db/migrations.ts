@@ -1074,4 +1074,78 @@ export const migrations: readonly Migration[] = [
       END;
     `,
   },
+  {
+    version: 12,
+    name: "places_and_task_locations",
+    sql: `
+      CREATE TABLE places (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 200),
+        address TEXT CHECK (address IS NULL OR length(address) <= 500),
+        lat REAL CHECK (lat IS NULL OR (lat >= -90 AND lat <= 90)),
+        lon REAL CHECK (lon IS NULL OR (lon >= -180 AND lon <= 180)),
+        created_by TEXT NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        CHECK ((lat IS NULL AND lon IS NULL) OR (lat IS NOT NULL AND lon IS NOT NULL)),
+        UNIQUE (workspace_id, id)
+      );
+
+      CREATE INDEX idx_places_workspace_id ON places (workspace_id);
+      CREATE INDEX idx_places_workspace_created ON places (workspace_id, created_at, id);
+      CREATE INDEX idx_places_created_by ON places (created_by);
+
+      ALTER TABLE tasks ADD COLUMN place_id TEXT REFERENCES places (id) ON DELETE SET NULL;
+      ALTER TABLE tasks ADD COLUMN address TEXT
+        CHECK (address IS NULL OR length(address) <= 500);
+      ALTER TABLE tasks ADD COLUMN latitude REAL
+        CHECK (latitude IS NULL OR (latitude >= -90 AND latitude <= 90));
+      ALTER TABLE tasks ADD COLUMN longitude REAL
+        CHECK (longitude IS NULL OR (longitude >= -180 AND longitude <= 180));
+
+      CREATE INDEX idx_tasks_place_id ON tasks (place_id);
+
+      CREATE TRIGGER trg_tasks_check_place_insert
+      BEFORE INSERT ON tasks
+      WHEN NEW.place_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM places WHERE id = NEW.place_id AND workspace_id = NEW.workspace_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_tasks_check_place_update
+      BEFORE UPDATE OF workspace_id, place_id ON tasks
+      WHEN NEW.place_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM places WHERE id = NEW.place_id AND workspace_id = NEW.workspace_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_places_check_workspace_update
+      BEFORE UPDATE OF workspace_id ON places
+      WHEN NEW.workspace_id <> OLD.workspace_id AND EXISTS (
+        SELECT 1 FROM tasks WHERE place_id = OLD.id AND workspace_id <> NEW.workspace_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_tasks_check_coordinates_insert
+      BEFORE INSERT ON tasks
+      WHEN (NEW.latitude IS NULL) <> (NEW.longitude IS NULL)
+      BEGIN
+        SELECT RAISE(ABORT, 'tasks latitude and longitude must be set together');
+      END;
+
+      CREATE TRIGGER trg_tasks_check_coordinates_update
+      BEFORE UPDATE OF latitude, longitude ON tasks
+      WHEN (NEW.latitude IS NULL) <> (NEW.longitude IS NULL)
+      BEGIN
+        SELECT RAISE(ABORT, 'tasks latitude and longitude must be set together');
+      END;
+    `,
+  },
 ];

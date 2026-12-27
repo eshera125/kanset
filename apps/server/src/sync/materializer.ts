@@ -9,6 +9,8 @@ import {
   validateNoteTitle,
   validateParent,
   validateProjectFieldSettingInput,
+  validateTaskAddress,
+  validateTaskCoordinates,
 } from "@kanset/shared";
 import * as Y from "yjs";
 import { AutomationEngine, type AutomationExecutionResult } from "../automations/engine";
@@ -428,6 +430,10 @@ interface TaskRow {
   created_by: string;
   responsible_user_id: string | null;
   parent_id: string | null;
+  place_id: string | null;
+  address: string | null;
+  latitude: number | null;
+  longitude: number | null;
   position: number;
   created_at: string;
   updated_at: string;
@@ -1156,7 +1162,8 @@ export class SyncMaterializer {
       .prepare(
         "SELECT id, project_id, workspace_id, human_id, title, description, column_id, " +
           "priority, due_date, due_time, completed_at, archived_at, created_by, " +
-          "responsible_user_id, parent_id, position, created_at, updated_at " +
+          "responsible_user_id, parent_id, place_id, address, latitude, longitude, position, " +
+          "created_at, updated_at " +
           "FROM tasks WHERE id = ?",
       )
       .get(id) as unknown as TaskRow | undefined;
@@ -1345,6 +1352,138 @@ export class SyncMaterializer {
       }
     }, "hydrate");
     return { valid: true, changed };
+  }
+
+  normalizeTaskPlaceId(taskId: string, doc: Y.Doc): { readonly changed: boolean } {
+    const task = this.getTask(taskId);
+    if (!task) {
+      return { changed: false };
+    }
+    const workspace = this.getWorkspace(task.workspace_id);
+    if (!workspace || workspace.kind !== "team") {
+      return { changed: false };
+    }
+    const fields = sharedMap(doc, "fields");
+    if (!fields) {
+      return { changed: false };
+    }
+    const hasPlaceIdAlias = fields.has("place_id");
+    const target = task.place_id;
+    const needsValueSet = fields.get("placeId") !== target;
+    if (!hasPlaceIdAlias && !needsValueSet) {
+      return { changed: false };
+    }
+    doc.transact(() => {
+      if (hasPlaceIdAlias) {
+        fields.delete("place_id");
+      }
+      if (needsValueSet) {
+        fields.set("placeId", target);
+      }
+    }, "hydrate");
+    return { changed: true };
+  }
+
+  normalizeTaskLocationFields(taskId: string, doc: Y.Doc): { readonly changed: boolean } {
+    const task = this.getTask(taskId);
+    if (!task) {
+      return { changed: false };
+    }
+    const workspace = this.getWorkspace(task.workspace_id);
+    if (!workspace || workspace.kind !== "team") {
+      return { changed: false };
+    }
+    const fields = sharedMap(doc, "fields");
+    if (!fields) {
+      return { changed: false };
+    }
+
+    const deletes: string[] = [];
+    const updates: [string, string | number | null][] = [];
+
+    const hasPlaceId = fields.has("placeId");
+    const hasPlaceIdAlias = fields.has("place_id");
+    if (hasPlaceId || hasPlaceIdAlias) {
+      const rawPlaceId =
+        hasPlaceId && fields.get("placeId") !== undefined
+          ? fields.get("placeId")
+          : fields.get("place_id");
+      const resolved = this.resolveTaskPlaceId(task.workspace_id, rawPlaceId);
+      if (hasPlaceIdAlias) {
+        deletes.push("place_id");
+      }
+      if (!hasPlaceId || fields.get("placeId") !== resolved) {
+        updates.push(["placeId", resolved]);
+      }
+    } else {
+      updates.push(["placeId", task.place_id]);
+    }
+
+    if (fields.has("address")) {
+      const addressResult = validateTaskAddress(fields.get("address"));
+      const targetAddress = addressResult.ok ? addressResult.value : task.address;
+      if (fields.get("address") !== targetAddress) {
+        updates.push(["address", targetAddress]);
+      }
+    } else {
+      updates.push(["address", task.address]);
+    }
+
+    const hasLatitude = fields.has("latitude");
+    const hasLatAlias = fields.has("lat");
+    const hasLongitude = fields.has("longitude");
+    const hasLonAlias = fields.has("lon");
+    const hasAnyLatitude = hasLatitude || hasLatAlias;
+    const hasAnyLongitude = hasLongitude || hasLonAlias;
+    if (hasAnyLatitude || hasAnyLongitude) {
+      let rawLatitude: unknown = task.latitude;
+      if (hasAnyLatitude) {
+        rawLatitude =
+          hasLatitude && fields.get("latitude") !== undefined
+            ? fields.get("latitude")
+            : fields.get("lat");
+      }
+      let rawLongitude: unknown = task.longitude;
+      if (hasAnyLongitude) {
+        rawLongitude =
+          hasLongitude && fields.get("longitude") !== undefined
+            ? fields.get("longitude")
+            : fields.get("lon");
+      }
+      const coordinateResult = validateTaskCoordinates(rawLatitude, rawLongitude);
+      const targetLatitude = coordinateResult.ok ? coordinateResult.value.latitude : task.latitude;
+      const targetLongitude = coordinateResult.ok
+        ? coordinateResult.value.longitude
+        : task.longitude;
+      if (hasLatAlias) {
+        deletes.push("lat");
+      }
+      if (hasLonAlias) {
+        deletes.push("lon");
+      }
+      if (!hasLatitude || fields.get("latitude") !== targetLatitude) {
+        updates.push(["latitude", targetLatitude]);
+      }
+      if (!hasLongitude || fields.get("longitude") !== targetLongitude) {
+        updates.push(["longitude", targetLongitude]);
+      }
+    } else {
+      updates.push(["latitude", task.latitude]);
+      updates.push(["longitude", task.longitude]);
+    }
+
+    if (deletes.length === 0 && updates.length === 0) {
+      return { changed: false };
+    }
+    doc.transact(() => {
+      for (const key of deletes) {
+        fields.delete(key);
+      }
+      for (const [key, value] of updates) {
+        fields.set(key, value);
+      }
+    }, "hydrate");
+    return { changed: true };
   }
 
   normalizeProjectFieldSettings(projectId: string, doc: Y.Doc): { readonly changed: boolean } {
@@ -1630,6 +1769,20 @@ export class SyncMaterializer {
       .prepare("SELECT 1 AS ok FROM columns WHERE id = ? AND project_id = ?")
       .get(columnId, projectId);
     return row !== undefined;
+  }
+
+  private resolveTaskPlaceId(workspaceId: string, raw: unknown): string | null {
+    if (typeof raw !== "string") {
+      return null;
+    }
+    const candidate = raw.trim();
+    if (candidate.length === 0) {
+      return null;
+    }
+    const row = this.db
+      .prepare("SELECT 1 AS ok FROM places WHERE id = ? AND workspace_id = ?")
+      .get(candidate, workspaceId);
+    return row !== undefined ? candidate : null;
   }
 
   hydrateDocument(
@@ -2348,8 +2501,23 @@ export class SyncMaterializer {
           "responsible_user_id",
         );
         setField("parentId", task.parent_id, "parent_id");
+        setField("placeId", task.place_id, "place_id");
+        setField("address", task.address);
+        setField("latitude", task.latitude, "lat");
+        setField("longitude", task.longitude, "lon");
         setField("position", Number(task.position));
         setField("createdAt", task.created_at, "created_at");
+        const locationDefaults: readonly [string, unknown, readonly string[]][] = [
+          ["placeId", task.place_id, ["place_id"]],
+          ["address", task.address, []],
+          ["latitude", task.latitude, ["lat"]],
+          ["longitude", task.longitude, ["lon"]],
+        ];
+        for (const [key, value, aliases] of locationDefaults) {
+          if (!fields.has(key) && !aliases.some((alias) => fields.has(alias))) {
+            fields.set(key, value);
+          }
+        }
       }
 
       if (!doc.share.has("assignees")) {
@@ -2925,6 +3093,10 @@ export class SyncMaterializer {
           ["archivedAt", task.archived_at, ["archived_at", "archived"], archivedNorm],
           ["responsible", task.responsible_user_id, ["responsibleUserId", "responsible_user_id"]],
           ["parentId", task.parent_id, ["parent_id"]],
+          ["placeId", task.place_id, ["place_id"]],
+          ["address", task.address, []],
+          ["latitude", task.latitude, ["lat"]],
+          ["longitude", task.longitude, ["lon"]],
           ["position", Number(task.position), []],
         ];
         for (const [key, sqliteVal, aliases, norm] of fieldSpecs) {
@@ -4115,13 +4287,26 @@ export class SyncMaterializer {
           parentId = parentCandidate;
         }
       }
+      const placeId = this.resolveTaskPlaceId(
+        project.workspace_id,
+        pick(fields, "placeId", "place_id"),
+      );
+      const addressResult = validateTaskAddress(fields.address);
+      const address = addressResult.ok ? addressResult.value : null;
+      const coordinateResult = validateTaskCoordinates(
+        pick(fields, "latitude", "lat"),
+        pick(fields, "longitude", "lon"),
+      );
+      const latitude = coordinateResult.ok ? coordinateResult.value.latitude : null;
+      const longitude = coordinateResult.ok ? coordinateResult.value.longitude : null;
       const createdAt = timestampValue(pick(fields, "createdAt", "created_at")) ?? timestamp;
       this.db
         .prepare(
           "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
             "column_id, priority, due_date, due_time, completed_at, archived_at, created_by, " +
-            "responsible_user_id, parent_id, position, created_at, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "responsible_user_id, parent_id, place_id, address, latitude, longitude, position, " +
+            "created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .run(
           taskId,
@@ -4139,6 +4324,10 @@ export class SyncMaterializer {
           createdBy,
           responsible,
           parentId,
+          placeId,
+          address,
+          latitude,
+          longitude,
           intValue(fields.position) ?? 0,
           createdAt,
           timestamp,
@@ -4291,6 +4480,34 @@ export class SyncMaterializer {
         }
         sets.push("parent_id = ?");
         values.push(parentId);
+      }
+      if (has(fields, "placeId") || has(fields, "place_id")) {
+        const placeId = this.resolveTaskPlaceId(
+          task.workspace_id,
+          pick(fields, "placeId", "place_id"),
+        );
+        sets.push("place_id = ?");
+        values.push(placeId);
+      }
+      if (has(fields, "address")) {
+        const addressResult = validateTaskAddress(fields.address);
+        if (addressResult.ok) {
+          sets.push("address = ?");
+          values.push(addressResult.value);
+        }
+      }
+      const hasLatitude = has(fields, "latitude") || has(fields, "lat");
+      const hasLongitude = has(fields, "longitude") || has(fields, "lon");
+      if (hasLatitude || hasLongitude) {
+        const rawLatitude = hasLatitude ? pick(fields, "latitude", "lat") : task.latitude;
+        const rawLongitude = hasLongitude ? pick(fields, "longitude", "lon") : task.longitude;
+        const coordinateResult = validateTaskCoordinates(rawLatitude, rawLongitude);
+        if (coordinateResult.ok) {
+          sets.push("latitude = ?");
+          values.push(coordinateResult.value.latitude);
+          sets.push("longitude = ?");
+          values.push(coordinateResult.value.longitude);
+        }
       }
       if (has(fields, "position")) {
         const position = intValue(fields.position);

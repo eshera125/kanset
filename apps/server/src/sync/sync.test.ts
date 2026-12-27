@@ -9,6 +9,7 @@ import {
   NOTE_TITLE_MAX_LENGTH,
   type GroupDto,
   type NoteDto,
+  type PlaceDto,
   type ProjectDto,
   type ProjectRoleDto,
   type SavedViewDto,
@@ -65,7 +66,6 @@ const setup = async (options?: {
   const clock = { current: new Date("2026-03-01T00:00:00.000Z") };
   const now = () => clock.current;
   const registry = new ConnectionRegistry();
-  const app = createApp({ db, now, syncAccessRevoker: registry });
   const materializer = options?.createMaterializer?.(db, now);
   const gateway = new SyncGateway({
     db,
@@ -74,6 +74,12 @@ const setup = async (options?: {
     debounce: options?.debounce,
     persistence: options?.persistence,
     materializer,
+  });
+  const app = createApp({
+    db,
+    now,
+    syncAccessRevoker: registry,
+    onTaskPlaceChanged: (documentName) => gateway.refreshTaskPlace(documentName),
   });
   const server = createServer();
   server.on("upgrade", (request, socket, head) => gateway.handleUpgrade(request, socket, head));
@@ -236,6 +242,20 @@ const createTask = async (
   const response = await app.request(`/api/projects/${projectId}/tasks`, jsonRequest(body, token));
   expect(response.status).toBe(201);
   return ((await response.json()) as { task: TaskDto }).task;
+};
+
+const createPlace = async (
+  app: App,
+  token: string,
+  workspaceId: string,
+  body: Record<string, unknown>,
+): Promise<PlaceDto> => {
+  const response = await app.request(
+    `/api/workspaces/${workspaceId}/places`,
+    jsonRequest(body, token),
+  );
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { place: PlaceDto }).place;
 };
 
 const createGroup = async (
@@ -4758,5 +4778,474 @@ describe("sync notes ACL, materialization and backlinks", () => {
     expect(rebuilt.skipped).toEqual([]);
     expect(noteRow(context.db, rebuildNote.id)?.body).toBe("");
     expect(noteLinkCount(context.db, rebuildNote.id, "task", task.id)).toBe(0);
+  });
+});
+
+describe("sync task place and location fields", () => {
+  it("materializes placeId, address and coordinates from REST and WS and rebuilds safely", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const otherTeam = await createTeam(context.app, owner.token, "Other team");
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Location project",
+      prefix: "LOC",
+    });
+    const place = await createPlace(context.app, owner.token, team.id, {
+      name: "Warehouse",
+      address: "Warehouse 1",
+      lat: 55.75,
+      lon: 37.62,
+    });
+    const foreignPlace = await createPlace(context.app, owner.token, otherTeam.id, {
+      name: "Foreign",
+    });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Located task",
+      placeId: place.id,
+      address: "Dock 1",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+
+    const decodeTaskFields = (taskId: string): Record<string, unknown> => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${taskId}`) as { state: Uint8Array } | undefined;
+      if (!row) {
+        throw new Error("missing task snapshot");
+      }
+      const snapshot = new Y.Doc();
+      Y.applyUpdate(snapshot, row.state);
+      const fields = snapshot.getMap("fields");
+      const values = {
+        placeId: fields.get("placeId"),
+        address: fields.get("address"),
+        latitude: fields.get("latitude"),
+        longitude: fields.get("longitude"),
+      };
+      snapshot.destroy();
+      return values;
+    };
+
+    expect(decodeTaskFields(task.id)).toEqual({
+      placeId: place.id,
+      address: "Dock 1",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+
+    const client = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => client.doc.getMap("fields").get("placeId") === place.id);
+    expect(client.doc.getMap("fields").get("address")).toBe("Dock 1");
+    expect(client.doc.getMap("fields").get("latitude")).toBe(55.75);
+    expect(client.doc.getMap("fields").get("longitude")).toBe(37.62);
+
+    client.doc.getMap("fields").set("placeId", foreignPlace.id);
+    client.doc.getMap("fields").set("address", "WS dock");
+    client.doc.getMap("fields").set("latitude", 10);
+    client.doc.getMap("fields").set("longitude", 20);
+    await waitFor(() => {
+      const row = context.db
+        .prepare("SELECT place_id, address, latitude, longitude FROM tasks WHERE id = ?")
+        .get(task.id) as Record<string, unknown> | undefined;
+      return (
+        row !== undefined &&
+        row.place_id === null &&
+        row.address === "WS dock" &&
+        row.latitude === 10 &&
+        row.longitude === 20
+      );
+    });
+    expect(
+      context.db
+        .prepare("SELECT place_id, address, latitude, longitude FROM tasks WHERE id = ?")
+        .get(task.id),
+    ).toEqual({
+      place_id: null,
+      address: "WS dock",
+      latitude: 10,
+      longitude: 20,
+    });
+    expect(decodeTaskFields(task.id)).toEqual({
+      placeId: null,
+      address: "WS dock",
+      latitude: 10,
+      longitude: 20,
+    });
+    await waitFor(() => client.doc.getMap("fields").get("placeId") === null);
+
+    const rebuiltForeign = context.gateway.rebuildAll();
+    expect(rebuiltForeign.skipped).toEqual([]);
+    expect(
+      (
+        context.db.prepare("SELECT place_id FROM tasks WHERE id = ?").get(task.id) as {
+          place_id: string | null;
+        }
+      ).place_id,
+    ).toBeNull();
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    const patchRes = await context.app.request(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({
+        placeId: place.id,
+        address: "REST dock",
+        latitude: -12.5,
+        longitude: 130.1,
+      }),
+    });
+    expect(patchRes.status).toBe(200);
+    expect(decodeTaskFields(task.id)).toEqual({
+      placeId: place.id,
+      address: "REST dock",
+      latitude: -12.5,
+      longitude: 130.1,
+    });
+
+    context.db.prepare("DELETE FROM tasks WHERE id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(
+      context.db
+        .prepare("SELECT place_id, address, latitude, longitude FROM tasks WHERE id = ?")
+        .get(task.id),
+    ).toEqual({
+      place_id: place.id,
+      address: "REST dock",
+      latitude: -12.5,
+      longitude: 130.1,
+    });
+
+    const deleteClient = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => deleteClient.doc.getMap("fields").get("placeId") === place.id);
+
+    const deleteRes = await context.app.request(`/api/places/${place.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(deleteRes.status).toBe(200);
+    expect(decodeTaskFields(task.id).placeId).toBeNull();
+    expect(
+      (
+        context.db.prepare("SELECT place_id FROM tasks WHERE id = ?").get(task.id) as {
+          place_id: string | null;
+        }
+      ).place_id,
+    ).toBeNull();
+    await waitFor(() => deleteClient.doc.getMap("fields").get("placeId") === null);
+
+    deleteClient.doc.getMap("fields").set("address", "WS after delete");
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT address FROM tasks WHERE id = ?").get(task.id) as
+            { address: string | null } | undefined
+        )?.address === "WS after delete",
+    );
+    expect(deleteClient.doc.getMap("fields").get("placeId")).toBeNull();
+    expect(deleteClient.doc.getMap("fields").get("address")).toBe("WS after delete");
+    expect(
+      context.db.prepare("SELECT place_id, address FROM tasks WHERE id = ?").get(task.id),
+    ).toEqual({
+      place_id: null,
+      address: "WS after delete",
+    });
+
+    deleteClient.provider.destroy();
+    deleteClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("clears stale live placeId when REST changes place and deletes the new place while connected", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Stale place project",
+      prefix: "STL",
+    });
+    const placeA = await createPlace(context.app, owner.token, team.id, { name: "Place A" });
+    const placeB = await createPlace(context.app, owner.token, team.id, { name: "Place B" });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Stale place task",
+      placeId: placeA.id,
+    });
+
+    const decodeTaskPlaceId = (taskId: string): unknown => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${taskId}`) as { state: Uint8Array } | undefined;
+      if (!row) {
+        throw new Error("missing task snapshot");
+      }
+      const snapshot = new Y.Doc();
+      Y.applyUpdate(snapshot, row.state);
+      const placeId = snapshot.getMap("fields").get("placeId");
+      snapshot.destroy();
+      return placeId;
+    };
+
+    const client = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => client.doc.getMap("fields").get("placeId") === placeA.id);
+
+    const patchRes = await context.app.request(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ placeId: placeB.id }),
+    });
+    expect(patchRes.status).toBe(200);
+    expect(decodeTaskPlaceId(task.id)).toBe(placeB.id);
+    expect(client.doc.getMap("fields").get("placeId")).toBe(placeA.id);
+
+    const clientUpdates: unknown[] = [];
+    const onClientUpdate = (): void => {
+      clientUpdates.push(client.doc.getMap("fields").get("placeId"));
+    };
+    client.doc.on("update", onClientUpdate);
+
+    const deleteRes = await context.app.request(`/api/places/${placeB.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(deleteRes.status).toBe(200);
+    await waitFor(() => client.doc.getMap("fields").get("placeId") === null);
+    expect(clientUpdates).toContain(null);
+    client.doc.off("update", onClientUpdate);
+
+    expect(decodeTaskPlaceId(task.id)).toBeNull();
+    expect(
+      (
+        context.db.prepare("SELECT place_id FROM tasks WHERE id = ?").get(task.id) as {
+          place_id: string | null;
+        }
+      ).place_id,
+    ).toBeNull();
+
+    const getRes = await context.app.request(`/api/tasks/${task.id}`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as { task: TaskDto };
+    expect(getBody.task.placeId).toBeNull();
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("normalizes invalid WS address and coordinates before saving snapshot and rebuildAll", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Location normalization",
+      prefix: "LNM",
+    });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial task",
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+
+    const decodeTaskLocation = (taskId: string): Record<string, unknown> => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${taskId}`) as { state: Uint8Array } | undefined;
+      if (!row) {
+        throw new Error("missing task snapshot");
+      }
+      const snapshot = new Y.Doc();
+      Y.applyUpdate(snapshot, row.state);
+      const fields = snapshot.getMap("fields");
+      const values = {
+        address: fields.get("address"),
+        latitude: fields.get("latitude"),
+        longitude: fields.get("longitude"),
+        lat: fields.get("lat"),
+        lon: fields.get("lon"),
+      };
+      snapshot.destroy();
+      return values;
+    };
+
+    const client = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => client.doc.getMap("fields").get("address") === "Original address");
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("address", "a".repeat(501));
+      client.doc.getMap("fields").set("latitude", 95);
+      client.doc.getMap("fields").set("longitude", 190);
+      client.doc.getMap("fields").set("lat", 12);
+      client.doc.getMap("fields").set("lon", 34);
+      client.doc.getMap("fields").set("title", "Updated title");
+    });
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+            { title: string } | undefined
+        )?.title === "Updated title",
+    );
+    await waitFor(() => client.doc.getMap("fields").get("address") === "Original address");
+    await waitFor(
+      () =>
+        client.doc.getMap("fields").get("latitude") === 55.75 &&
+        client.doc.getMap("fields").get("longitude") === 37.62 &&
+        client.doc.getMap("fields").get("lat") === undefined &&
+        client.doc.getMap("fields").get("lon") === undefined,
+    );
+    expect(decodeTaskLocation(task.id)).toEqual({
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+      lat: undefined,
+      lon: undefined,
+    });
+
+    // Incomplete coordinate pair is also reverted to the saved SQLite values.
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("latitude", null);
+      client.doc.getMap("fields").set("title", "After incomplete coords");
+    });
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+            { title: string } | undefined
+        )?.title === "After incomplete coords",
+    );
+    await waitFor(() => client.doc.getMap("fields").get("latitude") === 55.75);
+    expect(decodeTaskLocation(task.id)).toEqual({
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+      lat: undefined,
+      lon: undefined,
+    });
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    context.db.prepare("DELETE FROM tasks WHERE id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(
+      context.db
+        .prepare("SELECT title, address, latitude, longitude FROM tasks WHERE id = ?")
+        .get(task.id),
+    ).toEqual({
+      title: "After incomplete coords",
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+  });
+
+  it("restores deleted WS location keys across live doc, snapshot and rebuildAll", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Location delete",
+      prefix: "LDL",
+    });
+    const place = await createPlace(context.app, owner.token, team.id, {
+      name: "HQ",
+      address: "HQ 1",
+      lat: 55.75,
+      lon: 37.62,
+    });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial task",
+      placeId: place.id,
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+
+    const decodeTaskLocation = (taskId: string): Record<string, unknown> => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${taskId}`) as { state: Uint8Array } | undefined;
+      if (!row) {
+        throw new Error("missing task snapshot");
+      }
+      const snapshot = new Y.Doc();
+      Y.applyUpdate(snapshot, row.state);
+      const fields = snapshot.getMap("fields");
+      const values = {
+        placeId: fields.get("placeId"),
+        address: fields.get("address"),
+        latitude: fields.get("latitude"),
+        longitude: fields.get("longitude"),
+      };
+      snapshot.destroy();
+      return values;
+    };
+
+    const client = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => client.doc.getMap("fields").get("placeId") === place.id);
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").delete("placeId");
+      client.doc.getMap("fields").delete("address");
+      client.doc.getMap("fields").delete("latitude");
+      client.doc.getMap("fields").delete("longitude");
+      client.doc.getMap("fields").set("title", "After deleting location keys");
+    });
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+            { title: string } | undefined
+        )?.title === "After deleting location keys",
+    );
+    await waitFor(
+      () =>
+        client.doc.getMap("fields").get("placeId") === place.id &&
+        client.doc.getMap("fields").get("address") === "Original address" &&
+        client.doc.getMap("fields").get("latitude") === 55.75 &&
+        client.doc.getMap("fields").get("longitude") === 37.62,
+    );
+    expect(decodeTaskLocation(task.id)).toEqual({
+      placeId: place.id,
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    context.db.prepare("DELETE FROM tasks WHERE id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(
+      context.db
+        .prepare("SELECT title, place_id, address, latitude, longitude FROM tasks WHERE id = ?")
+        .get(task.id),
+    ).toEqual({
+      title: "After deleting location keys",
+      place_id: place.id,
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+    expect(decodeTaskLocation(task.id)).toEqual({
+      placeId: place.id,
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
   });
 });
