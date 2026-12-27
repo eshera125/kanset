@@ -1278,6 +1278,126 @@ tbody tr:last-child td {
   width: min(780px, 100%);
 }
 
+.automation-modal {
+  width: min(860px, 100%);
+}
+
+.automation-tabs {
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.automation-tab-panel {
+  display: grid;
+  gap: 14px;
+}
+
+.automation-section {
+  display: grid;
+  gap: 12px;
+}
+
+.automation-editor {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.automation-editor h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.automation-fieldset {
+  margin: 0;
+  padding: 0;
+  border: none;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.automation-fieldset legend {
+  padding: 0;
+  font-size: 12px;
+  color: var(--text-soft);
+}
+
+.automation-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.automation-field-editor {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: rgba(148, 163, 184, 0.04);
+}
+
+.automation-rule-list,
+.automation-run-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.automation-rule-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.automation-rule-info {
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.automation-run-row {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: rgba(148, 163, 184, 0.06);
+  overflow-wrap: anywhere;
+}
+
+.automation-run-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.automation-status-applied {
+  color: var(--success);
+}
+
+.automation-status-skipped {
+  color: var(--warning);
+}
+
+.automation-status-failed {
+  color: var(--danger);
+}
+
 .field-editor-modal {
   width: min(680px, 100%);
 }
@@ -1971,6 +2091,10 @@ tbody tr:last-child td {
   .field-settings-heading {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .automation-field-grid {
+    grid-template-columns: 1fr;
   }
 
   .task-panel {

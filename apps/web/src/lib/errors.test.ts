@@ -7,6 +7,9 @@ describe("api error helpers", () => {
     expect(describeApiError(401, "invalid_credentials")).toBe("Неверный email или пароль.");
     expect(describeApiError(403, "forbidden")).toBe("Недостаточно прав для этого действия.");
     expect(describeApiError(404, "task_not_found")).toBe("Задача не найдена или недоступна.");
+    expect(describeApiError(400, "automation_delay_invalid")).toContain("3650");
+    expect(describeApiError(400, "automation_action_required")).toContain("действие");
+    expect(describeApiError(409, "rule_conflict")).toContain("колонки");
     expect(describeApiError(0, "network_error")).toBe("Сервер недоступен. Проверьте подключение.");
   });
 

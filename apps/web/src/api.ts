@@ -1,6 +1,10 @@
 import type {
   ActivityEventDto,
   AuthResponse,
+  AutomationRunListResponse,
+  BoardAutomationSettingsDto,
+  BoardAutomationSettingsInput,
+  BoardAutomationSettingsResponse,
   BoardDto,
   BoardMoveRequest,
   ChecklistDto,
@@ -22,6 +26,11 @@ import type {
   FieldDefinitionResponse,
   LoginRequest,
   MeResponse,
+  OnDropRuleDto,
+  OnDropRuleInput,
+  OnDropRuleListResponse,
+  OnDropRulePatch,
+  OnDropRuleResponse,
   ProjectDto,
   ProjectFieldSettingDto,
   ProjectFieldSettingsRequest,
@@ -43,6 +52,11 @@ import type {
   TaskFieldValuesRequest,
   TaskListResponse,
   TaskResponse,
+  TransferRuleDto,
+  TransferRuleInput,
+  TransferRuleListResponse,
+  TransferRulePatch,
+  TransferRuleResponse,
   UpdateChecklistItemRequest,
   UpdateFieldRequest,
   UpdateProjectRequest,
@@ -325,6 +339,81 @@ export const api = {
     }
     return patch<TaskFieldValuesDto>(path, input);
   },
+
+  getAutomationSettings: (projectId: string): Promise<BoardAutomationSettingsDto> =>
+    request<BoardAutomationSettingsResponse>(
+      `/api/projects/${segment(projectId)}/automations/settings`,
+    ).then((res) => res.settings),
+  putAutomationSettings: (
+    projectId: string,
+    input: BoardAutomationSettingsInput,
+  ): Promise<BoardAutomationSettingsDto> =>
+    put<BoardAutomationSettingsResponse>(
+      `/api/projects/${segment(projectId)}/automations/settings`,
+      input,
+    ).then((res) => res.settings),
+  patchAutomationSettings: (
+    projectId: string,
+    input: BoardAutomationSettingsInput,
+  ): Promise<BoardAutomationSettingsDto> =>
+    patch<BoardAutomationSettingsResponse>(
+      `/api/projects/${segment(projectId)}/automations/settings`,
+      input,
+    ).then((res) => res.settings),
+
+  listTransferRules: (projectId: string): Promise<TransferRuleDto[]> =>
+    request<TransferRuleListResponse>(
+      `/api/projects/${segment(projectId)}/automations/transfer-rules`,
+    ).then((res) => res.rules),
+  createTransferRule: (projectId: string, input: TransferRuleInput): Promise<TransferRuleDto> =>
+    ok<TransferRuleResponse>(
+      `/api/projects/${segment(projectId)}/automations/transfer-rules`,
+      input,
+    ).then((res) => res.rule),
+  updateTransferRule: (
+    projectId: string,
+    ruleId: string,
+    input: TransferRulePatch,
+  ): Promise<TransferRuleDto> =>
+    patch<TransferRuleResponse>(
+      `/api/projects/${segment(projectId)}/automations/transfer-rules/${segment(ruleId)}`,
+      input,
+    ).then((res) => res.rule),
+  deleteTransferRule: (projectId: string, ruleId: string): Promise<void> =>
+    remove<{ ok: boolean }>(
+      `/api/projects/${segment(projectId)}/automations/transfer-rules/${segment(ruleId)}`,
+    ).then(() => undefined),
+
+  listOnDropRules: (projectId: string): Promise<OnDropRuleDto[]> =>
+    request<OnDropRuleListResponse>(
+      `/api/projects/${segment(projectId)}/automations/on-drop-rules`,
+    ).then((res) => res.rules),
+  createOnDropRule: (projectId: string, input: OnDropRuleInput): Promise<OnDropRuleDto> =>
+    ok<OnDropRuleResponse>(
+      `/api/projects/${segment(projectId)}/automations/on-drop-rules`,
+      input,
+    ).then((res) => res.rule),
+  updateOnDropRule: (
+    projectId: string,
+    ruleId: string,
+    input: OnDropRulePatch,
+  ): Promise<OnDropRuleDto> =>
+    patch<OnDropRuleResponse>(
+      `/api/projects/${segment(projectId)}/automations/on-drop-rules/${segment(ruleId)}`,
+      input,
+    ).then((res) => res.rule),
+  deleteOnDropRule: (projectId: string, ruleId: string): Promise<void> =>
+    remove<{ ok: boolean }>(
+      `/api/projects/${segment(projectId)}/automations/on-drop-rules/${segment(ruleId)}`,
+    ).then(() => undefined),
+
+  listAutomationRuns: (
+    projectId: string,
+    query: URLSearchParams,
+  ): Promise<AutomationRunListResponse> =>
+    request<AutomationRunListResponse>(`/api/projects/${segment(projectId)}/automations/runs`, {
+      query,
+    }),
 
   myTasks: (query: URLSearchParams): Promise<TaskListResponse> =>
     request<TaskListResponse>("/api/me/tasks", { query }),

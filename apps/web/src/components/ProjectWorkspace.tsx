@@ -63,6 +63,7 @@ import {
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
 import type { ResolvedTheme } from "../lib/theme";
+import { AutomationDialog } from "./AutomationDialog";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
 import { FieldSettingsPanel } from "./FieldSettingsPanel";
@@ -129,6 +130,7 @@ export function ProjectWorkspace({
   >({});
   const [fieldsVersion, setFieldsVersion] = useState(0);
   const [fieldsOpen, setFieldsOpen] = useState(false);
+  const [automationOpen, setAutomationOpen] = useState(false);
   const [boardGroupBy, setBoardGroupBy] = useState<BoardGroupingField>(defaultGroupField);
   const [boardFilters, setBoardFilters] = useState<ViewFiltersDto>(defaultFilters);
   const [boardSort, setBoardSort] = useState<ViewSortDto[]>(defaultSort);
@@ -1420,6 +1422,22 @@ export function ProjectWorkspace({
           >
             Поля
           </button>
+          {permissions === null || permissions.projectFlags.view_project ? (
+            <button
+              type="button"
+              className="ghost"
+              aria-expanded={automationOpen}
+              aria-controls="project-automations-panel"
+              disabled={permissions === null}
+              title={permissions === null ? "Проверка прав…" : "Настройки автоматизаций проекта"}
+              onClick={() => {
+                setActionError(null);
+                setAutomationOpen(true);
+              }}
+            >
+              Автоматизации
+            </button>
+          ) : null}
           <button
             type="button"
             className="ghost"
@@ -1539,6 +1557,17 @@ export function ProjectWorkspace({
           canManageWorkspaceFields={canManageWorkspaceFieldsRole}
           onClose={() => setFieldsOpen(false)}
           onFieldsChanged={handleFieldsChanged}
+        />
+      ) : null}
+      {automationOpen && permissions ? (
+        <AutomationDialog
+          project={project}
+          workspace={workspace}
+          permissions={permissions}
+          columns={columns}
+          fieldSettings={fieldSettings}
+          members={members}
+          onClose={() => setAutomationOpen(false)}
         />
       ) : null}
       {dialogMode ? (
