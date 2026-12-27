@@ -6,6 +6,7 @@ import {
   MCP_TOKEN_MAX_TTL_DAYS,
   MCP_TOKEN_METADATA_MAX_KEYS,
   MCP_TOKEN_SCOPE_MAX_IDS,
+  validateCreateMcpTokenRequest,
   validateMcpAuditListQuery,
   validateMcpAuditOutcome,
   validateMcpScopeIdList,
@@ -95,11 +96,49 @@ describe("shared mcp validators", () => {
     );
   });
 
+  it("validates create token payload strictly and rejects unknown keys", () => {
+    const now = new Date("2026-06-01T00:00:00.000Z");
+    expect(
+      validateCreateMcpTokenRequest(
+        {
+          label: "Scoped Agent",
+          scope: "agent",
+          workspaceIds: ["ws-1"],
+          projectIds: ["p-1"],
+          expiresInDays: 3,
+          metadata: { client: "cli" },
+        },
+        now,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        label: "Scoped Agent",
+        scope: "agent",
+        workspaceIds: ["ws-1"],
+        projectIds: ["p-1"],
+        expiresAt: "2026-06-04T00:00:00.000Z",
+        metadata: { client: "cli" },
+      },
+    });
+    expect(validateCreateMcpTokenRequest({ label: "Typo", projectId: "p-1" }, now)).toEqual({
+      ok: false,
+      error: "unknown_field",
+    });
+    expect(validateCreateMcpTokenRequest({ workspaceId: "ws-1" }, now)).toEqual({
+      ok: false,
+      error: "unknown_field",
+    });
+    expect(validateCreateMcpTokenRequest(null, now).ok).toBe(false);
+    expect(validateMcpScopeIdList(["ws 1"]).ok).toBe(false);
+  });
+
   it("validates MCP settings update and audit query", () => {
     expect(validateUpdateMcpSettingsRequest({ writeEnabled: true })).toEqual({
       ok: true,
       value: { writeEnabled: true },
     });
+    expect(validateUpdateMcpSettingsRequest({ writeEnabled: true, extra: 1 }).ok).toBe(false);
     expect(validateUpdateMcpSettingsRequest({ writeEnabled: "yes" }).ok).toBe(false);
     expect(validateUpdateMcpSettingsRequest(null).ok).toBe(false);
 

@@ -17,6 +17,8 @@ const defaultMcp = {
   rateLimitWindowMs: 60000,
   rateLimitMaxRequests: 120,
   rateLimitMaxWrites: 30,
+  bodyReadTimeoutMs: 10000,
+  allowedOrigins: [],
 };
 
 describe("server config", () => {
@@ -156,16 +158,25 @@ describe("server config", () => {
         KANSET_MCP_RATE_LIMIT_WINDOW_MS: "15000",
         KANSET_MCP_RATE_LIMIT_MAX_REQUESTS: "60",
         KANSET_MCP_RATE_LIMIT_MAX_WRITES: "10",
+        KANSET_MCP_BODY_TIMEOUT_MS: "2500",
+        KANSET_MCP_ALLOWED_ORIGINS: "https://app.example.test, http://localhost:5173",
       }),
     ).toEqual({
       writeEnabled: true,
       rateLimitWindowMs: 15000,
       rateLimitMaxRequests: 60,
       rateLimitMaxWrites: 10,
+      bodyReadTimeoutMs: 2500,
+      allowedOrigins: ["https://app.example.test", "http://localhost:5173"],
     });
     expect(() => loadMcpConfig({ KANSET_MCP_WRITE_ENABLED: "maybe" })).toThrow();
     expect(() => loadMcpConfig({ KANSET_MCP_RATE_LIMIT_WINDOW_MS: "500" })).toThrow();
     expect(() => loadMcpConfig({ KANSET_MCP_RATE_LIMIT_MAX_REQUESTS: "0" })).toThrow();
     expect(() => loadMcpConfig({ KANSET_MCP_RATE_LIMIT_MAX_WRITES: "-5" })).toThrow();
+    expect(() => loadMcpConfig({ KANSET_MCP_BODY_TIMEOUT_MS: "10" })).toThrow();
+    expect(() =>
+      loadMcpConfig({ KANSET_MCP_ALLOWED_ORIGINS: "https://app.example.test/path" }),
+    ).toThrow();
+    expect(() => loadMcpConfig({ KANSET_MCP_ALLOWED_ORIGINS: "ftp://example.test" })).toThrow();
   });
 });

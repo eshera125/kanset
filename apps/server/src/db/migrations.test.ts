@@ -580,11 +580,12 @@ describe("migration runner", () => {
           "project_id",
           "outcome",
           "error_code",
+          "operation_id",
           "metadata",
           "created_at",
         ]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(17);
+      expect(migrations[migrations.length - 1]?.version).toBe(18);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -1735,7 +1736,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14, 15, 16, 17]);
+      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14, 15, 16, 17, 18]);
       expect(
         db
           .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
@@ -2582,10 +2583,15 @@ describe("migration runner", () => {
       const validHash = "a".repeat(64);
       const validHash2 = "b".repeat(64);
 
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u2', 'b@example.com', 'B', 'ph')",
+      );
       run(db, "INSERT INTO mcp_user_settings (user_id, write_enabled) VALUES ('u1', 1)");
       expect(() =>
-        run(db, "INSERT INTO mcp_user_settings (user_id, write_enabled) VALUES ('u1', 2)"),
-      ).toThrow();
+        run(db, "INSERT INTO mcp_user_settings (user_id, write_enabled) VALUES ('u2', 2)"),
+      ).toThrow(/CHECK/i);
       expect(() =>
         run(db, "INSERT INTO mcp_user_settings (user_id, write_enabled) VALUES ('missing', 0)"),
       ).toThrow();
@@ -2656,6 +2662,107 @@ describe("migration runner", () => {
         .prepare("SELECT user_id FROM mcp_audit_events WHERE id = 'ev1'")
         .get() as { user_id: null };
       expect(evAfterUser.user_id).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v18 MCP JSON/hash triggers, origin checks, and comment project_id backfill", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db, migrations.slice(0, 17));
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'Team', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t1', 'w1', 'p1', 'KAN-1', 'Legacy', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body) VALUES ('c1', 't1', 'u1', 'hello')",
+      );
+
+      const upgraded = runMigrations(db, migrations);
+      expect(upgraded.applied).toEqual([18]);
+
+      const backfilled = db.prepare("SELECT project_id FROM comments WHERE id = 'c1'").get() as {
+        project_id: string | null;
+      };
+      expect(backfilled.project_id).toBe("p1");
+
+      const h1 = "c".repeat(64);
+      const h2 = "d".repeat(64);
+      // Reject non-hex token_hash
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope) ` +
+            `VALUES ('bad-hex', 'u1', 'BadHex', '${"z".repeat(64)}', 'read')`,
+        ),
+      ).toThrow(/invalid_mcp_token_hash/);
+      // Reject non-array JSON workspace_ids / project_ids / empty array / non-string items
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, workspace_ids) ` +
+            `VALUES ('bad-ws-obj', 'u1', 'Bad', '${h1}', 'read', '{}')`,
+        ),
+      ).toThrow(/invalid_mcp_workspace_ids/);
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, workspace_ids) ` +
+            `VALUES ('bad-ws-empty', 'u1', 'Bad', '${h1}', 'read', '[]')`,
+        ),
+      ).toThrow(/invalid_mcp_workspace_ids/);
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, project_ids) ` +
+            `VALUES ('bad-proj-num', 'u1', 'Bad', '${h1}', 'read', '[123]')`,
+        ),
+      ).toThrow(/invalid_mcp_project_ids/);
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, metadata) ` +
+            `VALUES ('bad-meta', 'u1', 'Bad', '${h1}', 'read', '[]')`,
+        ),
+      ).toThrow(/invalid_mcp_metadata/);
+
+      // Valid insert succeeds, invalid UPDATE rejected by trigger
+      run(
+        db,
+        `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, workspace_ids, project_ids, metadata) ` +
+          `VALUES ('good-tok', 'u1', 'Good', '${h2}', 'read', '["w1"]', '["p1"]', '{}')`,
+      );
+      expect(() =>
+        run(db, "UPDATE mcp_tokens SET workspace_ids = '{}' WHERE id = 'good-tok'"),
+      ).toThrow(/invalid_mcp_workspace_ids/);
+
+      // Origin CHECK constraints on tasks, task_assignees, activity_events
+      expect(() =>
+        run(db, "UPDATE tasks SET due_email_origin = 'other' WHERE id = 't1'"),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO activity_events (id, workspace_id, project_id, task_id, actor_id, type, source) " +
+            "VALUES ('ev-bad-src', 'w1', 'p1', 't1', 'u1', 'task_updated', 'bot')",
+        ),
+      ).toThrow();
     } finally {
       db.close();
     }

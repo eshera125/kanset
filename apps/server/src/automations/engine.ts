@@ -44,6 +44,20 @@ export interface AutomationSweepResult {
   readonly checked: number;
 }
 
+export interface MutationOrigin {
+  readonly source: "user" | "mcp";
+  readonly operationId?: string;
+  readonly mcpTokenId?: string;
+}
+
+export interface TargetScopeCheck {
+  readonly workspaceId: string;
+  readonly projectId: string;
+  readonly reason: "task" | "transfer" | "child_detach";
+}
+
+export type AssertTargetScope = (target: TargetScopeCheck) => void;
+
 export interface RunOnCreateInput {
   readonly taskId: string;
   readonly actorId: string | null;
@@ -52,6 +66,8 @@ export interface RunOnCreateInput {
   readonly fieldValues?: Record<string, unknown>;
   readonly recordActivity?: boolean;
   readonly transitionId?: string;
+  readonly origin?: MutationOrigin;
+  readonly assertTargetScope?: AssertTargetScope;
 }
 
 export interface RunCompletionInput {
@@ -59,6 +75,8 @@ export interface RunCompletionInput {
   readonly actorId: string | null;
   readonly transitionId?: string;
   readonly completedInCaller?: boolean;
+  readonly origin?: MutationOrigin;
+  readonly assertTargetScope?: AssertTargetScope;
 }
 
 export interface RunTransitionInput {
@@ -68,6 +86,8 @@ export interface RunTransitionInput {
   readonly toColumnId: string | null;
   readonly trigger: "move" | "complete" | "uncomplete";
   readonly transitionId: string;
+  readonly origin?: MutationOrigin;
+  readonly assertTargetScope?: AssertTargetScope;
 }
 
 interface ProjectRow {
@@ -329,13 +349,25 @@ export class AutomationEngine {
     ).map((row) => row.user_id);
   }
 
-  private syncAssignees(taskId: string, userIds: readonly string[], now: string): void {
+  private syncAssignees(
+    taskId: string,
+    userIds: readonly string[],
+    now: string,
+    originSource: "user" | "mcp" = "user",
+  ): void {
+    const existingRows = this.db
+      .prepare("SELECT user_id, origin FROM task_assignees WHERE task_id = ?")
+      .all(taskId) as unknown as { user_id: string; origin: string }[];
+    const existingOrigin = new Map<string, string>(
+      existingRows.map((row) => [row.user_id, row.origin]),
+    );
     this.db.prepare("DELETE FROM task_assignees WHERE task_id = ?").run(taskId);
     const insert = this.db.prepare(
-      "INSERT OR IGNORE INTO task_assignees (task_id, user_id, created_at) VALUES (?, ?, ?)",
+      "INSERT OR IGNORE INTO task_assignees (task_id, user_id, origin, created_at) VALUES (?, ?, ?, ?)",
     );
     for (const userId of userIds) {
-      insert.run(taskId, userId, now);
+      const origin = existingOrigin.get(userId) ?? originSource;
+      insert.run(taskId, userId, origin === "mcp" ? "mcp" : "user", now);
     }
   }
 
@@ -545,12 +577,17 @@ export class AutomationEngine {
     actorId: string | null;
     type: string;
     changes: Record<string, unknown>;
+    origin?: MutationOrigin;
   }): string {
     const id = randomUUID();
+    const source = input.origin?.source === "mcp" ? "mcp" : "user";
+    const operationId = input.origin?.operationId ?? null;
+    const mcpTokenId = input.origin?.mcpTokenId ?? null;
     this.db
       .prepare(
         "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, " +
-          "actor_id, type, changes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "actor_id, type, changes, source, operation_id, mcp_token_id, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -561,6 +598,9 @@ export class AutomationEngine {
         input.actorId,
         input.type,
         JSON.stringify(input.changes),
+        source,
+        operationId,
+        mcpTokenId,
         this.nowIso(),
       );
     return id;
@@ -703,6 +743,7 @@ export class AutomationEngine {
               to: { ruleKind: "board_settings", ruleId: "on_create_defaults" },
             },
           },
+          origin: input.origin,
         });
       }
     }
@@ -772,7 +813,7 @@ export class AutomationEngine {
       nextAssignees.length !== currentAssignees.length ||
       nextAssignees.some((id, index) => id !== currentAssignees[index]);
     if (assigneesChanged) {
-      this.syncAssignees(task.id, nextAssignees, now);
+      this.syncAssignees(task.id, nextAssignees, now, input.origin?.source ?? "user");
       this.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(now, task.id);
       acc.changedTaskIds.add(task.id);
       acc.automationsApplied = true;
@@ -790,6 +831,7 @@ export class AutomationEngine {
               to: { ruleKind: "board_settings", ruleId: "on_create_assignee" },
             },
           },
+          origin: input.origin,
         });
       }
     }
@@ -878,6 +920,7 @@ export class AutomationEngine {
       actorId: input.actorId,
       type: "task_completed",
       changes,
+      origin: input.origin,
     });
     acc.changedTaskIds.add(task.id);
     const transitionId = input.transitionId ?? activityId;
@@ -916,6 +959,8 @@ export class AutomationEngine {
           trigger: "complete",
           transitionId,
           skipAutoMove: true,
+          origin: input.origin,
+          assertTargetScope: input.assertTargetScope,
         }),
       );
     }
@@ -956,9 +1001,19 @@ export class AutomationEngine {
     if (nextColumnId !== task.column_id) {
       changes.status = { from: task.column_id, to: nextColumnId };
     }
-    this.db
-      .prepare("UPDATE tasks SET completed_at = NULL, column_id = ?, updated_at = ? WHERE id = ?")
-      .run(nextColumnId, now, task.id);
+    const originSource = input.origin?.source === "mcp" ? "mcp" : "user";
+    if (task.completed_at !== null) {
+      this.db
+        .prepare(
+          "UPDATE tasks SET completed_at = NULL, column_id = ?, due_email_origin = ?, " +
+            "updated_at = ? WHERE id = ?",
+        )
+        .run(nextColumnId, originSource, now, task.id);
+    } else {
+      this.db
+        .prepare("UPDATE tasks SET completed_at = NULL, column_id = ?, updated_at = ? WHERE id = ?")
+        .run(nextColumnId, now, task.id);
+    }
     const activityId = this.recordActivity({
       workspaceId: task.workspace_id,
       projectId: task.project_id,
@@ -966,6 +1021,7 @@ export class AutomationEngine {
       actorId: input.actorId,
       type: "task_uncompleted",
       changes,
+      origin: input.origin,
     });
     acc.changedTaskIds.add(task.id);
     if (nextColumnId !== task.column_id) {
@@ -981,6 +1037,8 @@ export class AutomationEngine {
           trigger: "uncomplete",
           transitionId,
           skipAutoMove: true,
+          origin: input.origin,
+          assertTargetScope: input.assertTargetScope,
         }),
       );
     }
@@ -1119,6 +1177,7 @@ export class AutomationEngine {
                   to: { ruleKind: "board_settings", ruleId: "auto_complete_on_drop" },
                 },
               },
+              origin: input.origin,
             });
             this.insertRun({
               workspaceId: task.workspace_id,
@@ -1182,6 +1241,7 @@ export class AutomationEngine {
           key,
           actorId: input.actorId,
           acc,
+          origin: input.origin,
         });
         if (applied.newColumnId !== null && applied.newColumnId !== task.column_id) {
           pending.push({ fromColumnId: task.column_id, toColumnId: applied.newColumnId });
@@ -1249,6 +1309,8 @@ export class AutomationEngine {
           key,
           actorId: input.actorId,
           acc,
+          origin: input.origin,
+          assertTargetScope: input.assertTargetScope,
         });
         if (transferred && transferRule.target_column_id !== task.column_id) {
           pending.push({
@@ -1268,8 +1330,9 @@ export class AutomationEngine {
     key: string;
     actorId: string | null;
     acc: Accumulator;
+    origin?: MutationOrigin;
   }): { readonly newColumnId: string | null } {
-    const { task, project, rule, actorId, acc } = input;
+    const { task, project, rule, actorId, acc, origin } = input;
     const now = this.nowIso();
     let nextColumnId = task.column_id;
     if (rule.set_column_id !== null) {
@@ -1360,12 +1423,14 @@ export class AutomationEngine {
       params.push(nextDueDate);
       sets.push("due_time = ?");
       params.push(nextDueTime);
+      sets.push("due_email_origin = ?");
+      params.push(origin?.source === "mcp" ? "mcp" : "user");
     }
     sets.push("updated_at = ?");
     params.push(now);
     this.db.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`).run(...params, task.id);
     if (assigneesChanged) {
-      this.syncAssignees(task.id, nextAssignees, now);
+      this.syncAssignees(task.id, nextAssignees, now, origin?.source ?? "user");
     }
     if (fieldsChanged) {
       const values: Record<string, unknown> = {};
@@ -1407,6 +1472,7 @@ export class AutomationEngine {
       actorId,
       type: "task_updated",
       changes,
+      origin,
     });
     const result: Record<string, unknown> = {
       ruleId: rule.id,
@@ -1447,8 +1513,10 @@ export class AutomationEngine {
     key: string;
     actorId: string | null;
     acc: Accumulator;
+    origin?: MutationOrigin;
+    assertTargetScope?: AssertTargetScope;
   }): boolean {
-    const { task, project, rule, actorId, acc } = input;
+    const { task, project, rule, actorId, acc, origin, assertTargetScope } = input;
     const targetProject = this.getProject(rule.target_project_id);
     if (!targetProject || targetProject.workspace_id !== project.workspace_id) {
       this.insertRun({
@@ -1512,7 +1580,22 @@ export class AutomationEngine {
         userId: actorId,
       });
       const assignedAfter = task.responsible_user_id === actorId || nextAssignees.includes(actorId);
-      if (!permissions || !permissions.can("view_project", assignedAfter)) {
+      if (assertTargetScope !== undefined) {
+        // In MCP mode, fail closed and roll back the entire mutation if target project is
+        // inaccessible, not editable by the user, or outside the token scope.
+        if (
+          !permissions ||
+          !permissions.can("view_project", assignedAfter) ||
+          !permissions.can("edit_tasks", assignedAfter)
+        ) {
+          throw new HttpError("forbidden", 403);
+        }
+        assertTargetScope({
+          workspaceId: targetProject.workspace_id,
+          projectId: targetProject.id,
+          reason: "transfer",
+        });
+      } else if (!permissions || !permissions.can("view_project", assignedAfter)) {
         this.insertRun({
           workspaceId: task.workspace_id,
           projectId: task.project_id,
@@ -1527,6 +1610,12 @@ export class AutomationEngine {
         });
         return false;
       }
+    } else if (assertTargetScope !== undefined) {
+      assertTargetScope({
+        workspaceId: targetProject.workspace_id,
+        projectId: targetProject.id,
+        reason: "transfer",
+      });
     }
     const removedAssignees = previousAssignees.filter((userId) => !nextAssignees.includes(userId));
     const addedAssignees = nextAssignees.filter((userId) => !previousAssignees.includes(userId));
@@ -1560,8 +1649,39 @@ export class AutomationEngine {
       .get(targetProject.id, targetColumn.id, task.id) as { max_position: number } | undefined;
     const position = Number(positionRow?.max_position ?? -1) + 1;
     const childRows = this.db
-      .prepare("SELECT id, workspace_id, project_id FROM tasks WHERE parent_id = ? ORDER BY id ASC")
-      .all(task.id) as unknown as { id: string; workspace_id: string; project_id: string }[];
+      .prepare(
+        "SELECT id, workspace_id, project_id, responsible_user_id FROM tasks " +
+          "WHERE parent_id = ? ORDER BY id ASC",
+      )
+      .all(task.id) as unknown as {
+      id: string;
+      workspace_id: string;
+      project_id: string;
+      responsible_user_id: string | null;
+    }[];
+
+    if (assertTargetScope !== undefined) {
+      for (const child of childRows) {
+        if (actorId !== null) {
+          const childPerms = resolveProjectPermissions({
+            db: this.db,
+            projectId: child.project_id,
+            userId: actorId,
+          });
+          const childAssignees = this.loadAssignees(child.id);
+          const childAssigned =
+            child.responsible_user_id === actorId || childAssignees.includes(actorId);
+          if (!childPerms || !childPerms.can("edit_tasks", childAssigned)) {
+            throw new HttpError("forbidden", 403);
+          }
+        }
+        assertTargetScope({
+          workspaceId: child.workspace_id,
+          projectId: child.project_id,
+          reason: "child_detach",
+        });
+      }
+    }
 
     const result: Record<string, unknown> = {
       ruleId: rule.id,
@@ -1604,6 +1724,7 @@ export class AutomationEngine {
             to: { ruleKind: "transfer_rule", ruleId: rule.id },
           },
         },
+        origin,
       });
       acc.detachedChildIds.add(child.id);
     }
@@ -1617,7 +1738,7 @@ export class AutomationEngine {
       nextAssignees.length !== previousAssignees.length ||
       nextAssignees.some((id, index) => id !== previousAssignees[index])
     ) {
-      this.syncAssignees(task.id, nextAssignees, now);
+      this.syncAssignees(task.id, nextAssignees, now, origin?.source ?? "user");
     }
     this.db
       .prepare(
@@ -1655,6 +1776,7 @@ export class AutomationEngine {
           to: { ruleKind: "transfer_rule", ruleId: rule.id },
         },
       },
+      origin,
     });
     acc.changedTaskIds.add(task.id);
     acc.transferredTaskIds.add(task.id);

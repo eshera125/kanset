@@ -1,6 +1,10 @@
+import { randomUUID } from "node:crypto";
 import {
   NOTE_LIST_DEFAULT_LIMIT,
   NOTE_LIST_MAX_LIMIT,
+  type ActivityChanges,
+  type ActivityEventDto,
+  type CommentDto,
   type McpAttributionDto,
   type McpAuditOutcome,
   type NoteDto,
@@ -8,6 +12,8 @@ import {
   type WorkspaceDto,
 } from "@kanset/shared";
 import { HttpError } from "../errors";
+import { resolveProjectPermissions } from "../projects/permissions";
+import type { TaskMutationOptions } from "../tasks/service";
 import { McpError, type AuthenticatedMcpToken, type McpService } from "./service";
 
 export interface McpToolDefinition {
@@ -403,10 +409,14 @@ const makeToolResult = (payload: Record<string, unknown>, isError = false): McpT
   isError,
 });
 
-const attributionForToken = (token: AuthenticatedMcpToken): McpAttributionDto => ({
+const attributionForToken = (
+  token: AuthenticatedMcpToken,
+  operationId?: string,
+): McpAttributionDto => ({
   userId: token.userId,
   tokenId: token.id,
   tokenLabel: token.label,
+  ...(operationId !== undefined ? { operationId } : {}),
 });
 
 const outcomeForError = (error: HttpError): McpAuditOutcome => {
@@ -440,6 +450,163 @@ const checkTokenProjectScope = (
   if (token.projectIds !== null && !token.projectIds.includes(projectId)) {
     throw new McpError("scope_forbidden", 403);
   }
+};
+
+const canTokenAccessProject = (
+  service: McpService,
+  token: AuthenticatedMcpToken,
+  projectId: string | null,
+  taskAssignedToUser: boolean,
+): boolean => {
+  if (!projectId) {
+    return false;
+  }
+  const project = service.db
+    .prepare(
+      "SELECT p.id, p.workspace_id, w.kind AS workspace_kind " +
+        "FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ?",
+    )
+    .get(projectId) as { id: string; workspace_id: string; workspace_kind: string } | undefined;
+  if (!project || project.workspace_kind !== "team") {
+    return false;
+  }
+  if (token.workspaceIds !== null && !token.workspaceIds.includes(project.workspace_id)) {
+    return false;
+  }
+  if (token.projectIds !== null && !token.projectIds.includes(project.id)) {
+    return false;
+  }
+  const permissions = resolveProjectPermissions({
+    db: service.db,
+    projectId: project.id,
+    userId: token.userId,
+  });
+  return permissions !== null && permissions.can("view_project", taskAssignedToUser);
+};
+
+const maskParentReferenceForToken = (
+  service: McpService,
+  token: AuthenticatedMcpToken,
+  value: unknown,
+): unknown => {
+  if (typeof value !== "string" || value.length === 0) {
+    return null;
+  }
+  const parent = service.db
+    .prepare("SELECT id, project_id, responsible_user_id FROM tasks WHERE id = ?")
+    .get(value) as
+    { id: string; project_id: string; responsible_user_id: string | null } | undefined;
+  if (!parent) {
+    return null;
+  }
+  const assigneeRow = service.db
+    .prepare("SELECT 1 AS ok FROM task_assignees WHERE task_id = ? AND user_id = ?")
+    .get(parent.id, token.userId);
+  const assignedToParent = parent.responsible_user_id === token.userId || assigneeRow !== undefined;
+  return canTokenAccessProject(service, token, parent.project_id, assignedToParent) ? value : null;
+};
+
+const filterAndRedactTaskActivityForToken = (
+  service: McpService,
+  token: AuthenticatedMcpToken,
+  events: readonly ActivityEventDto[],
+  taskAssignedToUser: boolean,
+): ActivityEventDto[] => {
+  const result: ActivityEventDto[] = [];
+  for (const event of events) {
+    if (!canTokenAccessProject(service, token, event.projectId, taskAssignedToUser)) {
+      continue;
+    }
+    const changes: ActivityChanges = { ...event.changes };
+    const projectChange = changes.projectId;
+    if (
+      projectChange !== undefined &&
+      projectChange !== null &&
+      typeof projectChange === "object" &&
+      typeof projectChange.from === "string" &&
+      projectChange.from !== event.projectId &&
+      !canTokenAccessProject(service, token, projectChange.from, taskAssignedToUser)
+    ) {
+      // Redact prior-project identifiers and source values from cross-project transition events.
+      changes.projectId = { from: null, to: projectChange.to };
+      if (changes.humanId !== undefined) {
+        changes.humanId = { from: null, to: changes.humanId.to };
+      }
+      if (changes.status !== undefined) {
+        changes.status = { from: null, to: changes.status.to };
+      }
+      if (changes.parentId !== undefined) {
+        changes.parentId = { from: null, to: changes.parentId.to };
+      }
+      if (changes.description !== undefined) {
+        changes.description = { from: null, to: changes.description.to };
+      }
+      if (changes.title !== undefined) {
+        changes.title = { from: null, to: changes.title.to };
+      }
+      if (changes.fieldValues !== undefined) {
+        changes.fieldValues = { from: {}, to: changes.fieldValues.to };
+      }
+      if (changes.assignees !== undefined) {
+        changes.assignees = { from: [], to: changes.assignees.to };
+      }
+      if (changes.tags !== undefined) {
+        changes.tags = { from: [], to: changes.tags.to };
+      }
+      if (
+        changes.automation !== undefined &&
+        changes.automation.to !== null &&
+        typeof changes.automation.to === "object" &&
+        !Array.isArray(changes.automation.to)
+      ) {
+        const autoTo = changes.automation.to as Record<string, unknown>;
+        changes.automation = {
+          from: null,
+          to: { ruleKind: autoTo.ruleKind ?? "transfer_rule" },
+        };
+      }
+    }
+    if (
+      changes.parentId !== undefined &&
+      changes.parentId !== null &&
+      typeof changes.parentId === "object"
+    ) {
+      changes.parentId = {
+        from: maskParentReferenceForToken(service, token, changes.parentId.from),
+        to: maskParentReferenceForToken(service, token, changes.parentId.to),
+      };
+    }
+    result.push({
+      ...event,
+      changes,
+    });
+  }
+  return result;
+};
+
+const filterTaskCommentsForToken = (
+  service: McpService,
+  token: AuthenticatedMcpToken,
+  taskId: string,
+  taskAssignedToUser: boolean,
+): CommentDto[] => {
+  const commentsWithOrigin = service.taskService.listCommentsWithOrigin(token.userId, taskId);
+  const filtered: CommentDto[] = [];
+  for (const comment of commentsWithOrigin) {
+    if (!canTokenAccessProject(service, token, comment.projectId, taskAssignedToUser)) {
+      continue;
+    }
+    filtered.push({
+      id: comment.id,
+      taskId: comment.taskId,
+      authorId: comment.authorId,
+      body: comment.body,
+      mentions: comment.mentions,
+      createdAt: comment.createdAt,
+      editedAt: comment.editedAt,
+    });
+  }
+  return filtered;
 };
 
 const assertTeamWorkspaceAccess = (
@@ -615,6 +782,49 @@ const assertTaskInTokenScope = (
   return { workspaceId, projectId: task.projectId };
 };
 
+const buildWriteMutationOptions = (input: {
+  readonly service: McpService;
+  readonly token: AuthenticatedMcpToken;
+  readonly action: string;
+  readonly targetType: string;
+  readonly operationId: string;
+  readonly idempotencyKey?: unknown;
+  readonly extraMetadata?: Record<string, unknown>;
+}): TaskMutationOptions => {
+  let verifiedToken = input.token;
+  return {
+    ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
+    origin: {
+      source: "mcp",
+      operationId: input.operationId,
+      mcpTokenId: input.token.id,
+    },
+    assertBeforeMutation: () => {
+      verifiedToken = input.service.reverifyTokenById(input.token.id, { requireWrite: true });
+    },
+    assertTargetScope: (target) => {
+      checkTokenProjectScope(verifiedToken, target.workspaceId, target.projectId);
+    },
+    beforeCommit: (ctx) => {
+      input.service.recordAuditEvent({
+        userId: verifiedToken.userId,
+        tokenId: verifiedToken.id,
+        action: input.action,
+        targetType: input.targetType,
+        targetId: ctx.targetId,
+        workspaceId: ctx.workspaceId,
+        projectId: ctx.projectId,
+        outcome: "allowed",
+        operationId: input.operationId,
+        metadata: {
+          ...(ctx.humanId !== undefined ? { humanId: ctx.humanId } : {}),
+          ...(input.extraMetadata ?? {}),
+        },
+      });
+    },
+  };
+};
+
 export const executeMcpTool = (
   service: McpService,
   token: AuthenticatedMcpToken,
@@ -627,6 +837,7 @@ export const executeMcpTool = (
   let auditWorkspaceId: string | null = null;
   let auditProjectId: string | null = null;
   let auditMetadata: Record<string, unknown> = {};
+  let operationId: string | null = null;
 
   try {
     switch (name) {
@@ -652,8 +863,8 @@ export const executeMcpTool = (
         const limit = parsePageInt(args.limit, DEFAULT_PAGE_LIMIT, 1, MAX_PAGE_LIMIT);
         const offset = parsePageInt(args.offset, 0, 0, Number.MAX_SAFE_INTEGER);
         auditTargetType = "project";
-        auditWorkspaceId = workspaceId ?? null;
         const all = resolveVisibleTeamProjects(service, token, workspaceId, includeArchived);
+        auditWorkspaceId = workspaceId ?? null;
         const page = all.slice(offset, offset + limit);
         service.recordAuditEvent({
           userId: token.userId,
@@ -670,11 +881,12 @@ export const executeMcpTool = (
       case "get_project": {
         const projectId = requireStringId(args.projectId);
         auditTargetType = "project";
-        auditTargetId = projectId;
         const project = assertTeamProjectAccess(service, token, projectId);
+        auditTargetId = project.id;
         auditWorkspaceId = project.workspaceId;
         auditProjectId = project.id;
-        const columns = service.taskService.listColumns(token.userId, project.id);
+        // Read tools must never mutate board columns or project settings.
+        const columns = service.taskService.listColumnsReadOnly(token.userId, project.id);
         service.recordAuditEvent({
           userId: token.userId,
           tokenId: token.id,
@@ -692,8 +904,6 @@ export const executeMcpTool = (
         const workspaceId = optionalStringId(args.workspaceId);
         const projectId = optionalStringId(args.projectId);
         auditTargetType = "task";
-        auditWorkspaceId = workspaceId ?? null;
-        auditProjectId = projectId ?? null;
 
         const filterInput = {
           statusId: args.statusId,
@@ -720,9 +930,10 @@ export const executeMcpTool = (
           }
           auditWorkspaceId = project.workspaceId;
           auditProjectId = project.id;
-          response = service.taskService.listTasks(token.userId, project.id, filterInput);
+          response = service.taskService.listTasksReadOnly(token.userId, project.id, filterInput);
         } else {
           const projects = resolveVisibleTeamProjects(service, token, workspaceId, false);
+          auditWorkspaceId = workspaceId ?? null;
           const projectIds = projects.map((project) => project.id);
           response = service.taskService.listTasksInProjects(token.userId, projectIds, filterInput);
         }
@@ -755,19 +966,27 @@ export const executeMcpTool = (
         const includeComments = parseOptionalBoolean(args.includeComments, false);
         const includeActivity = parseOptionalBoolean(args.includeActivity, false);
         auditTargetType = "task";
-        auditTargetId = taskId;
 
         const scope = assertTaskInTokenScope(service, token, taskId);
+        auditTargetId = taskId;
         auditWorkspaceId = scope.workspaceId;
         auditProjectId = scope.projectId;
 
         const task = service.taskService.getTask(token.userId, taskId);
+        const isAssignedToUser =
+          task.responsible === token.userId || task.assignees.includes(token.userId);
         const payload: Record<string, unknown> = { task };
         if (includeComments) {
-          payload.comments = service.taskService.listComments(token.userId, taskId);
+          payload.comments = filterTaskCommentsForToken(service, token, taskId, isAssignedToUser);
         }
         if (includeActivity) {
-          payload.activity = service.taskService.listTaskActivity(token.userId, taskId);
+          const rawActivity = service.taskService.listTaskActivity(token.userId, taskId);
+          payload.activity = filterAndRedactTaskActivityForToken(
+            service,
+            token,
+            rawActivity,
+            isAssignedToUser,
+          );
         }
 
         service.recordAuditEvent({
@@ -790,8 +1009,6 @@ export const executeMcpTool = (
         const limit = parsePageInt(args.limit, NOTE_LIST_DEFAULT_LIMIT, 1, NOTE_LIST_MAX_LIMIT);
         const offset = parsePageInt(args.offset, 0, 0, Number.MAX_SAFE_INTEGER);
         auditTargetType = "note";
-        auditWorkspaceId = workspaceId ?? null;
-        auditProjectId = projectId ?? null;
 
         let result: { notes: NoteDto[]; total: number; limit: number; offset: number };
         if (projectId !== undefined) {
@@ -810,6 +1027,7 @@ export const executeMcpTool = (
         } else if (token.projectIds !== null) {
           // Project-scoped tokens must never see standalone workspace notes or notes in other projects.
           const projects = resolveVisibleTeamProjects(service, token, workspaceId, false);
+          auditWorkspaceId = workspaceId ?? null;
           const all: NoteDto[] = [];
           for (const project of projects) {
             all.push(
@@ -828,6 +1046,7 @@ export const executeMcpTool = (
           };
         } else if (workspaceId !== undefined) {
           assertTeamWorkspaceAccess(service, token, workspaceId);
+          auditWorkspaceId = workspaceId;
           result = service.notesService.listWorkspaceNotes(token.userId, workspaceId, {
             search: args.search,
             pinned: args.pinned,
@@ -880,9 +1099,9 @@ export const executeMcpTool = (
       case "get_note": {
         const noteId = requireStringId(args.noteId);
         auditTargetType = "note";
-        auditTargetId = noteId;
 
         const note = service.notesService.getNote(token.userId, noteId);
+        auditTargetId = note.id;
         auditWorkspaceId = note.workspaceId;
         auditProjectId = note.projectId;
         checkTokenWorkspaceScope(token, note.workspaceId);
@@ -908,44 +1127,44 @@ export const executeMcpTool = (
 
       case "create_task": {
         const projectId = requireStringId(args.projectId);
+        operationId = randomUUID();
         auditTargetType = "task";
-        auditProjectId = projectId;
         const project = assertTeamProjectAccess(service, token, projectId);
         auditWorkspaceId = project.workspaceId;
         auditProjectId = project.id;
 
-        const task = service.taskService.createTask(token.userId, project.id, {
-          title: args.title,
-          description: args.description,
-          status: args.statusId,
-          priority: args.priority,
-          dueDate: args.dueDate,
-          dueTime: args.dueTime,
-          assignees: args.assignees,
-          responsible: args.responsible,
-          parentId: args.parentId,
-          tags: args.tags,
-        });
-
-        service.recordAuditEvent({
-          userId: token.userId,
-          tokenId: token.id,
-          action,
-          targetType: "task",
-          targetId: task.id,
-          workspaceId: project.workspaceId,
-          projectId: project.id,
-          outcome: "allowed",
-          metadata: { humanId: task.humanId },
-        });
-        return makeToolResult({ task, attribution: attributionForToken(token) });
+        const task = service.taskService.createTask(
+          token.userId,
+          project.id,
+          {
+            title: args.title,
+            description: args.description,
+            status: args.statusId,
+            priority: args.priority,
+            dueDate: args.dueDate,
+            dueTime: args.dueTime,
+            assignees: args.assignees,
+            responsible: args.responsible,
+            parentId: args.parentId,
+            tags: args.tags,
+          },
+          buildWriteMutationOptions({
+            service,
+            token,
+            action,
+            targetType: "task",
+            operationId,
+          }),
+        );
+        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
       }
 
       case "update_task": {
         const taskId = requireStringId(args.taskId);
+        operationId = randomUUID();
         auditTargetType = "task";
-        auditTargetId = taskId;
         const scope = assertTaskInTokenScope(service, token, taskId);
+        auditTargetId = taskId;
         auditWorkspaceId = scope.workspaceId;
         auditProjectId = scope.projectId;
 
@@ -983,180 +1202,189 @@ export const executeMcpTool = (
             parentId: args.parentId,
             tags: args.tags,
           },
-          args.idempotencyKey !== undefined ? { idempotencyKey: args.idempotencyKey } : undefined,
+          buildWriteMutationOptions({
+            service,
+            token,
+            action,
+            targetType: "task",
+            operationId,
+            idempotencyKey: args.idempotencyKey,
+            extraMetadata: { changedFields },
+          }),
         );
-
-        service.recordAuditEvent({
-          userId: token.userId,
-          tokenId: token.id,
-          action,
-          targetType: "task",
-          targetId: task.id,
-          workspaceId: scope.workspaceId,
-          projectId: scope.projectId,
-          outcome: "allowed",
-          metadata: { humanId: task.humanId, changedFields },
-        });
-        return makeToolResult({ task, attribution: attributionForToken(token) });
+        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
       }
 
       case "complete_task": {
         const taskId = requireStringId(args.taskId);
+        operationId = randomUUID();
         auditTargetType = "task";
-        auditTargetId = taskId;
         const scope = assertTaskInTokenScope(service, token, taskId);
+        auditTargetId = taskId;
         auditWorkspaceId = scope.workspaceId;
         auditProjectId = scope.projectId;
 
         const task = service.taskService.completeTask(
           token.userId,
           taskId,
-          args.idempotencyKey !== undefined ? { idempotencyKey: args.idempotencyKey } : undefined,
+          buildWriteMutationOptions({
+            service,
+            token,
+            action,
+            targetType: "task",
+            operationId,
+            idempotencyKey: args.idempotencyKey,
+          }),
         );
-        service.recordAuditEvent({
-          userId: token.userId,
-          tokenId: token.id,
-          action,
-          targetType: "task",
-          targetId: task.id,
-          workspaceId: scope.workspaceId,
-          projectId: scope.projectId,
-          outcome: "allowed",
-          metadata: { humanId: task.humanId },
-        });
-        return makeToolResult({ task, attribution: attributionForToken(token) });
+        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
       }
 
       case "uncomplete_task": {
         const taskId = requireStringId(args.taskId);
+        operationId = randomUUID();
         auditTargetType = "task";
-        auditTargetId = taskId;
         const scope = assertTaskInTokenScope(service, token, taskId);
+        auditTargetId = taskId;
         auditWorkspaceId = scope.workspaceId;
         auditProjectId = scope.projectId;
 
         const task = service.taskService.uncompleteTask(
           token.userId,
           taskId,
-          args.idempotencyKey !== undefined ? { idempotencyKey: args.idempotencyKey } : undefined,
+          buildWriteMutationOptions({
+            service,
+            token,
+            action,
+            targetType: "task",
+            operationId,
+            idempotencyKey: args.idempotencyKey,
+          }),
         );
-        service.recordAuditEvent({
-          userId: token.userId,
-          tokenId: token.id,
-          action,
-          targetType: "task",
-          targetId: task.id,
-          workspaceId: scope.workspaceId,
-          projectId: scope.projectId,
-          outcome: "allowed",
-          metadata: { humanId: task.humanId },
-        });
-        return makeToolResult({ task, attribution: attributionForToken(token) });
+        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
       }
 
       case "archive_task": {
         const taskId = requireStringId(args.taskId);
+        operationId = randomUUID();
         auditTargetType = "task";
-        auditTargetId = taskId;
         const scope = assertTaskInTokenScope(service, token, taskId);
+        auditTargetId = taskId;
         auditWorkspaceId = scope.workspaceId;
         auditProjectId = scope.projectId;
 
-        const task = service.taskService.archiveTask(token.userId, taskId);
-        service.recordAuditEvent({
-          userId: token.userId,
-          tokenId: token.id,
-          action,
-          targetType: "task",
-          targetId: task.id,
-          workspaceId: scope.workspaceId,
-          projectId: scope.projectId,
-          outcome: "allowed",
-          metadata: { humanId: task.humanId },
-        });
-        return makeToolResult({ task, attribution: attributionForToken(token) });
+        const task = service.taskService.archiveTask(
+          token.userId,
+          taskId,
+          buildWriteMutationOptions({
+            service,
+            token,
+            action,
+            targetType: "task",
+            operationId,
+          }),
+        );
+        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
       }
 
       case "unarchive_task": {
         const taskId = requireStringId(args.taskId);
+        operationId = randomUUID();
         auditTargetType = "task";
-        auditTargetId = taskId;
         const scope = assertTaskInTokenScope(service, token, taskId);
+        auditTargetId = taskId;
         auditWorkspaceId = scope.workspaceId;
         auditProjectId = scope.projectId;
 
-        const task = service.taskService.unarchiveTask(token.userId, taskId);
-        service.recordAuditEvent({
-          userId: token.userId,
-          tokenId: token.id,
-          action,
-          targetType: "task",
-          targetId: task.id,
-          workspaceId: scope.workspaceId,
-          projectId: scope.projectId,
-          outcome: "allowed",
-          metadata: { humanId: task.humanId },
-        });
-        return makeToolResult({ task, attribution: attributionForToken(token) });
+        const task = service.taskService.unarchiveTask(
+          token.userId,
+          taskId,
+          buildWriteMutationOptions({
+            service,
+            token,
+            action,
+            targetType: "task",
+            operationId,
+          }),
+        );
+        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
       }
 
       case "add_comment": {
         const taskId = requireStringId(args.taskId);
+        operationId = randomUUID();
         auditTargetType = "comment";
-        auditTargetId = taskId;
         const scope = assertTaskInTokenScope(service, token, taskId);
+        auditTargetId = taskId;
         auditWorkspaceId = scope.workspaceId;
         auditProjectId = scope.projectId;
 
-        const comment = service.taskService.createComment(token.userId, taskId, {
-          body: args.body,
-          mentions: args.mentions,
-        });
-        service.recordAuditEvent({
-          userId: token.userId,
-          tokenId: token.id,
-          action,
-          targetType: "comment",
-          targetId: comment.id,
-          workspaceId: scope.workspaceId,
-          projectId: scope.projectId,
-          outcome: "allowed",
-          metadata: { taskId },
-        });
-        return makeToolResult({ comment, attribution: attributionForToken(token) });
+        const comment = service.taskService.createComment(
+          token.userId,
+          taskId,
+          {
+            body: args.body,
+            mentions: args.mentions,
+          },
+          buildWriteMutationOptions({
+            service,
+            token,
+            action,
+            targetType: "comment",
+            operationId,
+            extraMetadata: { taskId },
+          }),
+        );
+        return makeToolResult({ comment, attribution: attributionForToken(token, operationId) });
       }
 
       default:
         throw new McpError("invalid_input", 400);
     }
   } catch (error) {
+    // Re-throw auth and write-opt-in errors so transport/JSON-RPC layer returns 401 / -32003.
+    if (
+      error instanceof McpError &&
+      (error.code === "unauthorized" || error.code === "write_disabled")
+    ) {
+      throw error;
+    }
     if (error instanceof HttpError) {
       const suppressIds = error.code === "workspace_not_team" || error.code.endsWith("_not_found");
+      try {
+        service.recordAuditEvent({
+          userId: token.userId,
+          tokenId: token.id,
+          action,
+          targetType: auditTargetType,
+          targetId: suppressIds ? null : auditTargetId,
+          workspaceId: suppressIds ? null : auditWorkspaceId,
+          projectId: suppressIds ? null : auditProjectId,
+          outcome: outcomeForError(error),
+          errorCode: error.code,
+          operationId,
+          metadata: auditMetadata,
+        });
+      } catch {
+        // Never mask a domain/scope rollback with a secondary audit error.
+      }
+      return makeToolResult({ error: error.code }, true);
+    }
+    try {
       service.recordAuditEvent({
         userId: token.userId,
         tokenId: token.id,
         action,
         targetType: auditTargetType,
-        targetId: suppressIds ? null : auditTargetId,
-        workspaceId: suppressIds ? null : auditWorkspaceId,
-        projectId: suppressIds ? null : auditProjectId,
-        outcome: outcomeForError(error),
-        errorCode: error.code,
-        metadata: auditMetadata,
+        targetId: auditTargetId,
+        workspaceId: auditWorkspaceId,
+        projectId: auditProjectId,
+        outcome: "error",
+        errorCode: "internal_error",
+        operationId,
       });
-      return makeToolResult({ error: error.code }, true);
+    } catch {
+      // Never mask rollback when audit storage itself failed.
     }
-    service.recordAuditEvent({
-      userId: token.userId,
-      tokenId: token.id,
-      action,
-      targetType: auditTargetType,
-      targetId: auditTargetId,
-      workspaceId: auditWorkspaceId,
-      projectId: auditProjectId,
-      outcome: "error",
-      errorCode: "internal_error",
-    });
     return makeToolResult({ error: "internal_error" }, true);
   }
 };

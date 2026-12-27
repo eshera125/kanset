@@ -5030,10 +5030,10 @@ export class SyncMaterializer {
         }
         this.db
           .prepare(
-            "INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, " +
-              "edited_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO comments (id, task_id, project_id, author_id, body, mentions, created_at, " +
+              "edited_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
           )
-          .run(id, task.id, authorId, body, mentions, createdAt, editedAt);
+          .run(id, task.id, task.project_id, authorId, body, mentions, createdAt, editedAt);
         if (!options?.skipNotifications) {
           const parsedMentions = parseJsonValue(mentions);
           const mentionIds = Array.isArray(parsedMentions)

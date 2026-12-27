@@ -117,6 +117,8 @@ interface DueTaskRow {
   due_date: string | null;
   due_time: string | null;
   responsible_user_id: string | null;
+  due_email_origin: string;
+  responsible_origin: string;
   project_name: string;
 }
 
@@ -940,7 +942,8 @@ export class NotificationService {
       const tasks = this.db
         .prepare(
           "SELECT t.id, t.workspace_id, t.project_id, t.human_id, t.title, t.due_date, " +
-            "t.due_time, t.responsible_user_id, p.name AS project_name " +
+            "t.due_time, t.responsible_user_id, t.due_email_origin, t.responsible_origin, " +
+            "p.name AS project_name " +
             "FROM tasks t " +
             "JOIN projects p ON p.id = t.project_id " +
             "JOIN workspaces w ON w.id = p.workspace_id " +
@@ -962,22 +965,35 @@ export class NotificationService {
         const dueOccurrence = dueAt.toISOString();
         checked += 1;
         const recipients = new Set<string>();
+        const userOriginatedRecipients = new Set<string>();
         const assigneeRows = this.db
-          .prepare("SELECT user_id FROM task_assignees WHERE task_id = ? ORDER BY user_id ASC")
-          .all(task.id) as unknown as { user_id: string }[];
+          .prepare(
+            "SELECT user_id, origin FROM task_assignees WHERE task_id = ? ORDER BY user_id ASC",
+          )
+          .all(task.id) as unknown as { user_id: string; origin: string }[];
         for (const row of assigneeRows) {
           recipients.add(row.user_id);
+          if (row.origin === "user") {
+            userOriginatedRecipients.add(row.user_id);
+          }
         }
         if (task.responsible_user_id !== null) {
           recipients.add(task.responsible_user_id);
+          if (task.responsible_origin === "user") {
+            userOriginatedRecipients.add(task.responsible_user_id);
+          }
         }
+        const scheduleAllowsEmail = task.due_email_origin === "user";
         for (const userId of recipients) {
           const prefs = this.loadPreferencesRow(userId);
           if (!prefs) {
             continue;
           }
           const inApp = Number(prefs.in_app_due_reminder) === 1;
-          const email = Number(prefs.email_due_reminder) === 1;
+          const email =
+            Number(prefs.email_due_reminder) === 1 &&
+            scheduleAllowsEmail &&
+            userOriginatedRecipients.has(userId);
           if (!inApp && !email) {
             continue;
           }

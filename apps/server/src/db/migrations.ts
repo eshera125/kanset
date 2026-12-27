@@ -1429,4 +1429,122 @@ export const migrations: readonly Migration[] = [
         ON mcp_audit_events (created_at DESC);
     `,
   },
+  {
+    version: 18,
+    name: "mcp_hardening_and_origin",
+    sql: `
+      ALTER TABLE tasks
+        ADD COLUMN due_email_origin TEXT NOT NULL DEFAULT 'user'
+        CHECK (due_email_origin IN ('user', 'mcp'));
+
+      ALTER TABLE tasks
+        ADD COLUMN responsible_origin TEXT NOT NULL DEFAULT 'user'
+        CHECK (responsible_origin IN ('user', 'mcp'));
+
+      ALTER TABLE task_assignees
+        ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'
+        CHECK (origin IN ('user', 'mcp'));
+
+      ALTER TABLE activity_events
+        ADD COLUMN source TEXT NOT NULL DEFAULT 'user'
+        CHECK (source IN ('user', 'mcp'));
+
+      ALTER TABLE activity_events
+        ADD COLUMN operation_id TEXT
+        CHECK (operation_id IS NULL OR length(operation_id) BETWEEN 1 AND 128);
+
+      ALTER TABLE activity_events
+        ADD COLUMN mcp_token_id TEXT REFERENCES mcp_tokens (id) ON DELETE SET NULL;
+
+      CREATE INDEX idx_activity_events_operation_id
+        ON activity_events (operation_id);
+
+      ALTER TABLE mcp_audit_events
+        ADD COLUMN operation_id TEXT
+        CHECK (operation_id IS NULL OR length(operation_id) BETWEEN 1 AND 128);
+
+      CREATE INDEX idx_mcp_audit_events_operation_id
+        ON mcp_audit_events (operation_id);
+
+      ALTER TABLE comments
+        ADD COLUMN project_id TEXT REFERENCES projects (id) ON DELETE SET NULL;
+
+      UPDATE comments
+      SET project_id = (
+        SELECT tasks.project_id FROM tasks WHERE tasks.id = comments.task_id
+      )
+      WHERE project_id IS NULL;
+
+      CREATE INDEX idx_comments_task_project
+        ON comments (task_id, project_id);
+
+      CREATE TRIGGER trg_mcp_tokens_validate_insert
+      BEFORE INSERT ON mcp_tokens
+      FOR EACH ROW
+      BEGIN
+        SELECT CASE
+          WHEN length(NEW.token_hash) != 64 OR NEW.token_hash GLOB '*[^0-9a-f]*' THEN
+            RAISE(ABORT, 'invalid_mcp_token_hash')
+          WHEN NEW.workspace_ids IS NOT NULL AND (
+            json_valid(NEW.workspace_ids) = 0 OR
+            json_type(NEW.workspace_ids) != 'array' OR
+            json_array_length(NEW.workspace_ids) < 1 OR
+            json_array_length(NEW.workspace_ids) > 100 OR
+            EXISTS (
+              SELECT 1 FROM json_each(NEW.workspace_ids)
+              WHERE type != 'text' OR length(trim(value)) = 0 OR length(value) > 128
+            )
+          ) THEN
+            RAISE(ABORT, 'invalid_mcp_workspace_ids')
+          WHEN NEW.project_ids IS NOT NULL AND (
+            json_valid(NEW.project_ids) = 0 OR
+            json_type(NEW.project_ids) != 'array' OR
+            json_array_length(NEW.project_ids) < 1 OR
+            json_array_length(NEW.project_ids) > 100 OR
+            EXISTS (
+              SELECT 1 FROM json_each(NEW.project_ids)
+              WHERE type != 'text' OR length(trim(value)) = 0 OR length(value) > 128
+            )
+          ) THEN
+            RAISE(ABORT, 'invalid_mcp_project_ids')
+          WHEN json_valid(NEW.metadata) = 0 OR json_type(NEW.metadata) != 'object' THEN
+            RAISE(ABORT, 'invalid_mcp_metadata')
+        END;
+      END;
+
+      CREATE TRIGGER trg_mcp_tokens_validate_update
+      BEFORE UPDATE ON mcp_tokens
+      FOR EACH ROW
+      BEGIN
+        SELECT CASE
+          WHEN length(NEW.token_hash) != 64 OR NEW.token_hash GLOB '*[^0-9a-f]*' THEN
+            RAISE(ABORT, 'invalid_mcp_token_hash')
+          WHEN NEW.workspace_ids IS NOT NULL AND (
+            json_valid(NEW.workspace_ids) = 0 OR
+            json_type(NEW.workspace_ids) != 'array' OR
+            json_array_length(NEW.workspace_ids) < 1 OR
+            json_array_length(NEW.workspace_ids) > 100 OR
+            EXISTS (
+              SELECT 1 FROM json_each(NEW.workspace_ids)
+              WHERE type != 'text' OR length(trim(value)) = 0 OR length(value) > 128
+            )
+          ) THEN
+            RAISE(ABORT, 'invalid_mcp_workspace_ids')
+          WHEN NEW.project_ids IS NOT NULL AND (
+            json_valid(NEW.project_ids) = 0 OR
+            json_type(NEW.project_ids) != 'array' OR
+            json_array_length(NEW.project_ids) < 1 OR
+            json_array_length(NEW.project_ids) > 100 OR
+            EXISTS (
+              SELECT 1 FROM json_each(NEW.project_ids)
+              WHERE type != 'text' OR length(trim(value)) = 0 OR length(value) > 128
+            )
+          ) THEN
+            RAISE(ABORT, 'invalid_mcp_project_ids')
+          WHEN json_valid(NEW.metadata) = 0 OR json_type(NEW.metadata) != 'object' THEN
+            RAISE(ABORT, 'invalid_mcp_metadata')
+        END;
+      END;
+    `,
+  },
 ];

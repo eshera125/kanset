@@ -1318,77 +1318,120 @@ e2ee_document_limit_reached` for new-document updates); uncompacted updates per 
 
 ## D45: Phase 3.2 — Remote HTTP MCP server, scoped tokens, opt-in writes, audit and rate limiting
 
-- **Schema (migration v17, forward-only)**:
+- **Schema (migrations v17 & v18, forward-only)**:
   - `mcp_user_settings` (`user_id` PK FK users `ON DELETE CASCADE`, `write_enabled` 0/1
     default `0`, `updated_at`). Stores per-user opt-in for MCP write mode.
   - `mcp_tokens` (`id` PK, `user_id` FK users `ON DELETE CASCADE`, `label` <=120 chars,
-    `token_hash` UNIQUE 64-char SHA-256 hex, `scope` CHECK `read | agent` default `read`,
-    nullable `workspace_ids` / `project_ids` JSON arrays, `metadata` JSON object default
-    `{}`, `expires_at`, `created_at`, `revoked_at`, `last_used_at`; index on
-    `(user_id, created_at DESC, id DESC)`). Plaintext tokens (`kmcp_<base64url>`) are
-    returned once on creation and never stored.
+    `token_hash` UNIQUE 64-char lowercase SHA-256 hex, `scope` CHECK `read | agent` default
+    `read`, nullable `workspace_ids` / `project_ids` non-empty JSON string arrays, `metadata`
+    JSON object default `{}`, `expires_at`, `created_at`, `revoked_at`, `last_used_at`; index
+    on `(user_id, created_at DESC, id DESC)`). Plaintext tokens (`kmcp_<base64url>`) are
+    returned once on creation and never stored. Migration v18 adds INSERT/UPDATE triggers
+    enforcing hash format and valid JSON shapes, and runtime parsing fails closed (`401`) if
+    stored scope JSON is corrupted.
   - `mcp_audit_events` (`id` PK, `user_id` FK users `ON DELETE SET NULL`, `token_id` FK
-    `mcp_tokens` `ON DELETE SET NULL`, `action`, nullable `target_type`/`target_id`,
+    `mcp_tokens` `ON DELETE SET NULL`, allowlisted `action`, nullable `target_type`/`target_id`,
     nullable `workspace_id`/`project_id` FK `ON DELETE SET NULL`, `outcome` CHECK
-    `allowed | denied | rate_limited | error`, nullable `error_code`, sanitized `metadata`
-    JSON default `{}`, `created_at`; indexes on `(user_id, created_at DESC, id DESC)`,
-    `(token_id, created_at DESC, id DESC)`, and `(created_at DESC)`).
-- **Token management & settings REST API** (session-authenticated only via `requireUser`;
-  MCP bearer tokens are rejected with `401` on all REST routes):
+    `allowed | denied | rate_limited | error`, nullable `error_code`, nullable `operation_id`
+    (v18), sanitized `metadata` JSON default `{}`, `created_at`; indexes on
+    `(user_id, created_at DESC, id DESC)`, `(token_id, created_at DESC, id DESC)`,
+    `(created_at DESC)`, and `(operation_id)`).
+  - Origin & history attribution columns (v18): `tasks.due_email_origin` and
+    `tasks.responsible_origin` (`user | mcp`, default `user`), `task_assignees.origin`
+    (`user | mcp`, default `user`), `activity_events.{source, operation_id, mcp_token_id}`,
+    and `comments.project_id` (backfilled from `tasks.project_id` and populated on REST and
+    Yjs comment inserts).
+- **Token management & settings REST API** (strictly session-cookie authenticated via
+  `requireCookieUser`; Bearer tokens — both session and MCP — are rejected with `401` on all
+  `/api/mcp/*` management routes, never falling back to `Authorization`, and responses send
+  `Cache-Control: no-store`):
   - `GET /api/mcp/settings` -> `{ settings: { instanceWriteEnabled, userWriteEnabled,
 effectiveWriteEnabled, updatedAt } }`.
-  - `PATCH /api/mcp/settings` (`{ writeEnabled: boolean }`) toggles user-level write opt-in
-    and audits `settings:updated`.
+  - `PATCH /api/mcp/settings` (`{ writeEnabled: boolean }`, unknown keys rejected with `400`)
+    toggles user-level write opt-in and audits `settings:updated`.
   - `GET /api/mcp/tokens` lists the caller's tokens (metadata only; never returns secrets or
     hashes).
-  - `POST /api/mcp/tokens` creates a `read` (default) or `agent` token with optional
-    `label`, `workspaceIds`, `projectIds`, `metadata`, and `expiresAt` or `expiresInDays`
-    (max 50 active tokens per user). Scope restrictions are validated against accessible
-    `team` workspaces/projects (personal workspaces return `400 workspace_not_team`;
-    foreign workspaces/projects return `404 *_not_found`; mismatched `projectIds` outside
+  - `POST /api/mcp/tokens` creates a `read` (default) or `agent` token with strict key
+    allowlist (`label`, `scope`, `workspaceIds`, `projectIds`, `metadata`, `expiresAt`,
+    `expiresInDays`; unknown keys such as `projectId`/`workspaceId` return `400 invalid_input`;
+    max 50 active tokens per user). Scope restrictions are validated against accessible `team`
+    workspaces/projects (personal workspaces return `400 workspace_not_team`; foreign
+    workspaces/projects return `404 *_not_found`; mismatched `projectIds` outside
     `workspaceIds` return `400 invalid_input`). Returns `201 { token, plaintext }`.
   - `DELETE /api/mcp/tokens/:id` idempotently revokes the caller's token (`revoked_at`),
     resets its in-memory rate-limit buckets, and audits `token:revoked`.
   - `GET /api/mcp/audit` lists the caller's own audit events with optional `tokenId`,
     `outcome`, `limit` (default 50, max 200), and `offset`.
 - **Stateless HTTP JSON-RPC 2.0 endpoint (`POST /api/mcp`)**:
+  - Validates `Origin` before reading the request body (missing `Origin` allowed for
+    non-browser clients; same-origin and explicit `KANSET_MCP_ALLOWED_ORIGINS` allowed; other
+    origins return `403 origin_not_allowed`).
   - Authenticates strictly via `Authorization: Bearer kmcp_...` against `mcp_tokens` (session
-    tokens/cookies are rejected with `401`; non-POST returns `405 Allow: POST`; bodies above
-    1 MiB return `413`). Missing, unknown, revoked, expired, or disabled-user tokens return
-    `401` with `WWW-Authenticate: Bearer`; valid requests update `last_used_at`.
-  - Implements MCP protocol `2025-03-26`: `initialize`, `ping`, `tools/list`, `tools/call`,
-    notifications (`202`), and standard JSON-RPC errors (`-32700`, `-32600`, `-32601`,
-    `-32602`, `-32003` write disabled, `-32029` rate limited).
-  - **Read tools (default)**: `list_workspaces`, `list_projects`, `get_project`,
-    `list_tasks`, `get_task`, `list_notes`, `get_note` with filters and pagination via
-    existing services. Never exposes membership, role, invite, settings, token, or E2EE
-    management tools.
-  - **Write tools (triple opt-in)**: `create_task`, `update_task`, `complete_task`,
+    tokens/cookies are rejected with `401`; non-POST returns `405 Allow: POST`). Streaming
+    body reader enforces the 1 MiB byte cap incrementally (`413` without buffering unbounded
+    streams) and `KANSET_MCP_BODY_TIMEOUT_MS` (default `10000`, `408`). Token validity, user
+    status, and write opt-in are re-verified after async body read and again inside write
+    transactions (closing mid-flight revocation/expiry/opt-out TOCTOU). `last_used_at` is
+    updated only after an accepted valid request (never on `401`/`403`/`408`/`413`/`429`/`400`).
+  - Implements MCP Streamable HTTP `2025-03-26`: `initialize` (requiring `protocolVersion`,
+    `capabilities`, and `clientInfo.{name,version}`), `ping`, `tools/list`, `tools/call`,
+    JSON-RPC 2.0 batching (max 20 items; empty arrays, oversized batches, and batched
+    `initialize` rejected with `400 -32600`; per-item request quota; notification-only batches
+    return `202` empty body), strict integer/string `RequestId` (rejecting `null` and
+    non-integers), silent `202` empty-body handling for notifications even with invalid
+    `params`, and standard JSON-RPC errors (`-32700`, `-32600`, `-32601`, `-32602`, `-32003`
+    write disabled, `-32029` rate limited).
+  - **Read tools (purely read-only, default)**: `list_workspaces`, `list_projects`,
+    `get_project`, `list_tasks`, `get_task`, `list_notes`, `get_note` with filters and
+    pagination. `get_project` and `list_tasks` use pure read-only queries
+    (`listColumnsReadOnly`/`listTasksReadOnly`) and never call `ensureDefaultColumns()`, so
+    read calls never mutate SQLite or Yjs snapshots. Never exposes membership, role, invite,
+    settings, token, or E2EE management tools.
+  - **Write tools (triple opt-in, atomic)**: `create_task`, `update_task`, `complete_task`,
     `uncomplete_task`, `archive_task`, `unarchive_task`, `add_comment` are listed in
     `tools/list` and callable ONLY when ALL three gates are active: instance config
     `KANSET_MCP_WRITE_ENABLED=true` (default `false`), user `mcp_user_settings.write_enabled`
-    (`false` by default), and token `scope = 'agent'`. Disabling user opt-in immediately
-    blocks writes on existing agent tokens. Every write returns `{ ..., attribution: {
-userId, tokenId, tokenLabel } }`, records standard `activity_events` diffs for
-    reversibility/rollback, and omits hard-delete tools.
-- **Zero outbound network actions**: the MCP module uses a dedicated `TaskService` wired to
-  a `NotificationService` with `DisabledMailer`, ensuring MCP writes never send SMTP emails
-  or enqueue `email_status='pending'` deliveries, and never invoke external HTTP fetches or
-  geocoders.
-- **ACL, scope, and personal E2EE isolation**:
+    (`false` by default), and token `scope = 'agent'`. Every write executes task/comment
+    mutation, automations, `activity_events` (`source='mcp'`, `operation_id`, `mcp_token_id`),
+    Yjs snapshot sync, and `mcp_audit_events` (`operation_id`, actual final `workspace_id`/
+    `project_id`) in a single SQLite transaction — any failure rolls back the entire write.
+    Responses include `{ ..., attribution: { userId, tokenId, tokenLabel, operationId } }`;
+    hard-delete tools are omitted.
+- **Zero outbound network actions (including scheduled reminders)**:
+  - The MCP module uses a dedicated `TaskService` wired to a `NotificationService` with
+    `DisabledMailer`, ensuring immediate MCP writes never send SMTP emails or enqueue
+    `email_status='pending'` rows, and never invoke external HTTP fetches or geocoders.
+  - Background `NotificationService.runScheduledNotifications()` checks `tasks.due_email_origin`,
+    `tasks.responsible_origin`, and `task_assignees.origin` and suppresses due-reminder emails
+    for tasks created/due-modified/reopened/unarchived via MCP and for assignees/responsibles
+    added via MCP.
+- **ACL, automation scope, transferred-task history, and personal E2EE isolation**:
   - User workspace/project roles and `own_only` rules are evaluated dynamically on every tool
-    call via existing services; foreign or `own_only`-hidden entities return `*_not_found`
-    (anti-enumeration), while accessible team entities outside token `workspaceIds`/
-    `projectIds` return `scope_forbidden` (and project-scoped tokens cannot read standalone
-    workspace notes).
-  - Personal workspaces (`kind='personal'`) are excluded from `list_workspaces`, rejected
-    with `workspace_not_team` for owners and `workspace_not_found` for other users/admins,
-    and never accessed or written by MCP. As defense-in-depth, `recordAuditEvent` strips
-    secrets, content keys, and any personal workspace/entity IDs before inserting into
-    `mcp_audit_events`.
+    call; foreign or `own_only`-hidden entities return `*_not_found` (anti-enumeration), while
+    accessible team entities outside token `workspaceIds`/`projectIds` return `scope_forbidden`
+    (and project-scoped tokens cannot read standalone workspace notes).
+  - **Automations scope guard**: MCP write calls pass `assertTargetScope` into `TaskService`
+    and `AutomationEngine`; every transfer-rule hop (including intermediate bounces like
+    `P1 -> P2 -> P1`) and every child task detached during transfer is checked for user
+    permissions and token scope BEFORE mutating data, rolling back the whole transaction on
+    any out-of-scope target without leaking target DTOs or writing runs/history.
+  - **Transferred-task history & comments**: `get_task` filters `activity` and `comments` (via
+    `comments.project_id`) against current user ACL and token scope, redacting prior-project
+    source values (`projectId.from`, `humanId.from`, `status.from`, `parentId.from`,
+    `description.from`, `title.from`, `fieldValues.from`, `assignees.from`, `tags.from`, prior
+    `automation.to.ruleId`) on cross-project transition events.
+  - **Personal E2EE & audit hygiene**: personal workspaces (`kind='personal'`) are excluded
+    from `list_workspaces`, rejected with `workspace_not_team` for owners and
+    `workspace_not_found` for other users/admins, and never accessed or written by MCP.
+    `recordAuditEvent` enforces an explicit action allowlist (mapping untrusted JSON-RPC
+    methods to `rpc:unknown`) and strips secrets, content keys, untrusted IDs on errors/429,
+    and any personal workspace/entity IDs.
 - **Rate limiting & config**: `McpRateLimiter` enforces per-token sliding-window request and
   write quotas configured via `KANSET_MCP_RATE_LIMIT_WINDOW_MS` (default `60000`),
   `KANSET_MCP_RATE_LIMIT_MAX_REQUESTS` (default `120`), and
   `KANSET_MCP_RATE_LIMIT_MAX_WRITES` (default `30`), returning HTTP `429` with `Retry-After`
-  and JSON-RPC `-32029` while auditing `outcome='rate_limited'`. Agent accounts, routines,
-  dev-project claim/lease workflows, and web UI remain out of scope (see D19/D24).
+  and JSON-RPC `-32029` while auditing `outcome='rate_limited'`. `McpRateLimiter` is
+  in-memory and scoped to a single server process (matching KanSet's single-node SQLite
+  architecture; multi-node deployments require sticky routing or a shared store). Agent
+  accounts, routines, dev-project claim/lease workflows, and web UI remain out of scope (see
+  D19/D24).

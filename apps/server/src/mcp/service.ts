@@ -3,14 +3,10 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   MCP_TOKEN_PREFIX,
   MCP_TOKENS_MAX_PER_USER,
+  validateCreateMcpTokenRequest,
   validateMcpAuditListQuery,
   validateMcpScopeIdList,
-  validateMcpTokenExpiry,
-  validateMcpTokenLabel,
-  validateMcpTokenMetadata,
-  validateMcpTokenScope,
   validateUpdateMcpSettingsRequest,
-  type CreateMcpTokenRequest,
   type CreateMcpTokenResponse,
   type McpAuditEventDto,
   type McpAuditListQuery,
@@ -23,6 +19,7 @@ import {
 } from "@kanset/shared";
 import { generateOpaqueToken, hashToken } from "../auth/crypto";
 import {
+  DEFAULT_MCP_BODY_READ_TIMEOUT_MS,
   DEFAULT_MCP_RATE_LIMIT_MAX_REQUESTS,
   DEFAULT_MCP_RATE_LIMIT_MAX_WRITES,
   DEFAULT_MCP_RATE_LIMIT_WINDOW_MS,
@@ -35,7 +32,7 @@ import { resolveProjectPermissions } from "../projects/permissions";
 import type { ProjectService } from "../projects/service";
 import type { TaskService } from "../tasks/service";
 import type { WorkspaceService } from "../workspaces/service";
-import { McpRateLimiter } from "./rate-limit";
+import { McpRateLimiter, type McpRateLimitResult } from "./rate-limit";
 
 export type McpErrorCode =
   | "invalid_input"
@@ -54,12 +51,14 @@ export type McpErrorCode =
 export class McpError extends HttpError {
   readonly code: McpErrorCode;
   readonly retryAfterSeconds?: number;
+  readonly reason?: string;
 
-  constructor(code: McpErrorCode, status: number, retryAfterSeconds?: number) {
+  constructor(code: McpErrorCode, status: number, retryAfterSeconds?: number, reason?: string) {
     super(code, status);
     this.name = "McpError";
     this.code = code;
     this.retryAfterSeconds = retryAfterSeconds;
+    this.reason = reason;
   }
 }
 
@@ -95,6 +94,7 @@ export interface RecordMcpAuditInput {
   readonly projectId?: string | null;
   readonly outcome: McpAuditOutcome;
   readonly errorCode?: string | null;
+  readonly operationId?: string | null;
   readonly metadata?: Record<string, unknown>;
 }
 
@@ -108,7 +108,8 @@ interface McpTokenRow {
   id: string;
   user_id: string;
   label: string;
-  scope: McpTokenScope;
+  token_hash?: string;
+  scope: string;
   workspace_ids: string | null;
   project_ids: string | null;
   metadata: string;
@@ -119,6 +120,7 @@ interface McpTokenRow {
 }
 
 interface McpTokenAuthRow extends McpTokenRow {
+  token_hash: string;
   user_state: string;
 }
 
@@ -133,9 +135,65 @@ interface McpAuditRow {
   project_id: string | null;
   outcome: McpAuditOutcome;
   error_code: string | null;
+  operation_id: string | null;
   metadata: string;
   created_at: string;
 }
+
+export const ALLOWED_MCP_AUDIT_ACTIONS: ReadonlySet<string> = new Set([
+  "settings:updated",
+  "token:created",
+  "token:revoked",
+  "auth:token_rejected",
+  "rpc:initialize",
+  "rpc:ping",
+  "rpc:tools/list",
+  "rpc:tools/call",
+  "rpc:notification",
+  "rpc:batch",
+  "rpc:invalid",
+  "rpc:unknown",
+  "tool:list_workspaces",
+  "tool:list_projects",
+  "tool:get_project",
+  "tool:list_tasks",
+  "tool:get_task",
+  "tool:list_notes",
+  "tool:get_note",
+  "tool:create_task",
+  "tool:update_task",
+  "tool:complete_task",
+  "tool:uncomplete_task",
+  "tool:archive_task",
+  "tool:unarchive_task",
+  "tool:add_comment",
+]);
+
+export const normalizeMcpAuditAction = (action: string): string => {
+  const trimmed = action.trim();
+  return ALLOWED_MCP_AUDIT_ACTIONS.has(trimmed) ? trimmed : "rpc:unknown";
+};
+
+export const mapJsonRpcMethodToAuditAction = (method: string | null): string => {
+  if (method === null) {
+    return "rpc:invalid";
+  }
+  switch (method) {
+    case "initialize":
+      return "rpc:initialize";
+    case "ping":
+      return "rpc:ping";
+    case "tools/list":
+      return "rpc:tools/list";
+    case "tools/call":
+      return "rpc:tools/call";
+    case "notifications/initialized":
+    case "notifications/cancelled":
+      return "rpc:notification";
+    default:
+      return "rpc:unknown";
+  }
+};
 
 const BLOCKED_AUDIT_METADATA_KEYS = new Set([
   "token",
@@ -151,35 +209,57 @@ const BLOCKED_AUDIT_METADATA_KEYS = new Set([
   "key",
   "email",
   "address",
+  "method",
 ]);
 
 const MAX_AUDIT_METADATA_BYTES = 2048;
+const TOKEN_HASH_HEX_PATTERN = /^[0-9a-f]{64}$/;
 
-const parseJsonStringArray = (raw: string | null): string[] | null => {
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null &&
+  typeof value === "object" &&
+  !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+
+const parseStrictStoredScopeIds = (
+  raw: string | null,
+): { readonly ok: true; readonly value: string[] | null } | { readonly ok: false } => {
   if (raw === null) {
-    return null;
+    return { ok: true, value: null };
   }
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed.filter((item): item is string => typeof item === "string");
-    }
+    parsed = JSON.parse(raw);
   } catch {
-    return null;
+    return { ok: false };
   }
-  return null;
+  if (!Array.isArray(parsed)) {
+    return { ok: false };
+  }
+  const validated = validateMcpScopeIdList(parsed);
+  if (!validated.ok || validated.value === null) {
+    return { ok: false };
+  }
+  return { ok: true, value: validated.value };
 };
 
-const parseJsonObject = (raw: string): Record<string, unknown> => {
+const parseStrictStoredMetadata = (
+  raw: string,
+): { readonly ok: true; readonly value: Record<string, unknown> } | { readonly ok: false } => {
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+    if (isPlainObject(parsed)) {
+      return { ok: true, value: parsed };
     }
   } catch {
-    return {};
+    return { ok: false };
   }
-  return {};
+  return { ok: false };
+};
+
+const parseJsonObjectSafe = (raw: string): Record<string, unknown> => {
+  const parsed = parseStrictStoredMetadata(raw);
+  return parsed.ok ? parsed.value : {};
 };
 
 const sanitizeAuditMetadata = (raw?: Record<string, unknown>): Record<string, unknown> => {
@@ -220,19 +300,25 @@ const sanitizeAuditMetadata = (raw?: Record<string, unknown>): Record<string, un
   return result;
 };
 
-const toTokenDto = (row: McpTokenRow): McpTokenDto => ({
-  id: row.id,
-  userId: row.user_id,
-  label: row.label,
-  scope: row.scope,
-  workspaceIds: parseJsonStringArray(row.workspace_ids),
-  projectIds: parseJsonStringArray(row.project_ids),
-  metadata: parseJsonObject(row.metadata) as McpTokenMetadata,
-  expiresAt: row.expires_at,
-  createdAt: row.created_at,
-  revokedAt: row.revoked_at,
-  lastUsedAt: row.last_used_at,
-});
+const toTokenDto = (row: McpTokenRow): McpTokenDto => {
+  const ws = parseStrictStoredScopeIds(row.workspace_ids);
+  const proj = parseStrictStoredScopeIds(row.project_ids);
+  const scope: McpTokenScope = row.scope === "agent" ? "agent" : "read";
+  return {
+    id: row.id,
+    userId: row.user_id,
+    label: row.label,
+    scope,
+    // Fail closed if a stored non-NULL scope column was ever corrupted: never claim unrestricted (null).
+    workspaceIds: ws.ok ? ws.value : [],
+    projectIds: proj.ok ? proj.value : [],
+    metadata: parseJsonObjectSafe(row.metadata) as McpTokenMetadata,
+    expiresAt: row.expires_at,
+    createdAt: row.created_at,
+    revokedAt: row.revoked_at,
+    lastUsedAt: row.last_used_at,
+  };
+};
 
 const toAuditEventDto = (row: McpAuditRow): McpAuditEventDto => ({
   id: row.id,
@@ -245,9 +331,20 @@ const toAuditEventDto = (row: McpAuditRow): McpAuditEventDto => ({
   projectId: row.project_id,
   outcome: row.outcome,
   errorCode: row.error_code,
-  metadata: parseJsonObject(row.metadata),
+  operationId: row.operation_id,
+  metadata: parseJsonObjectSafe(row.metadata),
   createdAt: row.created_at,
 });
+
+export const writeDisabledReasonForToken = (token: AuthenticatedMcpToken): string => {
+  if (!token.instanceWriteEnabled) {
+    return "instance_write_disabled";
+  }
+  if (!token.userWriteEnabled) {
+    return "user_write_disabled";
+  }
+  return "token_scope_read_only";
+};
 
 export class McpService {
   readonly db: DatabaseSync;
@@ -272,6 +369,8 @@ export class McpService {
       rateLimitMaxRequests:
         options.config?.rateLimitMaxRequests ?? DEFAULT_MCP_RATE_LIMIT_MAX_REQUESTS,
       rateLimitMaxWrites: options.config?.rateLimitMaxWrites ?? DEFAULT_MCP_RATE_LIMIT_MAX_WRITES,
+      bodyReadTimeoutMs: options.config?.bodyReadTimeoutMs ?? DEFAULT_MCP_BODY_READ_TIMEOUT_MS,
+      allowedOrigins: options.config?.allowedOrigins ?? [],
     };
     this.rateLimiter = new McpRateLimiter({
       windowMs: this.config.rateLimitWindowMs,
@@ -342,35 +441,13 @@ export class McpService {
     return rows.map(toTokenDto);
   }
 
-  createToken(userId: string, input: CreateMcpTokenRequest): CreateMcpTokenResponse {
-    const labelResult = validateMcpTokenLabel(input.label);
-    if (!labelResult.ok) {
-      throw new McpError("invalid_input", 400);
-    }
-    const scopeResult = validateMcpTokenScope(input.scope);
-    if (!scopeResult.ok) {
-      throw new McpError("invalid_input", 400);
-    }
-    const workspaceIdsResult = validateMcpScopeIdList(input.workspaceIds);
-    if (!workspaceIdsResult.ok) {
-      throw new McpError("invalid_input", 400);
-    }
-    const projectIdsResult = validateMcpScopeIdList(input.projectIds);
-    if (!projectIdsResult.ok) {
-      throw new McpError("invalid_input", 400);
-    }
-    const metadataResult = validateMcpTokenMetadata(input.metadata);
-    if (!metadataResult.ok) {
-      throw new McpError("invalid_input", 400);
-    }
+  createToken(userId: string, input: unknown): CreateMcpTokenResponse {
     const nowDate = this.now();
-    const expiryResult = validateMcpTokenExpiry(
-      { expiresAt: input.expiresAt, expiresInDays: input.expiresInDays },
-      nowDate,
-    );
-    if (!expiryResult.ok) {
+    const parsed = validateCreateMcpTokenRequest(input, nowDate);
+    if (!parsed.ok) {
       throw new McpError("invalid_input", 400);
     }
+    const { label, scope, workspaceIds, projectIds, expiresAt, metadata } = parsed.value;
 
     const nowIso = nowDate.toISOString();
     const activeCountRow = this.db
@@ -383,7 +460,6 @@ export class McpService {
       throw new McpError("token_limit_exceeded", 409);
     }
 
-    const workspaceIds = workspaceIdsResult.value;
     if (workspaceIds !== null) {
       for (const workspaceId of workspaceIds) {
         const membership = this.db
@@ -402,7 +478,6 @@ export class McpService {
       }
     }
 
-    const projectIds = projectIdsResult.value;
     if (projectIds !== null) {
       for (const projectId of projectIds) {
         const project = this.db
@@ -448,13 +523,13 @@ export class McpService {
       .run(
         id,
         userId,
-        labelResult.value,
+        label,
         tokenHash,
-        scopeResult.value,
+        scope,
         workspaceIds === null ? null : JSON.stringify(workspaceIds),
         projectIds === null ? null : JSON.stringify(projectIds),
-        JSON.stringify(metadataResult.value),
-        expiryResult.value,
+        JSON.stringify(metadata),
+        expiresAt,
         nowIso,
       );
 
@@ -466,10 +541,10 @@ export class McpService {
       targetId: id,
       outcome: "allowed",
       metadata: {
-        scope: scopeResult.value,
+        scope,
         workspaceScopeCount: workspaceIds === null ? 0 : workspaceIds.length,
         projectScopeCount: projectIds === null ? 0 : projectIds.length,
-        hasExpiry: expiryResult.value !== null,
+        hasExpiry: expiresAt !== null,
       },
     });
 
@@ -521,91 +596,171 @@ export class McpService {
     return toTokenDto({ ...existing, revoked_at: nowIso });
   }
 
-  authenticateBearerToken(rawToken: string | null): AuthenticatedMcpToken {
-    if (!rawToken || !rawToken.startsWith(MCP_TOKEN_PREFIX)) {
-      throw new McpError("unauthorized", 401);
-    }
-    const tokenHash = hashToken(rawToken);
-    const row = this.db
-      .prepare(
-        "SELECT t.id, t.user_id, t.label, t.scope, t.workspace_ids, t.project_ids, t.metadata, " +
-          "t.expires_at, t.created_at, t.revoked_at, t.last_used_at, u.state AS user_state " +
-          "FROM mcp_tokens t JOIN users u ON u.id = t.user_id " +
-          "WHERE t.token_hash = ?",
-      )
-      .get(tokenHash) as unknown as McpTokenAuthRow | undefined;
+  private evaluateAuthRow(
+    row: McpTokenAuthRow | undefined,
+    options: { readonly auditRejection?: boolean } = {},
+  ): AuthenticatedMcpToken {
+    const auditRejection = options.auditRejection !== false;
     if (!row) {
       throw new McpError("unauthorized", 401);
     }
     const nowIso = this.nowIso();
     if (row.revoked_at !== null) {
-      this.recordAuditEvent({
-        userId: row.user_id,
-        tokenId: row.id,
-        action: "auth:token_rejected",
-        targetType: "mcp_token",
-        targetId: row.id,
-        outcome: "denied",
-        errorCode: "token_revoked",
-      });
+      if (auditRejection) {
+        this.recordAuditEvent({
+          userId: row.user_id,
+          tokenId: row.id,
+          action: "auth:token_rejected",
+          targetType: "mcp_token",
+          targetId: row.id,
+          outcome: "denied",
+          errorCode: "token_revoked",
+        });
+      }
       throw new McpError("unauthorized", 401);
     }
     if (row.expires_at !== null && row.expires_at <= nowIso) {
-      this.recordAuditEvent({
-        userId: row.user_id,
-        tokenId: row.id,
-        action: "auth:token_rejected",
-        targetType: "mcp_token",
-        targetId: row.id,
-        outcome: "denied",
-        errorCode: "token_expired",
-      });
+      if (auditRejection) {
+        this.recordAuditEvent({
+          userId: row.user_id,
+          tokenId: row.id,
+          action: "auth:token_rejected",
+          targetType: "mcp_token",
+          targetId: row.id,
+          outcome: "denied",
+          errorCode: "token_expired",
+        });
+      }
       throw new McpError("unauthorized", 401);
     }
     if (row.user_state !== "active") {
-      this.recordAuditEvent({
-        userId: row.user_id,
-        tokenId: row.id,
-        action: "auth:token_rejected",
-        targetType: "mcp_token",
-        targetId: row.id,
-        outcome: "denied",
-        errorCode: "user_disabled",
-      });
+      if (auditRejection) {
+        this.recordAuditEvent({
+          userId: row.user_id,
+          tokenId: row.id,
+          action: "auth:token_rejected",
+          targetType: "mcp_token",
+          targetId: row.id,
+          outcome: "denied",
+          errorCode: "user_disabled",
+        });
+      }
       throw new McpError("unauthorized", 401);
     }
 
-    this.db.prepare("UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?").run(nowIso, row.id);
+    const parsedWorkspaces = parseStrictStoredScopeIds(row.workspace_ids);
+    const parsedProjects = parseStrictStoredScopeIds(row.project_ids);
+    const parsedMetadata = parseStrictStoredMetadata(row.metadata);
+    const validScope = row.scope === "read" || row.scope === "agent";
+    const validHash = TOKEN_HASH_HEX_PATTERN.test(row.token_hash);
+    if (
+      !parsedWorkspaces.ok ||
+      !parsedProjects.ok ||
+      !parsedMetadata.ok ||
+      !validScope ||
+      !validHash
+    ) {
+      if (auditRejection) {
+        this.recordAuditEvent({
+          userId: row.user_id,
+          tokenId: row.id,
+          action: "auth:token_rejected",
+          targetType: "mcp_token",
+          targetId: row.id,
+          outcome: "denied",
+          errorCode: "token_corrupted",
+        });
+      }
+      throw new McpError("unauthorized", 401);
+    }
 
     const settings = this.getSettings(row.user_id);
+    const scope: McpTokenScope = row.scope as McpTokenScope;
     const effectiveWriteEnabled =
-      this.config.writeEnabled && settings.userWriteEnabled && row.scope === "agent";
+      this.config.writeEnabled && settings.userWriteEnabled && scope === "agent";
 
     return {
       id: row.id,
       userId: row.user_id,
       label: row.label,
-      scope: row.scope,
-      workspaceIds: parseJsonStringArray(row.workspace_ids),
-      projectIds: parseJsonStringArray(row.project_ids),
+      scope,
+      workspaceIds: parsedWorkspaces.value,
+      projectIds: parsedProjects.value,
       instanceWriteEnabled: this.config.writeEnabled,
       userWriteEnabled: settings.userWriteEnabled,
       effectiveWriteEnabled,
     };
   }
 
-  consumeRequestRateLimit(token: AuthenticatedMcpToken, action: string): void {
-    const result = this.rateLimiter.consumeRequest(token.id);
+  verifyBearerToken(
+    rawToken: string | null,
+    options?: { readonly auditRejection?: boolean },
+  ): AuthenticatedMcpToken {
+    if (!rawToken || !rawToken.startsWith(MCP_TOKEN_PREFIX)) {
+      throw new McpError("unauthorized", 401);
+    }
+    const tokenHash = hashToken(rawToken);
+    const row = this.db
+      .prepare(
+        "SELECT t.id, t.user_id, t.label, t.token_hash, t.scope, t.workspace_ids, t.project_ids, " +
+          "t.metadata, t.expires_at, t.created_at, t.revoked_at, t.last_used_at, " +
+          "u.state AS user_state " +
+          "FROM mcp_tokens t JOIN users u ON u.id = t.user_id " +
+          "WHERE t.token_hash = ?",
+      )
+      .get(tokenHash) as unknown as McpTokenAuthRow | undefined;
+    return this.evaluateAuthRow(row, options);
+  }
+
+  reverifyTokenById(
+    tokenId: string,
+    options: { readonly requireWrite?: boolean; readonly auditRejection?: boolean } = {},
+  ): AuthenticatedMcpToken {
+    const row = this.db
+      .prepare(
+        "SELECT t.id, t.user_id, t.label, t.token_hash, t.scope, t.workspace_ids, t.project_ids, " +
+          "t.metadata, t.expires_at, t.created_at, t.revoked_at, t.last_used_at, " +
+          "u.state AS user_state " +
+          "FROM mcp_tokens t JOIN users u ON u.id = t.user_id " +
+          "WHERE t.id = ?",
+      )
+      .get(tokenId) as unknown as McpTokenAuthRow | undefined;
+    const token = this.evaluateAuthRow(row, { auditRejection: options.auditRejection });
+    if (options.requireWrite && !token.effectiveWriteEnabled) {
+      throw new McpError("write_disabled", 403, undefined, writeDisabledReasonForToken(token));
+    }
+    return token;
+  }
+
+  touchTokenLastUsed(tokenId: string): void {
+    this.db
+      .prepare("UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?")
+      .run(this.nowIso(), tokenId);
+  }
+
+  authenticateBearerToken(rawToken: string | null): AuthenticatedMcpToken {
+    const token = this.verifyBearerToken(rawToken);
+    this.touchTokenLastUsed(token.id);
+    return token;
+  }
+
+  peekRequestRateLimit(token: AuthenticatedMcpToken, count = 1): McpRateLimitResult {
+    return this.rateLimiter.peekRequest(token.id, count);
+  }
+
+  consumeRequestRateLimit(token: AuthenticatedMcpToken, action: string, count = 1): void {
+    const result = this.rateLimiter.consumeRequest(token.id, count);
     if (!result.allowed) {
       this.recordAuditEvent({
         userId: token.userId,
         tokenId: token.id,
-        action,
+        action: normalizeMcpAuditAction(action),
         outcome: "rate_limited",
         errorCode: "rate_limited",
         metadata: {
           bucket: "requests",
           limit: result.limit,
+          requestedCount: count,
           retryAfterSeconds: result.retryAfterSeconds,
         },
       });
@@ -619,7 +774,7 @@ export class McpService {
       this.recordAuditEvent({
         userId: token.userId,
         tokenId: token.id,
-        action,
+        action: normalizeMcpAuditAction(action),
         outcome: "rate_limited",
         errorCode: "rate_limited",
         metadata: {
@@ -640,7 +795,7 @@ export class McpService {
     let projectId = input.projectId ?? null;
     let targetId = input.targetId ?? null;
 
-    // Defense-in-depth: never persist personal workspace identifiers or entities in MCP audit rows.
+    // Defense-in-depth: never persist personal workspace identifiers or unverified entities in MCP audit rows.
     if (workspaceId !== null) {
       const ws = this.db.prepare("SELECT kind FROM workspaces WHERE id = ?").get(workspaceId) as
         { kind: string } | undefined;
@@ -648,6 +803,13 @@ export class McpService {
         workspaceId = null;
         projectId = null;
         targetId = null;
+      } else if (projectId !== null) {
+        const proj = this.db
+          .prepare("SELECT workspace_id FROM projects WHERE id = ?")
+          .get(projectId) as { workspace_id: string } | undefined;
+        if (!proj || proj.workspace_id !== workspaceId) {
+          projectId = null;
+        }
       }
     } else if (projectId !== null) {
       const proj = this.db
@@ -665,16 +827,20 @@ export class McpService {
     }
 
     const metadata = sanitizeAuditMetadata(input.metadata);
-    const action = input.action.trim().slice(0, 120) || "mcp:unknown";
+    const action = normalizeMcpAuditAction(input.action);
     const targetType = input.targetType ? input.targetType.trim().slice(0, 64) : null;
     const normalizedTargetId = targetId ? targetId.trim().slice(0, 128) : null;
     const errorCode = input.errorCode ? input.errorCode.trim().slice(0, 64) : null;
+    const operationId =
+      input.operationId && input.operationId.trim().length > 0
+        ? input.operationId.trim().slice(0, 128)
+        : null;
 
     this.db
       .prepare(
         "INSERT INTO mcp_audit_events (id, user_id, token_id, action, target_type, target_id, " +
-          "workspace_id, project_id, outcome, error_code, metadata, created_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "workspace_id, project_id, outcome, error_code, operation_id, metadata, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -687,6 +853,7 @@ export class McpService {
         projectId,
         input.outcome,
         errorCode,
+        operationId,
         JSON.stringify(metadata),
         createdAt,
       );
@@ -718,7 +885,7 @@ export class McpService {
     const rows = this.db
       .prepare(
         "SELECT id, user_id, token_id, action, target_type, target_id, workspace_id, project_id, " +
-          `outcome, error_code, metadata, created_at FROM mcp_audit_events WHERE ${whereClause} ` +
+          `outcome, error_code, operation_id, metadata, created_at FROM mcp_audit_events WHERE ${whereClause} ` +
           "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
       )
       .all(...params, limit, offset) as unknown as McpAuditRow[];

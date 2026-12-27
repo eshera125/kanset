@@ -15,6 +15,8 @@ export const MCP_TOKEN_METADATA_STRING_MAX_LENGTH = 256;
 export const MCP_TOKEN_METADATA_MAX_BYTES = 2048;
 export const MCP_TOKEN_MAX_TTL_DAYS = 3650;
 export const MCP_BODY_MAX_BYTES = 1024 * 1024;
+export const MCP_BODY_READ_TIMEOUT_MS = 10_000;
+export const MCP_BATCH_MAX_SIZE = 20;
 export const MCP_AUDIT_DEFAULT_LIMIT = 50;
 export const MCP_AUDIT_MAX_LIMIT = 200;
 
@@ -86,6 +88,7 @@ export interface McpAuditEventDto {
   projectId: string | null;
   outcome: McpAuditOutcome;
   errorCode: string | null;
+  operationId: string | null;
   metadata: Record<string, unknown>;
   createdAt: string;
 }
@@ -115,6 +118,7 @@ export interface McpAttributionDto {
   userId: string;
   tokenId: string;
   tokenLabel: string;
+  operationId?: string;
 }
 
 const ISO_DATETIME_PATTERN =
@@ -202,7 +206,7 @@ export const validateMcpScopeIdList = (value: unknown): ValidationResult<string[
     if (
       trimmed.length === 0 ||
       trimmed.length > MCP_TOKEN_ID_MAX_LENGTH ||
-      /[\r\n\0]/.test(trimmed)
+      /[\s\r\n\0]/.test(trimmed)
     ) {
       return { ok: false, error: "invalid_scope_ids" };
     }
@@ -297,11 +301,87 @@ export const validateMcpTokenExpiry = (
   return { ok: true, value: parsedIso };
 };
 
+const ALLOWED_CREATE_MCP_TOKEN_KEYS = new Set([
+  "label",
+  "scope",
+  "workspaceIds",
+  "projectIds",
+  "expiresAt",
+  "expiresInDays",
+  "metadata",
+]);
+
+export interface ParsedCreateMcpTokenRequest {
+  label: string;
+  scope: McpTokenScope;
+  workspaceIds: string[] | null;
+  projectIds: string[] | null;
+  expiresAt: string | null;
+  metadata: McpTokenMetadata;
+}
+
+export const validateCreateMcpTokenRequest = (
+  input: unknown,
+  now: Date = new Date(),
+): ValidationResult<ParsedCreateMcpTokenRequest> => {
+  if (!isPlainObject(input)) {
+    return { ok: false, error: "invalid_input" };
+  }
+  for (const key of Object.keys(input)) {
+    if (!ALLOWED_CREATE_MCP_TOKEN_KEYS.has(key)) {
+      return { ok: false, error: "unknown_field" };
+    }
+  }
+  const label = validateMcpTokenLabel(input.label);
+  if (!label.ok) {
+    return label;
+  }
+  const scope = validateMcpTokenScope(input.scope);
+  if (!scope.ok) {
+    return scope;
+  }
+  const workspaceIds = validateMcpScopeIdList(input.workspaceIds);
+  if (!workspaceIds.ok) {
+    return workspaceIds;
+  }
+  const projectIds = validateMcpScopeIdList(input.projectIds);
+  if (!projectIds.ok) {
+    return projectIds;
+  }
+  const expiresAt = validateMcpTokenExpiry(
+    { expiresAt: input.expiresAt, expiresInDays: input.expiresInDays },
+    now,
+  );
+  if (!expiresAt.ok) {
+    return expiresAt;
+  }
+  const metadata = validateMcpTokenMetadata(input.metadata);
+  if (!metadata.ok) {
+    return metadata;
+  }
+  return {
+    ok: true,
+    value: {
+      label: label.value,
+      scope: scope.value,
+      workspaceIds: workspaceIds.value,
+      projectIds: projectIds.value,
+      expiresAt: expiresAt.value,
+      metadata: metadata.value,
+    },
+  };
+};
+
 export const validateUpdateMcpSettingsRequest = (
   input: unknown,
 ): ValidationResult<UpdateMcpSettingsRequest> => {
   if (!isPlainObject(input) || typeof input.writeEnabled !== "boolean") {
     return { ok: false, error: "invalid_input" };
+  }
+  for (const key of Object.keys(input)) {
+    if (key !== "writeEnabled") {
+      return { ok: false, error: "invalid_input" };
+    }
   }
   return { ok: true, value: { writeEnabled: input.writeEnabled } };
 };

@@ -19,6 +19,8 @@ export interface McpConfig {
   readonly rateLimitWindowMs: number;
   readonly rateLimitMaxRequests: number;
   readonly rateLimitMaxWrites: number;
+  readonly bodyReadTimeoutMs: number;
+  readonly allowedOrigins: readonly string[];
 }
 
 export interface ServerConfig {
@@ -37,6 +39,7 @@ export const DEFAULT_MCP_WRITE_ENABLED = false;
 export const DEFAULT_MCP_RATE_LIMIT_WINDOW_MS = 60_000;
 export const DEFAULT_MCP_RATE_LIMIT_MAX_REQUESTS = 120;
 export const DEFAULT_MCP_RATE_LIMIT_MAX_WRITES = 30;
+export const DEFAULT_MCP_BODY_READ_TIMEOUT_MS = 10_000;
 
 const parseBooleanEnv = (raw: string | undefined, name: string): boolean | undefined => {
   if (raw === undefined || raw.trim().length === 0) {
@@ -149,6 +152,42 @@ export const loadMapsConfig = (env: NodeJS.ProcessEnv = process.env): MapsConfig
   };
 };
 
+const parseAllowedOriginsEnv = (raw: string | undefined, name: string): readonly string[] => {
+  if (raw === undefined || raw.trim().length === 0) {
+    return [];
+  }
+  const origins: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(`Invalid ${name}: invalid origin`);
+    }
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.hostname.length === 0 ||
+      parsed.username.length > 0 ||
+      parsed.password.length > 0 ||
+      parsed.pathname !== "/" ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0
+    ) {
+      throw new Error(`Invalid ${name}: expected bare http or https origin`);
+    }
+    if (!seen.has(parsed.origin)) {
+      seen.add(parsed.origin);
+      origins.push(parsed.origin);
+    }
+  }
+  return origins;
+};
+
 export const loadMcpConfig = (env: NodeJS.ProcessEnv = process.env): McpConfig => {
   const writeEnabled =
     parseBooleanEnv(env.KANSET_MCP_WRITE_ENABLED, "KANSET_MCP_WRITE_ENABLED") ??
@@ -175,6 +214,17 @@ export const loadMcpConfig = (env: NodeJS.ProcessEnv = process.env): McpConfig =
       DEFAULT_MCP_RATE_LIMIT_MAX_WRITES,
       1,
       10_000,
+    ),
+    bodyReadTimeoutMs: parseIntegerEnv(
+      env.KANSET_MCP_BODY_TIMEOUT_MS,
+      "KANSET_MCP_BODY_TIMEOUT_MS",
+      DEFAULT_MCP_BODY_READ_TIMEOUT_MS,
+      50,
+      120_000,
+    ),
+    allowedOrigins: parseAllowedOriginsEnv(
+      env.KANSET_MCP_ALLOWED_ORIGINS,
+      "KANSET_MCP_ALLOWED_ORIGINS",
     ),
   };
 };

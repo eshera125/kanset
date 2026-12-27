@@ -29,29 +29,62 @@ export class McpRateLimiter {
     this.now = options.now ?? (() => new Date());
   }
 
-  private consume(
+  private peek(
     buckets: Map<string, number[]>,
     tokenId: string,
     limit: number,
+    count = 1,
   ): McpRateLimitResult {
     const nowMs = this.now().getTime();
     const cutoff = nowMs - this.windowMs;
     const existing = buckets.get(tokenId);
     const active = existing ? existing.filter((ts) => ts > cutoff) : [];
 
-    if (active.length >= limit) {
+    if (active.length + count > limit) {
+      const oldest = active[0] ?? nowMs;
+      const retryAfterMs = Math.max(1, oldest + this.windowMs - nowMs);
+      return {
+        allowed: false,
+        limit,
+        remaining: Math.max(0, limit - active.length),
+        retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMs / 1000)),
+      };
+    }
+
+    return {
+      allowed: true,
+      limit,
+      remaining: Math.max(0, limit - active.length),
+      retryAfterSeconds: 0,
+    };
+  }
+
+  private consume(
+    buckets: Map<string, number[]>,
+    tokenId: string,
+    limit: number,
+    count = 1,
+  ): McpRateLimitResult {
+    const nowMs = this.now().getTime();
+    const cutoff = nowMs - this.windowMs;
+    const existing = buckets.get(tokenId);
+    const active = existing ? existing.filter((ts) => ts > cutoff) : [];
+
+    if (active.length + count > limit) {
       buckets.set(tokenId, active);
       const oldest = active[0] ?? nowMs;
       const retryAfterMs = Math.max(1, oldest + this.windowMs - nowMs);
       return {
         allowed: false,
         limit,
-        remaining: 0,
+        remaining: Math.max(0, limit - active.length),
         retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMs / 1000)),
       };
     }
 
-    active.push(nowMs);
+    for (let i = 0; i < count; i += 1) {
+      active.push(nowMs);
+    }
     buckets.set(tokenId, active);
 
     if (buckets.size > MAX_TRACKED_BUCKETS) {
@@ -77,12 +110,16 @@ export class McpRateLimiter {
     }
   }
 
-  consumeRequest(tokenId: string): McpRateLimitResult {
-    return this.consume(this.requestBuckets, tokenId, this.maxRequests);
+  peekRequest(tokenId: string, count = 1): McpRateLimitResult {
+    return this.peek(this.requestBuckets, tokenId, this.maxRequests, count);
   }
 
-  consumeWrite(tokenId: string): McpRateLimitResult {
-    return this.consume(this.writeBuckets, tokenId, this.maxWrites);
+  consumeRequest(tokenId: string, count = 1): McpRateLimitResult {
+    return this.consume(this.requestBuckets, tokenId, this.maxRequests, count);
+  }
+
+  consumeWrite(tokenId: string, count = 1): McpRateLimitResult {
+    return this.consume(this.writeBuckets, tokenId, this.maxWrites, count);
   }
 
   reset(tokenId?: string): void {

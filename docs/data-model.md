@@ -38,8 +38,10 @@ encrypted on the client.
 
 - `Task`: id, project_id, human_id (`KAN-42`), title, description, status (column id),
   priority, due_date, due_time (optional), completed_at, archived_at, created_by,
-  assignees, responsible, parent_id, place_id (optional), ad-hoc address/latitude/
-  longitude, position, created_at, updated_at.
+  assignees (with `origin`: `user` | `mcp`), responsible (with `responsible_origin`),
+  `due_email_origin` (`user` | `mcp`, suppresses scheduled due emails for MCP-driven
+  tasks), parent_id, place_id (optional), ad-hoc address/latitude/longitude, position,
+  created_at, updated_at.
 - `Column`: project_id, name, color, position, is_done_column.
 - `Checklist` / `ChecklistItem`: task_id, title, done, position.
 - `TaskFieldValue`: task_id, field_id, value (typed).
@@ -49,10 +51,11 @@ encrypted on the client.
 - `Tag`: workspace_id, name, color; tasks reference tag ids.
 - `RecurrenceRule`: task_id, rule, next_occurrence; occurrences spawn tasks.
 - `TaskTemplate`: workspace/project scoped defaults.
-- `Comment`: task_id, author_id, body, mentions, created_at, edited_at.
+- `Comment`: task_id, project_id (originating project at creation for cross-project
+  transfer ACL filtering), author_id, body, mentions, created_at, edited_at.
 - `Attachment`: task/comment id, name, mime, size, sha256, storage key, encrypted flag.
-- `ActivityEvent`: task/project id, actor, field changes, timestamp; powers history and
-  undo.
+- `ActivityEvent`: task/project id, actor, field changes, source (`user` | `mcp`),
+  operation_id, mcp_token_id, timestamp; powers history, MCP write correlation, and undo.
 - `Place`: workspace_id, name, address, lat, lon, created_by.
 - `Reminder`: task_id, user_id, offset/at, dismissed_at (personal per user).
 - `Notification`: user_id, kind, task/comment reference, read_at (personal).
@@ -76,12 +79,14 @@ encrypted on the client.
 
 - `CalendarFeedToken`: user_id, token hash, created_at, revoked_at.
 - `McpUserSetting`: user_id (PK), write_enabled (opt-in flag, default false), updated_at.
-- `McpToken`: id, user_id, label, token_hash (SHA-256 hex, plaintext shown once), scope
-  (`read` | `agent`), optional workspace_ids / project_ids restrictions, metadata JSON,
-  expires_at, created_at, revoked_at, last_used_at.
-- `McpAuditEvent`: id, user_id, token_id, action, target_type, target_id, workspace_id,
-  project_id, outcome (`allowed` | `denied` | `rate_limited` | `error`), error_code,
-  sanitized metadata JSON, created_at; never stores secrets, task/comment bodies, or
+- `McpToken`: id, user_id, label, token_hash (64-char lowercase SHA-256 hex, plaintext
+  shown once), scope (`read` | `agent`), optional workspace_ids / project_ids non-empty
+  JSON string arrays (trigger-validated), metadata JSON object, expires_at, created_at,
+  revoked_at, last_used_at.
+- `McpAuditEvent`: id, user_id, token_id, allowlisted action, target_type, target_id,
+  workspace_id, project_id, outcome (`allowed` | `denied` | `rate_limited` | `error`),
+  error_code, operation_id (links to `activity_events`), sanitized metadata JSON,
+  created_at; never stores secrets, task/comment bodies, untrusted method strings, or
   personal E2EE workspace identifiers/content (see D45).
 - `BackupJob`: target (`google_drive`), schedule, retention, last status, passphrase
   verifier; no backup content stored locally.
