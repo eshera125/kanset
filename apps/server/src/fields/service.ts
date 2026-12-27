@@ -16,6 +16,7 @@ import {
   type WorkspaceRole,
 } from "@kanset/shared";
 import { HttpError } from "../errors";
+import { AutomationEngine } from "../automations/engine";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
 import { SyncMaterializer } from "../sync/materializer";
 import type { SyncAccessRevoker } from "../sync/registry";
@@ -145,6 +146,7 @@ export class FieldsService {
   private readonly now: () => Date;
   private readonly revoker?: SyncAccessRevoker;
   private readonly syncMaterializer: SyncMaterializer;
+  private readonly automations: AutomationEngine;
   private transactionDepth = 0;
 
   constructor({ db, now, revoker }: FieldsServiceOptions) {
@@ -152,6 +154,7 @@ export class FieldsService {
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
     this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
+    this.automations = new AutomationEngine({ db, now: this.now });
   }
 
   private syncSnapshot(documentName: string): void {
@@ -930,6 +933,7 @@ export class FieldsService {
         value: this.validateValueForField(field, raw, task.workspace_id),
       });
     }
+    this.automations.assertRequiredFieldsNotCleared(task.id, normalized, replace);
     this.transaction(() => {
       const now = this.nowIso();
       if (replace) {

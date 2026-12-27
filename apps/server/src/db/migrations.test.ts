@@ -109,6 +109,7 @@ describe("migration runner", () => {
         "on_drop_rules",
         "on_drop_rule_field_values",
         "automation_runs",
+        "task_idempotency_keys",
       ]) {
         expect(tables).toContain(table);
       }
@@ -325,6 +326,29 @@ describe("migration runner", () => {
       expect(columnNames(db, "on_drop_rule_field_values")).toEqual(
         expect.arrayContaining(["rule_id", "workspace_id", "project_id", "field_id", "value"]),
       );
+      expect(columnNames(db, "activity_events")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "workspace_id",
+          "project_id",
+          "task_id",
+          "task_ref_id",
+          "actor_id",
+          "type",
+          "changes",
+          "created_at",
+        ]),
+      );
+      expect(columnNames(db, "task_idempotency_keys")).toEqual(
+        expect.arrayContaining([
+          "workspace_id",
+          "task_id",
+          "action",
+          "idempotency_key",
+          "actor_id",
+          "created_at",
+        ]),
+      );
       expect(columnNames(db, "automation_runs")).toEqual(
         expect.arrayContaining([
           "id",
@@ -334,13 +358,14 @@ describe("migration runner", () => {
           "rule_kind",
           "rule_id",
           "task_id",
+          "task_ref_id",
           "actor_id",
           "status",
           "result",
           "created_at",
         ]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(9);
+      expect(migrations[migrations.length - 1]?.version).toBe(10);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -1435,8 +1460,83 @@ describe("migration runner", () => {
       ).toThrow(/FOREIGN KEY constraint failed/);
       run(db, "DELETE FROM tasks WHERE id = 't-w1'");
       expect(
-        db.prepare("SELECT id, task_id FROM automation_runs WHERE id = 'run-valid-w1'").get(),
-      ).toEqual({ id: "run-valid-w1", task_id: null });
+        db
+          .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-valid-w1'")
+          .get(),
+      ).toEqual({ id: "run-valid-w1", task_id: null, task_ref_id: "t-w1" });
+      expect(() =>
+        run(db, "UPDATE automation_runs SET task_ref_id = 'other' WHERE id = 'run-valid-w1'"),
+      ).toThrow(/automation_runs\.task_ref_id is immutable/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("backfills automation_runs.task_ref_id when upgrading from v9 to v10", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      const upToV9 = migrations.filter((migration) => migration.version <= 9);
+      runMigrations(db, upToV9);
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) " +
+          "VALUES ('u1', 'a@b.c', 'h', 'A')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) " +
+          "VALUES ('w1', 'Team', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) " +
+          "VALUES ('p1', 'w1', 'One', 'ONE')",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c1', 'w1', 'p1', 'Todo', 1)",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t1', 'w1', 'p1', 'ONE-1', 'Task', 'c1', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO automation_runs " +
+          "(id, workspace_id, project_id, idempotency_key, rule_kind, task_id, status) " +
+          "VALUES ('run-v9', 'w1', 'p1', 'key-v9', 'board_settings', 't1', 'applied')",
+      );
+      run(
+        db,
+        "INSERT INTO activity_events " +
+          "(id, workspace_id, project_id, task_id, actor_id, type) " +
+          "VALUES ('ev-v9', 'w1', 'p1', 't1', 'u1', 'task_created')",
+      );
+
+      const upgraded = runMigrations(db, migrations);
+      expect(upgraded.applied).toEqual([10]);
+      expect(
+        db
+          .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
+          .get(),
+      ).toEqual({ id: "run-v9", task_id: "t1", task_ref_id: "t1" });
+      expect(
+        db.prepare("SELECT id, task_id, task_ref_id FROM activity_events WHERE id = 'ev-v9'").get(),
+      ).toEqual({ id: "ev-v9", task_id: "t1", task_ref_id: "t1" });
+      run(db, "DELETE FROM tasks WHERE id = 't1'");
+      expect(
+        db
+          .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
+          .get(),
+      ).toEqual({ id: "run-v9", task_id: null, task_ref_id: "t1" });
+      expect(
+        db.prepare("SELECT id, task_id, task_ref_id FROM activity_events WHERE id = 'ev-v9'").get(),
+      ).toEqual({ id: "ev-v9", task_id: null, task_ref_id: "t1" });
+      expect(() =>
+        run(db, "UPDATE activity_events SET task_ref_id = 'other' WHERE id = 'ev-v9'"),
+      ).toThrow(/activity_events\.task_ref_id is immutable/);
     } finally {
       db.close();
     }

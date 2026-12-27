@@ -317,6 +317,8 @@ export {
 export type {
   AutomationRuleKind,
   AutomationRunDto,
+  AutomationRunListFilter,
+  AutomationRunListResponse,
   AutomationRunStatus,
   BoardAutomationSettingsDto,
   BoardAutomationSettingsInput,
@@ -340,7 +342,9 @@ export {
   AUTOMATION_ID_LIST_MAX,
   AUTOMATION_ID_MAX_LENGTH,
   AUTOMATION_RULE_KINDS,
+  AUTOMATION_RUNS_DEFAULT_LIMIT,
   AUTOMATION_RULES_MAX_PER_PROJECT,
+  AUTOMATION_RUNS_MAX_LIMIT,
   AUTOMATION_RUN_STATUSES,
   DEFAULT_BOARD_AUTOMATION_SETTINGS,
   ON_CREATE_ASSIGNEE_MODES,

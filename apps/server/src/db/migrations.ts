@@ -919,4 +919,71 @@ export const migrations: readonly Migration[] = [
       END;
     `,
   },
+  {
+    version: 10,
+    name: "automation_runs_task_ref_id",
+    sql: `
+      ALTER TABLE automation_runs ADD COLUMN task_ref_id TEXT;
+
+      UPDATE automation_runs
+      SET task_ref_id = task_id
+      WHERE task_ref_id IS NULL AND task_id IS NOT NULL;
+
+      CREATE INDEX idx_automation_runs_task_ref_id
+        ON automation_runs (task_ref_id);
+
+      CREATE TRIGGER trg_automation_runs_set_task_ref_insert
+      AFTER INSERT ON automation_runs
+      WHEN NEW.task_ref_id IS NULL AND NEW.task_id IS NOT NULL
+      BEGIN
+        UPDATE automation_runs
+        SET task_ref_id = NEW.task_id
+        WHERE id = NEW.id;
+      END;
+
+      CREATE TRIGGER trg_automation_runs_immutable_task_ref_update
+      BEFORE UPDATE OF task_ref_id ON automation_runs
+      WHEN OLD.task_ref_id IS NOT NULL AND NEW.task_ref_id IS NOT OLD.task_ref_id
+      BEGIN
+        SELECT RAISE(ABORT, 'automation_runs.task_ref_id is immutable');
+      END;
+
+      ALTER TABLE activity_events ADD COLUMN task_ref_id TEXT;
+
+      UPDATE activity_events
+      SET task_ref_id = task_id
+      WHERE task_ref_id IS NULL AND task_id IS NOT NULL;
+
+      CREATE INDEX idx_activity_events_task_ref_created
+        ON activity_events (task_ref_id, created_at);
+
+      CREATE TRIGGER trg_activity_events_set_task_ref_insert
+      AFTER INSERT ON activity_events
+      WHEN NEW.task_ref_id IS NULL AND NEW.task_id IS NOT NULL
+      BEGIN
+        UPDATE activity_events
+        SET task_ref_id = NEW.task_id
+        WHERE id = NEW.id;
+      END;
+
+      CREATE TRIGGER trg_activity_events_immutable_task_ref_update
+      BEFORE UPDATE OF task_ref_id ON activity_events
+      WHEN OLD.task_ref_id IS NOT NULL AND NEW.task_ref_id IS NOT OLD.task_ref_id
+      BEGIN
+        SELECT RAISE(ABORT, 'activity_events.task_ref_id is immutable');
+      END;
+
+      CREATE TABLE task_idempotency_keys (
+        workspace_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('update', 'complete', 'uncomplete')),
+        idempotency_key TEXT NOT NULL,
+        actor_id TEXT REFERENCES users (id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (workspace_id, task_id, action, idempotency_key),
+        FOREIGN KEY (workspace_id)
+          REFERENCES workspaces (id) ON DELETE CASCADE
+      );
+    `,
+  },
 ];

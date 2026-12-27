@@ -141,6 +141,9 @@ export interface OnDropRuleResponse {
   rule: OnDropRuleDto;
 }
 
+export const AUTOMATION_RUNS_DEFAULT_LIMIT = 50;
+export const AUTOMATION_RUNS_MAX_LIMIT = 100;
+
 export interface AutomationRunDto {
   id: string;
   workspaceId: string;
@@ -153,6 +156,21 @@ export interface AutomationRunDto {
   status: AutomationRunStatus;
   result: Record<string, unknown>;
   createdAt: string;
+}
+
+export interface AutomationRunListResponse {
+  runs: AutomationRunDto[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AutomationRunListFilter {
+  taskId?: string;
+  ruleKind?: AutomationRuleKind;
+  status?: AutomationRunStatus;
+  limit?: number;
+  offset?: number;
 }
 
 const ok = <T>(value: T): ValidationResult<T> => ({ ok: true, value });

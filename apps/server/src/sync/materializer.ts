@@ -8,6 +8,8 @@ import {
   validateProjectFieldSettingInput,
 } from "@kanset/shared";
 import * as Y from "yjs";
+import { AutomationEngine, type AutomationExecutionResult } from "../automations/engine";
+import { HttpError } from "../errors";
 import { parseDocumentName } from "./acl";
 import { syncStateChecksum } from "./persistence";
 import type { SyncDocumentKind } from "./registry";
@@ -21,6 +23,7 @@ export interface MaterializeRevocations {
   readonly projectArchived?: string;
   readonly projectRoleUsers?: readonly { readonly projectId: string; readonly userId: string }[];
   readonly taskUnassignedUsers?: readonly { readonly taskId: string; readonly userId: string }[];
+  readonly taskTransferred?: readonly string[];
 }
 
 export interface TaskCommentActor {
@@ -42,6 +45,10 @@ export interface HydrateDocumentOptions {
   readonly syncFromReadModel?: boolean;
 }
 
+export interface SyncDocumentFromReadModelOptions {
+  readonly createIfMissing?: boolean;
+}
+
 export interface MergeRestChangesResult {
   readonly restApplied: boolean;
   readonly skipProjectColumns?: boolean;
@@ -60,6 +67,9 @@ export interface ApplyDocumentOptions {
   readonly commentActor?: TaskCommentActor;
   readonly commentWriters?: ReadonlyMap<string, TaskCommentActor>;
   readonly deletableCommentIds?: ReadonlySet<string>;
+  readonly automationActorId?: string | null;
+  readonly automationTransitionId?: string;
+  readonly skipAutomations?: boolean;
 }
 
 export interface MaterializeDocumentResult {
@@ -68,6 +78,7 @@ export interface MaterializeDocumentResult {
   readonly applied: boolean;
   readonly reason?: string;
   readonly revocations?: MaterializeRevocations;
+  readonly automationsApplied?: boolean;
 }
 
 export interface RebuildSkip {
@@ -153,6 +164,22 @@ const nonEmptyString = (value: unknown): string | undefined => {
   }
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+};
+
+const parseHumanIdNumber = (prefix: string, humanId: string): number | null => {
+  const expectedPrefix = `${prefix}-`;
+  if (!humanId.startsWith(expectedPrefix)) {
+    return null;
+  }
+  const suffix = humanId.slice(expectedPrefix.length);
+  if (!/^\d+$/.test(suffix)) {
+    return null;
+  }
+  const parsed = Number(suffix);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return null;
+  }
+  return parsed;
 };
 
 const nullableString = (value: unknown): string | null | undefined => {
@@ -458,7 +485,8 @@ const valuesEqual = (left: unknown, right: unknown): boolean =>
 const hasRevocations = (revocations: MaterializeRevocations): boolean =>
   revocations.projectArchived !== undefined ||
   (revocations.projectRoleUsers?.length ?? 0) > 0 ||
-  (revocations.taskUnassignedUsers?.length ?? 0) > 0;
+  (revocations.taskUnassignedUsers?.length ?? 0) > 0 ||
+  (revocations.taskTransferred?.length ?? 0) > 0;
 
 interface WorkspaceMetaRow {
   id: string;
@@ -808,6 +836,7 @@ const extractPendingTaskParent = (taskId: string, doc: Y.Doc): string | null => 
 export class SyncMaterializer {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
+  private readonly automationEngine: AutomationEngine;
 
   constructor(options: SyncMaterializerOptions | DatabaseSync) {
     if (typeof (options as DatabaseSync).prepare === "function") {
@@ -818,6 +847,7 @@ export class SyncMaterializer {
       this.db = db;
       this.now = now ?? (() => new Date());
     }
+    this.automationEngine = new AutomationEngine({ db: this.db, now: this.now });
   }
 
   private nowIso(): string {
@@ -1105,6 +1135,17 @@ export class SyncMaterializer {
     };
   }
 
+  private requiredFieldIds(projectId: string): string[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT field_id FROM board_automation_required_fields WHERE project_id = ? " +
+            "ORDER BY position ASC, field_id ASC",
+        )
+        .all(projectId) as unknown as { field_id: string }[]
+    ).map((row) => row.field_id);
+  }
+
   normalizeTaskFieldValues(taskId: string, doc: Y.Doc): { readonly changed: boolean } {
     const task = this.getTask(taskId);
     if (!task) {
@@ -1118,7 +1159,7 @@ export class SyncMaterializer {
     if (!map) {
       return { changed: false };
     }
-    const saved = this.readTaskFieldValuesMap(taskId);
+    const saved = this.readTaskFieldValuesMap(task.id);
     const deletes: string[] = [];
     const updates: [string, unknown][] = [];
     for (const [rawFieldId, rawValue] of map.entries()) {
@@ -1150,6 +1191,34 @@ export class SyncMaterializer {
       } else if (!valuesEqual(toPlain(rawValue), resolved.value)) {
         updates.push([fieldId, resolved.value]);
       }
+    }
+    for (const fieldId of this.requiredFieldIds(task.project_id)) {
+      if (!has(saved, fieldId)) {
+        continue;
+      }
+      const savedResolved = this.resolveTaskFieldValue(task, fieldId, saved[fieldId]);
+      if (savedResolved.status !== "valid" || savedResolved.value === null) {
+        continue;
+      }
+      const rawPresent = map.has(fieldId);
+      const rawValue = rawPresent ? map.get(fieldId) : undefined;
+      const rawResolved = rawPresent ? this.resolveTaskFieldValue(task, fieldId, rawValue) : null;
+      const rawKept =
+        rawResolved !== null && rawResolved.status === "valid" && rawResolved.value !== null;
+      if (rawKept) {
+        continue;
+      }
+      for (let index = deletes.length - 1; index >= 0; index -= 1) {
+        if (deletes[index] === fieldId) {
+          deletes.splice(index, 1);
+        }
+      }
+      for (let index = updates.length - 1; index >= 0; index -= 1) {
+        if (updates[index]?.[0] === fieldId) {
+          updates.splice(index, 1);
+        }
+      }
+      updates.push([fieldId, savedResolved.value]);
     }
     if (deletes.length === 0 && updates.length === 0) {
       return { changed: false };
@@ -2030,7 +2099,10 @@ export class SyncMaterializer {
     return changed;
   }
 
-  syncDocumentFromReadModel(documentName: string): boolean {
+  syncDocumentFromReadModel(
+    documentName: string,
+    options?: SyncDocumentFromReadModelOptions,
+  ): boolean {
     const parsed = parseDocumentName(documentName);
     if (!parsed || parsed.kind === "note") {
       return false;
@@ -2042,7 +2114,30 @@ export class SyncMaterializer {
       )
       .get(documentName) as unknown as YjsDocumentStateRow | undefined;
     if (!row) {
-      return false;
+      if (!options?.createIfMissing || !this.readModelEntityExists(parsed.kind, parsed.id)) {
+        return false;
+      }
+      const freshDoc = new Y.Doc();
+      try {
+        const hydrated = this.hydrateDocument(documentName, freshDoc, {
+          syncFromReadModel: false,
+        });
+        if (!hydrated) {
+          return false;
+        }
+        const nextState = Y.encodeStateAsUpdate(freshDoc);
+        const checksum = syncStateChecksum(nextState);
+        const updatedAt = this.nowIso();
+        this.db
+          .prepare(
+            "INSERT INTO yjs_documents (document_name, state, version, checksum, updated_at) " +
+              "VALUES (?, ?, 1, ?, ?)",
+          )
+          .run(documentName, nextState, checksum, updatedAt);
+        return true;
+      } finally {
+        freshDoc.destroy();
+      }
     }
     if (!this.readModelEntityExists(parsed.kind, parsed.id)) {
       this.db.prepare("DELETE FROM yjs_documents WHERE document_name = ?").run(documentName);
@@ -2537,7 +2632,9 @@ export class SyncMaterializer {
       projectArchived?: string;
       projectRoleUsers?: { projectId: string; userId: string }[];
       taskUnassignedUsers?: { taskId: string; userId: string }[];
+      taskTransferred?: string[];
     } = {};
+    const automationState = { applied: false };
     let reason: string | null = null;
     switch (parsed.kind) {
       case "workspace":
@@ -2547,7 +2644,14 @@ export class SyncMaterializer {
         reason = this.applyProject(parsed.id, document, timestamp, options, revocations);
         break;
       case "task":
-        reason = this.applyTask(parsed.id, document, timestamp, options, revocations);
+        reason = this.applyTask(
+          parsed.id,
+          document,
+          timestamp,
+          options,
+          revocations,
+          automationState,
+        );
         break;
       case "view":
         reason = this.applyView(parsed.id, document, timestamp);
@@ -2559,10 +2663,16 @@ export class SyncMaterializer {
     if (reason !== null) {
       return { documentName, kind: parsed.kind, applied: false, reason };
     }
+    const base: MaterializeDocumentResult = {
+      documentName,
+      kind: parsed.kind,
+      applied: true,
+      ...(automationState.applied ? { automationsApplied: true } : {}),
+    };
     if (hasRevocations(revocations)) {
-      return { documentName, kind: parsed.kind, applied: true, revocations };
+      return { ...base, revocations };
     }
-    return { documentName, kind: parsed.kind, applied: true };
+    return base;
   }
 
   materializeDocument(
@@ -2593,6 +2703,22 @@ export class SyncMaterializer {
       try {
         const result = this.applyDocument(documentName, document, timestamp, options);
         if (result.applied) {
+          if (result.automationsApplied) {
+            this.hydrateDocument(documentName, document, { syncFromReadModel: true });
+            const state = Y.encodeStateAsUpdate(document);
+            const checksum = syncStateChecksum(state);
+            this.db
+              .prepare(
+                "INSERT INTO yjs_documents (document_name, state, version, checksum, " +
+                  "updated_at) VALUES (?, ?, 1, ?, ?) " +
+                  "ON CONFLICT(document_name) DO UPDATE SET " +
+                  "state = excluded.state, " +
+                  "version = yjs_documents.version + 1, " +
+                  "checksum = excluded.checksum, " +
+                  "updated_at = excluded.updated_at",
+              )
+              .run(documentName, state, checksum, timestamp);
+          }
           this.db.exec("COMMIT");
         } else {
           this.db.exec("ROLLBACK");
@@ -2635,7 +2761,9 @@ export class SyncMaterializer {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       try {
-        const result = this.applyDocument(documentName, decoded.document, effectiveTimestamp);
+        const result = this.applyDocument(documentName, decoded.document, effectiveTimestamp, {
+          skipAutomations: true,
+        });
         if (result.applied) {
           this.db.exec("COMMIT");
         } else {
@@ -2687,7 +2815,9 @@ export class SyncMaterializer {
         const timestamp = timestampValue(row.updated_at) ?? this.nowIso();
         this.db.exec("SAVEPOINT materialize_document");
         try {
-          const result = this.applyDocument(row.document_name, decoded.document, timestamp);
+          const result = this.applyDocument(row.document_name, decoded.document, timestamp, {
+            skipAutomations: true,
+          });
           if (result.applied) {
             this.db.exec("RELEASE SAVEPOINT materialize_document");
             applied += 1;
@@ -3418,11 +3548,16 @@ export class SyncMaterializer {
     options?: ApplyDocumentOptions,
     revocations?: {
       taskUnassignedUsers?: { taskId: string; userId: string }[];
+      taskTransferred?: string[];
     },
+    automationState?: { applied: boolean },
   ): string | null {
     const fieldsType = sharedMap(doc, "fields");
     const fields = fieldsType ? (asRecord(fieldsType) ?? {}) : {};
     let task = this.getTask(taskId);
+    const wasExisting = task !== undefined;
+    const previousColumnId = task?.column_id ?? null;
+    const previousCompletedAt = task?.completed_at ?? null;
     const previousAssignedUsers = new Set<string>();
     if (task) {
       if (task.responsible_user_id) {
@@ -3544,9 +3679,26 @@ export class SyncMaterializer {
           createdAt,
           timestamp,
         );
+      const importedNumber = parseHumanIdNumber(project.prefix, humanId);
+      if (importedNumber !== null) {
+        this.db
+          .prepare(
+            "INSERT INTO project_task_counters (project_id, last_number) VALUES (?, ?) " +
+              "ON CONFLICT(project_id) DO UPDATE " +
+              "SET last_number = MAX(last_number, excluded.last_number)",
+          )
+          .run(projectId, importedNumber);
+      }
       task = this.getTask(taskId);
       if (!task) {
         return "missing_entity";
+      }
+      if (options?.skipAutomations) {
+        this.db
+          .prepare(
+            "UPDATE activity_events SET task_id = ? WHERE task_ref_id = ? AND task_id IS NULL",
+          )
+          .run(taskId, taskId);
       }
     } else {
       const workspace = this.getWorkspace(task.workspace_id);
@@ -3556,6 +3708,17 @@ export class SyncMaterializer {
       if (workspace.kind !== "team") {
         return "not_team";
       }
+    }
+
+    const automationTransitionId = !options?.skipAutomations
+      ? (options?.automationTransitionId ?? `yjs:${syncStateChecksum(Y.encodeStateAsUpdate(doc))}`)
+      : undefined;
+    if (
+      wasExisting &&
+      automationTransitionId !== undefined &&
+      this.automationEngine.hasRunForTransition(taskId, automationTransitionId)
+    ) {
+      return null;
     }
 
     if (fieldsType) {
@@ -3684,6 +3847,111 @@ export class SyncMaterializer {
     this.syncTaskChecklists(task, doc, timestamp);
     this.syncTaskComments(task, doc, timestamp, options);
     this.syncTaskFieldValues(task, doc, timestamp);
+
+    if (!options?.skipAutomations) {
+      const actorId =
+        options?.automationActorId !== undefined
+          ? options.automationActorId
+          : (task.created_by ?? null);
+      const collect = (result: AutomationExecutionResult): void => {
+        if (result.automationsApplied) {
+          if (automationState) {
+            automationState.applied = true;
+          }
+        }
+        for (const transferredTaskId of result.transferredTaskIds) {
+          if (revocations) {
+            const list = revocations.taskTransferred ?? [];
+            if (!list.includes(transferredTaskId)) {
+              list.push(transferredTaskId);
+            }
+            revocations.taskTransferred = list;
+          }
+        }
+        for (const removed of result.removedAssigneeUserIds) {
+          if (revocations) {
+            const list = revocations.taskUnassignedUsers ?? [];
+            if (
+              !list.some(
+                (entry) => entry.taskId === removed.taskId && entry.userId === removed.userId,
+              )
+            ) {
+              list.push({ taskId: removed.taskId, userId: removed.userId });
+            }
+            revocations.taskUnassignedUsers = list;
+          }
+        }
+        for (const childId of result.detachedChildIds) {
+          this.syncDocumentFromReadModel(`task:${childId}`, { createIfMissing: true });
+        }
+      };
+      if (!wasExisting) {
+        const assigneesArray = sharedArray(doc, "assignees");
+        const explicitAssigneeIds =
+          assigneesArray !== null ? parseStringList(assigneesArray) : undefined;
+        try {
+          const result = this.automationEngine.runOnCreate({
+            taskId,
+            actorId,
+            explicitAssigneeIds,
+            fieldValues: {},
+            transitionId: automationTransitionId,
+          });
+          collect(result);
+        } catch (error) {
+          if (error instanceof HttpError && error.code === "invalid_input") {
+            return "required_fields_missing";
+          }
+          throw error;
+        }
+      } else if (automationTransitionId !== undefined) {
+        let currentTask = this.getTask(taskId);
+        if (!currentTask) {
+          return "missing_entity";
+        }
+        let transitionFrom = previousColumnId;
+        if (
+          previousCompletedAt === null &&
+          currentTask.completed_at !== null &&
+          currentTask.column_id === previousColumnId
+        ) {
+          const result = this.automationEngine.runTaskCompleted({
+            taskId,
+            actorId,
+            transitionId: automationTransitionId,
+            completedInCaller: true,
+          });
+          collect(result);
+          currentTask = this.getTask(taskId) ?? currentTask;
+          transitionFrom = currentTask.column_id;
+        } else if (
+          previousCompletedAt !== null &&
+          currentTask.completed_at === null &&
+          currentTask.column_id === previousColumnId
+        ) {
+          const result = this.automationEngine.runTaskUncompleted({
+            taskId,
+            actorId,
+            transitionId: automationTransitionId,
+          });
+          collect(result);
+          currentTask = this.getTask(taskId) ?? currentTask;
+          transitionFrom = currentTask.column_id;
+        }
+        if (currentTask.column_id !== transitionFrom) {
+          const result = this.automationEngine.runTransition({
+            taskId,
+            actorId,
+            fromColumnId: transitionFrom,
+            toColumnId: currentTask.column_id,
+            trigger: "move",
+            transitionId: automationTransitionId,
+          });
+          collect(result);
+        }
+      }
+    }
+
     if (revocations && previousAssignedUsers.size > 0) {
       const updatedTask = this.getTask(taskId);
       const nextAssignedUsers = new Set<string>();
@@ -3703,7 +3971,13 @@ export class SyncMaterializer {
         }
       }
       if (unassigned.length > 0) {
-        revocations.taskUnassignedUsers = unassigned;
+        const list = revocations.taskUnassignedUsers ?? [];
+        for (const entry of unassigned) {
+          if (!list.some((item) => item.taskId === entry.taskId && item.userId === entry.userId)) {
+            list.push(entry);
+          }
+        }
+        revocations.taskUnassignedUsers = list;
       }
     }
     return null;
@@ -3981,6 +4255,7 @@ export class SyncMaterializer {
     const remove = this.db.prepare(
       "DELETE FROM task_field_values WHERE task_id = ? AND field_id = ?",
     );
+    const saved = this.readTaskFieldValuesMap(task.id);
     for (const [rawFieldId, rawValue] of map.entries()) {
       const fieldId = nonEmptyString(rawFieldId);
       if (!fieldId || rawFieldId !== fieldId) {
@@ -3999,6 +4274,31 @@ export class SyncMaterializer {
       } else {
         upsert.run(task.workspace_id, task.id, fieldId, JSON.stringify(resolved.value), timestamp);
       }
+    }
+    for (const fieldId of this.requiredFieldIds(task.project_id)) {
+      if (!has(saved, fieldId)) {
+        continue;
+      }
+      const savedResolved = this.resolveTaskFieldValue(task, fieldId, saved[fieldId]);
+      if (savedResolved.status !== "valid" || savedResolved.value === null) {
+        continue;
+      }
+      const rawPresent = map.has(fieldId);
+      const rawValue = rawPresent ? map.get(fieldId) : undefined;
+      const rawResolved = rawPresent ? this.resolveTaskFieldValue(task, fieldId, rawValue) : null;
+      const rawKept =
+        rawResolved !== null && rawResolved.status === "valid" && rawResolved.value !== null;
+      if (rawKept) {
+        continue;
+      }
+      seen.add(fieldId);
+      upsert.run(
+        task.workspace_id,
+        task.id,
+        fieldId,
+        JSON.stringify(savedResolved.value),
+        timestamp,
+      );
     }
     const rows = this.db
       .prepare("SELECT field_id FROM task_field_values WHERE task_id = ?")

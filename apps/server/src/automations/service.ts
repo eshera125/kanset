@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   AUTOMATION_RULES_MAX_PER_PROJECT,
+  AUTOMATION_RUNS_DEFAULT_LIMIT,
+  AUTOMATION_RUNS_MAX_LIMIT,
+  AUTOMATION_RULE_KINDS,
+  AUTOMATION_RUN_STATUSES,
   DEFAULT_BOARD_AUTOMATION_SETTINGS,
+  validateAutomationId,
   validateBoardAutomationSettingsInput,
   validateFieldOptions,
   validateFieldType,
@@ -11,6 +16,10 @@ import {
   validateOnDropRulePatch,
   validateTransferRuleInput,
   validateTransferRulePatch,
+  type AutomationRuleKind,
+  type AutomationRunDto,
+  type AutomationRunListResponse,
+  type AutomationRunStatus,
   type BoardAutomationSettingsDto,
   type BoardAutomationSettingsInput,
   type BoardAutomationSettingsValues,
@@ -25,6 +34,8 @@ import {
 } from "@kanset/shared";
 import { HttpError } from "../errors";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
+import { SyncMaterializer } from "../sync/materializer";
+import { AutomationEngine, type AutomationSweepResult } from "./engine";
 
 export type AutomationErrorCode =
   | "invalid_input"
@@ -112,7 +123,7 @@ interface NormalizedFieldValue {
   value: unknown;
 }
 
-const invalidInput = (): never => {
+const invalidInput: () => never = () => {
   throw new AutomationError("invalid_input", 400);
 };
 
@@ -134,10 +145,14 @@ const parseJson = (raw: string, fallback: unknown): unknown => {
 export class AutomationsService {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
+  private readonly engine: AutomationEngine;
+  private readonly syncMaterializer: SyncMaterializer;
 
   constructor({ db, now }: AutomationsServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
+    this.engine = new AutomationEngine({ db, now: this.now });
+    this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
   }
 
   private nowIso(): string {
@@ -907,5 +922,132 @@ export class AutomationsService {
     this.db
       .prepare("DELETE FROM on_drop_rules WHERE id = ? AND project_id = ? AND workspace_id = ?")
       .run(ruleId, project.id, project.workspace_id);
+  }
+
+  listRuns(
+    userId: string,
+    projectId: string,
+    input: {
+      readonly taskId?: string;
+      readonly ruleKind?: string;
+      readonly status?: string;
+      readonly limit?: string;
+      readonly offset?: string;
+    } = {},
+  ): AutomationRunListResponse {
+    const { project, permissions } = this.requireProjectAccess(userId, projectId);
+    const conditions = ["workspace_id = ?", "project_id = ?"];
+    const params: (string | number)[] = [project.workspace_id, project.id];
+    if (permissions.ownOnly) {
+      conditions.push(
+        "COALESCE(task_id, task_ref_id) IS NOT NULL AND EXISTS (" +
+          "SELECT 1 FROM tasks t " +
+          "WHERE t.id = COALESCE(automation_runs.task_id, automation_runs.task_ref_id) AND (" +
+          "t.responsible_user_id = ? OR EXISTS (" +
+          "SELECT 1 FROM task_assignees ta WHERE ta.task_id = t.id AND ta.user_id = ?" +
+          ")))",
+      );
+      params.push(userId, userId);
+    }
+    if (input.taskId !== undefined && input.taskId.length > 0) {
+      const parsed = validateAutomationId(input.taskId);
+      if (!parsed.ok) {
+        return invalidInput();
+      }
+      conditions.push("task_ref_id = ?");
+      params.push(parsed.value);
+    }
+    if (input.ruleKind !== undefined && input.ruleKind.length > 0) {
+      if (!AUTOMATION_RULE_KINDS.includes(input.ruleKind as AutomationRuleKind)) {
+        return invalidInput();
+      }
+      conditions.push("rule_kind = ?");
+      params.push(input.ruleKind);
+    }
+    if (input.status !== undefined && input.status.length > 0) {
+      if (!AUTOMATION_RUN_STATUSES.includes(input.status as AutomationRunStatus)) {
+        return invalidInput();
+      }
+      conditions.push("status = ?");
+      params.push(input.status);
+    }
+    const parseInteger = (raw: string | undefined, fallback: number, min: number): number => {
+      if (raw === undefined || raw === "") {
+        return fallback;
+      }
+      if (!/^\d+$/.test(raw)) {
+        return invalidInput();
+      }
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed) || parsed < min) {
+        return invalidInput();
+      }
+      return parsed;
+    };
+    const limitRaw = parseInteger(input.limit, AUTOMATION_RUNS_DEFAULT_LIMIT, 1);
+    if (limitRaw > AUTOMATION_RUNS_MAX_LIMIT) {
+      return invalidInput();
+    }
+    const limit = limitRaw;
+    const offset = parseInteger(input.offset, 0, 0);
+    const where = conditions.join(" AND ");
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS count FROM automation_runs WHERE ${where}`)
+      .get(...params) as { count: number } | undefined;
+    const rows = this.db
+      .prepare(
+        "SELECT id, workspace_id, project_id, idempotency_key, rule_kind, rule_id, task_id, " +
+          "task_ref_id, actor_id, status, result, created_at FROM automation_runs " +
+          `WHERE ${where} ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as unknown as {
+      id: string;
+      workspace_id: string;
+      project_id: string;
+      idempotency_key: string;
+      rule_kind: string;
+      rule_id: string | null;
+      task_id: string | null;
+      task_ref_id: string | null;
+      actor_id: string | null;
+      status: string;
+      result: string;
+      created_at: string;
+    }[];
+    const runs: AutomationRunDto[] = rows.map((row) => ({
+      id: row.id,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      idempotencyKey: row.idempotency_key,
+      ruleKind: row.rule_kind as AutomationRuleKind,
+      ruleId: row.rule_id,
+      taskId: row.task_id ?? row.task_ref_id,
+      actorId: row.actor_id,
+      status: row.status as AutomationRunStatus,
+      result: parseJson(row.result, {}) as Record<string, unknown>,
+      createdAt: row.created_at,
+    }));
+    return {
+      runs,
+      total: Number(totalRow?.count ?? 0),
+      limit,
+      offset,
+    };
+  }
+
+  runScheduledAutomations(now?: Date): AutomationSweepResult {
+    return this.transaction(() => {
+      const result = this.engine.runScheduledAutomations(now, { useExistingTransaction: true });
+      for (const taskId of result.archivedTaskIds) {
+        this.syncMaterializer.syncDocumentFromReadModel(`task:${taskId}`, {
+          createIfMissing: true,
+        });
+      }
+      return result;
+    });
+  }
+
+  sweepAutoArchive(now?: Date): AutomationSweepResult {
+    return this.runScheduledAutomations(now);
   }
 }

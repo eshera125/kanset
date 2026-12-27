@@ -134,6 +134,7 @@ export interface CreateTaskRequest {
   tags?: string[];
   tagIds?: string[];
   position?: number;
+  fieldValues?: Record<string, unknown>;
 }
 
 export type CreateTaskInput = CreateTaskRequest;

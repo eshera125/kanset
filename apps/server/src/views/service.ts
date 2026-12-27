@@ -93,6 +93,7 @@ export interface BoardMoveInput {
   readonly to?: unknown;
   readonly position?: unknown;
   readonly mode?: unknown;
+  readonly idempotencyKey?: unknown;
 }
 
 export interface CreateSavedViewInput {
@@ -1543,6 +1544,8 @@ export class ViewsService {
     ) {
       invalidInput();
     }
-    return this.taskService.updateTask(userId, taskId, patch);
+    return this.taskService.updateTask(userId, taskId, patch, {
+      idempotencyKey: input.idempotencyKey,
+    });
   }
 }

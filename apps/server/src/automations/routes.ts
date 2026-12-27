@@ -169,4 +169,20 @@ export const registerAutomationRoutes = (app: Hono, options: AutomationRoutesOpt
       return handleApiError(c, error);
     }
   });
+
+  app.get("/api/projects/:projectId/automations/runs", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const result = requireService().listRuns(user.id, c.req.param("projectId"), {
+        taskId: c.req.query("taskId"),
+        ruleKind: c.req.query("ruleKind"),
+        status: c.req.query("status"),
+        limit: c.req.query("limit"),
+        offset: c.req.query("offset"),
+      });
+      return c.json(result, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
 };

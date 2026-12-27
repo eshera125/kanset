@@ -54,6 +54,7 @@ export const registerViewRoutes = (app: Hono, options: ViewsRoutesOptions): void
         to: body.to,
         position: body.position,
         mode: body.mode,
+        idempotencyKey: c.req.header("idempotency-key"),
       });
       return c.json({ task }, 200);
     } catch (error) {

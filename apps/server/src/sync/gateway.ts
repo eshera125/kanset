@@ -28,7 +28,7 @@ import {
   type RebuildResult,
   type TaskCommentActor,
 } from "./materializer";
-import { SqliteSyncPersistence, type SyncPersistence } from "./persistence";
+import { SqliteSyncPersistence, syncStateChecksum, type SyncPersistence } from "./persistence";
 import { ConnectionRegistry } from "./registry";
 
 export interface SyncGatewayOptions {
@@ -823,6 +823,9 @@ export class SyncGateway {
     for (const entry of revocations.taskUnassignedUsers ?? []) {
       this.registry.revokeUserOnTask(entry.taskId, entry.userId);
     }
+    for (const taskId of revocations.taskTransferred ?? []) {
+      this.registry.revokeTask(taskId);
+    }
   }
 
   private async getBaselineDoc(documentName: string): Promise<Y.Doc | null> {
@@ -1025,10 +1028,13 @@ export class SyncGateway {
                 commentActor: this.toCommentActor(access),
                 commentWriters,
                 deletableCommentIds,
+                automationActorId: access.userId,
+                automationTransitionId: `yjs:${syncStateChecksum(update)}`,
               }
             : undefined;
 
       const materialized: { result?: MaterializeDocumentResult } = {};
+      let automationChanged = false;
       if (this.persistence instanceof SqliteSyncPersistence) {
         try {
           this.persistence.saveWithCallback(documentName, update, () => {
@@ -1042,6 +1048,14 @@ export class SyncGateway {
               throw new SyncMaterializationError(result.reason ?? "materialization_failed");
             }
             materialized.result = result;
+            if (result.automationsApplied) {
+              this.materializer.hydrateDocument(documentName, mergedDoc, {
+                syncFromReadModel: true,
+              });
+              automationChanged = true;
+              return Y.encodeStateAsUpdate(mergedDoc);
+            }
+            return undefined;
           });
         } catch (error) {
           if (error instanceof SyncMaterializationError) {
@@ -1063,22 +1077,31 @@ export class SyncGateway {
           this.pendingCommentWriters.delete(documentName);
           return;
         }
-        await this.persistence.save(documentName, update);
+        if (result.automationsApplied) {
+          automationChanged = true;
+        }
+        const savedUpdate = Y.encodeStateAsUpdate(mergedDoc);
+        await this.persistence.save(documentName, savedUpdate);
         materialized.result = result;
       }
+
+      this.pendingWrites.delete(documentName);
+      this.pendingCommentWriters.delete(documentName);
+      this.applyRevocations(materialized.result?.revocations);
 
       if (
         restMerge.restApplied ||
         taskFieldsNormalized ||
         taskFieldValuesNormalized ||
-        projectFieldSettingsNormalized
+        projectFieldSettingsNormalized ||
+        automationChanged
       ) {
         const diffUpdate = Y.encodeStateAsUpdate(mergedDoc, Y.encodeStateVector(document));
         if (diffUpdate.byteLength > 0) {
           Y.applyUpdate(document, diffUpdate, "hydrate");
         }
       }
-      this.acceptedDocumentStates.set(documentName, update);
+      this.acceptedDocumentStates.set(documentName, Y.encodeStateAsUpdate(mergedDoc));
       if (access.kind === "project") {
         const mergedSnapshots = snapshotProjectDoc(mergedDoc);
         this.acceptedProjectMeta.set(documentName, mergedSnapshots.meta);
@@ -1086,9 +1109,6 @@ export class SyncGateway {
         this.acceptedProjectBoard.set(documentName, mergedSnapshots.board);
         this.acceptedProjectFields.set(documentName, mergedSnapshots.fields);
       }
-      this.pendingWrites.delete(documentName);
-      this.pendingCommentWriters.delete(documentName);
-      this.applyRevocations(materialized.result?.revocations);
     } finally {
       baselineDoc?.destroy();
       mergedDoc.destroy();

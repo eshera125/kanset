@@ -1250,8 +1250,8 @@ describe("field Yjs materialization", () => {
     valuesMap.set("invalid-field", { nested: true });
     const taskState = Y.encodeStateAsUpdate(taskDoc);
     db.prepare(
-      "INSERT INTO yjs_documents (document_name, state, version, checksum, updated_at) " +
-        "VALUES (?, ?, 1, ?, ?)",
+      "INSERT OR REPLACE INTO yjs_documents " +
+        "(document_name, state, version, checksum, updated_at) VALUES (?, ?, 1, ?, ?)",
     ).run(taskDocName, taskState, syncStateChecksum(taskState), clock.current.toISOString());
 
     const materializer = new SyncMaterializer({ db, now: () => clock.current });
@@ -1538,8 +1538,8 @@ describe("field Yjs materialization", () => {
       expect(materializer.hydrateDocument(`task:${task.id}`, doc)).toBe(true);
       const state = Y.encodeStateAsUpdate(doc);
       db.prepare(
-        "INSERT INTO yjs_documents (document_name, state, version, checksum, updated_at) " +
-          "VALUES (?, ?, 1, ?, ?)",
+        "INSERT OR REPLACE INTO yjs_documents " +
+          "(document_name, state, version, checksum, updated_at) VALUES (?, ?, 1, ?, ?)",
       ).run(`task:${task.id}`, state, syncStateChecksum(state), clock.current.toISOString());
       doc.destroy();
     }
