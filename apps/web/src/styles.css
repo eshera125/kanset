@@ -3137,3 +3137,349 @@ button.places-map-tile:not(:disabled):hover {
     width: 100%;
   }
 }
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.notification-bell {
+  position: relative;
+  flex: none;
+}
+
+.mobile-topbar-bell {
+  margin-left: auto;
+}
+
+.notification-bell.has-unread {
+  color: var(--text);
+  border-color: rgba(96, 165, 250, 0.55);
+  background: rgba(96, 165, 250, 0.16);
+}
+
+.notification-bell-icon {
+  display: block;
+}
+
+.notification-badge {
+  position: absolute;
+  top: -5px;
+  right: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--bg-elevated);
+}
+
+.notification-panel-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: start end;
+  padding: 20px;
+  background: rgba(2, 6, 23, 0.48);
+  backdrop-filter: blur(4px);
+}
+
+.notification-panel {
+  width: min(460px, 100%);
+  max-height: min(80vh, 720px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+  padding: 16px;
+  border-radius: 18px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(18px);
+}
+
+.notification-panel-header,
+.notification-panel-toolbar,
+.notification-panel-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.notification-panel-header h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.notification-panel-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.notification-panel-toolbar .checkbox {
+  gap: 6px;
+}
+
+.notification-panel-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.notification-panel-state {
+  padding: 28px 12px;
+  text-align: center;
+}
+
+.notification-list {
+  display: grid;
+  gap: 8px;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.notification-item {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+}
+
+.notification-item.unread {
+  border-color: rgba(96, 165, 250, 0.48);
+  background: rgba(96, 165, 250, 0.1);
+}
+
+.notification-item-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 2px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+
+.notification-item-main:hover:not(:disabled) .notification-title {
+  color: var(--accent);
+}
+
+.notification-kind-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.12);
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.notification-kind-icon.kind-assignment,
+.notification-kind-chip.kind-assignment {
+  color: var(--accent);
+  border-color: rgba(96, 165, 250, 0.4);
+}
+
+.notification-kind-icon.kind-mention,
+.notification-kind-chip.kind-mention {
+  color: var(--success);
+  border-color: rgba(74, 222, 128, 0.4);
+}
+
+.notification-kind-icon.kind-comment,
+.notification-kind-chip.kind-comment {
+  color: var(--text-soft);
+  border-color: var(--border-strong);
+}
+
+.notification-kind-icon.kind-due_reminder,
+.notification-kind-chip.kind-due_reminder {
+  color: var(--warning);
+  border-color: rgba(251, 191, 36, 0.4);
+}
+
+.notification-kind-icon.kind-unknown,
+.notification-kind-chip.kind-unknown {
+  color: var(--muted);
+}
+
+.notification-item-content {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.notification-item-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.notification-kind-chip {
+  padding: 1px 6px;
+  font-size: 10px;
+}
+
+.notification-time {
+  margin-left: auto;
+}
+
+.notification-unread-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.2);
+}
+
+.notification-title {
+  display: block;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.notification-body {
+  display: block;
+  color: var(--text-soft);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.notification-target {
+  display: block;
+}
+
+.notification-read-toggle {
+  justify-self: end;
+}
+
+.notification-panel-footer {
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.notification-settings-backdrop {
+  z-index: 50;
+}
+
+.notification-settings-modal {
+  width: min(620px, 100%);
+}
+
+.notification-settings {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.notification-settings-matrix {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 0;
+}
+
+.notification-settings-matrix th,
+.notification-settings-matrix td {
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  font-size: 13px;
+}
+
+.notification-settings-matrix thead th {
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.notification-settings-matrix tbody th {
+  font-weight: 600;
+}
+
+.notification-settings-matrix td {
+  text-align: center;
+}
+
+.notification-settings-matrix thead th:not(:first-child) {
+  text-align: center;
+}
+
+.notification-settings-check {
+  justify-content: center;
+}
+
+.notification-settings-field {
+  gap: 6px;
+}
+
+.notification-settings-field input[type="number"] {
+  max-width: 180px;
+}
+
+@media (max-width: 900px) {
+  .sidebar .notification-bell {
+    display: none;
+  }
+
+  .notification-panel-backdrop {
+    place-items: stretch;
+    padding: 10px;
+  }
+
+  .notification-panel {
+    width: 100%;
+    max-height: calc(100vh - 20px);
+  }
+
+  .notification-item {
+    padding: 8px 6px;
+  }
+
+  .notification-read-toggle {
+    width: 100%;
+    justify-self: stretch;
+  }
+
+  .notification-settings-matrix th,
+  .notification-settings-matrix td {
+    padding: 8px 4px;
+    font-size: 12px;
+  }
+
+  .notification-settings-field input[type="number"] {
+    max-width: 100%;
+  }
+}

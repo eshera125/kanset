@@ -48,6 +48,13 @@ import type {
   NoteLinksResponse,
   NoteListResponse,
   NoteResponse,
+  NotificationDto,
+  NotificationEditRequest,
+  NotificationListResponse,
+  NotificationPreferencesDto,
+  NotificationPreferencesResponse,
+  NotificationReadAllResponse,
+  NotificationResponse,
   OnDropRuleDto,
   OnDropRuleInput,
   OnDropRuleListResponse,
@@ -88,6 +95,7 @@ import type {
   UpdateChecklistItemRequest,
   UpdateFieldRequest,
   UpdateNoteRequest,
+  UpdateNotificationPreferencesRequest,
   UpdatePlaceRequest,
   UpdateProjectRequest,
   UpdateSavedViewRequest,
@@ -518,6 +526,35 @@ export const api = {
 
   myTasks: (query: URLSearchParams): Promise<TaskListResponse> =>
     request<TaskListResponse>("/api/me/tasks", { query }),
+
+  getNotificationPreferences: (): Promise<NotificationPreferencesDto> =>
+    request<NotificationPreferencesResponse>("/api/me/notifications/preferences").then(
+      (res) => res.preferences,
+    ),
+  updateNotificationPreferences: (
+    input: UpdateNotificationPreferencesRequest,
+    method: "PATCH" | "PUT" = "PATCH",
+  ): Promise<NotificationPreferencesDto> => {
+    const path = "/api/me/notifications/preferences";
+    if (method === "PUT") {
+      return put<NotificationPreferencesResponse>(path, input).then((res) => res.preferences);
+    }
+    return patch<NotificationPreferencesResponse>(path, input).then((res) => res.preferences);
+  },
+  listNotifications: (query?: URLSearchParams): Promise<NotificationListResponse> =>
+    request<NotificationListResponse>(
+      "/api/me/notifications",
+      query && query.toString().length > 0 ? { query } : {},
+    ),
+  updateNotification: (
+    notificationId: string,
+    input: NotificationEditRequest,
+  ): Promise<NotificationDto> =>
+    patch<NotificationResponse>(`/api/me/notifications/${segment(notificationId)}`, input).then(
+      (res) => res.notification,
+    ),
+  markAllNotificationsRead: (): Promise<NotificationReadAllResponse> =>
+    request<NotificationReadAllResponse>("/api/me/notifications/read-all", { method: "POST" }),
 
   listFeedTokens: (): Promise<CalendarFeedTokenDto[]> =>
     request<CalendarFeedTokenListResponse>("/api/calendar/feed-tokens").then((res) => res.tokens),

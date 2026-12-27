@@ -122,6 +122,15 @@ const ERROR_MESSAGES: Record<string, string> = {
   calendar_workspace_id_too_long: "Идентификатор пространства слишком длинный.",
   calendar_project_ids_invalid: "Некорректный список проектов.",
   calendar_project_ids_too_many: "Слишком много проектов в запросе.",
+  notification_not_found: "Уведомление не найдено.",
+  notification_kind_invalid: "Некорректный тип уведомления.",
+  notification_flag_invalid: "Некорректное значение настройки уведомлений.",
+  notification_due_reminder_before_minutes_invalid: "Укажите целое число минут от 0 до 43200.",
+  notification_preferences_field_invalid: "Некорректное поле настроек уведомлений.",
+  notification_read_invalid: "Некорректный статус прочтения уведомления.",
+  notification_unread_only_invalid: "Некорректный фильтр уведомлений.",
+  notification_limit_invalid: "Некорректный лимит списка уведомлений.",
+  notification_offset_invalid: "Некорректное смещение списка уведомлений.",
 };
 
 export const describeApiError = (status: number, code: string): string => {

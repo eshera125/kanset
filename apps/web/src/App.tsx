@@ -4,6 +4,7 @@ import { api } from "./api";
 import { AuthScreen } from "./components/AuthScreen";
 import { MyTasksView } from "./components/MyTasksView";
 import { NotesPanel } from "./components/NotesPanel";
+import { NotificationBell, NotificationCenter } from "./components/NotificationCenter";
 import { PersonalNotice } from "./components/PersonalNotice";
 import { PlacesPanel } from "./components/PlacesPanel";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
@@ -20,6 +21,11 @@ import {
   resolveOpenNoteFromTaskTransition,
   type NoteFocusRequest,
 } from "./lib/notes";
+import {
+  resolveNotificationNavigationAction,
+  resolveProjectSelectionAfterLoad,
+  type NotificationNavigation,
+} from "./lib/notifications";
 import { isBrowserOffline, resolveBootFailure } from "./lib/offline";
 import {
   applyTheme,
@@ -84,6 +90,9 @@ export function App() {
   const [refreshToken, setRefreshToken] = useState(0);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
+  const [notificationNotice, setNotificationNotice] = useState<string | null>(null);
   const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
     readThemePreference(),
   );
@@ -94,6 +103,7 @@ export function App() {
   const syncClientRef = useRef<SyncClient | null>(null);
   const sidebarToggleRef = useRef<HTMLButtonElement | null>(null);
   const sidebarRef = useRef<HTMLElement | null>(null);
+  const pendingProjectRef = useRef<string | null>(null);
   const notesFocusNonceRef = useRef(0);
   const notesDirtyRef = useRef<{ dirty: boolean; noteId: string | null }>({
     dirty: false,
@@ -302,6 +312,7 @@ export function App() {
 
   useEffect(() => {
     if (!user || !selectedWorkspaceId) {
+      pendingProjectRef.current = null;
       setProjects([]);
       setSelectedProjectId(null);
       return;
@@ -318,22 +329,28 @@ export function App() {
           return;
         }
         setProjects(list);
-        if (!isTeam) {
-          setSelectedProjectId(null);
-          return;
+        const pendingProject = pendingProjectRef.current;
+        pendingProjectRef.current = null;
+        const stored =
+          isTeam && pendingProject === null
+            ? readStored(`${SELECTED_PROJECT_KEY}.${selectedWorkspaceId}`)
+            : null;
+        const selection = resolveProjectSelectionAfterLoad({
+          isTeam,
+          projects: list,
+          pendingProjectId: pendingProject,
+          storedProjectId: stored,
+        });
+        setSelectedProjectId(selection.projectId);
+        if (selection.unavailableMessage) {
+          setNotificationNotice(selection.unavailableMessage);
         }
-        const stored = readStored(`${SELECTED_PROJECT_KEY}.${selectedWorkspaceId}`);
-        if (stored && list.some((project) => project.id === stored)) {
-          setSelectedProjectId(stored);
-          return;
-        }
-        const first = list[0];
-        setSelectedProjectId(first?.id ?? null);
       })
       .catch((caught) => {
         if (cancelled) {
           return;
         }
+        pendingProjectRef.current = null;
         setProjects([]);
         setProjectsError(errorMessage(caught));
       })
@@ -413,8 +430,12 @@ export function App() {
     setSelectedTaskId(null);
     setNotesFocus(null);
     notesDirtyRef.current = { dirty: false, noteId: null };
+    pendingProjectRef.current = null;
     setNavMode("project");
     setSidebarOpen(false);
+    setNotificationsOpen(false);
+    setNotificationUnreadCount(0);
+    setNotificationNotice(null);
     removeStored(SELECTED_WORKSPACE_KEY);
   };
 
@@ -426,6 +447,7 @@ export function App() {
     ) {
       return;
     }
+    pendingProjectRef.current = null;
     setSelectedWorkspaceId(workspaceId);
     setSelectedTaskId(null);
     setNotesFocus(null);
@@ -544,6 +566,42 @@ export function App() {
 
   const handleOpenTask = (taskId: string) => {
     setSelectedTaskId(taskId);
+  };
+
+  const handleOpenNotificationNavigation = (navigation: NotificationNavigation) => {
+    const action = resolveNotificationNavigationAction({
+      navigation,
+      workspaces,
+      selectedWorkspaceId,
+      projects,
+      selectedProjectId,
+      navMode,
+    });
+    if (action.kind === "ignore") {
+      return;
+    }
+    if (action.kind === "unavailable") {
+      setNotificationNotice(action.message);
+      setSidebarOpen(false);
+      return;
+    }
+    if (action.switchesMode && !confirmLeaveNotes(true, action.confirmMessage)) {
+      return;
+    }
+    setNotificationNotice(null);
+    if (action.nextWorkspaceId !== null) {
+      pendingProjectRef.current = action.pendingProjectId;
+      setSelectedWorkspaceId(action.nextWorkspaceId);
+    } else if (action.nextProjectId !== null) {
+      pendingProjectRef.current = null;
+      setSelectedProjectId(action.nextProjectId);
+    }
+    if (action.nextNavMode !== null) {
+      setNavMode(action.nextNavMode);
+      setNotesFocus(null);
+    }
+    setSelectedTaskId(action.taskId);
+    setSidebarOpen(false);
   };
 
   const handleOpenNoteFromTask = (noteId: string) => {
@@ -859,6 +917,12 @@ export function App() {
           ☰
         </button>
         <strong>KanSet</strong>
+        <NotificationBell
+          className="mobile-topbar-bell"
+          unreadCount={notificationUnreadCount}
+          open={notificationsOpen}
+          onClick={() => setNotificationsOpen((current) => !current)}
+        />
       </header>
       {sidebarOpen ? (
         <button
@@ -888,6 +952,9 @@ export function App() {
         onSelectNotes={handleSelectNotes}
         onSelectPlaces={handleSelectPlaces}
         onSelectCalendar={handleSelectCalendar}
+        notificationUnreadCount={notificationUnreadCount}
+        notificationsOpen={notificationsOpen}
+        onToggleNotifications={() => setNotificationsOpen((current) => !current)}
         onLogout={() => {
           void handleLogout();
         }}
@@ -899,7 +966,29 @@ export function App() {
         hideWallpaper={hideWallpaper}
         onToggleHideWallpaper={handleToggleHideWallpaper}
       />
-      <main className="app-main">{renderMain()}</main>
+      <main className="app-main">
+        {notificationNotice ? (
+          <div className="banner warning" role="status" aria-live="polite">
+            <span>{notificationNotice}</span>
+            <button
+              type="button"
+              className="ghost small"
+              onClick={() => setNotificationNotice(null)}
+            >
+              Закрыть
+            </button>
+          </div>
+        ) : null}
+        {renderMain()}
+      </main>
+      <NotificationCenter
+        showBell={false}
+        open={notificationsOpen}
+        onOpenChange={setNotificationsOpen}
+        onUnreadCountChange={setNotificationUnreadCount}
+        onOpenNavigation={handleOpenNotificationNavigation}
+        onPanelOpen={() => setSidebarOpen(false)}
+      />
       {selectedTaskId ? (
         <TaskPanel
           key={selectedTaskId}

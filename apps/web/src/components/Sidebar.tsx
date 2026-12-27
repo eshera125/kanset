@@ -3,6 +3,7 @@ import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { errorMessage } from "../lib/errors";
 import type { ThemePreference } from "../lib/theme";
 import type { SyncStatus } from "../sync/client";
+import { NotificationBell } from "./NotificationCenter";
 import { ThemeSwitcher } from "./ThemeSwitcher";
 
 const SYNC_STATUS_LABELS: Record<SyncStatus, string> = {
@@ -32,6 +33,9 @@ interface SidebarProps {
   onSelectNotes: () => void;
   onSelectPlaces: () => void;
   onSelectCalendar: () => void;
+  notificationUnreadCount: number;
+  notificationsOpen: boolean;
+  onToggleNotifications: () => void;
   onLogout: () => void;
   open?: boolean;
   onClose?: () => void;
@@ -62,6 +66,9 @@ export function Sidebar({
   onSelectNotes,
   onSelectPlaces,
   onSelectCalendar,
+  notificationUnreadCount,
+  notificationsOpen,
+  onToggleNotifications,
   onLogout,
   open = false,
   onClose,
@@ -137,6 +144,11 @@ export function Sidebar({
           <strong>KanSet</strong>
           <span className="brand-note">задачи команды</span>
         </div>
+        <NotificationBell
+          unreadCount={notificationUnreadCount}
+          open={notificationsOpen}
+          onClick={onToggleNotifications}
+        />
         {onClose ? (
           <button
             type="button"
