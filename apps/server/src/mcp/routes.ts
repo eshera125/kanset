@@ -14,13 +14,18 @@ import {
 import { handleApiError, parseJsonBody, SESSION_COOKIE_NAME } from "../auth/http";
 import type { AuthService } from "../auth/service";
 import {
-  mapJsonRpcMethodToAuditAction,
   McpError,
   writeDisabledReasonForToken,
   type AuthenticatedMcpToken,
   type McpService,
 } from "./service";
-import { executeMcpTool, isKnownMcpTool, isWriteMcpTool, listMcpToolsForToken } from "./tools";
+import {
+  executeMcpTool,
+  isKnownMcpTool,
+  isWriteMcpTool,
+  listMcpToolsForToken,
+  validateMcpToolArguments,
+} from "./tools";
 
 export interface McpRoutesOptions {
   readonly authService: AuthService | null;
@@ -406,26 +411,45 @@ const processJsonRpcMessage = (
 
     const freshToken = service.reverifyTokenById(token.id);
 
-    if (isWriteMcpTool(toolName)) {
-      if (!freshToken.effectiveWriteEnabled) {
-        const reason = writeDisabledReasonForToken(freshToken);
-        service.recordAuditEvent({
-          userId: freshToken.userId,
-          tokenId: freshToken.id,
-          action: `tool:${toolName}`,
-          outcome: "denied",
-          errorCode: "write_disabled",
-          metadata: { reason },
-        });
-        return {
-          response: makeJsonRpcErrorObj(id, JSON_RPC_WRITE_DISABLED, "write_disabled", {
-            code: "write_disabled",
-            reason,
-          }),
-          httpStatus: 200,
-        };
-      }
+    if (isWriteMcpTool(toolName) && !freshToken.effectiveWriteEnabled) {
+      const reason = writeDisabledReasonForToken(freshToken);
+      service.recordAuditEvent({
+        userId: freshToken.userId,
+        tokenId: freshToken.id,
+        action: `tool:${toolName}`,
+        outcome: "denied",
+        errorCode: "write_disabled",
+        metadata: { reason },
+      });
+      return {
+        response: makeJsonRpcErrorObj(id, JSON_RPC_WRITE_DISABLED, "write_disabled", {
+          code: "write_disabled",
+          reason,
+        }),
+        httpStatus: 200,
+      };
+    }
 
+    const argValidation = validateMcpToolArguments(toolName, toolArgs);
+    if (!argValidation.ok) {
+      service.recordAuditEvent({
+        userId: freshToken.userId,
+        tokenId: freshToken.id,
+        action: `tool:${toolName}`,
+        outcome: "error",
+        errorCode: "invalid_arguments",
+        metadata: { reason: argValidation.reason },
+      });
+      return {
+        response: makeJsonRpcErrorObj(id, JSON_RPC_INVALID_PARAMS, "Invalid params", {
+          code: "invalid_arguments",
+          reason: argValidation.reason,
+        }),
+        httpStatus: 200,
+      };
+    }
+
+    if (isWriteMcpTool(toolName)) {
       try {
         service.consumeWriteRateLimit(freshToken, `tool:${toolName}`);
       } catch (error) {
@@ -593,26 +617,20 @@ export const registerMcpRoutes = (
       return c.json({ error: "unauthorized" }, 401);
     }
 
-    // 3. Reject already rate-limited tokens before streaming/parsing the body.
-    const preBodyLimit = service.peekRequestRateLimit(initialToken, 1);
-    if (!preBodyLimit.allowed) {
-      service.recordAuditEvent({
-        userId: initialToken.userId,
-        tokenId: initialToken.id,
-        action: "rpc:unknown",
-        outcome: "rate_limited",
-        errorCode: "rate_limited",
-        metadata: {
-          bucket: "requests",
-          limit: preBodyLimit.limit,
-          retryAfterSeconds: preBodyLimit.retryAfterSeconds,
-        },
-      });
-      c.header("Retry-After", String(preBodyLimit.retryAfterSeconds));
-      return jsonRpcError(c, null, JSON_RPC_RATE_LIMITED, "rate_limited", 429, {
-        code: "rate_limited",
-        retryAfterSeconds: preBodyLimit.retryAfterSeconds,
-      });
+    // 3. Consume 1 request rate-limit unit BEFORE streaming/parsing the body so oversized (413),
+    //    timed-out (408), and malformed (400) requests still count against token request quota.
+    try {
+      service.consumeRequestRateLimit(initialToken, "rpc:unknown", 1);
+    } catch (error) {
+      if (error instanceof McpError && error.status === 429) {
+        const retryAfter = error.retryAfterSeconds ?? 1;
+        c.header("Retry-After", String(retryAfter));
+        return jsonRpcError(c, null, JSON_RPC_RATE_LIMITED, "rate_limited", 429, {
+          code: "rate_limited",
+          retryAfterSeconds: retryAfter,
+        });
+      }
+      throw error;
     }
 
     // 4. Stream request body with hard byte cap and read timeout.
@@ -641,77 +659,41 @@ export const registerMcpRoutes = (
     try {
       parsed = JSON.parse(bodyRead.text);
     } catch {
-      try {
-        service.consumeRequestRateLimit(token, "rpc:invalid", 1);
-      } catch (error) {
-        if (error instanceof McpError && error.status === 429) {
-          const retryAfter = error.retryAfterSeconds ?? 1;
-          c.header("Retry-After", String(retryAfter));
-          return jsonRpcError(c, null, JSON_RPC_RATE_LIMITED, "rate_limited", 429, {
-            code: "rate_limited",
-            retryAfterSeconds: retryAfter,
-          });
-        }
-        throw error;
-      }
       return jsonRpcError(c, null, JSON_RPC_PARSE_ERROR, "Parse error", 400);
     }
 
     // 6. Handle JSON-RPC 2.0 batch arrays per MCP 2025-03-26.
     if (Array.isArray(parsed)) {
       if (parsed.length === 0 || parsed.length > MCP_BATCH_MAX_SIZE) {
-        try {
-          service.consumeRequestRateLimit(token, "rpc:batch", 1);
-        } catch (error) {
-          if (error instanceof McpError && error.status === 429) {
-            const retryAfter = error.retryAfterSeconds ?? 1;
-            c.header("Retry-After", String(retryAfter));
-            return jsonRpcError(c, null, JSON_RPC_RATE_LIMITED, "rate_limited", 429, {
-              code: "rate_limited",
-              retryAfterSeconds: retryAfter,
-            });
-          }
-          throw error;
-        }
         return jsonRpcError(c, null, JSON_RPC_INVALID_REQUEST, "Invalid Request", 400);
       }
 
       if (parsed.some((item) => isPlainObject(item) && item.method === "initialize")) {
-        try {
-          service.consumeRequestRateLimit(token, "rpc:batch", 1);
-        } catch (error) {
-          if (error instanceof McpError && error.status === 429) {
-            const retryAfter = error.retryAfterSeconds ?? 1;
-            c.header("Retry-After", String(retryAfter));
-            return jsonRpcError(c, null, JSON_RPC_RATE_LIMITED, "rate_limited", 429, {
-              code: "rate_limited",
-              retryAfterSeconds: retryAfter,
-            });
-          }
-          throw error;
-        }
         return jsonRpcError(c, null, JSON_RPC_INVALID_REQUEST, "Invalid Request", 400, {
           code: "initialize_not_allowed_in_batch",
         });
       }
 
-      try {
-        service.consumeRequestRateLimit(token, "rpc:batch", parsed.length);
-      } catch (error) {
-        if (error instanceof McpError && error.status === 429) {
-          const retryAfter = error.retryAfterSeconds ?? 1;
-          c.header("Retry-After", String(retryAfter));
-          return jsonRpcError(c, null, JSON_RPC_RATE_LIMITED, "rate_limited", 429, {
-            code: "rate_limited",
-            retryAfterSeconds: retryAfter,
-          });
+      // 1 unit was already consumed in step 3; charge only the remaining N - 1 units for batches.
+      if (parsed.length > 1) {
+        try {
+          service.consumeRequestRateLimit(token, "rpc:batch", parsed.length - 1);
+        } catch (error) {
+          if (error instanceof McpError && error.status === 429) {
+            const retryAfter = error.retryAfterSeconds ?? 1;
+            c.header("Retry-After", String(retryAfter));
+            return jsonRpcError(c, null, JSON_RPC_RATE_LIMITED, "rate_limited", 429, {
+              code: "rate_limited",
+              retryAfterSeconds: retryAfter,
+            });
+          }
+          throw error;
         }
-        throw error;
       }
 
-      service.touchTokenLastUsed(token.id);
       const responses: Record<string, unknown>[] = [];
       let maxRetryAfter: number | undefined;
+      let anyAccepted = false;
       for (const item of parsed) {
         let outcome: ProcessMessageOutcome;
         try {
@@ -723,12 +705,18 @@ export const registerMcpRoutes = (
           }
           throw error;
         }
+        if (outcome.httpStatus !== 429 && outcome.httpStatus !== 400) {
+          anyAccepted = true;
+        }
         if (outcome.retryAfterSeconds !== undefined) {
           maxRetryAfter = Math.max(maxRetryAfter ?? 0, outcome.retryAfterSeconds);
         }
         if (outcome.response !== null) {
           responses.push(outcome.response);
         }
+      }
+      if (anyAccepted) {
+        service.touchTokenLastUsed(token.id);
       }
       if (maxRetryAfter !== undefined) {
         c.header("Retry-After", String(maxRetryAfter));
@@ -739,28 +727,9 @@ export const registerMcpRoutes = (
       return c.json(responses, 200);
     }
 
-    // 7. Handle single JSON-RPC 2.0 message.
+    // 7. Handle single JSON-RPC 2.0 message (1 request unit already consumed in step 3).
     const peekId: JsonRpcErrorResponseId =
       isPlainObject(parsed) && isValidMcpRequestId(parsed.id) ? parsed.id : null;
-    const peekMethod =
-      isPlainObject(parsed) && typeof parsed.method === "string" && parsed.method.length > 0
-        ? parsed.method
-        : null;
-    const rateLimitAction = mapJsonRpcMethodToAuditAction(peekMethod);
-
-    try {
-      service.consumeRequestRateLimit(token, rateLimitAction, 1);
-    } catch (error) {
-      if (error instanceof McpError && error.status === 429) {
-        const retryAfter = error.retryAfterSeconds ?? 1;
-        c.header("Retry-After", String(retryAfter));
-        return jsonRpcError(c, peekId, JSON_RPC_RATE_LIMITED, "rate_limited", 429, {
-          code: "rate_limited",
-          retryAfterSeconds: retryAfter,
-        });
-      }
-      throw error;
-    }
 
     if (
       !isPlainObject(parsed) ||
@@ -772,9 +741,6 @@ export const registerMcpRoutes = (
       return jsonRpcError(c, peekId, JSON_RPC_INVALID_REQUEST, "Invalid Request", 400);
     }
 
-    // Only mark last_used_at once the request passes auth, Origin, size/timeout, rate limit, and framing.
-    service.touchTokenLastUsed(token.id);
-
     let outcome: ProcessMessageOutcome;
     try {
       outcome = processJsonRpcMessage(service, token, parsed, { inBatch: false });
@@ -784,6 +750,11 @@ export const registerMcpRoutes = (
         return c.json({ error: "unauthorized" }, 401);
       }
       throw error;
+    }
+
+    // Only advance last_used_at once the request is accepted (never on 429 write rate limit or 400).
+    if (outcome.httpStatus !== 429 && outcome.httpStatus !== 400) {
+      service.touchTokenLastUsed(token.id);
     }
 
     if (outcome.httpStatus === 202 || outcome.response === null) {

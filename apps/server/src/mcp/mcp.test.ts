@@ -3,12 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as Y from "yjs";
 import {
   MCP_BATCH_MAX_SIZE,
   MCP_BODY_MAX_BYTES,
   MCP_PROTOCOL_VERSION,
   MCP_TOKEN_PREFIX,
+  type ActivityEventDto,
   type ColumnDto,
+  type CommentDto,
   type CreateMcpTokenResponse,
   type McpAuditListResponse,
   type McpSettingsResponse,
@@ -20,8 +23,9 @@ import {
 import { createApp } from "../app";
 import { hashToken } from "../auth/crypto";
 import type { McpConfig } from "../config";
-import { openDatabase, runMigrations } from "../db";
+import { migrations, openDatabase, runMigrations } from "../db";
 import { NotificationService, type Mailer, type NotificationEmailMessage } from "../notifications";
+import { SyncMaterializer } from "../sync";
 import { McpRateLimiter } from "./rate-limit";
 
 const tempDirs: string[] = [];
@@ -2228,14 +2232,21 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
 
       const notifSvc = new NotificationService({ db: h.db, now: h.now, mailer: spyMailer });
 
+      const assertMcpWriteOk = (res: Awaited<ReturnType<typeof callTool>>) => {
+        expect(res.status).toBe(200);
+        expect((res.json?.result as { isError?: boolean } | undefined)?.isError).toBe(false);
+      };
+
       // 1) MCP create_task with past due date + Bob assigned
-      await callTool(h.app, agentTok, "create_task", {
-        projectId: h.p1.id,
-        title: "MCP created overdue",
-        dueDate: "2026-06-05",
-        assignees: [h.bob.id],
-        responsible: h.bob.id,
-      });
+      assertMcpWriteOk(
+        await callTool(h.app, agentTok, "create_task", {
+          projectId: h.p1.id,
+          title: "MCP created overdue",
+          dueDate: "2026-06-05",
+          assignees: [h.bob.id],
+          responsible: h.bob.id,
+        }),
+      );
 
       // 2) Human creates task without dueDate -> MCP update_task sets past dueDate
       const humanNoDue = (
@@ -2249,10 +2260,12 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
           },
         )
       ).body.task;
-      await callTool(h.app, agentTok, "update_task", {
-        taskId: humanNoDue.id,
-        dueDate: "2026-06-05",
-      });
+      assertMcpWriteOk(
+        await callTool(h.app, agentTok, "update_task", {
+          taskId: humanNoDue.id,
+          dueDate: "2026-06-05",
+        }),
+      );
 
       // 3) Human creates task with past dueDate -> MCP adds Bob as assignee & responsible
       const humanPastDue = (
@@ -2266,11 +2279,13 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
           },
         )
       ).body.task;
-      await callTool(h.app, agentTok, "update_task", {
-        taskId: humanPastDue.id,
-        assignees: [h.bob.id],
-        responsible: h.bob.id,
-      });
+      assertMcpWriteOk(
+        await callTool(h.app, agentTok, "update_task", {
+          taskId: humanPastDue.id,
+          assignees: [h.bob.id],
+          responsible: h.bob.id,
+        }),
+      );
 
       // 4) Human creates & archives/completes overdue task -> MCP unarchive_task & uncomplete_task
       const humanCompleted = (
@@ -2291,7 +2306,9 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
       await authedJson(h.app, h.alice.cookie, `/api/tasks/${humanCompleted.id}/complete`, {
         method: "POST",
       });
-      await callTool(h.app, agentTok, "uncomplete_task", { taskId: humanCompleted.id });
+      assertMcpWriteOk(
+        await callTool(h.app, agentTok, "uncomplete_task", { taskId: humanCompleted.id }),
+      );
 
       const humanArchived = (
         await authedJson<{ task: TaskDto }>(
@@ -2307,7 +2324,9 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
       await authedJson(h.app, h.alice.cookie, `/api/tasks/${humanArchived.id}/archive`, {
         method: "POST",
       });
-      await callTool(h.app, agentTok, "unarchive_task", { taskId: humanArchived.id });
+      assertMcpWriteOk(
+        await callTool(h.app, agentTok, "unarchive_task", { taskId: humanArchived.id }),
+      );
 
       // Run background due-reminder sweep + email flush -> MUST send 0 emails!
       notifSvc.runScheduledNotifications();
@@ -2693,7 +2712,7 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
       mcpConfig: {
         bodyReadTimeoutMs: 80,
         rateLimitWindowMs: 60_000,
-        rateLimitMaxRequests: 2,
+        rateLimitMaxRequests: 5,
       },
     });
     try {
@@ -2985,6 +3004,1127 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
       const quotaBlocked = await mcpRpc(h.app, tok, hugeQuotaBatch);
       expect(quotaBlocked.status).toBe(429);
       expect(Number(quotaBlocked.response.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    } finally {
+      h.db.close();
+    }
+  });
+
+  it("B2a: v16->v18->v19 upgrade does not attribute transferred P1 comments to P2 for a P2-only read token (writeEnabled=false)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "kanset-mcp-b2a-"));
+    tempDirs.push(dir);
+    const db = openDatabase(join(dir, "b2a.db"));
+    try {
+      // 1) Start on v16, create user, workspace, P1, P2, task, 2 P1 comments (1 provable + 1 unproven),
+      //    transfer task P1 -> P2, and add a P2 comment.
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 16),
+      );
+      const createdAt = "2026-05-01T10:00:00.000Z";
+      db.prepare(
+        "INSERT INTO users (id, email, password_hash, display_name, created_at) " +
+          "VALUES ('u-alice', 'alice@example.com', 'hash', 'Alice', ?)",
+      ).run(createdAt);
+      db.prepare(
+        "INSERT INTO workspaces (id, name, kind, owner_id, created_at) " +
+          "VALUES ('ws-team', 'Team', 'team', 'u-alice', ?)",
+      ).run(createdAt);
+      db.prepare(
+        "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) " +
+          "VALUES ('ws-team', 'u-alice', 'owner', ?)",
+      ).run(createdAt);
+      db.prepare(
+        "INSERT INTO projects (id, workspace_id, name, prefix, created_at) " +
+          "VALUES ('proj-1', 'ws-team', 'Project One', 'ONE', ?)",
+      ).run(createdAt);
+      db.prepare(
+        "INSERT INTO projects (id, workspace_id, name, prefix, created_at) " +
+          "VALUES ('proj-2', 'ws-team', 'Project Two', 'TWO', ?)",
+      ).run(createdAt);
+      db.prepare(
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by, created_at, updated_at) " +
+          "VALUES ('task-moved', 'ws-team', 'proj-2', 'TWO-1', 'Transferred task', 'u-alice', ?, ?)",
+      ).run(createdAt, createdAt);
+
+      // P1 comment 1 (provable via comment_created)
+      db.prepare(
+        "INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, edited_at) " +
+          "VALUES ('c-p1-a', 'task-moved', 'u-alice', 'TOP-SECRET-P1-ALPHA', '[]', '2026-05-01T10:01:00.000Z', NULL)",
+      ).run();
+      db.prepare(
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) " +
+          "VALUES ('ev-c-p1-a', 'ws-team', 'proj-1', 'task-moved', 'task-moved', 'u-alice', 'comment_created', ?, '2026-05-01T10:01:00.000Z')",
+      ).run(
+        JSON.stringify({
+          body: { from: null, to: "TOP-SECRET-P1-ALPHA" },
+          mentions: { from: [], to: [] },
+        }),
+      );
+
+      // P1 comment 2 (no comment_created event -> origin cannot be proven -> must become NULL)
+      db.prepare(
+        "INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, edited_at) " +
+          "VALUES ('c-p1-b', 'task-moved', 'u-alice', 'TOP-SECRET-P1-BETA', '[]', '2026-05-01T10:02:00.000Z', NULL)",
+      ).run();
+
+      // Transfer event P1 -> P2
+      db.prepare(
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) " +
+          "VALUES ('ev-move', 'ws-team', 'proj-2', 'task-moved', 'task-moved', 'u-alice', 'task_updated', ?, '2026-05-01T10:03:00.000Z')",
+      ).run(JSON.stringify({ projectId: { from: "proj-1", to: "proj-2" } }));
+
+      // Legacy comment_deleted in P2 on a transferred task (v16 has no source_project_id -> must become NULL & redacted)
+      db.prepare(
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) " +
+          "VALUES ('ev-legacy-del', 'ws-team', 'proj-2', 'task-moved', 'task-moved', 'u-alice', 'comment_deleted', ?, '2026-05-01T10:03:30.000Z')",
+      ).run(JSON.stringify({ body: { from: "LEGACY-P1-DELETED-SECRET", to: null } }));
+
+      // P2 comment (provable in P2)
+      db.prepare(
+        "INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, edited_at) " +
+          "VALUES ('c-p2', 'task-moved', 'u-alice', 'PUBLIC-P2-NOTE', '[]', '2026-05-01T10:04:00.000Z', NULL)",
+      ).run();
+      db.prepare(
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) " +
+          "VALUES ('ev-c-p2', 'ws-team', 'proj-2', 'task-moved', 'task-moved', 'u-alice', 'comment_created', ?, '2026-05-01T10:04:00.000Z')",
+      ).run(
+        JSON.stringify({
+          body: { from: null, to: "PUBLIC-P2-NOTE" },
+          mentions: { from: [], to: [] },
+        }),
+      );
+
+      // 2) Upgrade to v18 first (confirming v18 misattributed P1 comments to proj-2), then upgrade to v19.
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 18),
+      );
+      expect(
+        (
+          db.prepare("SELECT project_id FROM comments WHERE id = 'c-p1-a'").get() as {
+            project_id: string | null;
+          }
+        ).project_id,
+      ).toBe("proj-2");
+
+      runMigrations(db, migrations);
+
+      const app = createApp({
+        db,
+        wallpapersDir: join(dir, "wallpapers"),
+        mcpConfig: { writeEnabled: false },
+      });
+
+      // Mint a P2-only read token and a P1+P2 read token directly in mcp_tokens
+      const p2Plain = `${MCP_TOKEN_PREFIX}b2a_p2_only_token_0123456789abcdef`;
+      const bothPlain = `${MCP_TOKEN_PREFIX}b2a_both_token_0123456789abcdef01`;
+      db.prepare(
+        "INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, project_ids, metadata, created_at) " +
+          "VALUES ('tok-p2', 'u-alice', 'P2 read', ?, 'read', '[\"proj-2\"]', '{}', ?)",
+      ).run(hashToken(p2Plain), createdAt);
+      db.prepare(
+        "INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, project_ids, metadata, created_at) " +
+          "VALUES ('tok-both', 'u-alice', 'P1+P2 read', ?, 'read', '[\"proj-1\",\"proj-2\"]', '{}', ?)",
+      ).run(hashToken(bothPlain), createdAt);
+
+      // P2-only read token gets task + ONLY P2 comment (neither P1 comment nor legacy deleted secret leaks)
+      const p2Res = await callTool(app, p2Plain, "get_task", {
+        taskId: "task-moved",
+        includeComments: true,
+        includeActivity: true,
+      });
+      expect(p2Res.status).toBe(200);
+      const p2Result = p2Res.json?.result as {
+        isError: boolean;
+        structuredContent: {
+          task: TaskDto;
+          comments: CommentDto[];
+          activity: ActivityEventDto[];
+        };
+      };
+      expect(p2Result.isError).toBe(false);
+      expect(p2Result.structuredContent.task.id).toBe("task-moved");
+      expect(p2Result.structuredContent.task.projectId).toBe("proj-2");
+      expect(p2Result.structuredContent.comments.map((c) => c.body)).toEqual(["PUBLIC-P2-NOTE"]);
+      const legacyDelEv = p2Result.structuredContent.activity.find(
+        (ev) => ev.type === "comment_deleted",
+      );
+      expect(legacyDelEv?.changes.body).toEqual({ from: null, to: null });
+      const p2Serialized = JSON.stringify(p2Result);
+      expect(p2Serialized).not.toContain("TOP-SECRET-P1-ALPHA");
+      expect(p2Serialized).not.toContain("TOP-SECRET-P1-BETA");
+      expect(p2Serialized).not.toContain("LEGACY-P1-DELETED-SECRET");
+
+      // P1+P2 read token sees proven P1 comment + P2 comment, while unproven NULL comment stays excluded
+      const bothRes = await callTool(app, bothPlain, "get_task", {
+        taskId: "task-moved",
+        includeComments: true,
+      });
+      expect(bothRes.status).toBe(200);
+      const bothResult = bothRes.json?.result as {
+        isError: boolean;
+        structuredContent: { task: TaskDto; comments: CommentDto[] };
+      };
+      expect(bothResult.isError).toBe(false);
+      expect(bothResult.structuredContent.comments.map((c) => c.body)).toEqual([
+        "TOP-SECRET-P1-ALPHA",
+        "PUBLIC-P2-NOTE",
+      ]);
+      expect(JSON.stringify(bothResult)).not.toContain("TOP-SECRET-P1-BETA");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("B2b: redacts prior P1 text and mentions on comment_updated and comment_deleted in P2 for P2-only read tokens", async () => {
+    const h = await setupHarness({ mcpConfig: { writeEnabled: false } });
+    try {
+      const task = (
+        await authedJson<{ task: TaskDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p1.id}/tasks`,
+          {
+            method: "POST",
+            body: { title: "Comment leak check" },
+          },
+        )
+      ).body.task;
+
+      // Create two comments in P1
+      const c1 = (
+        await authedJson<{ comment: CommentDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          {
+            method: "POST",
+            body: { body: "SECRET-P1-BEFORE-EDIT", mentions: [h.bob.id] },
+          },
+        )
+      ).body.comment;
+      const c2 = (
+        await authedJson<{ comment: CommentDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          {
+            method: "POST",
+            body: { body: "SECRET-P1-BEFORE-DELETE", mentions: [h.bob.id] },
+          },
+        )
+      ).body.comment;
+
+      // Transfer task P1 -> P2 via REST transfer rule
+      const p1Cols = (
+        await authedJson<{ columns: ColumnDto[] }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p1.id}/columns`,
+        )
+      ).body.columns;
+      const p2Cols = (
+        await authedJson<{ columns: ColumnDto[] }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p2.id}/columns`,
+        )
+      ).body.columns;
+      const triggerCol = p1Cols[1]!;
+      const targetCol = p2Cols[0]!;
+      const ruleRes = await authedJson(
+        h.app,
+        h.alice.cookie,
+        `/api/projects/${h.p1.id}/automations/transfer-rules`,
+        {
+          method: "POST",
+          body: {
+            sourceColumnIds: [triggerCol.id],
+            targetProjectId: h.p2.id,
+            targetColumnId: targetCol.id,
+          },
+        },
+      );
+      expect(ruleRes.status).toBe(201);
+      const movedRes = await authedJson<{ task: TaskDto }>(
+        h.app,
+        h.alice.cookie,
+        `/api/tasks/${task.id}`,
+        { method: "PATCH", body: { columnId: triggerCol.id } },
+      );
+      expect(movedRes.status).toBe(200);
+      expect(movedRes.body.task.projectId).toBe(h.p2.id);
+
+      // In P2: edit c1, delete c2, and add a P2-origin comment c3
+      const editRes = await authedJson<{ comment: CommentDto }>(
+        h.app,
+        h.alice.cookie,
+        `/api/tasks/${task.id}/comments/${c1.id}`,
+        { method: "PATCH", body: { body: "P2-EDITED-BODY", mentions: [] } },
+      );
+      expect(editRes.status).toBe(200);
+      const delRes = await authedJson(
+        h.app,
+        h.alice.cookie,
+        `/api/tasks/${task.id}/comments/${c2.id}`,
+        { method: "DELETE" },
+      );
+      expect(delRes.status).toBe(200);
+      const c3Res = await authedJson<{ comment: CommentDto }>(
+        h.app,
+        h.alice.cookie,
+        `/api/tasks/${task.id}/comments`,
+        { method: "POST", body: { body: "P2-NATIVE-COMMENT" } },
+      );
+      expect(c3Res.status).toBe(201);
+
+      const p2Token = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "P2 read only", scope: "read", projectIds: [h.p2.id] },
+        })
+      ).body.plaintext;
+      const bothToken = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "P1+P2 read", scope: "read", projectIds: [h.p1.id, h.p2.id] },
+        })
+      ).body.plaintext;
+
+      // P2-only token: gets P2 events & P2-native comment, but ZERO prior P1 text/mentions
+      const p2Get = await callTool(h.app, p2Token, "get_task", {
+        taskId: task.id,
+        includeComments: true,
+        includeActivity: true,
+      });
+      expect(p2Get.status).toBe(200);
+      const p2Payload = p2Get.json?.result as {
+        isError: boolean;
+        structuredContent: {
+          task: TaskDto;
+          comments: CommentDto[];
+          activity: ActivityEventDto[];
+        };
+      };
+      expect(p2Payload.isError).toBe(false);
+      expect(p2Payload.structuredContent.task.projectId).toBe(h.p2.id);
+      expect(p2Payload.structuredContent.comments.map((c) => c.body)).toEqual([
+        "P2-NATIVE-COMMENT",
+      ]);
+
+      const updatedEvent = p2Payload.structuredContent.activity.find(
+        (ev) => ev.type === "comment_updated",
+      );
+      const deletedEvent = p2Payload.structuredContent.activity.find(
+        (ev) => ev.type === "comment_deleted",
+      );
+      expect(updatedEvent).toBeDefined();
+      expect(updatedEvent?.changes.body).toEqual({ from: null, to: "P2-EDITED-BODY" });
+      expect(updatedEvent?.changes.mentions).toEqual({ from: [], to: [] });
+      expect(deletedEvent).toBeDefined();
+      expect(deletedEvent?.changes.body).toEqual({ from: null, to: null });
+
+      const p2Raw = JSON.stringify(p2Payload);
+      expect(p2Raw).not.toContain("SECRET-P1-BEFORE-EDIT");
+      expect(p2Raw).not.toContain("SECRET-P1-BEFORE-DELETE");
+      expect(p2Raw).not.toContain(h.bob.id);
+
+      // P1+P2 token: sees both original P1 history values when authorized for P1
+      const bothGet = await callTool(h.app, bothToken, "get_task", {
+        taskId: task.id,
+        includeComments: true,
+        includeActivity: true,
+      });
+      expect(bothGet.status).toBe(200);
+      const bothPayload = bothGet.json?.result as {
+        isError: boolean;
+        structuredContent: {
+          comments: CommentDto[];
+          activity: ActivityEventDto[];
+        };
+      };
+      expect(bothPayload.isError).toBe(false);
+      expect(bothPayload.structuredContent.comments.map((c) => c.body)).toEqual([
+        "P2-EDITED-BODY",
+        "P2-NATIVE-COMMENT",
+      ]);
+      const bothUpdated = bothPayload.structuredContent.activity.find(
+        (ev) => ev.type === "comment_updated",
+      );
+      const bothDeleted = bothPayload.structuredContent.activity.find(
+        (ev) => ev.type === "comment_deleted",
+      );
+      expect(bothUpdated?.changes.body).toEqual({
+        from: "SECRET-P1-BEFORE-EDIT",
+        to: "P2-EDITED-BODY",
+      });
+      expect(bothDeleted?.changes.body).toEqual({
+        from: "SECRET-P1-BEFORE-DELETE",
+        to: null,
+      });
+    } finally {
+      h.db.close();
+    }
+  });
+
+  it("M1: preserves MCP assignee/responsible/due origin across live Yjs sync, rebuildDocument, full wipe rebuildAll, and suppresses emails for unknown legacy origin", async () => {
+    const sentEmails: NotificationEmailMessage[] = [];
+    const spyMailer: Mailer = {
+      enabled: true,
+      send: vi.fn(async (msg: NotificationEmailMessage) => {
+        sentEmails.push(msg);
+      }),
+    };
+    const h = await setupHarness({
+      mcpConfig: { writeEnabled: true },
+      mailer: spyMailer,
+      initialTime: "2026-06-01T10:00:00.000Z",
+    });
+    try {
+      // Grant Bob membership on P1 and enable Bob's due reminder email preferences
+      const roles = (
+        await authedJson<{ roles: { id: string; preset: string | null }[] }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p1.id}/roles`,
+        )
+      ).body.roles;
+      const memberRole = roles.find((r) => r.preset === "member")!;
+      await authedJson(h.app, h.alice.cookie, `/api/projects/${h.p1.id}/members`, {
+        method: "POST",
+        body: { userId: h.bob.id, roleId: memberRole.id },
+      });
+      const prefRes = await authedJson(h.app, h.bob.cookie, "/api/me/notifications/preferences", {
+        method: "PATCH",
+        body: { emailDueReminder: true, inAppDueReminder: true, emailAssignment: false },
+      });
+      expect(prefRes.status).toBe(200);
+
+      await authedJson(h.app, h.alice.cookie, "/api/mcp/settings", {
+        method: "PATCH",
+        body: { writeEnabled: true },
+      });
+      const agentTok = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "M1 Rebuild Agent", scope: "agent", projectIds: [h.p1.id] },
+        })
+      ).body.plaintext;
+
+      const notifSvc = new NotificationService({ db: h.db, now: h.now, mailer: spyMailer });
+
+      // Human creates an already-due task without assignees or responsible
+      const task = (
+        await authedJson<{ task: TaskDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p1.id}/tasks`,
+          {
+            method: "POST",
+            body: { title: "Overdue Task", dueDate: "2026-06-01", dueTime: "09:00" },
+          },
+        )
+      ).body.task;
+
+      // MCP assigns Bob & sets Bob responsible (explicitly assert success!)
+      const assignRes = await callTool(h.app, agentTok, "update_task", {
+        taskId: task.id,
+        assignees: [h.bob.id],
+        responsible: h.bob.id,
+      });
+      expect(assignRes.status).toBe(200);
+      const assignPayload = assignRes.json?.result as {
+        isError: boolean;
+        structuredContent: { task: TaskDto };
+      };
+      expect(assignPayload.isError).toBe(false);
+      expect(assignPayload.structuredContent.task.assignees).toEqual([h.bob.id]);
+      expect(assignPayload.structuredContent.task.responsible).toBe(h.bob.id);
+
+      // Decode Yjs snapshot directly and inspect contents + serverOrigin metadata
+      const yjsRow = h.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${task.id}`) as { state: Uint8Array } | undefined;
+      expect(yjsRow).toBeDefined();
+      const decodedDoc = new Y.Doc();
+      Y.applyUpdate(decodedDoc, yjsRow!.state);
+      expect(decodedDoc.getMap("fields").get("title")).toBe("Overdue Task");
+      expect(decodedDoc.getArray("assignees").toArray()).toEqual([h.bob.id]);
+      const originMap = decodedDoc.getMap("serverOrigin");
+      expect(originMap.get("dueEmailOrigin")).toBe("user");
+      expect(originMap.get("responsibleOrigin")).toBe("mcp");
+      expect(originMap.get("assigneeOrigins")).toEqual({ [h.bob.id]: "mcp" });
+      decodedDoc.destroy();
+
+      // Scheduled sweep before rebuild -> 0 emails sent
+      notifSvc.runScheduledNotifications();
+      await notifSvc.flushPendingEmails();
+      expect(sentEmails).toHaveLength(0);
+
+      // 0) Live Yjs sync (e.g. human edits title over WS) preserves MCP assignee & responsible origin
+      const materializer = new SyncMaterializer({
+        db: h.db,
+        now: () => new Date("2026-06-01T10:05:00.000Z"),
+      });
+      const liveDoc = new Y.Doc();
+      Y.applyUpdate(liveDoc, yjsRow!.state);
+      liveDoc.transact(() => {
+        liveDoc.getMap("fields").set("title", "Overdue Task Edited Live");
+      });
+      const liveResult = materializer.materializeDocument(`task:${task.id}`, liveDoc);
+      liveDoc.destroy();
+      expect(liveResult.applied).toBe(true);
+      const assigneeAfterLive = h.db
+        .prepare(
+          "SELECT origin, origin_known FROM task_assignees WHERE task_id = ? AND user_id = ?",
+        )
+        .get(task.id, h.bob.id) as { origin: string; origin_known: number };
+      expect(assigneeAfterLive).toEqual({ origin: "mcp", origin_known: 1 });
+      const titleAfterLive = h.db
+        .prepare(
+          "SELECT title, responsible_origin, responsible_origin_known FROM tasks WHERE id = ?",
+        )
+        .get(task.id) as {
+        title: string;
+        responsible_origin: string;
+        responsible_origin_known: number;
+      };
+      expect(titleAfterLive).toEqual({
+        title: "Overdue Task Edited Live",
+        responsible_origin: "mcp",
+        responsible_origin_known: 1,
+      });
+
+      // 1) In-place rebuildDocument preserves MCP origin -> still 0 emails even after clearing dedupe rows
+      const rebuilt = materializer.rebuildDocument(`task:${task.id}`);
+      expect(rebuilt.applied).toBe(true);
+      const assigneeAfterRebuildDoc = h.db
+        .prepare(
+          "SELECT origin, origin_known FROM task_assignees WHERE task_id = ? AND user_id = ?",
+        )
+        .get(task.id, h.bob.id) as { origin: string; origin_known: number };
+      expect(assigneeAfterRebuildDoc).toEqual({ origin: "mcp", origin_known: 1 });
+
+      h.db.prepare("DELETE FROM notifications WHERE task_id = ?").run(task.id);
+      h.advanceMs(5 * 60_000);
+      notifSvc.runScheduledNotifications();
+      await notifSvc.flushPendingEmails();
+      expect(sentEmails).toHaveLength(0);
+
+      // 2) Full read-model wipe + rebuildAll from Yjs snapshots -> restores MCP origin -> 0 emails!
+      h.db.prepare("DELETE FROM task_assignees WHERE task_id = ?").run(task.id);
+      h.db.prepare("DELETE FROM tasks WHERE id = ?").run(task.id);
+      const rebuildAllResult = materializer.rebuildAll();
+      expect(rebuildAllResult.applied).toBeGreaterThanOrEqual(1);
+
+      const assigneeAfterWipe = h.db
+        .prepare(
+          "SELECT origin, origin_known FROM task_assignees WHERE task_id = ? AND user_id = ?",
+        )
+        .get(task.id, h.bob.id) as { origin: string; origin_known: number };
+      expect(assigneeAfterWipe).toEqual({ origin: "mcp", origin_known: 1 });
+      const taskAfterWipe = h.db
+        .prepare(
+          "SELECT due_email_origin, due_email_origin_known, responsible_origin, responsible_origin_known " +
+            "FROM tasks WHERE id = ?",
+        )
+        .get(task.id) as {
+        due_email_origin: string;
+        due_email_origin_known: number;
+        responsible_origin: string;
+        responsible_origin_known: number;
+      };
+      expect(taskAfterWipe).toEqual({
+        due_email_origin: "user",
+        due_email_origin_known: 1,
+        responsible_origin: "mcp",
+        responsible_origin_known: 1,
+      });
+
+      h.db.prepare("DELETE FROM notifications WHERE task_id = ?").run(task.id);
+      h.advanceMs(5 * 60_000);
+      notifSvc.runScheduledNotifications();
+      await notifSvc.flushPendingEmails();
+      expect(sentEmails).toHaveLength(0);
+
+      // 3) Legacy Yjs snapshot WITHOUT serverOrigin rebuilt from scratch -> origin_known = 0 -> 0 emails!
+      const legacyDoc = new Y.Doc();
+      legacyDoc.transact(() => {
+        const fields = legacyDoc.getMap("fields");
+        fields.set("projectId", h.p1.id);
+        fields.set("humanId", "ONE-999");
+        fields.set("title", "Legacy Snapshot Task");
+        fields.set("createdBy", h.alice.id);
+        fields.set("dueDate", "2026-06-01");
+        fields.set("dueTime", "09:00");
+        fields.set("responsible", h.bob.id);
+        legacyDoc.getArray("assignees").push([h.bob.id]);
+      });
+      const legacyState = Y.encodeStateAsUpdate(legacyDoc);
+      legacyDoc.destroy();
+      const legacyTaskId = "task-legacy-yjs";
+      const { syncStateChecksum } = await import("../sync");
+      h.db
+        .prepare(
+          "INSERT INTO yjs_documents (document_name, state, version, checksum, updated_at) " +
+            "VALUES (?, ?, 1, ?, '2026-06-01T10:00:00.000Z')",
+        )
+        .run(`task:${legacyTaskId}`, legacyState, syncStateChecksum(legacyState));
+      const legacyRebuild = materializer.rebuildDocument(`task:${legacyTaskId}`);
+      expect(legacyRebuild.applied).toBe(true);
+      const legacyTaskOrigin = h.db
+        .prepare("SELECT due_email_origin_known, responsible_origin_known FROM tasks WHERE id = ?")
+        .get(legacyTaskId) as { due_email_origin_known: number; responsible_origin_known: number };
+      expect(legacyTaskOrigin).toEqual({
+        due_email_origin_known: 0,
+        responsible_origin_known: 0,
+      });
+      const legacyAssigneeOrigin = h.db
+        .prepare("SELECT origin_known FROM task_assignees WHERE task_id = ? AND user_id = ?")
+        .get(legacyTaskId, h.bob.id) as { origin_known: number };
+      expect(legacyAssigneeOrigin.origin_known).toBe(0);
+
+      h.advanceMs(5 * 60_000);
+      notifSvc.runScheduledNotifications();
+      await notifSvc.flushPendingEmails();
+      expect(sentEmails).toHaveLength(0);
+    } finally {
+      h.db.close();
+    }
+  });
+
+  it("M2a: rolls back MCP settings, token creation, and token revocation atomically when audit insertion fails", async () => {
+    const h = await setupHarness({ mcpConfig: { writeEnabled: true } });
+    try {
+      const existingToken = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "Pre-existing token" },
+        })
+      ).body;
+
+      // Force audit insertion failure via SQLite trigger
+      h.db.exec(`
+        CREATE TRIGGER trg_fail_mcp_audit
+        BEFORE INSERT ON mcp_audit_events
+        BEGIN
+          SELECT RAISE(ABORT, 'forced_audit_failure');
+        END;
+      `);
+
+      // 1) PATCH /api/mcp/settings fails -> write_enabled must remain false
+      const settingsRes = await authedJson(h.app, h.alice.cookie, "/api/mcp/settings", {
+        method: "PATCH",
+        body: { writeEnabled: true },
+      });
+      expect(settingsRes.status).toBe(500);
+      const settingsCheck = await authedJson<McpSettingsResponse>(
+        h.app,
+        h.alice.cookie,
+        "/api/mcp/settings",
+      );
+      expect(settingsCheck.body.settings.userWriteEnabled).toBe(false);
+
+      // 2) POST /api/mcp/tokens fails -> no orphan token inserted
+      const beforeCount = Number(
+        (h.db.prepare("SELECT COUNT(*) AS count FROM mcp_tokens").get() as { count: number }).count,
+      );
+      const createRes = await authedJson(h.app, h.alice.cookie, "/api/mcp/tokens", {
+        method: "POST",
+        body: { label: "Should Roll Back" },
+      });
+      expect(createRes.status).toBe(500);
+      const afterCount = Number(
+        (h.db.prepare("SELECT COUNT(*) AS count FROM mcp_tokens").get() as { count: number }).count,
+      );
+      expect(afterCount).toBe(beforeCount);
+
+      // 3) DELETE /api/mcp/tokens/:id fails -> existingToken remains unrevoked and usable
+      const revokeRes = await authedJson(
+        h.app,
+        h.alice.cookie,
+        `/api/mcp/tokens/${existingToken.token.id}`,
+        { method: "DELETE" },
+      );
+      expect(revokeRes.status).toBe(500);
+      const tokenRow = h.db
+        .prepare("SELECT revoked_at FROM mcp_tokens WHERE id = ?")
+        .get(existingToken.token.id) as { revoked_at: string | null };
+      expect(tokenRow.revoked_at).toBeNull();
+
+      // Drop trigger and confirm existingToken still works cleanly
+      h.db.exec("DROP TRIGGER trg_fail_mcp_audit;");
+      const pingRes = await mcpRpc(h.app, existingToken.plaintext, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "ping",
+      });
+      expect(pingRes.status).toBe(200);
+    } finally {
+      h.db.close();
+    }
+  });
+
+  it("M2b: rolls back MCP update_task cleanly when yjs_documents checksum is corrupted", async () => {
+    const h = await setupHarness({ mcpConfig: { writeEnabled: true } });
+    try {
+      await authedJson(h.app, h.alice.cookie, "/api/mcp/settings", {
+        method: "PATCH",
+        body: { writeEnabled: true },
+      });
+      const agentTok = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "Corrupt Yjs Guard", scope: "agent", projectIds: [h.p1.id] },
+        })
+      ).body.plaintext;
+
+      const created = await callTool(h.app, agentTok, "create_task", {
+        projectId: h.p1.id,
+        title: "Original Intact Title",
+      });
+      expect(created.status).toBe(200);
+      const createdPayload = created.json?.result as {
+        isError: boolean;
+        structuredContent: { task: TaskDto };
+      };
+      expect(createdPayload.isError).toBe(false);
+      const taskId = createdPayload.structuredContent.task.id;
+
+      // Verify initial Yjs snapshot decodes to the original title
+      const beforeSnap = h.db
+        .prepare("SELECT state, version FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${taskId}`) as { state: Uint8Array; version: number };
+      const checkDoc = new Y.Doc();
+      Y.applyUpdate(checkDoc, beforeSnap.state);
+      expect(checkDoc.getMap("fields").get("title")).toBe("Original Intact Title");
+      checkDoc.destroy();
+
+      // Corrupt the stored checksum on yjs_documents
+      h.db
+        .prepare("UPDATE yjs_documents SET checksum = 'corrupted-checksum' WHERE document_name = ?")
+        .run(`task:${taskId}`);
+
+      const activityCountBefore = Number(
+        (
+          h.db
+            .prepare("SELECT COUNT(*) AS count FROM activity_events WHERE task_ref_id = ?")
+            .get(taskId) as { count: number }
+        ).count,
+      );
+
+      // Attempt update_task -> must abort and roll back completely
+      const updateRes = await callTool(h.app, agentTok, "update_task", {
+        taskId,
+        title: "Should Never Commit",
+      });
+      expect(updateRes.status).toBe(200);
+      expect(
+        updateRes.json?.result as { isError: boolean; structuredContent: { error: string } },
+      ).toEqual(
+        expect.objectContaining({ isError: true, structuredContent: { error: "internal_error" } }),
+      );
+
+      const taskRow = h.db.prepare("SELECT title FROM tasks WHERE id = ?").get(taskId) as {
+        title: string;
+      };
+      expect(taskRow.title).toBe("Original Intact Title");
+
+      const activityCountAfter = Number(
+        (
+          h.db
+            .prepare("SELECT COUNT(*) AS count FROM activity_events WHERE task_ref_id = ?")
+            .get(taskId) as { count: number }
+        ).count,
+      );
+      expect(activityCountAfter).toBe(activityCountBefore);
+
+      const allowedUpdateAudits = Number(
+        (
+          h.db
+            .prepare(
+              "SELECT COUNT(*) AS count FROM mcp_audit_events " +
+                "WHERE action = 'tool:update_task' AND outcome = 'allowed'",
+            )
+            .get() as { count: number }
+        ).count,
+      );
+      expect(allowedUpdateAudits).toBe(0);
+
+      const snapAfter = h.db
+        .prepare("SELECT checksum, version FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${taskId}`) as { checksum: string; version: number };
+      expect(snapAfter.checksum).toBe("corrupted-checksum");
+      expect(snapAfter.version).toBe(beforeSnap.version);
+    } finally {
+      h.db.close();
+    }
+  });
+
+  it("M2c: records deleted P1-only custom field values in transfer history, allows restoration, and redacts them for P2-only tokens", async () => {
+    const h = await setupHarness({ mcpConfig: { writeEnabled: true } });
+    try {
+      await authedJson(h.app, h.alice.cookie, "/api/mcp/settings", {
+        method: "PATCH",
+        body: { writeEnabled: true },
+      });
+
+      // Create P1-only text field and P2-only text field
+      const fP1 = (
+        await authedJson<{ field: { id: string } }>(
+          h.app,
+          h.alice.cookie,
+          `/api/workspaces/${h.wsA.id}/fields`,
+          { method: "POST", body: { name: "P1 Secret Field", type: "text" } },
+        )
+      ).body.field;
+      const fP2 = (
+        await authedJson<{ field: { id: string } }>(
+          h.app,
+          h.alice.cookie,
+          `/api/workspaces/${h.wsA.id}/fields`,
+          { method: "POST", body: { name: "P2 Triage Field", type: "text" } },
+        )
+      ).body.field;
+      await authedJson(h.app, h.alice.cookie, `/api/projects/${h.p1.id}/fields`, {
+        method: "PUT",
+        body: { fields: [{ fieldId: fP1.id, visible: true, required: false }] },
+      });
+      await authedJson(h.app, h.alice.cookie, `/api/projects/${h.p2.id}/fields`, {
+        method: "PUT",
+        body: { fields: [{ fieldId: fP2.id, visible: true, required: false }] },
+      });
+
+      const task = (
+        await authedJson<{ task: TaskDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p1.id}/tasks`,
+          {
+            method: "POST",
+            body: { title: "Custom field transfer", fieldValues: { [fP1.id]: "P1-CRITICAL-VAL" } },
+          },
+        )
+      ).body.task;
+
+      const p1Cols = (
+        await authedJson<{ columns: ColumnDto[] }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p1.id}/columns`,
+        )
+      ).body.columns;
+      const p2Cols = (
+        await authedJson<{ columns: ColumnDto[] }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p2.id}/columns`,
+        )
+      ).body.columns;
+      const p1ToP2Rule = await authedJson(
+        h.app,
+        h.alice.cookie,
+        `/api/projects/${h.p1.id}/automations/transfer-rules`,
+        {
+          method: "POST",
+          body: {
+            sourceColumnIds: [p1Cols[1]!.id],
+            targetProjectId: h.p2.id,
+            targetColumnId: p2Cols[0]!.id,
+            fieldValues: { [fP2.id]: "TRIAGED-P2" },
+          },
+        },
+      );
+      expect(p1ToP2Rule.status).toBe(201);
+
+      const bothAgent = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "Both agent", scope: "agent", projectIds: [h.p1.id, h.p2.id] },
+        })
+      ).body.plaintext;
+      const p2Read = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "P2 read", scope: "read", projectIds: [h.p2.id] },
+        })
+      ).body.plaintext;
+
+      // Trigger allowed transfer via MCP
+      const moved = await callTool(h.app, bothAgent, "update_task", {
+        taskId: task.id,
+        statusId: p1Cols[1]!.id,
+      });
+      expect(moved.status).toBe(200);
+      const movedPayload = moved.json?.result as {
+        isError: boolean;
+        structuredContent: { task: TaskDto };
+      };
+      expect(movedPayload.isError).toBe(false);
+      expect(movedPayload.structuredContent.task.projectId).toBe(h.p2.id);
+
+      // P1-only field row was deleted from task_field_values
+      const p1FieldRow = h.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, fP1.id);
+      expect(p1FieldRow).toBeUndefined();
+
+      // P1+P2 token sees prior P1 value in transfer activity history
+      const bothHistory = await callTool(h.app, bothAgent, "get_task", {
+        taskId: task.id,
+        includeActivity: true,
+      });
+      expect(bothHistory.status).toBe(200);
+      const bothEvents = (
+        bothHistory.json?.result as {
+          isError: boolean;
+          structuredContent: { activity: ActivityEventDto[] };
+        }
+      ).structuredContent.activity;
+      const transferEvent = bothEvents.find(
+        (ev) => ev.changes.projectId && ev.changes.projectId.to === h.p2.id,
+      );
+      expect(transferEvent).toBeDefined();
+      const recordedFrom = transferEvent?.changes.fieldValues?.from as Record<string, unknown>;
+      const recordedTo = transferEvent?.changes.fieldValues?.to as Record<string, unknown>;
+      expect(recordedFrom[fP1.id]).toBe("P1-CRITICAL-VAL");
+      expect(recordedTo[fP1.id]).toBeNull();
+      expect(recordedTo[fP2.id]).toBe("TRIAGED-P2");
+
+      // P2-only token gets redacted fieldValues (neither P1 value nor P1 fieldId tombstone leaks)
+      const p2History = await callTool(h.app, p2Read, "get_task", {
+        taskId: task.id,
+        includeActivity: true,
+      });
+      expect(p2History.status).toBe(200);
+      const p2Events = (
+        p2History.json?.result as {
+          isError: boolean;
+          structuredContent: { activity: ActivityEventDto[] };
+        }
+      ).structuredContent.activity;
+      const p2Transfer = p2Events.find(
+        (ev) => ev.changes.projectId && ev.changes.projectId.to === h.p2.id,
+      );
+      expect(p2Transfer?.changes.fieldValues).toEqual({
+        from: {},
+        to: { [fP2.id]: "TRIAGED-P2" },
+      });
+      expect(JSON.stringify(p2History.json)).not.toContain("P1-CRITICAL-VAL");
+      expect(JSON.stringify(p2History.json)).not.toContain(fP1.id);
+
+      // Restore the task back to P1 via reverse transfer rule and restore its deleted custom field value directly from history!
+      const p2ToP1Rule = await authedJson(
+        h.app,
+        h.alice.cookie,
+        `/api/projects/${h.p2.id}/automations/transfer-rules`,
+        {
+          method: "POST",
+          body: {
+            sourceColumnIds: [p2Cols[1]!.id],
+            targetProjectId: h.p1.id,
+            targetColumnId: p1Cols[0]!.id,
+          },
+        },
+      );
+      expect(p2ToP1Rule.status).toBe(201);
+      const moveBack = await authedJson<{ task: TaskDto }>(
+        h.app,
+        h.alice.cookie,
+        `/api/tasks/${task.id}`,
+        { method: "PATCH", body: { columnId: p2Cols[1]!.id } },
+      );
+      expect(moveBack.status).toBe(200);
+      expect(moveBack.body.task.projectId).toBe(h.p1.id);
+      const restored = await authedJson<{ fieldValues: Record<string, unknown> }>(
+        h.app,
+        h.alice.cookie,
+        `/api/tasks/${task.id}/fields`,
+        { method: "PATCH", body: { [fP1.id]: recordedFrom[fP1.id] } },
+      );
+      expect(restored.status).toBe(200);
+      expect(restored.body.fieldValues[fP1.id]).toBe("P1-CRITICAL-VAL");
+    } finally {
+      h.db.close();
+    }
+  });
+
+  it("M6 pre-body quota: oversized 413 consumes 1 request unit immediately and batches consume N without double-charging", async () => {
+    // Part 1: rateLimitMaxRequests = 1 -> chunked 413 exhausts quota, immediate ping hits 429
+    const h1 = await setupHarness({
+      mcpConfig: { rateLimitWindowMs: 60_000, rateLimitMaxRequests: 1 },
+    });
+    try {
+      const tok = (
+        await authedJson<CreateMcpTokenResponse>(h1.app, h1.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "Quota 1" },
+        })
+      ).body;
+
+      let sent = 0;
+      const bigStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          sent += 1;
+          if (sent <= 40) {
+            controller.enqueue(new Uint8Array(64 * 1024).fill(120));
+          } else {
+            controller.close();
+          }
+        },
+      });
+      const res413 = await h1.app.fetch(
+        new Request("http://localhost/api/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${tok.plaintext}`,
+          },
+          body: bigStream,
+          duplex: "half",
+        } as RequestInit),
+      );
+      expect(res413.status).toBe(413);
+
+      const followUp = await mcpRpc(h1.app, tok.plaintext, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "ping",
+      });
+      expect(followUp.status).toBe(429);
+
+      const lastUsed = (
+        h1.db.prepare("SELECT last_used_at FROM mcp_tokens WHERE id = ?").get(tok.token.id) as {
+          last_used_at: string | null;
+        }
+      ).last_used_at;
+      expect(lastUsed).toBeNull();
+    } finally {
+      h1.db.close();
+    }
+
+    // Part 2: rateLimitMaxRequests = 3 -> batch of 3 succeeds (no double charge), 4th request hits 429
+    const h2 = await setupHarness({
+      mcpConfig: { rateLimitWindowMs: 60_000, rateLimitMaxRequests: 3 },
+    });
+    try {
+      const tok = (
+        await authedJson<CreateMcpTokenResponse>(h2.app, h2.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "Batch 3" },
+        })
+      ).body.plaintext;
+
+      const batchOk = await mcpRpc(h2.app, tok, [
+        { jsonrpc: "2.0", id: 1, method: "ping" },
+        { jsonrpc: "2.0", id: 2, method: "ping" },
+        { jsonrpc: "2.0", id: 3, method: "ping" },
+      ]);
+      expect(batchOk.status).toBe(200);
+      expect(Array.isArray(batchOk.json)).toBe(true);
+      expect((batchOk.json as unknown as unknown[]).length).toBe(3);
+
+      const fourth = await mcpRpc(h2.app, tok, { jsonrpc: "2.0", id: 4, method: "ping" });
+      expect(fourth.status).toBe(429);
+    } finally {
+      h2.db.close();
+    }
+  });
+
+  it("M7 & Minor: rejects unknown/mistyped tool arguments against inputSchema while allowing idempotent updates, and keeps last_used_at unchanged on 429 write rate limit", async () => {
+    const h = await setupHarness({
+      mcpConfig: {
+        writeEnabled: true,
+        rateLimitWindowMs: 60_000,
+        rateLimitMaxRequests: 20,
+        rateLimitMaxWrites: 1,
+      },
+    });
+    try {
+      await authedJson(h.app, h.alice.cookie, "/api/mcp/settings", {
+        method: "PATCH",
+        body: { writeEnabled: true },
+      });
+      const tok = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "Schema & LastUsed", scope: "agent", projectIds: [h.p1.id] },
+        })
+      ).body;
+
+      const task = (
+        await authedJson<{ task: TaskDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p1.id}/tasks`,
+          {
+            method: "POST",
+            body: { title: "Exact Title" },
+          },
+        )
+      ).body.task;
+
+      const getLastUsed = () =>
+        (
+          h.db.prepare("SELECT last_used_at FROM mcp_tokens WHERE id = ?").get(tok.token.id) as {
+            last_used_at: string | null;
+          }
+        ).last_used_at;
+
+      // 1) Unknown argument (typo 'titel') rejected with -32602 without consuming write quota or mutating task
+      const typoRes = await callTool(h.app, tok.plaintext, "update_task", {
+        taskId: task.id,
+        titel: "Typo Title",
+      });
+      expect(typoRes.status).toBe(200);
+      expect(typoRes.json?.error).toEqual(
+        expect.objectContaining({
+          code: -32602,
+          data: expect.objectContaining({ code: "invalid_arguments", reason: "unknown_argument" }),
+        }),
+      );
+      expect(
+        (h.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as { title: string })
+          .title,
+      ).toBe("Exact Title");
+
+      // 2) Wrong argument type rejected with -32602
+      const badTypeRes = await callTool(h.app, tok.plaintext, "list_tasks", {
+        limit: "ten",
+      });
+      expect(badTypeRes.status).toBe(200);
+      expect(badTypeRes.json?.error).toEqual(
+        expect.objectContaining({
+          code: -32602,
+          data: expect.objectContaining({
+            code: "invalid_arguments",
+            reason: "invalid_argument_type",
+          }),
+        }),
+      );
+
+      // 3) Valid idempotent update (same title) succeeds (proving typo didn't burn write quota!)
+      h.advanceMs(2_000);
+      const idempotentRes = await callTool(h.app, tok.plaintext, "update_task", {
+        taskId: task.id,
+        title: "Exact Title",
+      });
+      expect(idempotentRes.status).toBe(200);
+      expect((idempotentRes.json?.result as { isError: boolean }).isError).toBe(false);
+      const usedAfterWrite = getLastUsed();
+      expect(usedAfterWrite).toBe("2026-06-01T10:00:02.000Z");
+
+      // 4) Second write hits write rate limit (429) -> last_used_at MUST NOT advance!
+      h.advanceMs(5_000);
+      const writeRateLimited = await callTool(h.app, tok.plaintext, "update_task", {
+        taskId: task.id,
+        title: "Second Write Blocked",
+      });
+      expect(writeRateLimited.status).toBe(429);
+      expect(Number(writeRateLimited.response.headers.get("retry-after"))).toBeGreaterThanOrEqual(
+        1,
+      );
+      expect(getLastUsed()).toBe(usedAfterWrite);
     } finally {
       h.db.close();
     }

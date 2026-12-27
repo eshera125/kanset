@@ -13,7 +13,7 @@ import {
 } from "@kanset/shared";
 import { HttpError } from "../errors";
 import { resolveProjectPermissions } from "../projects/permissions";
-import type { TaskMutationOptions } from "../tasks/service";
+import type { ActivityEventWithOriginDto, TaskMutationOptions } from "../tasks/service";
 import { McpError, type AuthenticatedMcpToken, type McpService } from "./service";
 
 export interface McpToolDefinition {
@@ -354,6 +354,9 @@ const WRITE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
 
 const READ_TOOL_NAMES = new Set(READ_TOOL_DEFINITIONS.map((tool) => tool.name));
 const WRITE_TOOL_NAMES = new Set(WRITE_TOOL_DEFINITIONS.map((tool) => tool.name));
+const TOOL_DEFINITION_MAP = new Map<string, McpToolDefinition>(
+  [...READ_TOOL_DEFINITIONS, ...WRITE_TOOL_DEFINITIONS].map((tool) => [tool.name, tool]),
+);
 
 export const isKnownMcpTool = (name: string): boolean =>
   READ_TOOL_NAMES.has(name) || WRITE_TOOL_NAMES.has(name);
@@ -364,6 +367,108 @@ export const listMcpToolsForToken = (token: AuthenticatedMcpToken): readonly Mcp
   token.effectiveWriteEnabled
     ? [...READ_TOOL_DEFINITIONS, ...WRITE_TOOL_DEFINITIONS]
     : [...READ_TOOL_DEFINITIONS];
+
+interface JsonSchemaProperty {
+  readonly type?: string | readonly string[];
+  readonly enum?: readonly unknown[];
+  readonly minimum?: number;
+  readonly maximum?: number;
+  readonly items?: { readonly type?: string };
+}
+
+interface JsonSchemaObject {
+  readonly type?: string;
+  readonly additionalProperties?: boolean;
+  readonly required?: readonly string[];
+  readonly properties?: Record<string, JsonSchemaProperty>;
+}
+
+const matchesSchemaType = (value: unknown, expectedType: string): boolean => {
+  switch (expectedType) {
+    case "null":
+      return value === null;
+    case "string":
+      return typeof value === "string";
+    case "boolean":
+      return typeof value === "boolean";
+    case "integer":
+      return typeof value === "number" && Number.isSafeInteger(value);
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "array":
+      return Array.isArray(value);
+    case "object":
+      return value !== null && typeof value === "object" && !Array.isArray(value);
+    default:
+      return false;
+  }
+};
+
+export const validateMcpToolArguments = (
+  toolName: string,
+  args: Record<string, unknown>,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } => {
+  const definition = TOOL_DEFINITION_MAP.get(toolName);
+  if (!definition) {
+    return { ok: false, reason: "unknown_tool" };
+  }
+  const schema = definition.inputSchema as JsonSchemaObject;
+  const properties = schema.properties ?? {};
+
+  if (schema.additionalProperties === false) {
+    for (const key of Object.keys(args)) {
+      if (!Object.prototype.hasOwnProperty.call(properties, key)) {
+        return { ok: false, reason: "unknown_argument" };
+      }
+    }
+  }
+
+  if (Array.isArray(schema.required)) {
+    for (const requiredKey of schema.required) {
+      if (
+        !Object.prototype.hasOwnProperty.call(args, requiredKey) ||
+        args[requiredKey] === undefined
+      ) {
+        return { ok: false, reason: "missing_required_argument" };
+      }
+    }
+  }
+
+  for (const [key, value] of Object.entries(args)) {
+    if (value === undefined) {
+      continue;
+    }
+    const propSchema = properties[key];
+    if (!propSchema) {
+      continue;
+    }
+    if (propSchema.type !== undefined) {
+      const allowedTypes = Array.isArray(propSchema.type) ? propSchema.type : [propSchema.type];
+      if (!allowedTypes.some((expected) => matchesSchemaType(value, expected))) {
+        return { ok: false, reason: "invalid_argument_type" };
+      }
+    }
+    if (Array.isArray(propSchema.enum) && !propSchema.enum.includes(value)) {
+      return { ok: false, reason: "invalid_argument_enum" };
+    }
+    if (typeof value === "number") {
+      if (propSchema.minimum !== undefined && value < propSchema.minimum) {
+        return { ok: false, reason: "invalid_argument_range" };
+      }
+      if (propSchema.maximum !== undefined && value > propSchema.maximum) {
+        return { ok: false, reason: "invalid_argument_range" };
+      }
+    }
+    if (Array.isArray(value) && propSchema.items?.type !== undefined) {
+      const itemType = propSchema.items.type;
+      if (!value.every((entry) => matchesSchemaType(entry, itemType))) {
+        return { ok: false, reason: "invalid_argument_type" };
+      }
+    }
+  }
+
+  return { ok: true };
+};
 
 const requireStringId = (value: unknown): string => {
   if (typeof value !== "string") {
@@ -509,11 +614,12 @@ const maskParentReferenceForToken = (
 const filterAndRedactTaskActivityForToken = (
   service: McpService,
   token: AuthenticatedMcpToken,
-  events: readonly ActivityEventDto[],
+  events: readonly ActivityEventWithOriginDto[],
   taskAssignedToUser: boolean,
 ): ActivityEventDto[] => {
   const result: ActivityEventDto[] = [];
-  for (const event of events) {
+  for (const eventWithOrigin of events) {
+    const { sourceProjectId, ...event } = eventWithOrigin;
     if (!canTokenAccessProject(service, token, event.projectId, taskAssignedToUser)) {
       continue;
     }
@@ -545,7 +651,16 @@ const filterAndRedactTaskActivityForToken = (
         changes.title = { from: null, to: changes.title.to };
       }
       if (changes.fieldValues !== undefined) {
-        changes.fieldValues = { from: {}, to: changes.fieldValues.to };
+        const rawTo = changes.fieldValues.to;
+        const sanitizedTo: Record<string, unknown> = {};
+        if (rawTo !== null && typeof rawTo === "object" && !Array.isArray(rawTo)) {
+          for (const [key, value] of Object.entries(rawTo as Record<string, unknown>)) {
+            if (value !== null) {
+              sanitizedTo[key] = value;
+            }
+          }
+        }
+        changes.fieldValues = { from: {}, to: sanitizedTo };
       }
       if (changes.assignees !== undefined) {
         changes.assignees = { from: [], to: changes.assignees.to };
@@ -564,6 +679,27 @@ const filterAndRedactTaskActivityForToken = (
           from: null,
           to: { ruleKind: autoTo.ruleKind ?? "transfer_rule" },
         };
+      }
+    }
+    if (event.type === "comment_updated" || event.type === "comment_deleted") {
+      const priorSourceAccessible =
+        sourceProjectId !== null &&
+        canTokenAccessProject(service, token, sourceProjectId, taskAssignedToUser);
+      if (!priorSourceAccessible) {
+        if (
+          changes.body !== undefined &&
+          changes.body !== null &&
+          typeof changes.body === "object"
+        ) {
+          changes.body = { from: null, to: changes.body.to };
+        }
+        if (
+          changes.mentions !== undefined &&
+          changes.mentions !== null &&
+          typeof changes.mentions === "object"
+        ) {
+          changes.mentions = { from: [], to: changes.mentions.to };
+        }
       }
     }
     if (
@@ -593,7 +729,12 @@ const filterTaskCommentsForToken = (
   const commentsWithOrigin = service.taskService.listCommentsWithOrigin(token.userId, taskId);
   const filtered: CommentDto[] = [];
   for (const comment of commentsWithOrigin) {
-    if (!canTokenAccessProject(service, token, comment.projectId, taskAssignedToUser)) {
+    if (
+      comment.projectId === null ||
+      comment.contentProjectId === null ||
+      !canTokenAccessProject(service, token, comment.projectId, taskAssignedToUser) ||
+      !canTokenAccessProject(service, token, comment.contentProjectId, taskAssignedToUser)
+    ) {
       continue;
     }
     filtered.push({
@@ -980,7 +1121,7 @@ export const executeMcpTool = (
           payload.comments = filterTaskCommentsForToken(service, token, taskId, isAssignedToUser);
         }
         if (includeActivity) {
-          const rawActivity = service.taskService.listTaskActivity(token.userId, taskId);
+          const rawActivity = service.taskService.listTaskActivityWithOrigin(token.userId, taskId);
           payload.activity = filterAndRedactTaskActivityForToken(
             service,
             token,

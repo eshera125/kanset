@@ -1547,4 +1547,160 @@ export const migrations: readonly Migration[] = [
       END;
     `,
   },
+  {
+    version: 19,
+    name: "mcp_comment_and_rebuild_origin_hardening",
+    sql: `
+      ALTER TABLE comments
+        ADD COLUMN content_project_id TEXT REFERENCES projects (id) ON DELETE SET NULL;
+
+      ALTER TABLE activity_events
+        ADD COLUMN source_project_id TEXT REFERENCES projects (id) ON DELETE SET NULL;
+
+      CREATE INDEX idx_activity_events_source_project
+        ON activity_events (task_ref_id, source_project_id);
+
+      ALTER TABLE tasks
+        ADD COLUMN due_email_origin_known INTEGER NOT NULL DEFAULT 1
+        CHECK (due_email_origin_known IN (0, 1));
+
+      ALTER TABLE tasks
+        ADD COLUMN responsible_origin_known INTEGER NOT NULL DEFAULT 1
+        CHECK (responsible_origin_known IN (0, 1));
+
+      ALTER TABLE task_assignees
+        ADD COLUMN origin_known INTEGER NOT NULL DEFAULT 1
+        CHECK (origin_known IN (0, 1));
+
+      -- Discard v18's blind task-project backfill for any task with transfer or multi-project history.
+      UPDATE comments
+      SET project_id = NULL,
+          content_project_id = NULL
+      WHERE EXISTS (
+        SELECT 1 FROM activity_events ae
+        WHERE ae.task_ref_id = comments.task_id
+          AND (
+            ae.project_id != (SELECT t.project_id FROM tasks t WHERE t.id = comments.task_id)
+            OR (
+              json_valid(ae.changes) = 1
+              AND json_extract(ae.changes, '$.projectId') IS NOT NULL
+            )
+          )
+      ) OR EXISTS (
+        SELECT 1 FROM automation_runs ar
+        WHERE ar.task_id = comments.task_id
+          AND ar.rule_kind = 'transfer_rule'
+          AND ar.status = 'applied'
+      );
+
+      -- For tasks that have never moved across projects, current task project is provable.
+      UPDATE comments
+      SET project_id = COALESCE(
+            project_id,
+            (SELECT t.project_id FROM tasks t WHERE t.id = comments.task_id)
+          ),
+          content_project_id = COALESCE(
+            project_id,
+            (SELECT t.project_id FROM tasks t WHERE t.id = comments.task_id)
+          )
+      WHERE NOT EXISTS (
+        SELECT 1 FROM activity_events ae
+        WHERE ae.task_ref_id = comments.task_id
+          AND (
+            ae.project_id != (SELECT t.project_id FROM tasks t WHERE t.id = comments.task_id)
+            OR (
+              json_valid(ae.changes) = 1
+              AND json_extract(ae.changes, '$.projectId') IS NOT NULL
+            )
+          )
+      ) AND NOT EXISTS (
+        SELECT 1 FROM automation_runs ar
+        WHERE ar.task_id = comments.task_id
+          AND ar.rule_kind = 'transfer_rule'
+          AND ar.status = 'applied'
+      );
+
+      -- For transferred tasks, reconstruct comment originating project ONLY when uniquely provable
+      -- from matching comment_created activity events; otherwise leave project_id NULL (unknown).
+      UPDATE comments
+      SET project_id = (
+        SELECT CASE
+          WHEN COUNT(DISTINCT ae.project_id) = 1 THEN MIN(ae.project_id)
+          ELSE NULL
+        END
+        FROM activity_events ae
+        WHERE ae.task_ref_id = comments.task_id
+          AND ae.type = 'comment_created'
+          AND ae.actor_id = comments.author_id
+          AND ae.created_at = comments.created_at
+          AND (
+            comments.edited_at IS NOT NULL
+            OR (
+              json_valid(ae.changes) = 1
+              AND json_extract(ae.changes, '$.body.to') = comments.body
+            )
+          )
+      )
+      WHERE project_id IS NULL;
+
+      -- Unedited comments share their originating creation project (or NULL if unknown).
+      UPDATE comments
+      SET content_project_id = project_id
+      WHERE edited_at IS NULL
+        AND content_project_id IS NULL;
+
+      -- Edited comments on transferred tasks reconstruct content_project_id only when uniquely provable.
+      UPDATE comments
+      SET content_project_id = (
+        SELECT CASE
+          WHEN COUNT(DISTINCT ae.project_id) = 1 THEN MIN(ae.project_id)
+          ELSE NULL
+        END
+        FROM activity_events ae
+        WHERE ae.task_ref_id = comments.task_id
+          AND ae.type = 'comment_updated'
+          AND ae.actor_id = comments.author_id
+          AND ae.created_at = comments.edited_at
+          AND (
+            json_valid(ae.changes) = 0
+            OR json_extract(ae.changes, '$.body') IS NULL
+            OR json_extract(ae.changes, '$.body.to') = comments.body
+          )
+      )
+      WHERE edited_at IS NOT NULL
+        AND content_project_id IS NULL;
+
+      -- Creation events always originate in their own project.
+      UPDATE activity_events
+      SET source_project_id = project_id
+      WHERE type = 'comment_created'
+        AND source_project_id IS NULL;
+
+      -- For comment_updated / comment_deleted on tasks that never moved across projects,
+      -- the prior comment version reliably originated in the same project.
+      -- For transferred tasks, leave source_project_id NULL (unproven -> redacted in MCP).
+      UPDATE activity_events
+      SET source_project_id = project_id
+      WHERE type IN ('comment_updated', 'comment_deleted')
+        AND source_project_id IS NULL
+        AND task_ref_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM activity_events other
+          WHERE other.task_ref_id = activity_events.task_ref_id
+            AND (
+              other.project_id != activity_events.project_id
+              OR (
+                json_valid(other.changes) = 1
+                AND json_extract(other.changes, '$.projectId') IS NOT NULL
+              )
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM automation_runs ar
+          WHERE ar.task_id = activity_events.task_ref_id
+            AND ar.rule_kind = 'transfer_rule'
+            AND ar.status = 'applied'
+        );
+    `,
+  },
 ];

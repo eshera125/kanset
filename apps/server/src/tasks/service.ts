@@ -268,6 +268,11 @@ export interface TaskMutationOptions {
 
 export interface CommentWithOriginDto extends CommentDto {
   readonly projectId: string | null;
+  readonly contentProjectId: string | null;
+}
+
+export interface ActivityEventWithOriginDto extends ActivityEventDto {
+  readonly sourceProjectId: string | null;
 }
 
 type TaskIdempotencyAction = "update" | "complete" | "uncomplete";
@@ -351,6 +356,7 @@ interface CommentRow {
   id: string;
   task_id: string;
   project_id: string | null;
+  content_project_id: string | null;
   author_id: string;
   body: string;
   mentions: string;
@@ -362,6 +368,7 @@ interface ActivityRow {
   id: string;
   workspace_id: string;
   project_id: string;
+  source_project_id: string | null;
   task_id: string | null;
   task_ref_id: string | null;
   actor_id: string | null;
@@ -576,7 +583,10 @@ export class TaskService {
   }
 
   private syncSnapshotNow(documentName: string, options?: SyncDocumentFromReadModelOptions): void {
-    this.syncMaterializer.syncDocumentFromReadModel(documentName, options);
+    this.syncMaterializer.syncDocumentFromReadModel(documentName, {
+      ...options,
+      throwOnError: true,
+    });
   }
 
   private syncAutomationSnapshots(result: AutomationExecutionResult | undefined): void {
@@ -753,8 +763,8 @@ export class TaskService {
   private getCommentRow(taskId: string, commentId: string): CommentRow | undefined {
     return this.db
       .prepare(
-        "SELECT id, task_id, project_id, author_id, body, mentions, created_at, edited_at " +
-          "FROM comments WHERE task_id = ? AND id = ?",
+        "SELECT id, task_id, project_id, content_project_id, author_id, body, mentions, " +
+          "created_at, edited_at FROM comments WHERE task_id = ? AND id = ?",
       )
       .get(taskId, commentId) as unknown as CommentRow | undefined;
   }
@@ -999,19 +1009,28 @@ export class TaskService {
     originSource: "user" | "mcp" = "user",
   ): void {
     const existingRows = this.db
-      .prepare("SELECT user_id, origin FROM task_assignees WHERE task_id = ?")
-      .all(taskId) as unknown as { user_id: string; origin: string }[];
-    const existingOrigin = new Map<string, string>(
-      existingRows.map((row) => [row.user_id, row.origin]),
+      .prepare("SELECT user_id, origin, origin_known FROM task_assignees WHERE task_id = ?")
+      .all(taskId) as unknown as { user_id: string; origin: string; origin_known: number }[];
+    const existingOrigin = new Map<string, { origin: "user" | "mcp"; known: number }>(
+      existingRows.map((row) => [
+        row.user_id,
+        {
+          origin: row.origin === "mcp" ? "mcp" : "user",
+          known: Number(row.origin_known) === 1 ? 1 : 0,
+        },
+      ]),
     );
     this.db.prepare("DELETE FROM task_assignees WHERE task_id = ?").run(taskId);
     const insert = this.db.prepare(
-      "INSERT INTO task_assignees (task_id, user_id, origin, created_at) VALUES (?, ?, ?, ?)",
+      "INSERT INTO task_assignees (task_id, user_id, origin, origin_known, created_at) " +
+        "VALUES (?, ?, ?, ?, ?)",
     );
     const createdAt = this.nowIso();
     for (const userId of userIds) {
-      const origin = originSource === "mcp" ? (existingOrigin.get(userId) ?? "mcp") : "user";
-      insert.run(taskId, userId, origin === "mcp" ? "mcp" : "user", createdAt);
+      const existing = existingOrigin.get(userId);
+      const origin = existing ? existing.origin : originSource;
+      const originKnown = existing ? existing.known : 1;
+      insert.run(taskId, userId, origin === "mcp" ? "mcp" : "user", originKnown, createdAt);
     }
   }
 
@@ -1172,6 +1191,7 @@ export class TaskService {
   private recordActivity(input: {
     workspaceId: string;
     projectId: string;
+    sourceProjectId?: string | null;
     taskId: string;
     actorId: string;
     type: string;
@@ -1182,16 +1202,18 @@ export class TaskService {
     const source = input.origin?.source === "mcp" ? "mcp" : "user";
     const operationId = input.origin?.operationId ?? null;
     const mcpTokenId = input.origin?.mcpTokenId ?? null;
+    const sourceProjectId = input.sourceProjectId ?? null;
     this.db
       .prepare(
-        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, " +
-          "actor_id, type, changes, source, operation_id, mcp_token_id, created_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO activity_events (id, workspace_id, project_id, source_project_id, " +
+          "task_id, task_ref_id, actor_id, type, changes, source, operation_id, mcp_token_id, " +
+          "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
         input.workspaceId,
         input.projectId,
+        sourceProjectId,
         input.taskId,
         input.taskId,
         input.actorId,
@@ -2551,11 +2573,11 @@ export class TaskService {
         nextArchivedAt,
       ];
       if (updateDueOrigin) {
-        updateCols.push("due_email_origin = ?");
+        updateCols.push("due_email_origin = ?", "due_email_origin_known = 1");
         updateParams.push(originSource);
       }
       if (updateResponsibleOrigin) {
-        updateCols.push("responsible_origin = ?");
+        updateCols.push("responsible_origin = ?", "responsible_origin_known = 1");
         updateParams.push(originSource);
       }
       updateCols.push("updated_at = ?");
@@ -2893,7 +2915,8 @@ export class TaskService {
       const now = this.nowIso();
       this.db
         .prepare(
-          "UPDATE tasks SET archived_at = NULL, due_email_origin = ?, updated_at = ? WHERE id = ?",
+          "UPDATE tasks SET archived_at = NULL, due_email_origin = ?, " +
+            "due_email_origin_known = 1, updated_at = ? WHERE id = ?",
         )
         .run(originSource, now, taskId);
       this.recordActivity({
@@ -3274,13 +3297,14 @@ export class TaskService {
     this.requireTaskContext(userId, taskId);
     const rows = this.db
       .prepare(
-        "SELECT id, task_id, project_id, author_id, body, mentions, created_at, edited_at " +
-          "FROM comments WHERE task_id = ? ORDER BY created_at ASC, rowid ASC",
+        "SELECT id, task_id, project_id, content_project_id, author_id, body, mentions, " +
+          "created_at, edited_at FROM comments WHERE task_id = ? ORDER BY created_at ASC, rowid ASC",
       )
       .all(taskId) as unknown as CommentRow[];
     return rows.map((row) => ({
       ...this.toCommentDto(row),
       projectId: row.project_id,
+      contentProjectId: row.content_project_id,
     }));
   }
 
@@ -3307,13 +3331,23 @@ export class TaskService {
       const now = this.nowIso();
       this.db
         .prepare(
-          "INSERT INTO comments (id, task_id, project_id, author_id, body, mentions, created_at, edited_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+          "INSERT INTO comments (id, task_id, project_id, content_project_id, author_id, body, " +
+            "mentions, created_at, edited_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         )
-        .run(commentId, taskId, project.id, userId, body, JSON.stringify(mentions), now);
+        .run(
+          commentId,
+          taskId,
+          project.id,
+          project.id,
+          userId,
+          body,
+          JSON.stringify(mentions),
+          now,
+        );
       this.recordActivity({
         workspaceId: project.workspace_id,
         projectId: project.id,
+        sourceProjectId: project.id,
         taskId,
         actorId: userId,
         type: "comment_created",
@@ -3371,16 +3405,18 @@ export class TaskService {
       if (Object.keys(changes).length === 0) {
         return this.toCommentDto(current);
       }
+      const previousSourceProjectId = current.content_project_id ?? current.project_id;
       const now = this.nowIso();
       this.db
         .prepare(
-          "UPDATE comments SET body = ?, mentions = ?, edited_at = ? " +
+          "UPDATE comments SET body = ?, mentions = ?, content_project_id = ?, edited_at = ? " +
             "WHERE task_id = ? AND id = ?",
         )
-        .run(nextBody, JSON.stringify(nextMentions), now, taskId, commentId);
+        .run(nextBody, JSON.stringify(nextMentions), project.id, now, taskId, commentId);
       this.recordActivity({
         workspaceId: project.workspace_id,
         projectId: project.id,
+        sourceProjectId: previousSourceProjectId,
         taskId,
         actorId: userId,
         type: "comment_updated",
@@ -3406,9 +3442,11 @@ export class TaskService {
       if (current.author_id !== userId && !canModerate) {
         throw new TaskError("forbidden", 403);
       }
+      const previousSourceProjectId = current.content_project_id ?? current.project_id;
       this.recordActivity({
         workspaceId: project.workspace_id,
         projectId: project.id,
+        sourceProjectId: previousSourceProjectId,
         taskId,
         actorId: userId,
         type: "comment_deleted",
@@ -3420,12 +3458,18 @@ export class TaskService {
   }
 
   listTaskActivity(userId: string, taskId: string): ActivityEventDto[] {
+    return this.listTaskActivityWithOrigin(userId, taskId).map(
+      ({ sourceProjectId: _sourceProjectId, ...event }) => event,
+    );
+  }
+
+  listTaskActivityWithOrigin(userId: string, taskId: string): ActivityEventWithOriginDto[] {
     this.requireTaskContext(userId, taskId);
     const rows = this.db
       .prepare(
-        "SELECT id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, " +
-          "source, operation_id, mcp_token_id, created_at FROM activity_events WHERE task_ref_id = ? " +
-          "ORDER BY created_at ASC, rowid ASC",
+        "SELECT id, workspace_id, project_id, source_project_id, task_id, task_ref_id, " +
+          "actor_id, type, changes, source, operation_id, mcp_token_id, created_at " +
+          "FROM activity_events WHERE task_ref_id = ? ORDER BY created_at ASC, rowid ASC",
       )
       .all(taskId) as unknown as ActivityRow[];
     const maskParent = (value: unknown, actorId: string | null): string | null => {
@@ -3451,6 +3495,7 @@ export class TaskService {
         id: row.id,
         workspaceId: row.workspace_id,
         projectId: row.project_id,
+        sourceProjectId: row.source_project_id,
         taskId: row.task_id ?? row.task_ref_id,
         actorId: row.actor_id,
         type: row.type,

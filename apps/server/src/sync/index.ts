@@ -15,9 +15,11 @@ export {
   rebuildDocument,
   syncDocumentFromReadModel,
   SyncMaterializer,
+  SyncSnapshotError,
   type MaterializeDocumentResult,
   type RebuildResult,
   type RebuildSkip,
+  type SyncDocumentFromReadModelOptions,
   type SyncMaterializerOptions,
 } from "./materializer";
 export {

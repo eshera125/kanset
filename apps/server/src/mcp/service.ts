@@ -380,6 +380,33 @@ export class McpService {
     });
   }
 
+  private savepointSeq = 0;
+
+  private transaction<T>(action: () => T): T {
+    if (this.db.isTransaction) {
+      const savepoint = `sp_mcp_${(this.savepointSeq += 1)}`;
+      this.db.exec(`SAVEPOINT ${savepoint}`);
+      try {
+        const result = action();
+        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        return result;
+      } catch (error) {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        throw error;
+      }
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = action();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   private nowIso(): string {
     return this.now().toISOString();
   }
@@ -406,28 +433,30 @@ export class McpService {
     if (!parsed.ok) {
       throw new McpError("invalid_input", 400);
     }
-    const now = this.nowIso();
-    this.db
-      .prepare(
-        "INSERT INTO mcp_user_settings (user_id, write_enabled, updated_at) VALUES (?, ?, ?) " +
-          "ON CONFLICT(user_id) DO UPDATE SET write_enabled = excluded.write_enabled, " +
-          "updated_at = excluded.updated_at",
-      )
-      .run(userId, parsed.value.writeEnabled ? 1 : 0, now);
+    return this.transaction(() => {
+      const now = this.nowIso();
+      this.db
+        .prepare(
+          "INSERT INTO mcp_user_settings (user_id, write_enabled, updated_at) VALUES (?, ?, ?) " +
+            "ON CONFLICT(user_id) DO UPDATE SET write_enabled = excluded.write_enabled, " +
+            "updated_at = excluded.updated_at",
+        )
+        .run(userId, parsed.value.writeEnabled ? 1 : 0, now);
 
-    this.recordAuditEvent({
-      userId,
-      action: "settings:updated",
-      targetType: "mcp_settings",
-      targetId: userId,
-      outcome: "allowed",
-      metadata: {
-        userWriteEnabled: parsed.value.writeEnabled,
-        instanceWriteEnabled: this.config.writeEnabled,
-      },
+      this.recordAuditEvent({
+        userId,
+        action: "settings:updated",
+        targetType: "mcp_settings",
+        targetId: userId,
+        outcome: "allowed",
+        metadata: {
+          userWriteEnabled: parsed.value.writeEnabled,
+          instanceWriteEnabled: this.config.writeEnabled,
+        },
+      });
+
+      return this.getSettings(userId);
     });
-
-    return this.getSettings(userId);
   }
 
   listTokens(userId: string): McpTokenDto[] {
@@ -449,116 +478,118 @@ export class McpService {
     }
     const { label, scope, workspaceIds, projectIds, expiresAt, metadata } = parsed.value;
 
-    const nowIso = nowDate.toISOString();
-    const activeCountRow = this.db
-      .prepare(
-        "SELECT COUNT(*) AS count FROM mcp_tokens WHERE user_id = ? " +
-          "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
-      )
-      .get(userId, nowIso) as { count: number } | undefined;
-    if (Number(activeCountRow?.count ?? 0) >= MCP_TOKENS_MAX_PER_USER) {
-      throw new McpError("token_limit_exceeded", 409);
-    }
+    return this.transaction(() => {
+      const nowIso = nowDate.toISOString();
+      const activeCountRow = this.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM mcp_tokens WHERE user_id = ? " +
+            "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .get(userId, nowIso) as { count: number } | undefined;
+      if (Number(activeCountRow?.count ?? 0) >= MCP_TOKENS_MAX_PER_USER) {
+        throw new McpError("token_limit_exceeded", 409);
+      }
 
-    if (workspaceIds !== null) {
-      for (const workspaceId of workspaceIds) {
-        const membership = this.db
-          .prepare(
-            "SELECT w.kind FROM workspaces w " +
-              "JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = ? " +
-              "WHERE w.id = ?",
-          )
-          .get(userId, workspaceId) as { kind: string } | undefined;
-        if (!membership) {
-          throw new McpError("workspace_not_found", 404);
-        }
-        if (membership.kind !== "team") {
-          throw new McpError("workspace_not_team", 400);
+      if (workspaceIds !== null) {
+        for (const workspaceId of workspaceIds) {
+          const membership = this.db
+            .prepare(
+              "SELECT w.kind FROM workspaces w " +
+                "JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = ? " +
+                "WHERE w.id = ?",
+            )
+            .get(userId, workspaceId) as { kind: string } | undefined;
+          if (!membership) {
+            throw new McpError("workspace_not_found", 404);
+          }
+          if (membership.kind !== "team") {
+            throw new McpError("workspace_not_team", 400);
+          }
         }
       }
-    }
 
-    if (projectIds !== null) {
-      for (const projectId of projectIds) {
-        const project = this.db
-          .prepare(
-            "SELECT p.id, p.workspace_id, w.kind AS workspace_kind " +
-              "FROM projects p JOIN workspaces w ON w.id = p.workspace_id " +
-              "WHERE p.id = ?",
-          )
-          .get(projectId) as
-          { id: string; workspace_id: string; workspace_kind: string } | undefined;
-        if (!project) {
-          throw new McpError("project_not_found", 404);
-        }
-        const membership = this.db
-          .prepare("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
-          .get(project.workspace_id, userId) as { role: string } | undefined;
-        if (!membership) {
-          throw new McpError("project_not_found", 404);
-        }
-        if (project.workspace_kind !== "team") {
-          throw new McpError("workspace_not_team", 400);
-        }
-        const permissions = resolveProjectPermissions({ db: this.db, projectId, userId });
-        if (!permissions || !permissions.canView()) {
-          throw new McpError("project_not_found", 404);
-        }
-        if (workspaceIds !== null && !workspaceIds.includes(project.workspace_id)) {
-          throw new McpError("invalid_input", 400);
+      if (projectIds !== null) {
+        for (const projectId of projectIds) {
+          const project = this.db
+            .prepare(
+              "SELECT p.id, p.workspace_id, w.kind AS workspace_kind " +
+                "FROM projects p JOIN workspaces w ON w.id = p.workspace_id " +
+                "WHERE p.id = ?",
+            )
+            .get(projectId) as
+            { id: string; workspace_id: string; workspace_kind: string } | undefined;
+          if (!project) {
+            throw new McpError("project_not_found", 404);
+          }
+          const membership = this.db
+            .prepare("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
+            .get(project.workspace_id, userId) as { role: string } | undefined;
+          if (!membership) {
+            throw new McpError("project_not_found", 404);
+          }
+          if (project.workspace_kind !== "team") {
+            throw new McpError("workspace_not_team", 400);
+          }
+          const permissions = resolveProjectPermissions({ db: this.db, projectId, userId });
+          if (!permissions || !permissions.canView()) {
+            throw new McpError("project_not_found", 404);
+          }
+          if (workspaceIds !== null && !workspaceIds.includes(project.workspace_id)) {
+            throw new McpError("invalid_input", 400);
+          }
         }
       }
-    }
 
-    const id = randomUUID();
-    const plaintext = `${MCP_TOKEN_PREFIX}${generateOpaqueToken()}`;
-    const tokenHash = hashToken(plaintext);
+      const id = randomUUID();
+      const plaintext = `${MCP_TOKEN_PREFIX}${generateOpaqueToken()}`;
+      const tokenHash = hashToken(plaintext);
 
-    this.db
-      .prepare(
-        "INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, workspace_ids, " +
-          "project_ids, metadata, expires_at, created_at, revoked_at, last_used_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
-      )
-      .run(
-        id,
+      this.db
+        .prepare(
+          "INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, workspace_ids, " +
+            "project_ids, metadata, expires_at, created_at, revoked_at, last_used_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+        )
+        .run(
+          id,
+          userId,
+          label,
+          tokenHash,
+          scope,
+          workspaceIds === null ? null : JSON.stringify(workspaceIds),
+          projectIds === null ? null : JSON.stringify(projectIds),
+          JSON.stringify(metadata),
+          expiresAt,
+          nowIso,
+        );
+
+      this.recordAuditEvent({
         userId,
-        label,
-        tokenHash,
-        scope,
-        workspaceIds === null ? null : JSON.stringify(workspaceIds),
-        projectIds === null ? null : JSON.stringify(projectIds),
-        JSON.stringify(metadata),
-        expiresAt,
-        nowIso,
-      );
+        tokenId: id,
+        action: "token:created",
+        targetType: "mcp_token",
+        targetId: id,
+        outcome: "allowed",
+        metadata: {
+          scope,
+          workspaceScopeCount: workspaceIds === null ? 0 : workspaceIds.length,
+          projectScopeCount: projectIds === null ? 0 : projectIds.length,
+          hasExpiry: expiresAt !== null,
+        },
+      });
 
-    this.recordAuditEvent({
-      userId,
-      tokenId: id,
-      action: "token:created",
-      targetType: "mcp_token",
-      targetId: id,
-      outcome: "allowed",
-      metadata: {
-        scope,
-        workspaceScopeCount: workspaceIds === null ? 0 : workspaceIds.length,
-        projectScopeCount: projectIds === null ? 0 : projectIds.length,
-        hasExpiry: expiresAt !== null,
-      },
+      const created = this.db
+        .prepare(
+          "SELECT id, user_id, label, scope, workspace_ids, project_ids, metadata, expires_at, " +
+            "created_at, revoked_at, last_used_at FROM mcp_tokens WHERE id = ?",
+        )
+        .get(id) as unknown as McpTokenRow;
+
+      return {
+        token: toTokenDto(created),
+        plaintext,
+      };
     });
-
-    const created = this.db
-      .prepare(
-        "SELECT id, user_id, label, scope, workspace_ids, project_ids, metadata, expires_at, " +
-          "created_at, revoked_at, last_used_at FROM mcp_tokens WHERE id = ?",
-      )
-      .get(id) as unknown as McpTokenRow;
-
-    return {
-      token: toTokenDto(created),
-      plaintext,
-    };
   }
 
   revokeToken(userId: string, tokenId: string): McpTokenDto {
@@ -566,34 +597,39 @@ export class McpService {
     if (trimmed.length === 0) {
       throw new McpError("token_not_found", 404);
     }
-    const existing = this.db
-      .prepare(
-        "SELECT id, user_id, label, scope, workspace_ids, project_ids, metadata, expires_at, " +
-          "created_at, revoked_at, last_used_at FROM mcp_tokens WHERE id = ? AND user_id = ?",
-      )
-      .get(trimmed, userId) as unknown as McpTokenRow | undefined;
-    if (!existing) {
-      throw new McpError("token_not_found", 404);
-    }
-    if (existing.revoked_at !== null) {
-      return toTokenDto(existing);
-    }
-    const nowIso = this.nowIso();
-    this.db
-      .prepare("UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND user_id = ?")
-      .run(nowIso, trimmed, userId);
-    this.rateLimiter.reset(trimmed);
+    const { dto, revokedNow } = this.transaction(() => {
+      const existing = this.db
+        .prepare(
+          "SELECT id, user_id, label, scope, workspace_ids, project_ids, metadata, expires_at, " +
+            "created_at, revoked_at, last_used_at FROM mcp_tokens WHERE id = ? AND user_id = ?",
+        )
+        .get(trimmed, userId) as unknown as McpTokenRow | undefined;
+      if (!existing) {
+        throw new McpError("token_not_found", 404);
+      }
+      if (existing.revoked_at !== null) {
+        return { dto: toTokenDto(existing), revokedNow: false };
+      }
+      const nowIso = this.nowIso();
+      this.db
+        .prepare("UPDATE mcp_tokens SET revoked_at = ? WHERE id = ? AND user_id = ?")
+        .run(nowIso, trimmed, userId);
 
-    this.recordAuditEvent({
-      userId,
-      tokenId: trimmed,
-      action: "token:revoked",
-      targetType: "mcp_token",
-      targetId: trimmed,
-      outcome: "allowed",
+      this.recordAuditEvent({
+        userId,
+        tokenId: trimmed,
+        action: "token:revoked",
+        targetType: "mcp_token",
+        targetId: trimmed,
+        outcome: "allowed",
+      });
+
+      return { dto: toTokenDto({ ...existing, revoked_at: nowIso }), revokedNow: true };
     });
-
-    return toTokenDto({ ...existing, revoked_at: nowIso });
+    if (revokedNow) {
+      this.rateLimiter.reset(trimmed);
+    }
+    return dto;
   }
 
   private evaluateAuthRow(

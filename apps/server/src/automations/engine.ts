@@ -356,18 +356,27 @@ export class AutomationEngine {
     originSource: "user" | "mcp" = "user",
   ): void {
     const existingRows = this.db
-      .prepare("SELECT user_id, origin FROM task_assignees WHERE task_id = ?")
-      .all(taskId) as unknown as { user_id: string; origin: string }[];
-    const existingOrigin = new Map<string, string>(
-      existingRows.map((row) => [row.user_id, row.origin]),
+      .prepare("SELECT user_id, origin, origin_known FROM task_assignees WHERE task_id = ?")
+      .all(taskId) as unknown as { user_id: string; origin: string; origin_known: number }[];
+    const existingOrigin = new Map<string, { origin: "user" | "mcp"; known: number }>(
+      existingRows.map((row) => [
+        row.user_id,
+        {
+          origin: row.origin === "mcp" ? "mcp" : "user",
+          known: Number(row.origin_known) === 1 ? 1 : 0,
+        },
+      ]),
     );
     this.db.prepare("DELETE FROM task_assignees WHERE task_id = ?").run(taskId);
     const insert = this.db.prepare(
-      "INSERT OR IGNORE INTO task_assignees (task_id, user_id, origin, created_at) VALUES (?, ?, ?, ?)",
+      "INSERT OR IGNORE INTO task_assignees (task_id, user_id, origin, origin_known, created_at) " +
+        "VALUES (?, ?, ?, ?, ?)",
     );
     for (const userId of userIds) {
-      const origin = existingOrigin.get(userId) ?? originSource;
-      insert.run(taskId, userId, origin === "mcp" ? "mcp" : "user", now);
+      const existing = existingOrigin.get(userId);
+      const origin = existing ? existing.origin : originSource;
+      const originKnown = existing ? existing.known : 1;
+      insert.run(taskId, userId, origin === "mcp" ? "mcp" : "user", originKnown, now);
     }
   }
 
@@ -1006,7 +1015,7 @@ export class AutomationEngine {
       this.db
         .prepare(
           "UPDATE tasks SET completed_at = NULL, column_id = ?, due_email_origin = ?, " +
-            "updated_at = ? WHERE id = ?",
+            "due_email_origin_known = 1, updated_at = ? WHERE id = ?",
         )
         .run(nextColumnId, originSource, now, task.id);
     } else {
@@ -1423,7 +1432,7 @@ export class AutomationEngine {
       params.push(nextDueDate);
       sets.push("due_time = ?");
       params.push(nextDueTime);
-      sets.push("due_email_origin = ?");
+      sets.push("due_email_origin = ?", "due_email_origin_known = 1");
       params.push(origin?.source === "mcp" ? "mcp" : "user");
     }
     sets.push("updated_at = ?");
@@ -1740,6 +1749,7 @@ export class AutomationEngine {
     ) {
       this.syncAssignees(task.id, nextAssignees, now, origin?.source ?? "user");
     }
+    const previousFieldValues = this.loadFieldValues(task.id);
     this.db
       .prepare(
         "DELETE FROM task_field_values WHERE task_id = ? AND field_id NOT IN (" +
@@ -1754,6 +1764,22 @@ export class AutomationEngine {
         human_id: humanId,
       };
       this.writeFieldValues(targetTask, targetFieldValues, now);
+    }
+    const nextFieldValues = this.loadFieldValues(task.id);
+    const fromFieldValues: Record<string, unknown> = {};
+    const toFieldValues: Record<string, unknown> = {};
+    const fieldIds = new Set<string>([
+      ...Object.keys(previousFieldValues),
+      ...Object.keys(nextFieldValues),
+      ...Object.keys(targetFieldValues),
+    ]);
+    for (const fieldId of fieldIds) {
+      const prevValue = previousFieldValues[fieldId] ?? null;
+      const nextValue = nextFieldValues[fieldId] ?? null;
+      if (JSON.stringify(prevValue) !== JSON.stringify(nextValue)) {
+        fromFieldValues[fieldId] = prevValue;
+        toFieldValues[fieldId] = nextValue;
+      }
     }
     for (const removedUserId of removedAssignees) {
       acc.removedAssigneeUserIds.push({ taskId: task.id, userId: removedUserId });
@@ -1770,7 +1796,7 @@ export class AutomationEngine {
         status: { from: task.column_id, to: targetColumn.id },
         parentId: { from: task.parent_id, to: null },
         assignees: { from: previousAssignees, to: nextAssignees },
-        fieldValues: { from: {}, to: targetFieldValues },
+        fieldValues: { from: fromFieldValues, to: toFieldValues },
         automation: {
           from: null,
           to: { ruleKind: "transfer_rule", ruleId: rule.id },

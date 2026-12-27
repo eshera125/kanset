@@ -118,7 +118,9 @@ interface DueTaskRow {
   due_time: string | null;
   responsible_user_id: string | null;
   due_email_origin: string;
+  due_email_origin_known: number;
   responsible_origin: string;
+  responsible_origin_known: number;
   project_name: string;
 }
 
@@ -942,8 +944,8 @@ export class NotificationService {
       const tasks = this.db
         .prepare(
           "SELECT t.id, t.workspace_id, t.project_id, t.human_id, t.title, t.due_date, " +
-            "t.due_time, t.responsible_user_id, t.due_email_origin, t.responsible_origin, " +
-            "p.name AS project_name " +
+            "t.due_time, t.responsible_user_id, t.due_email_origin, t.due_email_origin_known, " +
+            "t.responsible_origin, t.responsible_origin_known, p.name AS project_name " +
             "FROM tasks t " +
             "JOIN projects p ON p.id = t.project_id " +
             "JOIN workspaces w ON w.id = p.workspace_id " +
@@ -968,22 +970,24 @@ export class NotificationService {
         const userOriginatedRecipients = new Set<string>();
         const assigneeRows = this.db
           .prepare(
-            "SELECT user_id, origin FROM task_assignees WHERE task_id = ? ORDER BY user_id ASC",
+            "SELECT user_id, origin, origin_known FROM task_assignees " +
+              "WHERE task_id = ? ORDER BY user_id ASC",
           )
-          .all(task.id) as unknown as { user_id: string; origin: string }[];
+          .all(task.id) as unknown as { user_id: string; origin: string; origin_known: number }[];
         for (const row of assigneeRows) {
           recipients.add(row.user_id);
-          if (row.origin === "user") {
+          if (row.origin === "user" && Number(row.origin_known) === 1) {
             userOriginatedRecipients.add(row.user_id);
           }
         }
         if (task.responsible_user_id !== null) {
           recipients.add(task.responsible_user_id);
-          if (task.responsible_origin === "user") {
+          if (task.responsible_origin === "user" && Number(task.responsible_origin_known) === 1) {
             userOriginatedRecipients.add(task.responsible_user_id);
           }
         }
-        const scheduleAllowsEmail = task.due_email_origin === "user";
+        const scheduleAllowsEmail =
+          task.due_email_origin === "user" && Number(task.due_email_origin_known) === 1;
         for (const userId of recipients) {
           const prefs = this.loadPreferencesRow(userId);
           if (!prefs) {
