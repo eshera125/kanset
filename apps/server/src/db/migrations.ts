@@ -1148,4 +1148,41 @@ export const migrations: readonly Migration[] = [
       END;
     `,
   },
+  {
+    version: 13,
+    name: "calendar_feed_tokens_and_subscriptions",
+    sql: `
+      CREATE TABLE calendar_feed_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        label TEXT CHECK (label IS NULL OR length(label) BETWEEN 1 AND 200),
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        revoked_at TEXT,
+        last_used_at TEXT
+      );
+
+      CREATE INDEX idx_calendar_feed_tokens_user_id
+        ON calendar_feed_tokens (user_id);
+      CREATE INDEX idx_calendar_feed_tokens_user_created
+        ON calendar_feed_tokens (user_id, created_at, id);
+
+      CREATE TABLE calendar_subscriptions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 200),
+        url TEXT NOT NULL CHECK (length(url) BETWEEN 1 AND 2000),
+        color TEXT CHECK (color IS NULL OR length(color) <= 32),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (user_id, url)
+      );
+
+      CREATE INDEX idx_calendar_subscriptions_user_id
+        ON calendar_subscriptions (user_id);
+      CREATE INDEX idx_calendar_subscriptions_user_created
+        ON calendar_subscriptions (user_id, created_at, id);
+    `,
+  },
 ];

@@ -113,6 +113,8 @@ describe("migration runner", () => {
         "notes",
         "note_links",
         "places",
+        "calendar_feed_tokens",
+        "calendar_subscriptions",
       ]) {
         expect(tables).toContain(table);
       }
@@ -410,7 +412,30 @@ describe("migration runner", () => {
       expect(columnNames(db, "tasks")).toEqual(
         expect.arrayContaining(["place_id", "address", "latitude", "longitude"]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(12);
+      expect(columnNames(db, "calendar_feed_tokens")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "user_id",
+          "label",
+          "token_hash",
+          "created_at",
+          "revoked_at",
+          "last_used_at",
+        ]),
+      );
+      expect(columnNames(db, "calendar_subscriptions")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "user_id",
+          "name",
+          "url",
+          "color",
+          "enabled",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(migrations[migrations.length - 1]?.version).toBe(13);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -1561,7 +1586,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([10, 11, 12]);
+      expect(upgraded.applied).toEqual([10, 11, 12, 13]);
       expect(
         db
           .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
@@ -1870,6 +1895,95 @@ describe("migration runner", () => {
       );
       run(db, "DELETE FROM workspaces WHERE id = 'w1'");
       expect(count(db, "SELECT COUNT(*) AS count FROM places WHERE workspace_id = 'w1'")).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v13 calendar constraints, cascades and unique URLs", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO calendar_feed_tokens (id, user_id, label, token_hash) " +
+          "VALUES ('ft1', 'u1', 'Laptop', 'hash-1')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO calendar_feed_tokens (id, user_id, token_hash) " +
+            "VALUES ('ft-dup', 'u1', 'hash-1')",
+        ),
+      ).toThrow(/UNIQUE constraint failed/);
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO calendar_feed_tokens (id, user_id, label, token_hash) " +
+            `VALUES ('ft-long', 'u1', '${"a".repeat(201)}', 'hash-long')`,
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO calendar_feed_tokens (id, user_id, label, token_hash) " +
+            "VALUES ('ft-empty', 'u1', '', 'hash-empty')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(db, "UPDATE calendar_feed_tokens SET token_hash = 'hash-1' WHERE id = 'ft1'"),
+      ).not.toThrow();
+      run(
+        db,
+        "UPDATE calendar_feed_tokens SET revoked_at = '2026-05-01T00:00:00.000Z' WHERE id = 'ft1'",
+      );
+      const feedRow = db
+        .prepare("SELECT label, revoked_at FROM calendar_feed_tokens WHERE id = 'ft1'")
+        .get();
+      expect(feedRow).toEqual({ label: "Laptop", revoked_at: "2026-05-01T00:00:00.000Z" });
+
+      run(
+        db,
+        "INSERT INTO calendar_subscriptions (id, user_id, name, url, color, enabled) " +
+          "VALUES ('sub1', 'u1', 'Work', 'https://example.com/cal.ics', '#336699', 1)",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO calendar_subscriptions (id, user_id, name, url) " +
+            "VALUES ('sub-dup', 'u1', 'Dup', 'https://example.com/cal.ics')",
+        ),
+      ).toThrow(/UNIQUE constraint failed/);
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO calendar_subscriptions (id, user_id, name, url, enabled) " +
+            "VALUES ('sub-enabled', 'u1', 'Bad', 'https://example.com/2.ics', 2)",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO calendar_subscriptions (id, user_id, name, url) " +
+            `VALUES ('sub-long', 'u1', '${"a".repeat(201)}', 'https://example.com/3.ics')`,
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO calendar_subscriptions (id, user_id, name, url, color) " +
+            `VALUES ('sub-color', 'u1', 'C', 'https://example.com/4.ics', '${"a".repeat(33)}')`,
+        ),
+      ).toThrow();
+
+      run(db, "DELETE FROM users WHERE id = 'u1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM calendar_feed_tokens")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM calendar_subscriptions")).toBe(0);
     } finally {
       db.close();
     }

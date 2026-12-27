@@ -926,3 +926,127 @@ project_id, id)`). `set_column_id` is `ON DELETE SET NULL` and `BEFORE INSERT`/`
   (explicit clearing uses `null`), keeping the live doc, persisted snapshot and
   `rebuildAll` consistent. `deletePlace` triggers FK `SET NULL` and snapshot sync as
   above. Shared `packages/shared` exports all new place/geocoder types and validators.
+
+## D40: Phase 2.10 — Calendar and ICS (server side)
+
+- **Storage (schema v13, forward-only)**: `calendar_feed_tokens` stores `id`,
+  `user_id` (FK users ON DELETE CASCADE), `label` (nullable, trimmed 1..200 in app),
+  `token_hash` (UNIQUE SHA-256 hex; plaintext is never stored), `created_at`,
+  `revoked_at` (nullable) and `last_used_at` (nullable). Indexes on `user_id` and
+  `(user_id, created_at, id)`. `calendar_subscriptions` stores `id`, `user_id` (FK
+  users ON DELETE CASCADE), `name` (1..200), `url` (1..2000), `color` (nullable
+  <=32), `enabled` (0/1, default 1), `created_at`, `updated_at`, with UNIQUE
+  `(user_id, url)` and indexes on `user_id` and `(user_id, created_at, id)`.
+  Subscriptions are per-user (not workspace-scoped): external calendars belong to
+  the personal account and are never shared with workspace members. Active feed
+  tokens and subscriptions are limited to 20 per user (`409
+feed_token_limit_reached` / `409 subscription_limit_reached`); duplicate feed URLs
+  per user return `409 subscription_url_taken`.
+- **Feed tokens REST**: `GET /api/calendar/feed-tokens` (auth) returns
+  `{ tokens: CalendarFeedTokenDto[] }` newest first; `POST /api/calendar/feed-tokens`
+  (auth, `{ label? }`) returns `201 { token, plaintext, feedUrl }` where `plaintext`
+  is the only time the opaque token is exposed and `feedUrl` is
+  `/api/calendar/feed/<token>.ics`; `DELETE /api/calendar/feed-tokens/:id` (auth,
+  own only) sets `revoked_at` idempotently and returns `{ token }`; foreign or
+  missing ids return `404 feed_token_not_found`. Tokens are generated with
+  `randomBytes(32).toString("base64url")`, stored as SHA-256 hex, and DTOs never
+  include plaintext or the hash. `last_used_at` is updated on each successful public
+  fetch.
+- **Public ICS feed**: `GET /api/calendar/feed/:fileName` (alias
+  `GET /api/calendar/feeds/:fileName`) requires no session. `fileName` must be
+  `<token>.ics` with a token of 16..200 base64url characters; the token hash is
+  looked up with `revoked_at IS NULL`. Unknown, malformed or revoked tokens return
+  `404 { error: "feed_not_found" }`; valid tokens return `200` with
+  `Content-Type: text/calendar; charset=utf-8`, `Cache-Control: no-store`,
+  `X-Content-Type-Options: nosniff`. No CORS headers are added. `?includeArchived=1`
+  (or `true`) includes archived tasks/projects; other values return `400
+invalid_input`. **Task inclusion rule**: all team-workspace tasks with a non-null
+  `due_date` that the token owner may view under `resolveProjectPermissions`
+  (`view_project`, respecting `own_only`: assigned via responsible user or
+  `task_assignees`); archived tasks and tasks in archived projects are excluded by
+  default; completed tasks are included; personal workspaces are never indexed
+  (their content is client-encrypted and absent from the server read model), so a
+  personal-only user receives a valid empty `VCALENDAR`.
+- **ICS semantics**: `UID` is `task:<id>@kanset`; `DTSTAMP` is the service clock;
+  `SUMMARY` is `<humanId> <title>`; `DESCRIPTION` joins the task description and a
+  `Project: <name>` line; `LOCATION` is the task address; `URL` is omitted. Time
+  interpretation: a date-only `dueDate` without `dueTime` becomes an all-day event
+  (`DTSTART;VALUE=DATE:<date>`, `DTEND;VALUE=DATE:<date+1day>`); a date-only
+  `dueDate` with `dueTime` or a full ISO `dueDate` becomes a timed UTC event
+  (`DTSTART`/`DTEND` in `YYYYMMDDTHHmmssZ`) with a 1-hour duration. The server does
+  not store per-user time zones, so all timed task events are emitted in UTC.
+  Text is escaped (`\\`, `\;`, `\,`, newlines to `\n`), physical lines are folded
+  at 75 octets without splitting UTF-8 code points (continuation starts with a
+  single space), and every line ends with CRLF.
+- **Subscriptions REST**: authenticated, own rows only (foreign/missing ids return
+  `404 subscription_not_found`). `GET /api/calendar/subscriptions` returns
+  `{ subscriptions }`; `POST` (`{ name, url, color?, enabled? }`) returns `201
+{ subscription }`; `PATCH /api/calendar/subscriptions/:id` updates provided
+  fields (changing `url` invalidates the in-memory cache entry) and returns
+  `{ subscription }`; `DELETE` returns `{ ok: true }`. Validation: trimmed name
+  1..200; URL http/https only, <=2000, valid, no embedded credentials; color
+  nullable <=32; enabled boolean. `enabled: false` keeps a subscription but skips
+  it in `/api/calendar/events`.
+- **External fetch safety (SSRF)**: subscriptions are fetched only server-side via
+  `safeFetchCalendar` (`apps/server/src/calendar/fetcher.ts`). Hostnames must be
+  multi-label public names: `localhost`, `*.localhost`, `*.local`, `*.internal`,
+  `metadata`, `metadata.google.internal` and single-label names are rejected.
+  Every hop resolves DNS with `lookup(all: true)` and rejects if any address is
+  non-public: loopback, RFC1918 private, CGNAT `100.64/10`, link-local
+  `169.254/16` (including cloud metadata `169.254.169.254`), `0/8`, documentation,
+  multicast/reserved IPv4, IPv6 `::`, `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`,
+  `2001:db8::/32`, IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96` and 6to4
+  `2002::/16` embedded IPv4. Redirects use `redirect: "manual"` and are
+  re-validated per hop (including protocol, DNS resolution and IP checks, max 5
+  hops). Each request has a 5 s overall timeout via `AbortController`, an
+  `Accept: text/calendar` and `KanSet/<version>` User-Agent, and a 2 MB response
+  cap enforced on `Content-Length` and while streaming the body. All failures are
+  reduced to `CalendarFetchError` codes without upstream URLs or bodies; the manual
+  refresh endpoint maps them to `502 { error: "calendar_fetch_failed" }`. Fetch and
+  DNS lookup implementations are injectable (`CalendarFetchOptions`: `fetchImpl`,
+  `lookupImpl`, `timeoutMs`, `maxBytes`, `maxRedirects`) via `createApp` options
+  `calendarFetch`, so tests never touch the network.
+- **Parsing and caching**: `parseICS` unfolds lines, splits content lines
+  (ignoring malformed ones), unescapes text, skips `VALARM` properties, and reads
+  `UID`, `SUMMARY`, `DESCRIPTION`, `LOCATION`, `URL`, `DTSTART`, `DTEND`,
+  `DURATION`, handling multiple `VEVENT`s, all-day (`VALUE=DATE`, exclusive
+  `DTEND`), timed UTC/floating values and `DURATION`; `TZID` parameters are not
+  converted (treated as UTC, matching the rest of the server). Missing `DTEND`
+  defaults to +1 day (all-day) or +1 hour (timed); missing `SUMMARY` becomes
+  `Untitled`; events without a valid `DTSTART` are skipped. Parsed external events
+  are cached in memory per subscription id with the stored URL and a 10-minute TTL
+  (`CALENDAR_CACHE_TTL_MS`); `refresh=1` on `/api/calendar/events` or `POST
+/api/calendar/subscriptions/:id/refresh` forces a refetch.
+- **Events REST**: `GET /api/calendar/events?from=&to=&workspaceId=&projectIds=&includeArchived=&refresh=`
+  (auth) returns `{ events, from, to, warnings }`. `from`/`to` accept `YYYY-MM-DD`
+  or ISO datetime with `Z`/offset; omitted values default to 30 days before and
+  60 days after the service clock (date-only); date-only `to` is inclusive (range
+  end is the next UTC midnight); invalid formats or an empty/reversed range return
+  `400 invalid_input`. `workspaceId` must be a team workspace the caller belongs
+  to, otherwise `404 workspace_not_found` (no existence leak); `projectIds` is a
+  comma-separated list (max 50). Task events use the same visibility and archive
+  rules as the feed: `id: task:<id>`, `kind: "task"`, title `<humanId> <title>`,
+  `taskId`/`projectId`/`workspaceId`, project color, task description and address,
+  all-day/timed UTC with a 1-hour timed end. External events use `id:
+external:<subscriptionId>:<uid|index>`, `kind: "external"`, subscription id and
+  color, and event URL; they are filtered by range overlap. A failing or invalid
+  external subscription never fails the response: the affected subscription
+  contributes no events and a warning `{ subscriptionId, code: "fetch_failed" |
+"invalid_feed" }`, while tasks and other subscriptions are still returned.
+  Events are sorted by `start` then `id`. `POST
+/api/calendar/subscriptions/:id/refresh` returns `{ subscriptionId, events }` for
+  the subscription's full parsed feed or `502 calendar_fetch_failed`.
+- **Shared exports and DI**: `packages/shared/src/calendar.ts` adds
+  `CalendarFeedTokenDto`, `CreateCalendarFeedTokenRequest`,
+  `CreateCalendarFeedTokenResponse`, `CalendarFeedTokenListResponse`,
+  `CalendarSubscriptionDto`, `CalendarSubscriptionListResponse`,
+  `CalendarSubscriptionResponse`, `CalendarSubscriptionRefreshResponse`,
+  `CalendarEventDto`, `CalendarSubscriptionWarningDto`, `CalendarEventsResponse`,
+  limit constants (`CALENDAR_FEED_TOKENS_MAX_PER_USER`,
+  `CALENDAR_SUBSCRIPTIONS_MAX_PER_USER`, length limits, default range days) and
+  validators (`validateCalendarFeedTokenLabel`, `validateCalendarSubscriptionName`,
+  `validateCalendarSubscriptionUrl`, `validateCalendarSubscriptionColor`,
+  `validateCalendarSubscriptionEnabled`, `validateCalendarWorkspaceId`,
+  `validateCalendarProjectIds`, `validateCalendarFrom`, `validateCalendarTo`).
+  `createApp` wires `CalendarService`/`registerCalendarRoutes` with the injected
+  clock and fetch/DNS options. No web UI is added in this phase (2.11).

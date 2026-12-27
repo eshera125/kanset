@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { APP_NAME, APP_VERSION, type HealthResponse } from "@kanset/shared";
 import { AuthService, registerAuthRoutes } from "./auth";
 import { AutomationsService, registerAutomationRoutes } from "./automations";
+import { CalendarService, registerCalendarRoutes, type CalendarFetchOptions } from "./calendar";
 import { loadMapsConfig, type MapsConfig } from "./config";
 import { FieldsService, registerFieldRoutes } from "./fields";
 import { NotesService, registerNoteRoutes } from "./notes";
@@ -20,6 +21,7 @@ export interface CreateAppOptions {
   readonly syncAccessRevoker?: SyncAccessRevoker;
   readonly onTaskPlaceChanged?: (documentName: string) => void;
   readonly mapsConfig?: MapsConfig;
+  readonly calendarFetch?: CalendarFetchOptions;
 }
 
 export const createApp = (options: CreateAppOptions = {}): Hono => {
@@ -91,6 +93,13 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
     : null;
   const mapsConfig = options.mapsConfig ?? loadMapsConfig(process.env);
   const geocoderService = new GeocoderService({ config: mapsConfig });
+  const calendarService = options.db
+    ? new CalendarService({
+        ...(options.calendarFetch ?? {}),
+        db: options.db,
+        now: options.now,
+      })
+    : null;
 
   app.get("/api/health", (c) => {
     const body: HealthResponse = {
@@ -113,6 +122,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
   registerAutomationRoutes(app, { authService: service, automationsService });
   registerNoteRoutes(app, { authService: service, notesService });
   registerPlaceRoutes(app, { authService: service, placesService, geocoderService });
+  registerCalendarRoutes(app, { authService: service, calendarService });
 
   app.get("/", (c) => c.text(`${APP_NAME} server — pre-alpha`));
 
