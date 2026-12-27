@@ -356,3 +356,35 @@ export {
   validateTransferRuleInput,
   validateTransferRulePatch,
 } from "./automations";
+
+export type {
+  CreateNoteRequest,
+  NoteDto,
+  NoteLinkDto,
+  NoteLinkTargetKind,
+  NoteLinksResponse,
+  NoteListResponse,
+  NoteResponse,
+  ParsedNoteWikiLink,
+  UpdateNoteRequest,
+  WikiLinkParsedKind,
+} from "./notes";
+export {
+  NOTE_BODY_MAX_LENGTH,
+  NOTE_ID_MAX_LENGTH,
+  NOTE_LINK_TARGET_KINDS,
+  NOTE_LIST_DEFAULT_LIMIT,
+  NOTE_LIST_MAX_LIMIT,
+  NOTE_SEARCH_MAX_LENGTH,
+  NOTE_TITLE_MAX_LENGTH,
+  NOTE_WIKI_LINK_MAX_LENGTH,
+  noteTitleMatchKey,
+  parseNoteWikiLinks,
+  validateNoteBody,
+  validateNoteId,
+  validateNoteLinkTargetKind,
+  validateNotePinned,
+  validateNoteSearch,
+  validateNoteTitle,
+  WIKI_LINK_PARSED_KINDS,
+} from "./notes";

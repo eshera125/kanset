@@ -20,6 +20,7 @@ export interface SyncAccessRevoker {
   revokeUserInProject(projectId: string, userId: string): void;
   revokeTask(taskId: string): void;
   revokeUserOnTask(taskId: string, userId: string): void;
+  revokeNote(noteId: string): void;
   revokeView(viewId: string): void;
   revokeUser(userId: string): void;
   revokeSession(sessionId: string): void;
@@ -94,6 +95,10 @@ export class ConnectionRegistry implements SyncAccessRevoker {
       (record) =>
         record.kind === "task" && record.documentId === taskId && record.userId === userId,
     );
+  }
+
+  revokeNote(noteId: string): void {
+    this.revokeMatching((record) => record.kind === "note" && record.documentId === noteId);
   }
 
   revokeView(viewId: string): void {

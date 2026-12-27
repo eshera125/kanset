@@ -110,6 +110,8 @@ describe("migration runner", () => {
         "on_drop_rule_field_values",
         "automation_runs",
         "task_idempotency_keys",
+        "notes",
+        "note_links",
       ]) {
         expect(tables).toContain(table);
       }
@@ -365,7 +367,33 @@ describe("migration runner", () => {
           "created_at",
         ]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(10);
+      expect(columnNames(db, "notes")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "workspace_id",
+          "project_id",
+          "title",
+          "body",
+          "pinned",
+          "created_by",
+          "created_at",
+          "updated_at",
+          "archived_at",
+        ]),
+      );
+      expect(columnNames(db, "note_links")).toEqual(
+        expect.arrayContaining([
+          "source_note_id",
+          "workspace_id",
+          "target_kind",
+          "target_id",
+          "raw",
+          "label",
+          "position",
+          "created_at",
+        ]),
+      );
+      expect(migrations[migrations.length - 1]?.version).toBe(11);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -1516,7 +1544,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([10]);
+      expect(upgraded.applied).toEqual([10, 11]);
       expect(
         db
           .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
@@ -1537,6 +1565,153 @@ describe("migration runner", () => {
       expect(() =>
         run(db, "UPDATE activity_events SET task_ref_id = 'other' WHERE id = 'ev-v9'"),
       ).toThrow(/activity_events\.task_ref_id is immutable/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v11 note and note_links constraints and cascades", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W1', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w2', 'W2', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p2', 'w2', 'Two', 'TWO')",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c1', 'w1', 'p1', 'Todo', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t1', 'w1', 'p1', 'KAN-1', 'Task', 'c1', 'u1')",
+      );
+
+      run(
+        db,
+        "INSERT INTO notes (id, workspace_id, project_id, title, body, pinned, created_by) " +
+          "VALUES ('n1', 'w1', NULL, 'Note 1', '', 0, 'u1')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO notes (id, workspace_id, project_id, title, created_by) " +
+            "VALUES ('n-bad', 'w1', 'p2', 'Cross workspace', 'u1')",
+        ),
+      ).toThrow(/FOREIGN KEY constraint failed/);
+      expect(() => run(db, "UPDATE notes SET project_id = 'p2' WHERE id = 'n1'")).toThrow(
+        /FOREIGN KEY constraint failed/,
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO notes (id, workspace_id, project_id, title, pinned, created_by) " +
+            "VALUES ('n-bad-pin', 'w1', NULL, 'Pinned', 2, 'u1')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO notes (id, workspace_id, project_id, title, created_by) " +
+            "VALUES ('n-bad-user', 'w1', NULL, 'No user', 'missing')",
+        ),
+      ).toThrow();
+
+      run(
+        db,
+        "INSERT INTO notes (id, workspace_id, project_id, title, body, pinned, created_by) " +
+          "VALUES ('n2', 'w1', 'p1', 'Project note', '', 1, 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO notes (id, workspace_id, project_id, title, body, pinned, created_by) " +
+          "VALUES ('n3', 'w1', NULL, 'Note 3', '', 0, 'u1')",
+      );
+      const insertLink =
+        "INSERT INTO note_links (source_note_id, workspace_id, target_kind, target_id, raw, " +
+        "label, position) VALUES (?, 'w1', ?, ?, ?, ?, ?)";
+      db.prepare(insertLink).run("n1", "note", "n2", "[[Project note]]", null, 0);
+      db.prepare(insertLink).run("n1", "task", "t1", "[[KAN-1]]", "KAN-1", 1);
+      db.prepare(insertLink).run("n1", "project", "p1", "[[project:p1]]", null, 2);
+      expect(() =>
+        db.prepare(insertLink).run("n1", "note", "n2", "[[Project note]]", null, 3),
+      ).toThrow();
+      expect(() => db.prepare(insertLink).run("n1", "bogus", "x", "[[bogus]]", null, 4)).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO note_links (source_note_id, workspace_id, target_kind, target_id, raw) " +
+            "VALUES ('missing', 'w1', 'note', 'n3', '[[Note 3]]')",
+        ),
+      ).toThrow();
+
+      run(db, "DELETE FROM tasks WHERE id = 't1'");
+      expect(
+        count(
+          db,
+          "SELECT COUNT(*) AS count FROM note_links " +
+            "WHERE target_kind = 'task' AND target_id = 't1'",
+        ),
+      ).toBe(0);
+
+      db.prepare(insertLink).run("n2", "note", "n3", "[[Note 3]]", null, 0);
+      run(db, "DELETE FROM notes WHERE id = 'n2'");
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM note_links WHERE source_note_id = 'n2'"),
+      ).toBe(0);
+      expect(
+        count(
+          db,
+          "SELECT COUNT(*) AS count FROM note_links " +
+            "WHERE target_kind = 'note' AND target_id = 'n2'",
+        ),
+      ).toBe(0);
+
+      run(
+        db,
+        "INSERT INTO notes (id, workspace_id, project_id, title, body, pinned, created_by) " +
+          "VALUES ('n5', 'w1', 'p1', 'Kept note', '', 0, 'u1')",
+      );
+      run(db, "DELETE FROM projects WHERE id = 'p1'");
+      expect(
+        (
+          db.prepare("SELECT project_id FROM notes WHERE id = 'n5'").get() as {
+            project_id: string | null;
+          }
+        ).project_id,
+      ).toBeNull();
+      expect(
+        count(
+          db,
+          "SELECT COUNT(*) AS count FROM note_links " +
+            "WHERE target_kind = 'project' AND target_id = 'p1'",
+        ),
+      ).toBe(0);
+
+      run(db, "DELETE FROM workspaces WHERE id = 'w1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM notes WHERE workspace_id = 'w1'")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM note_links WHERE workspace_id = 'w1'")).toBe(
+        0,
+      );
     } finally {
       db.close();
     }

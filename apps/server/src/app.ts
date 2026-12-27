@@ -4,6 +4,7 @@ import { APP_NAME, APP_VERSION, type HealthResponse } from "@kanset/shared";
 import { AuthService, registerAuthRoutes } from "./auth";
 import { AutomationsService, registerAutomationRoutes } from "./automations";
 import { FieldsService, registerFieldRoutes } from "./fields";
+import { NotesService, registerNoteRoutes } from "./notes";
 import { ProjectService, registerProjectRoutes } from "./projects";
 import { TaskService, registerTaskRoutes } from "./tasks";
 import type { SyncAccessRevoker } from "./sync/registry";
@@ -69,6 +70,13 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         now: options.now,
       })
     : null;
+  const notesService = options.db
+    ? new NotesService({
+        db: options.db,
+        now: options.now,
+        revoker: options.syncAccessRevoker,
+      })
+    : null;
 
   app.get("/api/health", (c) => {
     const body: HealthResponse = {
@@ -89,6 +97,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
   registerViewRoutes(app, { authService: service, viewsService });
   registerFieldRoutes(app, { authService: service, fieldsService });
   registerAutomationRoutes(app, { authService: service, automationsService });
+  registerNoteRoutes(app, { authService: service, notesService });
 
   app.get("/", (c) => c.text(`${APP_NAME} server — pre-alpha`));
 

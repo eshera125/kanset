@@ -986,4 +986,92 @@ export const migrations: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 11,
+    name: "notes_and_note_links",
+    sql: `
+      CREATE TABLE notes (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        project_id TEXT REFERENCES projects (id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+        created_by TEXT NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        archived_at TEXT,
+        UNIQUE (workspace_id, id)
+      );
+
+      CREATE INDEX idx_notes_workspace_project ON notes (workspace_id, project_id);
+      CREATE INDEX idx_notes_workspace_pinned ON notes (workspace_id, pinned DESC, updated_at DESC);
+      CREATE INDEX idx_notes_workspace_archived ON notes (workspace_id, archived_at);
+      CREATE INDEX idx_notes_project_id ON notes (project_id);
+      CREATE INDEX idx_notes_created_by ON notes (created_by);
+
+      CREATE TRIGGER trg_notes_check_project_insert
+      BEFORE INSERT ON notes
+      WHEN NEW.project_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM projects
+        WHERE id = NEW.project_id AND workspace_id = NEW.workspace_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_notes_check_project_update
+      BEFORE UPDATE OF workspace_id, project_id ON notes
+      WHEN NEW.project_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM projects
+        WHERE id = NEW.project_id AND workspace_id = NEW.workspace_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TABLE note_links (
+        source_note_id TEXT NOT NULL REFERENCES notes (id) ON DELETE CASCADE,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        target_kind TEXT NOT NULL CHECK (target_kind IN ('note', 'task', 'project')),
+        target_id TEXT NOT NULL,
+        raw TEXT NOT NULL,
+        label TEXT,
+        position INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (source_note_id, target_kind, target_id)
+      );
+
+      CREATE INDEX idx_note_links_target
+        ON note_links (workspace_id, target_kind, target_id);
+      CREATE INDEX idx_note_links_source_position ON note_links (source_note_id, position);
+
+      CREATE TRIGGER trg_notes_cleanup_incoming_links
+      AFTER DELETE ON notes
+      BEGIN
+        DELETE FROM note_links
+        WHERE workspace_id = OLD.workspace_id
+          AND target_kind = 'note'
+          AND target_id = OLD.id;
+      END;
+
+      CREATE TRIGGER trg_tasks_cleanup_note_links
+      AFTER DELETE ON tasks
+      BEGIN
+        DELETE FROM note_links
+        WHERE workspace_id = OLD.workspace_id
+          AND target_kind = 'task'
+          AND target_id = OLD.id;
+      END;
+
+      CREATE TRIGGER trg_projects_cleanup_note_links
+      AFTER DELETE ON projects
+      BEGIN
+        DELETE FROM note_links
+        WHERE workspace_id = OLD.workspace_id
+          AND target_kind = 'project'
+          AND target_id = OLD.id;
+      END;
+    `,
+  },
 ];

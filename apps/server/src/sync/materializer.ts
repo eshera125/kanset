@@ -4,13 +4,22 @@ import {
   validateFieldOptions,
   validateFieldType,
   validateFieldValue,
+  validateNoteBody,
+  validateNotePinned,
+  validateNoteTitle,
   validateParent,
   validateProjectFieldSettingInput,
 } from "@kanset/shared";
 import * as Y from "yjs";
 import { AutomationEngine, type AutomationExecutionResult } from "../automations/engine";
 import { HttpError } from "../errors";
-import { parseDocumentName } from "./acl";
+import {
+  recalculateAllNoteLinks,
+  recalculateNoteLinks,
+  recalculateWorkspaceNoteLinks,
+  type NoteRow,
+} from "../notes/links";
+import { canWriteNoteProject, parseDocumentName } from "./acl";
 import { syncStateChecksum } from "./persistence";
 import type { SyncDocumentKind } from "./registry";
 
@@ -24,6 +33,15 @@ export interface MaterializeRevocations {
   readonly projectRoleUsers?: readonly { readonly projectId: string; readonly userId: string }[];
   readonly taskUnassignedUsers?: readonly { readonly taskId: string; readonly userId: string }[];
   readonly taskTransferred?: readonly string[];
+  readonly noteProjectChanged?: string;
+  readonly noteArchived?: string;
+}
+
+export interface NoteImmutableFields {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly createdBy: string;
+  readonly createdAt: string;
 }
 
 export interface TaskCommentActor {
@@ -70,6 +88,8 @@ export interface ApplyDocumentOptions {
   readonly automationActorId?: string | null;
   readonly automationTransitionId?: string;
   readonly skipAutomations?: boolean;
+  readonly skipNoteLinks?: boolean;
+  readonly noteActorId?: string;
 }
 
 export interface MaterializeDocumentResult {
@@ -194,6 +214,47 @@ const nullableString = (value: unknown): string | null | undefined => {
   }
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+};
+
+const nullableId = (value: unknown): string | null | undefined => {
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+};
+
+const readStrictNoteProjectId = (
+  meta: Record<string, unknown>,
+): {
+  readonly present: boolean;
+  readonly valid: boolean;
+  readonly value: string | null | undefined;
+} => {
+  const hasCamel = has(meta, "projectId");
+  const hasSnake = has(meta, "project_id");
+  if (!hasCamel && !hasSnake) {
+    return { present: false, valid: false, value: undefined };
+  }
+  const camelVal = hasCamel ? nullableId(meta.projectId) : undefined;
+  const snakeVal = hasSnake ? nullableId(meta.project_id) : undefined;
+  if (hasCamel && camelVal === undefined) {
+    return { present: true, valid: false, value: undefined };
+  }
+  if (hasSnake && snakeVal === undefined) {
+    return { present: true, valid: false, value: undefined };
+  }
+  if (hasCamel && hasSnake && camelVal !== snakeVal) {
+    return { present: true, valid: false, value: undefined };
+  }
+  return {
+    present: true,
+    valid: true,
+    value: (hasCamel ? camelVal : snakeVal) as string | null,
+  };
 };
 
 const plainString = (value: unknown): string | undefined => {
@@ -463,6 +524,23 @@ const sharedArray = (doc: Y.Doc, name: string): Y.Array<unknown> | null => {
   return null;
 };
 
+const sharedText = (doc: Y.Doc, name: string): Y.Text | null => {
+  if (!doc.share.has(name)) {
+    return null;
+  }
+  const type = doc.share.get(name);
+  if (type instanceof Y.Text) {
+    return type;
+  }
+  const raw = type as unknown as Record<string, unknown>;
+  const abstractType = (Y as unknown as { AbstractType?: unknown }).AbstractType;
+  const internalMap = raw["_map"] as { size?: number } | undefined;
+  if (raw["constructor"] === abstractType && internalMap?.size === 0) {
+    return doc.getText(name);
+  }
+  return null;
+};
+
 const canonicalizeValue = (value: unknown): unknown => {
   if (Array.isArray(value)) {
     return value.map(canonicalizeValue);
@@ -486,7 +564,9 @@ const hasRevocations = (revocations: MaterializeRevocations): boolean =>
   revocations.projectArchived !== undefined ||
   (revocations.projectRoleUsers?.length ?? 0) > 0 ||
   (revocations.taskUnassignedUsers?.length ?? 0) > 0 ||
-  (revocations.taskTransferred?.length ?? 0) > 0;
+  (revocations.taskTransferred?.length ?? 0) > 0 ||
+  revocations.noteProjectChanged !== undefined ||
+  revocations.noteArchived !== undefined;
 
 interface WorkspaceMetaRow {
   id: string;
@@ -753,6 +833,202 @@ export const isTaskCommentTransitionAllowed = (
   return true;
 };
 
+const NOTE_IMMUTABLE_FIELD_SPECS: readonly (readonly [
+  keyof NoteImmutableFields,
+  readonly string[],
+])[] = [
+  ["id", ["id"]],
+  ["workspaceId", ["workspaceId", "workspace_id"]],
+  ["createdBy", ["createdBy", "created_by"]],
+  ["createdAt", ["createdAt", "created_at"]],
+];
+
+export const isNoteImmutableFieldsTransitionAllowed = (
+  beforeDoc: Y.Doc,
+  afterDoc: Y.Doc,
+  expected: NoteImmutableFields,
+): boolean => {
+  if (afterDoc.share.has("meta") && !sharedMap(afterDoc, "meta")) {
+    return false;
+  }
+  const beforeMap = sharedMap(beforeDoc, "meta");
+  const afterMap = sharedMap(afterDoc, "meta");
+  const beforeRec = beforeMap ? (asRecord(beforeMap) ?? {}) : {};
+  const afterRec = afterMap ? (asRecord(afterMap) ?? {}) : {};
+  for (const [fieldKey, keys] of NOTE_IMMUTABLE_FIELD_SPECS) {
+    for (const key of keys) {
+      const hadKey = has(beforeRec, key);
+      const hasKey = has(afterRec, key);
+      if (!hadKey && !hasKey) {
+        continue;
+      }
+      if (hadKey && hasKey && valuesEqual(beforeRec[key], afterRec[key])) {
+        continue;
+      }
+      if (!hasKey || afterRec[key] !== expected[fieldKey]) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+
+const readNoteBodyValue = (doc: Y.Doc): string => sharedText(doc, "body")?.toString() ?? "";
+
+const normalizeNoteArchivedAt = (
+  value: unknown,
+  existingArchivedAt: string | null,
+  timestamp: string,
+): string | null | undefined => {
+  if (typeof value === "boolean") {
+    return value ? (existingArchivedAt ?? timestamp) : null;
+  }
+  return nullableString(value);
+};
+
+const normalizeNotePinned = (value: unknown, fallback: boolean): boolean => {
+  const result = validateNotePinned(value);
+  return result.ok ? result.value : fallback;
+};
+
+const canonicalizeNoteUpdatedAt = (
+  doc: Y.Doc,
+  metaType: Y.Map<unknown> | null,
+  updatedAt: string,
+): void => {
+  if (!metaType) {
+    return;
+  }
+  if (metaType.get("updatedAt") === updatedAt && !metaType.has("updated_at")) {
+    return;
+  }
+  doc.transact(() => {
+    if (metaType.has("updated_at")) {
+      metaType.delete("updated_at");
+    }
+    if (metaType.get("updatedAt") !== updatedAt) {
+      metaType.set("updatedAt", updatedAt);
+    }
+  }, "hydrate");
+};
+
+export const isNoteContentValid = (doc: Y.Doc): boolean => {
+  const meta = sharedMap(doc, "meta");
+  if (!meta) {
+    return false;
+  }
+  const metaRec = asRecord(meta) ?? {};
+  if (!has(metaRec, "title") || !validateNoteTitle(metaRec.title).ok) {
+    return false;
+  }
+  if (!readStrictNoteProjectId(metaRec).valid) {
+    return false;
+  }
+  if (!has(metaRec, "pinned") || !validateNotePinned(metaRec.pinned).ok) {
+    return false;
+  }
+  const bodyValue = readNoteBodyValue(doc);
+  if (!validateNoteBody(bodyValue).ok) {
+    return false;
+  }
+  return true;
+};
+
+export const isNoteContentTransitionAllowed = (beforeDoc: Y.Doc, afterDoc: Y.Doc): boolean => {
+  const beforeMap = sharedMap(beforeDoc, "meta");
+  const afterMap = sharedMap(afterDoc, "meta");
+  const beforeRec = beforeMap ? (asRecord(beforeMap) ?? {}) : {};
+  const afterRec = afterMap ? (asRecord(afterMap) ?? {}) : {};
+  if (has(beforeRec, "title") && !has(afterRec, "title")) {
+    return false;
+  }
+  if (
+    has(afterRec, "title") &&
+    !(has(beforeRec, "title") && valuesEqual(beforeRec.title, afterRec.title)) &&
+    !validateNoteTitle(afterRec.title).ok
+  ) {
+    return false;
+  }
+  if (has(beforeRec, "pinned") && !has(afterRec, "pinned")) {
+    return false;
+  }
+  if (
+    has(afterRec, "pinned") &&
+    !(has(beforeRec, "pinned") && valuesEqual(beforeRec.pinned, afterRec.pinned)) &&
+    !validateNotePinned(afterRec.pinned).ok
+  ) {
+    return false;
+  }
+  const beforeHasProjectId = has(beforeRec, "projectId") || has(beforeRec, "project_id");
+  const afterHasProjectId = has(afterRec, "projectId") || has(afterRec, "project_id");
+  if (beforeHasProjectId && !afterHasProjectId) {
+    return false;
+  }
+  for (const key of ["projectId", "project_id"] as const) {
+    const hadKey = has(beforeRec, key);
+    const hasKey = has(afterRec, key);
+    if (hadKey && !hasKey) {
+      return false;
+    }
+    if (
+      hasKey &&
+      !(hadKey && valuesEqual(beforeRec[key], afterRec[key])) &&
+      nullableId(afterRec[key]) === undefined
+    ) {
+      return false;
+    }
+  }
+  if (
+    has(afterRec, "projectId") &&
+    has(afterRec, "project_id") &&
+    !(
+      has(beforeRec, "projectId") &&
+      has(beforeRec, "project_id") &&
+      valuesEqual(beforeRec.projectId, afterRec.projectId) &&
+      valuesEqual(beforeRec.project_id, afterRec.project_id)
+    ) &&
+    nullableId(afterRec.projectId) !== nullableId(afterRec.project_id)
+  ) {
+    return false;
+  }
+  const beforeBody = readNoteBodyValue(beforeDoc);
+  const afterBody = readNoteBodyValue(afterDoc);
+  if (afterBody !== beforeBody && !validateNoteBody(afterBody).ok) {
+    return false;
+  }
+  return true;
+};
+
+export const readNoteProjectId = (doc: Y.Doc): string | null | undefined => {
+  const meta = sharedMap(doc, "meta");
+  if (!meta) {
+    return undefined;
+  }
+  const rec = asRecord(meta) ?? {};
+  return readStrictNoteProjectId(rec).value;
+};
+
+export const getChangedNoteProjectTargets = (beforeDoc: Y.Doc, afterDoc: Y.Doc): string[] => {
+  const beforeMap = sharedMap(beforeDoc, "meta");
+  const afterMap = sharedMap(afterDoc, "meta");
+  const beforeRec = beforeMap ? (asRecord(beforeMap) ?? {}) : {};
+  const afterRec = afterMap ? (asRecord(afterMap) ?? {}) : {};
+  const targets: string[] = [];
+  for (const key of ["projectId", "project_id"] as const) {
+    if (!has(afterRec, key)) {
+      continue;
+    }
+    if (has(beforeRec, key) && valuesEqual(beforeRec[key], afterRec[key])) {
+      continue;
+    }
+    const candidate = nullableId(afterRec[key]);
+    if (candidate !== undefined && candidate !== null && !targets.includes(candidate)) {
+      targets.push(candidate);
+    }
+  }
+  return targets;
+};
+
 const TASK_IMMUTABLE_FIELD_SPECS: readonly (readonly [
   keyof TaskImmutableFields,
   readonly string[],
@@ -896,6 +1172,15 @@ export class SyncMaterializer {
       .get(id) as unknown as SavedViewRow | undefined;
   }
 
+  private getNote(id: string): NoteRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT id, workspace_id, project_id, title, body, pinned, created_by, created_at, " +
+          "updated_at, archived_at FROM notes WHERE id = ?",
+      )
+      .get(id) as unknown as NoteRow | undefined;
+  }
+
   private readModelEntityExists(kind: SyncDocumentKind, id: string): boolean {
     switch (kind) {
       case "workspace": {
@@ -916,6 +1201,13 @@ export class SyncMaterializer {
         }
         return this.getWorkspace(task.workspace_id)?.kind === "team";
       }
+      case "note": {
+        const note = this.getNote(id);
+        if (!note) {
+          return false;
+        }
+        return this.getWorkspace(note.workspace_id)?.kind === "team";
+      }
       case "view": {
         const view = this.getSavedView(id);
         if (!view) {
@@ -923,8 +1215,6 @@ export class SyncMaterializer {
         }
         return this.getWorkspace(view.workspace_id)?.kind === "team";
       }
-      case "note":
-        return false;
     }
   }
 
@@ -953,6 +1243,59 @@ export class SyncMaterializer {
       createdBy: task.created_by,
       createdAt: task.created_at,
     };
+  }
+
+  readNoteImmutableFields(noteId: string): NoteImmutableFields | null {
+    const note = this.getNote(noteId);
+    if (!note) {
+      return null;
+    }
+    return {
+      id: note.id,
+      workspaceId: note.workspace_id,
+      createdBy: note.created_by,
+      createdAt: note.created_at,
+    };
+  }
+
+  normalizeNoteImmutableFields(
+    noteId: string,
+    doc: Y.Doc,
+  ): { readonly valid: boolean; readonly changed: boolean } {
+    const expected = this.readNoteImmutableFields(noteId);
+    if (!expected) {
+      return { valid: false, changed: false };
+    }
+    if (doc.share.has("meta") && !sharedMap(doc, "meta")) {
+      return { valid: false, changed: false };
+    }
+    const meta = sharedMap(doc, "meta");
+    if (!meta) {
+      return { valid: true, changed: false };
+    }
+    let changed = false;
+    doc.transact(() => {
+      const ensureCanonical = (key: string, value: string, ...aliases: string[]): void => {
+        for (const alias of aliases) {
+          if (meta.has(alias) && meta.get(alias) !== value) {
+            meta.delete(alias);
+            changed = true;
+          }
+        }
+        if (meta.get(key) !== value) {
+          meta.set(key, value);
+          changed = true;
+        }
+      };
+      ensureCanonical("workspaceId", expected.workspaceId, "workspace_id");
+      ensureCanonical("createdBy", expected.createdBy, "created_by");
+      ensureCanonical("createdAt", expected.createdAt, "created_at");
+      if (meta.has("id") && meta.get("id") !== expected.id) {
+        meta.set("id", expected.id);
+        changed = true;
+      }
+    }, "hydrate");
+    return { valid: true, changed };
   }
 
   normalizeTaskImmutableFields(
@@ -1308,6 +1651,8 @@ export class SyncMaterializer {
         return this.hydrateTask(parsed.id, document, syncFromReadModel);
       case "view":
         return this.hydrateView(parsed.id, document, syncFromReadModel);
+      case "note":
+        return this.hydrateNote(parsed.id, document, syncFromReadModel);
       default:
         return false;
     }
@@ -1865,6 +2210,68 @@ export class SyncMaterializer {
     return true;
   }
 
+  private hydrateNote(noteId: string, doc: Y.Doc, syncFromReadModel: boolean): boolean {
+    const row = this.getNote(noteId);
+    if (!row) {
+      return false;
+    }
+    const workspace = this.getWorkspace(row.workspace_id);
+    if (!workspace || workspace.kind !== "team") {
+      return false;
+    }
+    doc.transact(() => {
+      const meta = sharedMap(doc, "meta") ?? (doc.share.has("meta") ? null : doc.getMap("meta"));
+      if (meta) {
+        const setField = (key: string, value: unknown, ...aliases: string[]): void => {
+          const present = meta.has(key) || aliases.some((alias) => meta.has(alias));
+          if (!present) {
+            if (!syncFromReadModel || value !== null || key === "projectId") {
+              meta.set(key, value);
+            }
+            return;
+          }
+          if (!syncFromReadModel) {
+            return;
+          }
+          const current = pick(asRecord(meta) ?? {}, key, ...aliases);
+          if (!valuesEqual(current, value)) {
+            for (const alias of aliases) {
+              meta.delete(alias);
+            }
+            meta.set(key, value);
+          }
+        };
+        setField("workspaceId", row.workspace_id, "workspace_id");
+        setField("projectId", row.project_id, "project_id");
+        setField("title", row.title);
+        setField("pinned", Number(row.pinned) === 1);
+        setField("createdBy", row.created_by, "created_by");
+        setField("createdAt", row.created_at, "created_at");
+        setField("updatedAt", row.updated_at, "updated_at");
+        setField("archivedAt", row.archived_at, "archived_at", "archived");
+      }
+
+      const bodyText = sharedText(doc, "body");
+      const currentBody = bodyText ? bodyText.toString() : "";
+      if (syncFromReadModel) {
+        if (currentBody !== row.body) {
+          const target = bodyText ?? doc.getText("body");
+          if (target.length > 0) {
+            target.delete(0, target.length);
+          }
+          if (row.body.length > 0) {
+            target.insert(0, row.body);
+          }
+        }
+      } else if (!doc.share.has("body")) {
+        if (row.body.length > 0) {
+          doc.getText("body").insert(0, row.body);
+        }
+      }
+    }, "hydrate");
+    return true;
+  }
+
   private hydrateTask(taskId: string, doc: Y.Doc, syncFromReadModel: boolean): boolean {
     const task = this.getTask(taskId);
     if (!task) {
@@ -2104,7 +2511,7 @@ export class SyncMaterializer {
     options?: SyncDocumentFromReadModelOptions,
   ): boolean {
     const parsed = parseDocumentName(documentName);
-    if (!parsed || parsed.kind === "note") {
+    if (!parsed) {
       return false;
     }
     const row = this.db
@@ -2615,6 +3022,59 @@ export class SyncMaterializer {
       return { restApplied };
     }
 
+    if (parsed.kind === "note") {
+      const note = this.getNote(parsed.id);
+      if (!note) {
+        return { restApplied: false };
+      }
+      const workspace = this.getWorkspace(note.workspace_id);
+      if (!workspace || workspace.kind !== "team") {
+        return { restApplied: false };
+      }
+      const baseMeta = sharedMap(baselineDoc, "meta")
+        ? asRecord(sharedMap(baselineDoc, "meta"))
+        : null;
+      const currMeta = sharedMap(currentDoc, "meta")
+        ? asRecord(sharedMap(currentDoc, "meta"))
+        : null;
+      const baseBody = sharedText(baselineDoc, "body")?.toString() ?? "";
+      const currBody = sharedText(currentDoc, "body")?.toString() ?? "";
+
+      mergedDoc.transact(() => {
+        const meta = mergedDoc.getMap("meta");
+        const archivedNorm = (value: unknown): unknown =>
+          typeof value === "boolean" ? (value ? note.archived_at : null) : value;
+        const specs: readonly [
+          string,
+          unknown,
+          readonly string[],
+          ((value: unknown) => unknown)?,
+        ][] = [
+          ["title", note.title, []],
+          ["pinned", Number(note.pinned) === 1, []],
+          ["projectId", note.project_id, ["project_id"]],
+          ["archivedAt", note.archived_at, ["archived_at", "archived"], archivedNorm],
+          ["updatedAt", note.updated_at, ["updated_at"]],
+        ];
+        for (const [key, value, aliases, normalize] of specs) {
+          if (mergeScalar(meta, baseMeta, currMeta, key, value, aliases, normalize)) {
+            restApplied = true;
+          }
+        }
+        if (baseBody === currBody && baseBody !== note.body) {
+          const bodyText = sharedText(mergedDoc, "body") ?? mergedDoc.getText("body");
+          if (bodyText.length > 0) {
+            bodyText.delete(0, bodyText.length);
+          }
+          if (note.body.length > 0) {
+            bodyText.insert(0, note.body);
+          }
+          restApplied = true;
+        }
+      }, "hydrate");
+      return { restApplied };
+    }
+
     return { restApplied: false };
   }
 
@@ -2633,6 +3093,8 @@ export class SyncMaterializer {
       projectRoleUsers?: { projectId: string; userId: string }[];
       taskUnassignedUsers?: { taskId: string; userId: string }[];
       taskTransferred?: string[];
+      noteProjectChanged?: string;
+      noteArchived?: string;
     } = {};
     const automationState = { applied: false };
     let reason: string | null = null;
@@ -2657,7 +3119,7 @@ export class SyncMaterializer {
         reason = this.applyView(parsed.id, document, timestamp);
         break;
       case "note":
-        reason = "unsupported_document";
+        reason = this.applyNote(parsed.id, document, timestamp, options, revocations);
         break;
     }
     if (reason !== null) {
@@ -2817,6 +3279,7 @@ export class SyncMaterializer {
         try {
           const result = this.applyDocument(row.document_name, decoded.document, timestamp, {
             skipAutomations: true,
+            skipNoteLinks: true,
           });
           if (result.applied) {
             this.db.exec("RELEASE SAVEPOINT materialize_document");
@@ -2862,6 +3325,7 @@ export class SyncMaterializer {
             .run(pending.parentId, pending.timestamp, pending.taskId);
         }
       }
+      recalculateAllNoteLinks(this.db, this.nowIso());
       this.db.exec("COMMIT");
     } catch (error) {
       try {
@@ -4465,6 +4929,219 @@ export class SyncMaterializer {
       this.db
         .prepare(`UPDATE saved_views SET ${sets.join(", ")} WHERE id = ?`)
         .run(...values, viewId);
+    }
+    return null;
+  }
+
+  private applyNote(
+    noteId: string,
+    doc: Y.Doc,
+    timestamp: string,
+    options?: ApplyDocumentOptions,
+    revocations?: { noteProjectChanged?: string; noteArchived?: string },
+  ): string | null {
+    const metaType = sharedMap(doc, "meta");
+    const meta = metaType ? (asRecord(metaType) ?? {}) : {};
+    const bodyValue = readNoteBodyValue(doc);
+    let note = this.getNote(noteId);
+    const wasExisting = note !== undefined;
+    let workspaceIdForLinks: string;
+    if (!note) {
+      const workspaceId = nonEmptyString(pick(meta, "workspaceId", "workspace_id"));
+      if (!workspaceId) {
+        return "missing_entity";
+      }
+      const workspace = this.getWorkspace(workspaceId);
+      if (!workspace) {
+        return "missing_entity";
+      }
+      if (workspace.kind !== "team") {
+        return "not_team";
+      }
+      const titleResult = validateNoteTitle(meta.title);
+      if (!titleResult.ok) {
+        return titleResult.error === "note_title_too_long" ? "invalid_data" : "missing_entity";
+      }
+      const bodyResult = validateNoteBody(bodyValue);
+      if (!bodyResult.ok) {
+        return "invalid_data";
+      }
+      const title = titleResult.value;
+      const body = bodyResult.value;
+      const createdBy = nonEmptyString(pick(meta, "createdBy", "created_by"));
+      if (!createdBy || !this.userExists(createdBy)) {
+        return "missing_entity";
+      }
+      const projectField = readStrictNoteProjectId(meta);
+      if (!projectField.present) {
+        return "missing_entity";
+      }
+      if (!projectField.valid) {
+        return "invalid_data";
+      }
+      const projectRaw = projectField.value as string | null;
+      let projectId: string | null = null;
+      if (projectRaw !== null) {
+        const exists = this.db
+          .prepare("SELECT 1 AS ok FROM projects WHERE id = ? AND workspace_id = ?")
+          .get(projectRaw, workspaceId);
+        if (exists === undefined) {
+          return "missing_entity";
+        }
+        projectId = projectRaw;
+      }
+      const pinned = normalizeNotePinned(meta.pinned, false);
+      if (metaType && (!metaType.has("pinned") || !validateNotePinned(metaType.get("pinned")).ok)) {
+        doc.transact(() => {
+          metaType.set("pinned", pinned);
+        }, "hydrate");
+      }
+      const archivedAt =
+        normalizeNoteArchivedAt(
+          pick(meta, "archivedAt", "archived_at", "archived"),
+          null,
+          timestamp,
+        ) ?? null;
+      const createdAt = timestampValue(pick(meta, "createdAt", "created_at")) ?? timestamp;
+      const updatedAt = timestampValue(pick(meta, "updatedAt", "updated_at")) ?? timestamp;
+      canonicalizeNoteUpdatedAt(doc, metaType, updatedAt);
+      this.db
+        .prepare(
+          "INSERT INTO notes (id, workspace_id, project_id, title, body, pinned, created_by, " +
+            "created_at, updated_at, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          noteId,
+          workspaceId,
+          projectId,
+          title,
+          body,
+          pinned ? 1 : 0,
+          createdBy,
+          createdAt,
+          updatedAt,
+          archivedAt,
+        );
+      note = this.getNote(noteId);
+      if (!note) {
+        return "missing_entity";
+      }
+      workspaceIdForLinks = workspaceId;
+    } else {
+      const workspace = this.getWorkspace(note.workspace_id);
+      if (!workspace) {
+        return "missing_entity";
+      }
+      if (workspace.kind !== "team") {
+        return "not_team";
+      }
+      const sets: string[] = [];
+      const values: SqlValue[] = [];
+      let titleChanged = false;
+      let projectChanged = false;
+      if (has(meta, "title")) {
+        const titleResult = validateNoteTitle(meta.title);
+        if (!titleResult.ok) {
+          return "invalid_data";
+        }
+        if (titleResult.value !== note.title) {
+          sets.push("title = ?");
+          values.push(titleResult.value);
+          titleChanged = true;
+        }
+      }
+      const existingPinned = Number(note.pinned) === 1;
+      const pinned = has(meta, "pinned")
+        ? normalizeNotePinned(meta.pinned, existingPinned)
+        : existingPinned;
+      if ((pinned ? 1 : 0) !== Number(note.pinned)) {
+        sets.push("pinned = ?");
+        values.push(pinned ? 1 : 0);
+      }
+      if (metaType && (!metaType.has("pinned") || !validateNotePinned(metaType.get("pinned")).ok)) {
+        doc.transact(() => {
+          metaType.set("pinned", pinned);
+        }, "hydrate");
+      }
+      if (has(meta, "projectId") || has(meta, "project_id")) {
+        const projectField = readStrictNoteProjectId(meta);
+        if (projectField.valid) {
+          const candidate = projectField.value as string | null;
+          let nextProjectId: string | null | undefined = candidate;
+          if (candidate !== null && candidate !== note.project_id) {
+            const projectRow = this.db
+              .prepare("SELECT id, archived_at FROM projects WHERE id = ? AND workspace_id = ?")
+              .get(candidate, note.workspace_id) as
+              { id: string; archived_at: string | null } | undefined;
+            const allowed =
+              projectRow !== undefined &&
+              (options?.noteActorId === undefined ||
+                (projectRow.archived_at === null &&
+                  canWriteNoteProject(this.db, options.noteActorId, note.workspace_id, candidate)));
+            nextProjectId = allowed ? candidate : undefined;
+          }
+          if (nextProjectId !== undefined && nextProjectId !== note.project_id) {
+            sets.push("project_id = ?");
+            values.push(nextProjectId);
+            projectChanged = true;
+          }
+        }
+      }
+      let archivedChanged = false;
+      let newlyArchived = false;
+      if (has(meta, "archivedAt") || has(meta, "archived_at") || has(meta, "archived")) {
+        const archivedRaw = pick(meta, "archivedAt", "archived_at", "archived");
+        const normalized = normalizeNoteArchivedAt(archivedRaw, note.archived_at, timestamp);
+        if (normalized !== undefined && normalized !== note.archived_at) {
+          sets.push("archived_at = ?");
+          values.push(normalized);
+          archivedChanged = true;
+          if (note.archived_at === null && normalized !== null) {
+            newlyArchived = true;
+          }
+        }
+      }
+      let bodyChanged = false;
+      const bodyResult = validateNoteBody(bodyValue);
+      if (!bodyResult.ok) {
+        return "invalid_data";
+      }
+      if (bodyResult.value !== note.body) {
+        sets.push("body = ?");
+        values.push(bodyResult.value);
+        bodyChanged = true;
+      }
+      workspaceIdForLinks = note.workspace_id;
+      canonicalizeNoteUpdatedAt(doc, metaType, sets.length > 0 ? timestamp : note.updated_at);
+      if (sets.length > 0) {
+        sets.push("updated_at = ?");
+        values.push(timestamp);
+        this.db.prepare(`UPDATE notes SET ${sets.join(", ")} WHERE id = ?`).run(...values, noteId);
+        if (projectChanged && revocations) {
+          revocations.noteProjectChanged = noteId;
+        }
+        if (newlyArchived && revocations) {
+          revocations.noteArchived = noteId;
+        }
+        if (!options?.skipNoteLinks) {
+          if (titleChanged || projectChanged || archivedChanged) {
+            recalculateWorkspaceNoteLinks(this.db, workspaceIdForLinks, timestamp);
+          } else if (bodyChanged) {
+            recalculateNoteLinks(this.db, noteId, timestamp);
+          }
+        }
+      } else if (!options?.skipNoteLinks) {
+        recalculateNoteLinks(this.db, noteId, timestamp);
+      }
+      return null;
+    }
+
+    if (!options?.skipNoteLinks) {
+      if (!wasExisting) {
+        recalculateWorkspaceNoteLinks(this.db, workspaceIdForLinks, timestamp);
+      } else {
+        recalculateNoteLinks(this.db, noteId, timestamp);
+      }
     }
     return null;
   }

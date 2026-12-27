@@ -42,6 +42,7 @@ spec is normative; this log explains the reasoning.
 | D35 | Phase 2.1: migration v8 custom fields (workspace definitions, per-project enablement/order/overrides, typed task values), Yjs `fieldSettings`/`fieldValues`, `field:<id>` grouping.         |
 | D36 | Phase 2.3: migration v9 automation/transfer/on-drop/run storage, shared DTO/validators, REST CRUD, team-only ACL, idempotent run table for engine 2.4; watchers deferred.                   |
 | D37 | Phase 2.4: deterministic/idempotent automation engine over REST and Yjs materialization, run listing endpoint, required-field enforcement, auto-archive sweep; rebuildAll skips automation. |
+| D38 | Phase 2.6: migration v11 notes/note_links, shared note DTO/wiki parser, REST notes CRUD/search/permissions, `note:<id>` Yjs sync and two-pass backlinks; UI in 2.7.                         |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -743,3 +744,98 @@ project_id, id)`). `set_column_id` is `ON DELETE SET NULL` and `BEFORE INSERT`/`
   materializer authorized through the same ACL), so `own_only` never bypasses task
   visibility; rule-config permissions are unchanged (`member`/`viewer` cannot manage
   rules).
+
+## D38: Phase 2.6 — Notes, wiki links, `note:<id>` sync and backlinks
+
+- **Migration v11**: adds `notes` (`id`, `workspace_id` FK cascade, nullable
+  `project_id` FK to `projects(id)` `ON DELETE SET NULL`, `title`, `body`, `pinned` 0/1,
+  `created_by` FK restrict, `created_at`, `updated_at`, `archived_at`; triggers reject a
+  `project_id` from another workspace) and `note_links` (`source_note_id` FK cascade,
+  `workspace_id` FK cascade, `target_kind` CHECK `note|task|project`, polymorphic
+  `target_id`, `raw`, nullable `label`, `position`, `created_at`, PK
+  `(source_note_id, target_kind, target_id)`; indexes by target and source/position).
+  Deleting a note cascades its outgoing links; `AFTER DELETE` triggers on `notes`,
+  `tasks` and `projects` remove incoming links for the polymorphic target. Deleting a
+  project keeps its notes as standalone workspace notes (`project_id -> NULL`) and
+  refreshes their Yjs snapshots; deleting a workspace cascades notes and links.
+  Deleting a team/project/workspace member or archived project still revokes sync
+  connections through the existing `SyncAccessRevoker` (note connections carry their
+  project id, so `revokeProject`/`revokeUserInProject` also close project notes);
+  explicit `revokeNote(noteId)` handles note scope changes and deletion.
+- **Wiki links (D16)**: shared pure `parseNoteWikiLinks(body)` recognizes, in order of
+  determinism: explicit `[[note:<id>]]`, `[[task:<id>]]`, `[[project:<id>]]`
+  (prefix case-insensitive, id trimmed), human task refs `[[KAN-42]]` -> parsed kind
+  `task_ref` normalized uppercase, and bare titles `[[Note title]]` -> parsed kind
+  `note_title` (whitespace collapsed, matched case-insensitively via
+  `noteTitleMatchKey`). Optional labels `[[target|label]]` are kept trimmed (`null` when
+  empty). Links across newlines, empty targets and invalid explicit targets are ignored
+  or returned as `unresolved`; `\[[` (odd number of backslashes) escapes a link. Results
+  are deduplicated by normalized kind+target, keeping first position/raw/label.
+  Resolution: explicit note/task/project links resolve to existing rows in the same
+  workspace; `task_ref` resolves via `tasks.human_id COLLATE NOCASE` to the task id;
+  `note_title` resolves to a non-archived note in the source note's scope (same project
+  for project notes, standalone notes for workspace notes), excluding itself, and only
+  when exactly one note matches that normalized title (ambiguous => unresolved).
+  Unresolved links never fail saves. Only resolved links are persisted in `note_links`
+  (unresolved links are not stored), so every link row points at a real same-workspace
+  target and maps 1:1 to `NoteLinkDto` (`sourceNoteId`, `workspaceId`, `targetKind`,
+  `targetId`, `raw`, `label`, `position`, `createdAt`). Links are recalculated in the
+  same transaction on note create/update/materialize; title or scope changes recalc the
+  workspace's notes, delete/project/task triggers clear dangling links, and `rebuildAll`
+  runs a second pass (`recalculateAllNoteLinks`) after every document is applied so
+  cross-note title/id links resolve regardless of document order.
+- **REST contract**: `GET/POST /api/workspaces/:workspaceId/notes` (team workspace notes
+  visible to the caller: standalone notes plus notes of projects the caller can view;
+  optional `projectId` filter narrows to one accessible, non-archived project; POST
+  creates a standalone note), `GET/POST /api/projects/:projectId/notes` (project notes;
+  `view_project` to read, `edit_tasks`/`manage_board` to create), `GET/PATCH/DELETE
+/api/notes/:id` (`PATCH` accepts `title`, `body`, `pinned`, `projectId` string/null to
+  move between project and standalone), `GET /api/notes/:id/links` (visible outgoing
+  links) and `GET /api/notes/:id/backlinks`, plus `GET /api/tasks/:taskId/backlinks` and
+  `GET /api/projects/:projectId/backlinks`. List query supports `q`/`search` (trimmed,
+  max 200), `pinned` (`true|false|1|0`), `limit` (default 50, max 100), `offset`; lists
+  return `{ notes, total, limit, offset }` sorted `pinned DESC, updated_at DESC, id ASC`,
+  excluding archived notes; search is case-insensitive substring over `title`/`body`
+  (Unicode/Cyrillic-safe). Single/created responses use `{ note }`, link endpoints
+  `{ links }`, delete returns `{ ok: true }`. `archived_at` is synced from Yjs but not
+  exposed as a REST archive endpoint. Literal invalid input -> `400 invalid_input`;
+  missing/foreign note or project -> `404 note_not_found`/`project_not_found`/
+  `task_not_found`; personal workspaces -> `400 workspace_not_team`; workspace endpoints
+  follow existing route conventions (missing/foreign workspace `404`, non-member `403`).
+- **Permissions**: personal workspaces reject notes (`workspace_not_team`). Project note
+  read follows project visibility (`view_project`), including `own_only` roles for read;
+  write/delete requires `!ownOnly` plus project `edit_tasks` or `manage_board` (notes are
+  shared project content, not task-owned, so `own_only` members are read-only on project
+  notes). Standalone workspace note read is allowed for every team workspace member;
+  write/delete requires the creator or a workspace `owner`/`admin`. Moving a note to a
+  project requires destination write permission; moving a project note to standalone
+  requires only source write permission in the same workspace (cross-workspace moves are
+  rejected with `project_not_found`). Archived projects hide their notes (`404` REST,
+  `document_not_found` sync). Outgoing links, backlinks and lists only return rows whose
+  source/target notes, tasks or projects the caller can read.
+- **`note:<id>` Yjs form**: canonical document is `Y.Map("meta")` with camelCase keys
+  `workspaceId`, `projectId` (nullable), `title`, `pinned` (boolean), `createdBy`,
+  `createdAt`, `updatedAt`, `archivedAt` (nullable) plus `Y.Text("body")` for the body
+  (chosen over a meta scalar so the 2.7 editor gets CRDT merging). `workspaceId`,
+  `createdBy`, `createdAt` and `id` (when present) are immutable: the gateway rejects
+  transitions that change them before applying updates (`isNoteImmutableFieldsTransitionAllowed`)
+  and normalization restores canonical values on persistence; `applyNote` never
+  overwrites workspace/creator/created-at on update. `hydrateDocument` fills meta/body
+  from the read model (including REST snapshots), `syncDocumentFromReadModel` supports
+  notes (`createIfMissing: true` on REST create/update, deletion removes the snapshot),
+  `mergeRestChangesIntoDoc` merges REST meta scalars and body (if the WS baseline body
+  matches the current WS body, REST body replaces it; concurrent WS body edits win).
+  Materialization upserts `notes` and recalculates `note_links` in the same transaction;
+  changing `projectId` returns `noteProjectChanged` so the gateway calls `revokeNote` and
+  connected clients re-authorize. `rebuildDocument`/`rebuildAll` replay stored note
+  documents; `rebuildAll` orders notes after workspaces/projects/tasks, skips link
+  recalculation during the first pass and recalculates all links in a second pass before
+  commit. ACL: missing note/foreign non-member/project-invisible/archived project ->
+  `document_not_found`; personal workspace -> `workspace_not_team`; viewers and `own_only`
+  project members connect read-only; standalone note writers are creator/workspace admin.
+- **Shared exports**: `packages/shared/src/notes.ts` adds `NoteDto`, `NoteListResponse`,
+  `NoteResponse`, `NoteLinkDto`, `NoteLinksResponse`, `CreateNoteRequest`,
+  `UpdateNoteRequest`, `ParsedNoteWikiLink`, `validateNoteTitle`, `validateNoteBody`,
+  `validateNotePinned`, `validateNoteSearch`, `validateNoteId`,
+  `validateNoteLinkTargetKind`, `parseNoteWikiLinks`, `noteTitleMatchKey`, limit
+  constants and `NOTE_LINK_TARGET_KINDS`.

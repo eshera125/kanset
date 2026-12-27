@@ -30,6 +30,7 @@ import {
   type WorkspaceRole,
 } from "@kanset/shared";
 import { HttpError } from "../errors";
+import { recalculateWorkspaceNoteLinks } from "../notes/links";
 import { SyncMaterializer } from "../sync/materializer";
 import type { SyncAccessRevoker } from "../sync/registry";
 import { resolveProjectPermissions, type ProjectPermissions } from "./permissions";
@@ -798,21 +799,33 @@ export class ProjectService {
   }
 
   deleteProject(userId: string, projectId: string): void {
-    this.requireProjectFlag(userId, projectId, "manage_members");
-    const taskIds = this.transaction(() => {
+    const { project } = this.requireProjectFlag(userId, projectId, "manage_members");
+    const now = this.nowIso();
+    const { taskIds, noteIds } = this.transaction(() => {
       const ids = (
         this.db.prepare("SELECT id FROM tasks WHERE project_id = ?").all(projectId) as unknown as {
+          id: string;
+        }[]
+      ).map((item) => item.id);
+      const keptNoteIds = (
+        this.db.prepare("SELECT id FROM notes WHERE project_id = ?").all(projectId) as unknown as {
           id: string;
         }[]
       ).map((item) => item.id);
       this.db.prepare("DELETE FROM project_members WHERE project_id = ?").run(projectId);
       this.db.prepare("DELETE FROM project_roles WHERE project_id = ?").run(projectId);
       this.db.prepare("DELETE FROM projects WHERE id = ?").run(projectId);
-      return ids;
+      if (keptNoteIds.length > 0) {
+        recalculateWorkspaceNoteLinks(this.db, project.workspace_id, now);
+      }
+      return { taskIds: ids, noteIds: keptNoteIds };
     });
     this.syncSnapshot(`project:${projectId}`);
     for (const taskId of taskIds) {
       this.syncSnapshot(`task:${taskId}`);
+    }
+    for (const noteId of noteIds) {
+      this.syncSnapshot(`note:${noteId}`);
     }
     this.revoker?.revokeProject(projectId);
   }

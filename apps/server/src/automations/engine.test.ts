@@ -76,6 +76,7 @@ const createSpyRevoker = (): {
         revokedTaskUsers.push({ taskId, userId });
       },
       revokeView: noop,
+      revokeNote: noop,
       revokeUser: noop,
       revokeSession: noop,
     },
