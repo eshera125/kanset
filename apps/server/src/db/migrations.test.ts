@@ -122,6 +122,9 @@ describe("migration runner", () => {
         "encryption_key_records",
         "e2ee_documents",
         "e2ee_document_updates",
+        "mcp_user_settings",
+        "mcp_tokens",
+        "mcp_audit_events",
       ]) {
         expect(tables).toContain(table);
       }
@@ -546,7 +549,42 @@ describe("migration runner", () => {
           "created_at",
         ]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(16);
+      expect(columnNames(db, "mcp_user_settings")).toEqual(
+        expect.arrayContaining(["user_id", "write_enabled", "updated_at"]),
+      );
+      expect(columnNames(db, "mcp_tokens")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "user_id",
+          "label",
+          "token_hash",
+          "scope",
+          "workspace_ids",
+          "project_ids",
+          "metadata",
+          "expires_at",
+          "created_at",
+          "revoked_at",
+          "last_used_at",
+        ]),
+      );
+      expect(columnNames(db, "mcp_audit_events")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "user_id",
+          "token_id",
+          "action",
+          "target_type",
+          "target_id",
+          "workspace_id",
+          "project_id",
+          "outcome",
+          "error_code",
+          "metadata",
+          "created_at",
+        ]),
+      );
+      expect(migrations[migrations.length - 1]?.version).toBe(17);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -1697,7 +1735,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14, 15, 16]);
+      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14, 15, 16, 17]);
       expect(
         db
           .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
@@ -2518,6 +2556,106 @@ describe("migration runner", () => {
       expect(
         count(db, "SELECT COUNT(*) AS count FROM encryption_key_records WHERE user_id = 'u1'"),
       ).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v17 MCP settings, token and audit constraints and cascades", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'Team', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+
+      const validHash = "a".repeat(64);
+      const validHash2 = "b".repeat(64);
+
+      run(db, "INSERT INTO mcp_user_settings (user_id, write_enabled) VALUES ('u1', 1)");
+      expect(() =>
+        run(db, "INSERT INTO mcp_user_settings (user_id, write_enabled) VALUES ('u1', 2)"),
+      ).toThrow();
+      expect(() =>
+        run(db, "INSERT INTO mcp_user_settings (user_id, write_enabled) VALUES ('missing', 0)"),
+      ).toThrow();
+
+      run(
+        db,
+        `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, workspace_ids, project_ids, metadata) ` +
+          `VALUES ('tok1', 'u1', 'CLI', '${validHash}', 'read', '["w1"]', '["p1"]', '{"client":"cli"}')`,
+      );
+      // Duplicate token_hash rejected
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope) ` +
+            `VALUES ('tok2', 'u1', 'Dup', '${validHash}', 'read')`,
+        ),
+      ).toThrow();
+      // Non-64-char token_hash rejected
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope) " +
+            "VALUES ('tok-short', 'u1', 'Short', 'abc', 'read')",
+        ),
+      ).toThrow();
+      // Invalid scope rejected
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope) ` +
+            `VALUES ('tok-scope', 'u1', 'Bad', '${validHash2}', 'admin')`,
+        ),
+      ).toThrow();
+
+      run(
+        db,
+        "INSERT INTO mcp_audit_events (id, user_id, token_id, action, target_type, target_id, " +
+          "workspace_id, project_id, outcome, error_code, metadata) " +
+          "VALUES ('ev1', 'u1', 'tok1', 'tool:list_tasks', 'task', 't1', 'w1', 'p1', 'allowed', NULL, '{}')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO mcp_audit_events (id, user_id, token_id, action, outcome) " +
+            "VALUES ('ev-bad', 'u1', 'tok1', 'tool:x', 'bogus')",
+        ),
+      ).toThrow();
+
+      // Deleting project/workspace/token preserves audit row with SET NULL
+      run(db, "DELETE FROM projects WHERE id = 'p1'");
+      run(db, "DELETE FROM workspaces WHERE id = 'w1'");
+      run(db, "DELETE FROM mcp_tokens WHERE id = 'tok1'");
+      const evAfter = db
+        .prepare("SELECT token_id, workspace_id, project_id FROM mcp_audit_events WHERE id = 'ev1'")
+        .get() as { token_id: null; workspace_id: null; project_id: null };
+      expect(evAfter).toEqual({ token_id: null, workspace_id: null, project_id: null });
+
+      // Deleting user cascades settings & tokens, sets audit user_id NULL
+      run(
+        db,
+        `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope) ` +
+          `VALUES ('tok3', 'u1', 'Agent', '${validHash2}', 'agent')`,
+      );
+      run(db, "DELETE FROM users WHERE id = 'u1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM mcp_user_settings")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM mcp_tokens")).toBe(0);
+      const evAfterUser = db
+        .prepare("SELECT user_id FROM mcp_audit_events WHERE id = 'ev1'")
+        .get() as { user_id: null };
+      expect(evAfterUser.user_id).toBeNull();
     } finally {
       db.close();
     }

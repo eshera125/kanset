@@ -1364,4 +1364,69 @@ export const migrations: readonly Migration[] = [
         ON e2ee_document_updates (workspace_id, doc_name, seq);
     `,
   },
+  {
+    version: 17,
+    name: "mcp_tokens_and_audit",
+    sql: `
+      CREATE TABLE mcp_user_settings (
+        user_id TEXT PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+        write_enabled INTEGER NOT NULL DEFAULT 0 CHECK (write_enabled IN (0, 1)),
+        updated_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+
+      CREATE TABLE mcp_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        label TEXT NOT NULL DEFAULT '' CHECK (length(label) <= 120),
+        token_hash TEXT NOT NULL UNIQUE CHECK (length(token_hash) = 64),
+        scope TEXT NOT NULL DEFAULT 'read' CHECK (scope IN ('read', 'agent')),
+        workspace_ids TEXT CHECK (
+          workspace_ids IS NULL OR (typeof(workspace_ids) = 'text' AND length(workspace_ids) >= 2)
+        ),
+        project_ids TEXT CHECK (
+          project_ids IS NULL OR (typeof(project_ids) = 'text' AND length(project_ids) >= 2)
+        ),
+        metadata TEXT NOT NULL DEFAULT '{}' CHECK (
+          typeof(metadata) = 'text' AND length(metadata) BETWEEN 2 AND 4000
+        ),
+        expires_at TEXT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        revoked_at TEXT,
+        last_used_at TEXT
+      );
+
+      CREATE INDEX idx_mcp_tokens_user_created
+        ON mcp_tokens (user_id, created_at DESC, id DESC);
+
+      CREATE TABLE mcp_audit_events (
+        id TEXT PRIMARY KEY,
+        user_id TEXT REFERENCES users (id) ON DELETE SET NULL,
+        token_id TEXT REFERENCES mcp_tokens (id) ON DELETE SET NULL,
+        action TEXT NOT NULL CHECK (length(action) BETWEEN 1 AND 120),
+        target_type TEXT CHECK (
+          target_type IS NULL OR length(target_type) BETWEEN 1 AND 64
+        ),
+        target_id TEXT CHECK (
+          target_id IS NULL OR length(target_id) BETWEEN 1 AND 128
+        ),
+        workspace_id TEXT REFERENCES workspaces (id) ON DELETE SET NULL,
+        project_id TEXT REFERENCES projects (id) ON DELETE SET NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('allowed', 'denied', 'rate_limited', 'error')),
+        error_code TEXT CHECK (
+          error_code IS NULL OR length(error_code) BETWEEN 1 AND 64
+        ),
+        metadata TEXT NOT NULL DEFAULT '{}' CHECK (
+          typeof(metadata) = 'text' AND length(metadata) BETWEEN 2 AND 4000
+        ),
+        created_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+
+      CREATE INDEX idx_mcp_audit_events_user_created
+        ON mcp_audit_events (user_id, created_at DESC, id DESC);
+      CREATE INDEX idx_mcp_audit_events_token_created
+        ON mcp_audit_events (token_id, created_at DESC, id DESC);
+      CREATE INDEX idx_mcp_audit_events_created
+        ON mcp_audit_events (created_at DESC);
+    `,
+  },
 ];

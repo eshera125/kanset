@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loadMapsConfig, loadServerConfig } from "./config";
+import { loadMapsConfig, loadMcpConfig, loadServerConfig } from "./config";
 
 const defaultMaps = {
   enabled: false,
@@ -12,6 +12,13 @@ const defaultMaps = {
   geocoderCacheMaxEntries: 200,
 };
 
+const defaultMcp = {
+  writeEnabled: false,
+  rateLimitWindowMs: 60000,
+  rateLimitMaxRequests: 120,
+  rateLimitMaxWrites: 30,
+};
+
 describe("server config", () => {
   it("uses defaults when env is empty", () => {
     const config = loadServerConfig({});
@@ -19,6 +26,7 @@ describe("server config", () => {
     expect(config.databasePath.endsWith("/data/kanset.db")).toBe(true);
     expect(config.wallpapersDir.endsWith("/data/wallpapers")).toBe(true);
     expect(config.maps).toEqual(defaultMaps);
+    expect(config.mcp).toEqual(defaultMcp);
   });
 
   it("reads PORT and KANSET_DATABASE_PATH", () => {
@@ -28,6 +36,7 @@ describe("server config", () => {
       databasePath: "/tmp/x.db",
       wallpapersDir: "/tmp/wallpapers",
       maps: defaultMaps,
+      mcp: defaultMcp,
     });
   });
 
@@ -137,5 +146,26 @@ describe("server config", () => {
       expect(message).not.toContain("s3cr3t");
       expect(message).not.toContain("internal");
     }
+  });
+
+  it("loads MCP config defaults, overrides, and rejects invalid values", () => {
+    expect(loadMcpConfig({})).toEqual(defaultMcp);
+    expect(
+      loadMcpConfig({
+        KANSET_MCP_WRITE_ENABLED: "true",
+        KANSET_MCP_RATE_LIMIT_WINDOW_MS: "15000",
+        KANSET_MCP_RATE_LIMIT_MAX_REQUESTS: "60",
+        KANSET_MCP_RATE_LIMIT_MAX_WRITES: "10",
+      }),
+    ).toEqual({
+      writeEnabled: true,
+      rateLimitWindowMs: 15000,
+      rateLimitMaxRequests: 60,
+      rateLimitMaxWrites: 10,
+    });
+    expect(() => loadMcpConfig({ KANSET_MCP_WRITE_ENABLED: "maybe" })).toThrow();
+    expect(() => loadMcpConfig({ KANSET_MCP_RATE_LIMIT_WINDOW_MS: "500" })).toThrow();
+    expect(() => loadMcpConfig({ KANSET_MCP_RATE_LIMIT_MAX_REQUESTS: "0" })).toThrow();
+    expect(() => loadMcpConfig({ KANSET_MCP_RATE_LIMIT_MAX_WRITES: "-5" })).toThrow();
   });
 });

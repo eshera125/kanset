@@ -75,9 +75,14 @@ encrypted on the client.
 ### Calendar, MCP, backups
 
 - `CalendarFeedToken`: user_id, token hash, created_at, revoked_at.
-- `McpToken`: user_id, scope (`read` | `agent`), workspace/project limits, created_at,
-  revoked_at, last_used.
-- `AuditEvent`: actor/token, action, target, outcome, no content for personal data.
+- `McpUserSetting`: user_id (PK), write_enabled (opt-in flag, default false), updated_at.
+- `McpToken`: id, user_id, label, token_hash (SHA-256 hex, plaintext shown once), scope
+  (`read` | `agent`), optional workspace_ids / project_ids restrictions, metadata JSON,
+  expires_at, created_at, revoked_at, last_used_at.
+- `McpAuditEvent`: id, user_id, token_id, action, target_type, target_id, workspace_id,
+  project_id, outcome (`allowed` | `denied` | `rate_limited` | `error`), error_code,
+  sanitized metadata JSON, created_at; never stores secrets, task/comment bodies, or
+  personal E2EE workspace identifiers/content (see D45).
 - `BackupJob`: target (`google_drive`), schedule, retention, last status, passphrase
   verifier; no backup content stored locally.
 

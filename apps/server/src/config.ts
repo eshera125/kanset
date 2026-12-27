@@ -14,16 +14,29 @@ export interface MapsConfig {
   readonly geocoderCacheMaxEntries: number;
 }
 
+export interface McpConfig {
+  readonly writeEnabled: boolean;
+  readonly rateLimitWindowMs: number;
+  readonly rateLimitMaxRequests: number;
+  readonly rateLimitMaxWrites: number;
+}
+
 export interface ServerConfig {
   readonly port: number;
   readonly databasePath: string;
   readonly wallpapersDir: string;
   readonly maps: MapsConfig;
+  readonly mcp: McpConfig;
 }
 
 export const DEFAULT_GEOCODER_TIMEOUT_MS = 4000;
 export const DEFAULT_GEOCODER_CACHE_TTL_MS = 300_000;
 export const DEFAULT_GEOCODER_CACHE_MAX_ENTRIES = 200;
+
+export const DEFAULT_MCP_WRITE_ENABLED = false;
+export const DEFAULT_MCP_RATE_LIMIT_WINDOW_MS = 60_000;
+export const DEFAULT_MCP_RATE_LIMIT_MAX_REQUESTS = 120;
+export const DEFAULT_MCP_RATE_LIMIT_MAX_WRITES = 30;
 
 const parseBooleanEnv = (raw: string | undefined, name: string): boolean | undefined => {
   if (raw === undefined || raw.trim().length === 0) {
@@ -136,6 +149,36 @@ export const loadMapsConfig = (env: NodeJS.ProcessEnv = process.env): MapsConfig
   };
 };
 
+export const loadMcpConfig = (env: NodeJS.ProcessEnv = process.env): McpConfig => {
+  const writeEnabled =
+    parseBooleanEnv(env.KANSET_MCP_WRITE_ENABLED, "KANSET_MCP_WRITE_ENABLED") ??
+    DEFAULT_MCP_WRITE_ENABLED;
+  return {
+    writeEnabled,
+    rateLimitWindowMs: parseIntegerEnv(
+      env.KANSET_MCP_RATE_LIMIT_WINDOW_MS,
+      "KANSET_MCP_RATE_LIMIT_WINDOW_MS",
+      DEFAULT_MCP_RATE_LIMIT_WINDOW_MS,
+      1_000,
+      3_600_000,
+    ),
+    rateLimitMaxRequests: parseIntegerEnv(
+      env.KANSET_MCP_RATE_LIMIT_MAX_REQUESTS,
+      "KANSET_MCP_RATE_LIMIT_MAX_REQUESTS",
+      DEFAULT_MCP_RATE_LIMIT_MAX_REQUESTS,
+      1,
+      10_000,
+    ),
+    rateLimitMaxWrites: parseIntegerEnv(
+      env.KANSET_MCP_RATE_LIMIT_MAX_WRITES,
+      "KANSET_MCP_RATE_LIMIT_MAX_WRITES",
+      DEFAULT_MCP_RATE_LIMIT_MAX_WRITES,
+      1,
+      10_000,
+    ),
+  };
+};
+
 export const loadWallpapersDir = (env: NodeJS.ProcessEnv = process.env): string => {
   const configured = env.KANSET_WALLPAPERS_DIR?.trim();
   if (configured) {
@@ -155,5 +198,6 @@ export const loadServerConfig = (env: NodeJS.ProcessEnv = process.env): ServerCo
     databasePath,
     wallpapersDir: loadWallpapersDir(env),
     maps: loadMapsConfig(env),
+    mcp: loadMcpConfig(env),
   };
 };

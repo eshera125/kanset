@@ -1315,3 +1315,80 @@ e2ee_document_limit_reached` for new-document updates); uncompacted updates per 
   recovery key makes content unrecoverable; server-side search, calendar feeds, MCP writes
   and automations cannot operate on personal content. No client E2EE UI/crypto or
   attachment encryption is added in this phase.
+
+## D45: Phase 3.2 — Remote HTTP MCP server, scoped tokens, opt-in writes, audit and rate limiting
+
+- **Schema (migration v17, forward-only)**:
+  - `mcp_user_settings` (`user_id` PK FK users `ON DELETE CASCADE`, `write_enabled` 0/1
+    default `0`, `updated_at`). Stores per-user opt-in for MCP write mode.
+  - `mcp_tokens` (`id` PK, `user_id` FK users `ON DELETE CASCADE`, `label` <=120 chars,
+    `token_hash` UNIQUE 64-char SHA-256 hex, `scope` CHECK `read | agent` default `read`,
+    nullable `workspace_ids` / `project_ids` JSON arrays, `metadata` JSON object default
+    `{}`, `expires_at`, `created_at`, `revoked_at`, `last_used_at`; index on
+    `(user_id, created_at DESC, id DESC)`). Plaintext tokens (`kmcp_<base64url>`) are
+    returned once on creation and never stored.
+  - `mcp_audit_events` (`id` PK, `user_id` FK users `ON DELETE SET NULL`, `token_id` FK
+    `mcp_tokens` `ON DELETE SET NULL`, `action`, nullable `target_type`/`target_id`,
+    nullable `workspace_id`/`project_id` FK `ON DELETE SET NULL`, `outcome` CHECK
+    `allowed | denied | rate_limited | error`, nullable `error_code`, sanitized `metadata`
+    JSON default `{}`, `created_at`; indexes on `(user_id, created_at DESC, id DESC)`,
+    `(token_id, created_at DESC, id DESC)`, and `(created_at DESC)`).
+- **Token management & settings REST API** (session-authenticated only via `requireUser`;
+  MCP bearer tokens are rejected with `401` on all REST routes):
+  - `GET /api/mcp/settings` -> `{ settings: { instanceWriteEnabled, userWriteEnabled,
+effectiveWriteEnabled, updatedAt } }`.
+  - `PATCH /api/mcp/settings` (`{ writeEnabled: boolean }`) toggles user-level write opt-in
+    and audits `settings:updated`.
+  - `GET /api/mcp/tokens` lists the caller's tokens (metadata only; never returns secrets or
+    hashes).
+  - `POST /api/mcp/tokens` creates a `read` (default) or `agent` token with optional
+    `label`, `workspaceIds`, `projectIds`, `metadata`, and `expiresAt` or `expiresInDays`
+    (max 50 active tokens per user). Scope restrictions are validated against accessible
+    `team` workspaces/projects (personal workspaces return `400 workspace_not_team`;
+    foreign workspaces/projects return `404 *_not_found`; mismatched `projectIds` outside
+    `workspaceIds` return `400 invalid_input`). Returns `201 { token, plaintext }`.
+  - `DELETE /api/mcp/tokens/:id` idempotently revokes the caller's token (`revoked_at`),
+    resets its in-memory rate-limit buckets, and audits `token:revoked`.
+  - `GET /api/mcp/audit` lists the caller's own audit events with optional `tokenId`,
+    `outcome`, `limit` (default 50, max 200), and `offset`.
+- **Stateless HTTP JSON-RPC 2.0 endpoint (`POST /api/mcp`)**:
+  - Authenticates strictly via `Authorization: Bearer kmcp_...` against `mcp_tokens` (session
+    tokens/cookies are rejected with `401`; non-POST returns `405 Allow: POST`; bodies above
+    1 MiB return `413`). Missing, unknown, revoked, expired, or disabled-user tokens return
+    `401` with `WWW-Authenticate: Bearer`; valid requests update `last_used_at`.
+  - Implements MCP protocol `2025-03-26`: `initialize`, `ping`, `tools/list`, `tools/call`,
+    notifications (`202`), and standard JSON-RPC errors (`-32700`, `-32600`, `-32601`,
+    `-32602`, `-32003` write disabled, `-32029` rate limited).
+  - **Read tools (default)**: `list_workspaces`, `list_projects`, `get_project`,
+    `list_tasks`, `get_task`, `list_notes`, `get_note` with filters and pagination via
+    existing services. Never exposes membership, role, invite, settings, token, or E2EE
+    management tools.
+  - **Write tools (triple opt-in)**: `create_task`, `update_task`, `complete_task`,
+    `uncomplete_task`, `archive_task`, `unarchive_task`, `add_comment` are listed in
+    `tools/list` and callable ONLY when ALL three gates are active: instance config
+    `KANSET_MCP_WRITE_ENABLED=true` (default `false`), user `mcp_user_settings.write_enabled`
+    (`false` by default), and token `scope = 'agent'`. Disabling user opt-in immediately
+    blocks writes on existing agent tokens. Every write returns `{ ..., attribution: {
+userId, tokenId, tokenLabel } }`, records standard `activity_events` diffs for
+    reversibility/rollback, and omits hard-delete tools.
+- **Zero outbound network actions**: the MCP module uses a dedicated `TaskService` wired to
+  a `NotificationService` with `DisabledMailer`, ensuring MCP writes never send SMTP emails
+  or enqueue `email_status='pending'` deliveries, and never invoke external HTTP fetches or
+  geocoders.
+- **ACL, scope, and personal E2EE isolation**:
+  - User workspace/project roles and `own_only` rules are evaluated dynamically on every tool
+    call via existing services; foreign or `own_only`-hidden entities return `*_not_found`
+    (anti-enumeration), while accessible team entities outside token `workspaceIds`/
+    `projectIds` return `scope_forbidden` (and project-scoped tokens cannot read standalone
+    workspace notes).
+  - Personal workspaces (`kind='personal'`) are excluded from `list_workspaces`, rejected
+    with `workspace_not_team` for owners and `workspace_not_found` for other users/admins,
+    and never accessed or written by MCP. As defense-in-depth, `recordAuditEvent` strips
+    secrets, content keys, and any personal workspace/entity IDs before inserting into
+    `mcp_audit_events`.
+- **Rate limiting & config**: `McpRateLimiter` enforces per-token sliding-window request and
+  write quotas configured via `KANSET_MCP_RATE_LIMIT_WINDOW_MS` (default `60000`),
+  `KANSET_MCP_RATE_LIMIT_MAX_REQUESTS` (default `120`), and
+  `KANSET_MCP_RATE_LIMIT_MAX_WRITES` (default `30`), returning HTTP `429` with `Retry-After`
+  and JSON-RPC `-32029` while auditing `outcome='rate_limited'`. Agent accounts, routines,
+  dev-project claim/lease workflows, and web UI remain out of scope (see D19/D24).
