@@ -1185,4 +1185,68 @@ export const migrations: readonly Migration[] = [
         ON calendar_subscriptions (user_id, created_at, id);
     `,
   },
+  {
+    version: 14,
+    name: "notifications_and_reminders",
+    sql: `
+      CREATE TABLE notification_preferences (
+        user_id TEXT PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+        in_app_assignment INTEGER NOT NULL DEFAULT 0 CHECK (in_app_assignment IN (0, 1)),
+        email_assignment INTEGER NOT NULL DEFAULT 0 CHECK (email_assignment IN (0, 1)),
+        in_app_mention INTEGER NOT NULL DEFAULT 0 CHECK (in_app_mention IN (0, 1)),
+        email_mention INTEGER NOT NULL DEFAULT 0 CHECK (email_mention IN (0, 1)),
+        in_app_comment INTEGER NOT NULL DEFAULT 0 CHECK (in_app_comment IN (0, 1)),
+        email_comment INTEGER NOT NULL DEFAULT 0 CHECK (email_comment IN (0, 1)),
+        in_app_due_reminder INTEGER NOT NULL DEFAULT 0 CHECK (in_app_due_reminder IN (0, 1)),
+        email_due_reminder INTEGER NOT NULL DEFAULT 0 CHECK (email_due_reminder IN (0, 1)),
+        due_reminder_before_minutes INTEGER NOT NULL DEFAULT 60
+          CHECK (due_reminder_before_minutes BETWEEN 0 AND 43200),
+        updated_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+
+      CREATE TABLE notifications (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        workspace_id TEXT REFERENCES workspaces (id) ON DELETE CASCADE,
+        project_id TEXT REFERENCES projects (id) ON DELETE SET NULL,
+        task_id TEXT REFERENCES tasks (id) ON DELETE SET NULL,
+        comment_id TEXT REFERENCES comments (id) ON DELETE SET NULL,
+        actor_id TEXT REFERENCES users (id) ON DELETE SET NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('assignment', 'mention', 'comment', 'due_reminder')),
+        title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 500),
+        body TEXT NOT NULL CHECK (length(body) <= 5000),
+        data TEXT NOT NULL DEFAULT '{}',
+        in_app INTEGER NOT NULL DEFAULT 1 CHECK (in_app IN (0, 1)),
+        dedupe_key TEXT NOT NULL UNIQUE,
+        read_at TEXT,
+        email_status TEXT CHECK (
+          email_status IS NULL OR email_status IN ('pending', 'sending', 'sent', 'failed', 'skipped')
+        ),
+        email_sent_at TEXT,
+        email_error TEXT,
+        created_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+
+      CREATE INDEX idx_notifications_user_created
+        ON notifications (user_id, created_at DESC, id DESC);
+      CREATE INDEX idx_notifications_user_in_app_read
+        ON notifications (user_id, in_app, read_at);
+      CREATE INDEX idx_notifications_pending_email
+        ON notifications (email_status)
+        WHERE email_status = 'pending';
+
+      CREATE TABLE task_due_reminders (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        reminder_kind TEXT NOT NULL CHECK (reminder_kind IN ('before', 'at')),
+        due_occurrence TEXT NOT NULL,
+        sent_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (user_id, task_id, reminder_kind, due_occurrence)
+      );
+
+      CREATE INDEX idx_task_due_reminders_task_id ON task_due_reminders (task_id);
+      CREATE INDEX idx_task_due_reminders_user_id ON task_due_reminders (user_id);
+    `,
+  },
 ];

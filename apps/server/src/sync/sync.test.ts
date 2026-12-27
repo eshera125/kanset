@@ -2390,6 +2390,8 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
       acceptedProjectBoard: Map<string, string>;
       pendingWrites: Map<string, unknown>;
       pendingCommentWriters: Map<string, unknown>;
+      pendingAssignmentWriters: Map<string, unknown>;
+      pendingTaskAutomationWriters: Map<string, unknown>;
     };
     expect(caches.acceptedDocumentStates.has(projectDocName)).toBe(true);
     expect(caches.acceptedProjectRoles.has(projectDocName)).toBe(true);
@@ -2411,6 +2413,8 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
     expect(caches.pendingWrites.has(projectDocName)).toBe(false);
     expect(caches.pendingWrites.has(taskDocName)).toBe(false);
     expect(caches.pendingCommentWriters.has(taskDocName)).toBe(false);
+    expect(caches.pendingAssignmentWriters.has(taskDocName)).toBe(false);
+    expect(caches.pendingTaskAutomationWriters.has(taskDocName)).toBe(false);
   });
 
   it("blocks WS immutable task field changes and restores row on rebuild", async () => {
@@ -5247,5 +5251,330 @@ describe("sync task place and location fields", () => {
       latitude: 55.75,
       longitude: 37.62,
     });
+  });
+
+  it("preserves assignment author when another user edits task before persist", async () => {
+    const context = await setup({ debounce: 250 });
+    const owner = await register(context.app, "owner-assign@example.com", "Owner");
+    const member = await register(context.app, "member-assign@example.com", "Member");
+    const observer = await register(context.app, "observer-assign@example.com", "Observer");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, member.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, observer.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Assignment actor",
+      prefix: "ASG",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    const memberRoleId = roleByPreset(roles, "member").id;
+    await addProjectMember(context.app, owner.token, project.id, member.id, memberRoleId);
+    await addProjectMember(context.app, owner.token, project.id, observer.id, memberRoleId);
+
+    for (const user of [owner, member, observer]) {
+      const prefRes = await context.app.request("/api/me/notifications/preferences", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          ...authHeaders(user.token),
+        },
+        body: JSON.stringify({ inAppAssignment: true }),
+      });
+      expect(prefRes.status).toBe(200);
+    }
+
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial title",
+      assignees: [],
+    });
+    const ownerClient = await connect(context, owner.token, `task:${task.id}`);
+    const memberClient = await connect(context, member.token, `task:${task.id}`);
+    await waitFor(() => memberClient.doc.getMap("fields").get("title") === "Initial title");
+
+    // Owner assigns member and self-assigns responsible while member edits title.
+    ownerClient.doc.transact(() => {
+      ownerClient.doc.getArray("assignees").push([member.id]);
+      ownerClient.doc.getMap("fields").set("responsible", owner.id);
+    });
+    await waitFor(() => memberClient.doc.getArray("assignees").toArray().includes(member.id));
+    memberClient.doc.getMap("fields").set("title", "Edited by assignee");
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+            { title: string } | undefined
+        )?.title === "Edited by assignee",
+    );
+
+    const rows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(task.id) as unknown as { user_id: string; actor_id: string | null; kind: string }[];
+    expect(rows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
+
+    // Separate task: owner sets responsible to member while observer edits title.
+    const secondTask = await createTask(context.app, owner.token, project.id, {
+      title: "Second initial",
+      assignees: [],
+    });
+    const ownerSecond = await connect(context, owner.token, `task:${secondTask.id}`);
+    const observerSecond = await connect(context, observer.token, `task:${secondTask.id}`);
+    await waitFor(() => observerSecond.doc.getMap("fields").get("title") === "Second initial");
+
+    ownerSecond.doc.getMap("fields").set("responsible", member.id);
+    await waitFor(() => observerSecond.doc.getMap("fields").get("responsible") === member.id);
+    observerSecond.doc.getMap("fields").set("title", "Edited by observer");
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(secondTask.id) as
+            { title: string } | undefined
+        )?.title === "Edited by observer",
+    );
+
+    const secondRows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(secondTask.id) as unknown as {
+      user_id: string;
+      actor_id: string | null;
+      kind: string;
+    }[];
+    expect(secondRows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
+  });
+
+  it("preserves assignment author when assignee sets responsible before persist", async () => {
+    const context = await setup({ debounce: 400 });
+    const owner = await register(context.app, "owner-union@example.com", "Owner");
+    const member = await register(context.app, "member-union@example.com", "Member");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, member.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Assignment union actor",
+      prefix: "AUA",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    await addProjectMember(
+      context.app,
+      owner.token,
+      project.id,
+      member.id,
+      roleByPreset(roles, "member").id,
+    );
+
+    const prefRes = await context.app.request("/api/me/notifications/preferences", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(member.token),
+      },
+      body: JSON.stringify({ inAppAssignment: true }),
+    });
+    expect(prefRes.status).toBe(200);
+
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Union initial",
+      assignees: [],
+    });
+    const ownerClient = await connect(context, owner.token, `task:${task.id}`);
+    const memberClient = await connect(context, member.token, `task:${task.id}`);
+    await waitFor(() => memberClient.doc.getMap("fields").get("title") === "Union initial");
+
+    // Owner assigns member as assignee; before persist, member also sets self as responsible.
+    ownerClient.doc.getArray("assignees").push([member.id]);
+    await waitFor(() => memberClient.doc.getArray("assignees").toArray().includes(member.id));
+    memberClient.doc.getMap("fields").set("responsible", member.id);
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT responsible_user_id FROM tasks WHERE id = ?").get(task.id) as
+            { responsible_user_id: string | null } | undefined
+        )?.responsible_user_id === member.id,
+    );
+
+    const rows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(task.id) as unknown as { user_id: string; actor_id: string | null; kind: string }[];
+    expect(rows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
+  });
+
+  it("preserves automation actor when another user edits task before persist", async () => {
+    const context = await setup({ debounce: 400 });
+    const owner = await register(context.app, "owner-auto@example.com", "Owner");
+    const member = await register(context.app, "member-auto@example.com", "Member");
+    const observer = await register(context.app, "observer-auto@example.com", "Observer");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, member.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, observer.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Automation actor",
+      prefix: "AMA",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    const memberRoleId = roleByPreset(roles, "member").id;
+    await addProjectMember(context.app, owner.token, project.id, member.id, memberRoleId);
+    await addProjectMember(context.app, owner.token, project.id, observer.id, memberRoleId);
+
+    for (const user of [owner, member, observer]) {
+      const prefRes = await context.app.request("/api/me/notifications/preferences", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          ...authHeaders(user.token),
+        },
+        body: JSON.stringify({ inAppAssignment: true }),
+      });
+      expect(prefRes.status).toBe(200);
+    }
+
+    const columnsRes = await context.app.request(`/api/projects/${project.id}/columns`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(columnsRes.status).toBe(200);
+    const columnsBody = (await columnsRes.json()) as {
+      columns: { id: string; isDoneColumn?: boolean }[];
+    };
+    const doneColumn = columnsBody.columns[columnsBody.columns.length - 1];
+    if (!doneColumn) {
+      throw new Error("missing done column");
+    }
+
+    const settingsRes = await context.app.request(
+      `/api/projects/${project.id}/automations/settings`,
+      {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          ...authHeaders(owner.token),
+        },
+        body: JSON.stringify({ autoMoveOnComplete: true }),
+      },
+    );
+    expect(settingsRes.status).toBe(200);
+
+    const ruleRes = await context.app.request(
+      `/api/projects/${project.id}/automations/on-drop-rules`,
+      jsonRequest(
+        {
+          columnId: doneColumn.id,
+          setColumnId: null,
+          dueDate: null,
+          dueTime: null,
+          assigneeUserId: member.id,
+          fieldValues: {},
+        },
+        owner.token,
+      ),
+    );
+    expect(ruleRes.status).toBe(201);
+
+    // Case 1: owner moves task to drop column; assigned member edits title before persist.
+    const firstTask = await createTask(context.app, owner.token, project.id, {
+      title: "Auto first initial",
+      assignees: [],
+    });
+    const ownerFirst = await connect(context, owner.token, `task:${firstTask.id}`);
+    const memberFirst = await connect(context, member.token, `task:${firstTask.id}`);
+    await waitFor(() => memberFirst.doc.getMap("fields").get("title") === "Auto first initial");
+
+    ownerFirst.doc.getMap("fields").set("columnId", doneColumn.id);
+    await waitFor(() => memberFirst.doc.getMap("fields").get("columnId") === doneColumn.id);
+    memberFirst.doc.getMap("fields").set("title", "Edited by auto assignee");
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(firstTask.id) as
+            { title: string } | undefined
+        )?.title === "Edited by auto assignee",
+    );
+
+    const firstRows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(firstTask.id) as unknown as {
+      user_id: string;
+      actor_id: string | null;
+      kind: string;
+    }[];
+    expect(firstRows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
+
+    // Case 2: owner moves task to drop column; third user edits title before persist.
+    const secondTask = await createTask(context.app, owner.token, project.id, {
+      title: "Auto second initial",
+      assignees: [],
+    });
+    const ownerSecond = await connect(context, owner.token, `task:${secondTask.id}`);
+    const observerSecond = await connect(context, observer.token, `task:${secondTask.id}`);
+    await waitFor(() => observerSecond.doc.getMap("fields").get("title") === "Auto second initial");
+
+    ownerSecond.doc.getMap("fields").set("columnId", doneColumn.id);
+    await waitFor(() => observerSecond.doc.getMap("fields").get("columnId") === doneColumn.id);
+    observerSecond.doc.getMap("fields").set("title", "Edited by third user");
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(secondTask.id) as
+            { title: string } | undefined
+        )?.title === "Edited by third user",
+    );
+
+    const secondRows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(secondTask.id) as unknown as {
+      user_id: string;
+      actor_id: string | null;
+      kind: string;
+    }[];
+    expect(secondRows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
+
+    // Case 3: owner completes task (auto-move triggers on-drop); member edits title before persist.
+    const thirdTask = await createTask(context.app, owner.token, project.id, {
+      title: "Auto third initial",
+      assignees: [],
+    });
+    const ownerThird = await connect(context, owner.token, `task:${thirdTask.id}`);
+    const memberThird = await connect(context, member.token, `task:${thirdTask.id}`);
+    await waitFor(() => memberThird.doc.getMap("fields").get("title") === "Auto third initial");
+
+    const completedAt = "2026-03-01T01:00:00.000Z";
+    ownerThird.doc.getMap("fields").set("completedAt", completedAt);
+    await waitFor(() => memberThird.doc.getMap("fields").get("completedAt") === completedAt);
+    memberThird.doc.getMap("fields").set("title", "Edited after complete");
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(thirdTask.id) as
+            { title: string } | undefined
+        )?.title === "Edited after complete",
+    );
+
+    const thirdRows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(thirdTask.id) as unknown as {
+      user_id: string;
+      actor_id: string | null;
+      kind: string;
+    }[];
+    expect(thirdRows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
   });
 });

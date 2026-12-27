@@ -1050,3 +1050,97 @@ external:<subscriptionId>:<uid|index>`, `kind: "external"`, subscription id and
   `validateCalendarProjectIds`, `validateCalendarFrom`, `validateCalendarTo`).
   `createApp` wires `CalendarService`/`registerCalendarRoutes` with the injected
   clock and fetch/DNS options. No web UI is added in this phase (2.11).
+
+## D41: Phase 2.12 — Notifications, reminders and opt-in email (server side)
+
+- **Storage (schema v14, forward-only)**: `notification_preferences` is keyed by
+  `user_id` (PK, FK users `ON DELETE CASCADE`) with eight 0/1 flags defaulting to `0`
+  (`in_app_assignment`, `email_assignment`, `in_app_mention`, `email_mention`,
+  `in_app_comment`, `email_comment`, `in_app_due_reminder`, `email_due_reminder`),
+  `due_reminder_before_minutes` default `60` with CHECK `0..43200`, and `updated_at`.
+  `notifications` stores `id`, `user_id` (FK cascade), nullable `workspace_id`
+  (FK workspaces cascade), `project_id` (FK projects `SET NULL`), `task_id` /
+  `comment_id` (FK `SET NULL`), `actor_id` (FK users `SET NULL`), `kind` CHECK
+  `assignment|mention|comment|due_reminder`, `title` (1..500), `body` (<=5000),
+  `data` JSON text default `{}`, `in_app` 0/1 default `1`, `dedupe_key` UNIQUE,
+  `read_at`, `email_status` (`pending|sending|sent|failed|skipped`), `email_sent_at`,
+  `email_error`, `created_at`, with indexes on `(user_id, created_at DESC, id DESC)`,
+  `(user_id, in_app, read_at)` and pending email rows. `task_due_reminders` stores
+  `(id, task_id FK cascade, user_id FK cascade, reminder_kind before|at,
+due_occurrence, sent_at)` with UNIQUE
+  `(user_id, task_id, reminder_kind, due_occurrence)`, giving a durable
+  reminder idempotency record beside `notifications.dedupe_key`. Personal workspaces
+  are never notified (events are generated only for team-workspace projects/tasks
+  whose read model is server-visible).
+- **Opt-in by default**: every per-user and per-event channel flag is off until the
+  user enables it; a missing `notification_preferences` row behaves as all-off with
+  60-minute lead time. `GET /api/me/notifications/preferences` returns defaults
+  without writing a row; `PUT` replaces with defaults plus provided fields and
+  `PATCH` merges into the existing preferences (lazy insert/upsert on first write).
+  Flags require strict JSON booleans and `dueReminderBeforeMinutes` a strict
+  integer `0..43200`; other shapes return `400 invalid_input`. All `/api/me/notifications*`
+  routes require auth and touch only the caller's rows.
+- **Event/channel matrix**: `assignment` -> `in_app_assignment`/`email_assignment`;
+  `mention` -> `in_app_mention`/`email_mention`; `comment` ->
+  `in_app_comment`/`email_comment`; `due_reminder` (both `before` and `at`) ->
+  `in_app_due_reminder`/`email_due_reminder`. A notification row is created when at
+  least one enabled channel can deliver it; `in_app=1` makes it visible in the
+  in-app feed, while `in_app=0` (email-only) rows are hidden from the feed and
+  unread counts but still queued for SMTP. If the email flag is on while SMTP is not
+  configured, delivery is skipped (`email_status='skipped'` for in-app rows; an
+  email-only row is not created).
+- **Recipients**: assignment notifies newly added assignees/responsible users except
+  the actor (REST create/update including board moves and automation-added assignees
+  on-create/on-drop/transfer, plus live Yjs `applyTask` diffs). Comments notify
+  valid mentioned workspace members (existing active users, not the author, invalid
+  or non-member mentions ignored) for `mention`, and then notify task assignees,
+  responsible and `created_by` except the author and anyone already notified via
+  `mention` for that comment; both are generated for REST comments and new Yjs
+  comment inserts. Due reminders notify assignees and responsible users only, with
+  a preferences row enabling at least one due channel.
+- **Dedupe/idempotency**: `dedupe_key` is unique and inserted with `INSERT OR IGNORE`:
+  assignment uses `assignment:<taskId>:<userId>:<occurrence>` (create / REST
+  activity id / Yjs transition checksum), mention uses
+  `mention:<commentId>:<userId>`, comment uses `comment:<commentId>:<userId>`, and
+  due reminders use `due_reminder:<taskId>:<userId>:<kind>:<dueOccurrence>`. Yjs
+  `applyTask` diffs current against persisted assignees/responsibility, so replaying
+  the same state does not re-notify; comment inserts only notify on the insert
+  branch. `rebuildAll`/`rebuildDocument` pass `skipNotifications: true` (besides
+  `skipAutomations`) so replaying stored Yjs documents never creates notifications.
+- **Due reminder semantics (UTC, matching D40)**: the due instant for a full ISO
+  `dueDate` is the parsed UTC instant; for date-only `dueDate` + `dueTime` it is
+  `Date.UTC(date, time)`; an all-day task (date-only, no `dueTime`) is due at
+  `00:00:00Z` of the due date (the D40 all-day start). `runScheduledNotifications(now)`
+  scans non-archived, non-completed tasks in non-archived team projects with a due
+  date. For each recipient with lead `N`, the `before` reminder is due when
+  `N > 0` and `now >= due - N minutes`; the `at` reminder is due when `now >= due`
+  (exact boundaries inclusive; overdue sweeps catch up both). Changing the due
+  time/date changes `dueOccurrence`, creating a new reminder series while old rows
+  remain; repeated sweeps are no-ops. Completed/archived tasks and archived projects
+  are ignored. Only `apps/server/src/index.ts` starts a 60s unref timer calling the
+  sweep; `createApp` creates no timer.
+- **SMTP/email outbox**: `mailer.ts` defines `Mailer` (`enabled`, `send`) with
+  `SmtpMailer` lazily loading `nodemailer` (`createTransport`) and
+  `DisabledMailer`. Config comes from `SMTP_HOST`, `SMTP_PORT` (default 587,
+  `1..65535`), `SMTP_SECURE` (boolean default false), `SMTP_USER` + `SMTP_PASS`
+  (both or neither), `SMTP_FROM`; SMTP is disabled when host or from is absent, and
+  invalid values throw at startup. Notification writes enqueue `email_status='pending'`
+  inside the same synchronous SQLite transaction/outbox; after commit a queued
+  microtask flush claims rows atomically (`pending -> sending`), sends plain-text
+  mail with a sanitized subject (no CR/LF), records `sent`/`email_sent_at` or
+  `failed`/`email_error` (credentials stripped, truncated), and never throws into or
+  rolls back the main action. No secrets are logged or returned; `createApp` accepts
+  an injected `mailer`/`notifications` service for tests, and the gateway accepts the
+  shared notification service for Yjs materialization.
+- **REST contract**: `GET/PUT/PATCH /api/me/notifications/preferences`;
+  `GET /api/me/notifications?unreadOnly=&limit=&offset=` (defaults 50/max 100,
+  unreadOnly boolean/`true|false|1|0`, returns `{ notifications, total, unreadCount }`
+  ordered `created_at DESC, id DESC` over `in_app=1`); `PATCH
+/api/me/notifications/:id` with `{ read: boolean }` (foreign/missing or hidden
+  rows -> `404 notification_not_found`); `POST /api/me/notifications/read-all`
+  returns `{ ok: true, unreadCount: 0 }`. `NotificationDto` exposes `id`, `kind`,
+  `title`, `body`, `data`, `readAt`, `createdAt`, `emailStatus`. Shared
+  `packages/shared/src/notifications.ts` adds the DTOs, constants and strict
+  validators (`validateNotificationPreferencesUpdate`, `validateNotificationListQuery`,
+  `validateNotificationEditRequest`, flag/kind/minutes validators). No web UI is
+  added in this phase (2.13).

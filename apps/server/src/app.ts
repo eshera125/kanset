@@ -7,6 +7,12 @@ import { CalendarService, registerCalendarRoutes, type CalendarFetchOptions } fr
 import { loadMapsConfig, type MapsConfig } from "./config";
 import { FieldsService, registerFieldRoutes } from "./fields";
 import { NotesService, registerNoteRoutes } from "./notes";
+import {
+  createMailerFromEnv,
+  NotificationService,
+  registerNotificationRoutes,
+  type Mailer,
+} from "./notifications";
 import { GeocoderService, PlacesService, registerPlaceRoutes } from "./places";
 import { ProjectService, registerProjectRoutes } from "./projects";
 import { TaskService, registerTaskRoutes } from "./tasks";
@@ -22,6 +28,8 @@ export interface CreateAppOptions {
   readonly onTaskPlaceChanged?: (documentName: string) => void;
   readonly mapsConfig?: MapsConfig;
   readonly calendarFetch?: CalendarFetchOptions;
+  readonly mailer?: Mailer;
+  readonly notifications?: NotificationService;
 }
 
 export const createApp = (options: CreateAppOptions = {}): Hono => {
@@ -47,11 +55,20 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         revoker: options.syncAccessRevoker,
       })
     : null;
+  const notificationsService = options.db
+    ? (options.notifications ??
+      new NotificationService({
+        db: options.db,
+        now: options.now,
+        mailer: options.mailer ?? createMailerFromEnv(process.env),
+      }))
+    : null;
   const taskService = options.db
     ? new TaskService({
         db: options.db,
         now: options.now,
         revoker: options.syncAccessRevoker,
+        notifications: notificationsService ?? undefined,
       })
     : null;
   const fieldsService = options.db
@@ -123,6 +140,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
   registerNoteRoutes(app, { authService: service, notesService });
   registerPlaceRoutes(app, { authService: service, placesService, geocoderService });
   registerCalendarRoutes(app, { authService: service, calendarService });
+  registerNotificationRoutes(app, { authService: service, notificationsService });
 
   app.get("/", (c) => c.text(`${APP_NAME} server — pre-alpha`));
 

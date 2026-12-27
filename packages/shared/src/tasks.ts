@@ -344,6 +344,22 @@ export function validateTaskPriority(priority: unknown): ValidationResult<TaskPr
   return { ok: true, value: priority as TaskPriority };
 }
 
+const ISO_DUE_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_DUE_DATE_TIME_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+const isValidCalendarDate = (year: number, month: number, day: number): boolean => {
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return (
+    parsed.getUTCFullYear() === year &&
+    parsed.getUTCMonth() === month - 1 &&
+    parsed.getUTCDate() === day
+  );
+};
+
 export function validateDueDate(value: unknown): ValidationResult<string | null> {
   if (value === undefined || value === null) {
     return { ok: true, value: null };
@@ -355,28 +371,38 @@ export function validateDueDate(value: unknown): ValidationResult<string | null>
   if (trimmed.length === 0) {
     return { ok: true, value: null };
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    if (
-      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(trimmed) &&
-      !Number.isNaN(Date.parse(trimmed))
-    ) {
-      return { ok: true, value: trimmed };
+  const dateMatch = ISO_DUE_DATE_PATTERN.exec(trimmed);
+  if (dateMatch) {
+    return isValidCalendarDate(Number(dateMatch[1]), Number(dateMatch[2]), Number(dateMatch[3]))
+      ? { ok: true, value: trimmed }
+      : { ok: false, error: "due_date_invalid" };
+  }
+  const dateTimeMatch = ISO_DUE_DATE_TIME_PATTERN.exec(trimmed);
+  if (!dateTimeMatch) {
+    return { ok: false, error: "due_date_invalid" };
+  }
+  const year = Number(dateTimeMatch[1]);
+  const month = Number(dateTimeMatch[2]);
+  const day = Number(dateTimeMatch[3]);
+  const hour = Number(dateTimeMatch[4]);
+  const minute = Number(dateTimeMatch[5]);
+  const second = dateTimeMatch[6] === undefined ? 0 : Number(dateTimeMatch[6]);
+  if (!isValidCalendarDate(year, month, day)) {
+    return { ok: false, error: "due_date_invalid" };
+  }
+  if (hour > 23 || minute > 59 || second > 59) {
+    return { ok: false, error: "due_date_invalid" };
+  }
+  if (dateTimeMatch[7] !== "Z") {
+    const offsetHour = Number(dateTimeMatch[9]);
+    const offsetMinute = Number(dateTimeMatch[10]);
+    if (offsetHour > 23 || offsetMinute > 59) {
+      return { ok: false, error: "due_date_invalid" };
     }
-    return { ok: false, error: "due_date_invalid" };
   }
-  const [yearText, monthText, dayText] = trimmed.split("-");
-  const year = Number(yearText);
-  const month = Number(monthText);
-  const day = Number(dayText);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
-  if (
-    parsed.getUTCFullYear() !== year ||
-    parsed.getUTCMonth() !== month - 1 ||
-    parsed.getUTCDate() !== day
-  ) {
-    return { ok: false, error: "due_date_invalid" };
-  }
-  return { ok: true, value: trimmed };
+  return Number.isNaN(Date.parse(trimmed))
+    ? { ok: false, error: "due_date_invalid" }
+    : { ok: true, value: trimmed };
 }
 
 export function validateDueTime(value: unknown): ValidationResult<string | null> {

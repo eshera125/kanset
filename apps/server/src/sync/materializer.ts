@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
+  validateDueDate,
   validateFieldId,
   validateFieldOptions,
   validateFieldType,
@@ -15,6 +16,7 @@ import {
 import * as Y from "yjs";
 import { AutomationEngine, type AutomationExecutionResult } from "../automations/engine";
 import { HttpError } from "../errors";
+import { NotificationService, type NotifyCommentCreatedInput } from "../notifications/service";
 import {
   recalculateAllNoteLinks,
   recalculateNoteLinks,
@@ -28,6 +30,7 @@ import type { SyncDocumentKind } from "./registry";
 export interface SyncMaterializerOptions {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
+  readonly notifications?: NotificationService;
 }
 
 export interface MaterializeRevocations {
@@ -86,10 +89,12 @@ export interface ApplyDocumentOptions {
   readonly syncProjectFieldSettings?: boolean;
   readonly commentActor?: TaskCommentActor;
   readonly commentWriters?: ReadonlyMap<string, TaskCommentActor>;
+  readonly assignmentWriters?: ReadonlyMap<string, string | null>;
   readonly deletableCommentIds?: ReadonlySet<string>;
   readonly automationActorId?: string | null;
   readonly automationTransitionId?: string;
   readonly skipAutomations?: boolean;
+  readonly skipNotifications?: boolean;
   readonly skipNoteLinks?: boolean;
   readonly noteActorId?: string;
 }
@@ -1047,6 +1052,66 @@ const TASK_IMMUTABLE_FIELD_SPECS: readonly (readonly [
   ["createdAt", ["createdAt", "created_at"]],
 ];
 
+const readTaskResponsibleUserId = (doc: Y.Doc): string | null => {
+  const fields = sharedMap(doc, "fields");
+  const record = fields ? (asRecord(fields) ?? {}) : {};
+  const raw = pick(record, "responsible", "responsibleUserId", "responsible_user_id");
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+};
+
+const getTaskAssignedUserSet = (doc: Y.Doc): Set<string> => {
+  const assigned = new Set<string>(parseStringList(sharedArray(doc, "assignees")));
+  const responsible = readTaskResponsibleUserId(doc);
+  if (responsible !== null) {
+    assigned.add(responsible);
+  }
+  return assigned;
+};
+
+export interface TaskAssignmentTransition {
+  readonly added: string[];
+  readonly removed: string[];
+}
+
+export const diffTaskAssignedUsers = (
+  beforeDoc: Y.Doc,
+  afterDoc: Y.Doc,
+): TaskAssignmentTransition => {
+  const beforeAssigned = getTaskAssignedUserSet(beforeDoc);
+  const afterAssigned = getTaskAssignedUserSet(afterDoc);
+  const added: string[] = [];
+  for (const userId of afterAssigned) {
+    if (!beforeAssigned.has(userId)) {
+      added.push(userId);
+    }
+  }
+  const removed: string[] = [];
+  for (const userId of beforeAssigned) {
+    if (!afterAssigned.has(userId)) {
+      removed.push(userId);
+    }
+  }
+  return { added, removed };
+};
+
+export const getAddedTaskAssignedUserIds = (beforeDoc: Y.Doc, afterDoc: Y.Doc): string[] =>
+  diffTaskAssignedUsers(beforeDoc, afterDoc).added;
+
+export interface TaskAutomationTriggerFields {
+  readonly columnId: string | null;
+  readonly completedAt: string | null;
+}
+
+export const readTaskAutomationTriggerFields = (doc: Y.Doc): TaskAutomationTriggerFields => {
+  const fields = sharedMap(doc, "fields");
+  const record = fields ? (asRecord(fields) ?? {}) : {};
+  const rawColumn = pick(record, "columnId", "status", "column_id");
+  const columnId =
+    typeof rawColumn === "string" && rawColumn.trim().length > 0 ? rawColumn.trim() : null;
+  const completedAt = nullableString(pick(record, "completedAt", "completed_at")) ?? null;
+  return { columnId, completedAt };
+};
+
 export const isTaskImmutableFieldsTransitionAllowed = (
   beforeDoc: Y.Doc,
   afterDoc: Y.Doc,
@@ -1119,17 +1184,22 @@ export class SyncMaterializer {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
   private readonly automationEngine: AutomationEngine;
+  private readonly notifications: NotificationService;
 
   constructor(options: SyncMaterializerOptions | DatabaseSync) {
+    let providedNotifications: NotificationService | undefined;
     if (typeof (options as DatabaseSync).prepare === "function") {
       this.db = options as DatabaseSync;
       this.now = () => new Date();
     } else {
-      const { db, now } = options as SyncMaterializerOptions;
+      const { db, now, notifications } = options as SyncMaterializerOptions;
       this.db = db;
       this.now = now ?? (() => new Date());
+      providedNotifications = notifications;
     }
     this.automationEngine = new AutomationEngine({ db: this.db, now: this.now });
+    this.notifications =
+      providedNotifications ?? new NotificationService({ db: this.db, now: this.now });
   }
 
   private nowIso(): string {
@@ -3397,6 +3467,7 @@ export class SyncMaterializer {
       try {
         const result = this.applyDocument(documentName, decoded.document, effectiveTimestamp, {
           skipAutomations: true,
+          skipNotifications: true,
         });
         if (result.applied) {
           this.db.exec("COMMIT");
@@ -3451,6 +3522,7 @@ export class SyncMaterializer {
         try {
           const result = this.applyDocument(row.document_name, decoded.document, timestamp, {
             skipAutomations: true,
+            skipNotifications: true,
             skipNoteLinks: true,
           });
           if (result.applied) {
@@ -4297,6 +4369,8 @@ export class SyncMaterializer {
         pick(fields, "latitude", "lat"),
         pick(fields, "longitude", "lon"),
       );
+      const dueDateResult = validateDueDate(pick(fields, "dueDate", "due_date"));
+      const dueDate = dueDateResult.ok ? dueDateResult.value : null;
       const latitude = coordinateResult.ok ? coordinateResult.value.latitude : null;
       const longitude = coordinateResult.ok ? coordinateResult.value.longitude : null;
       const createdAt = timestampValue(pick(fields, "createdAt", "created_at")) ?? timestamp;
@@ -4317,7 +4391,7 @@ export class SyncMaterializer {
           plainString(fields.description) ?? "",
           columnId,
           priority,
-          nullableString(pick(fields, "dueDate", "due_date")) ?? null,
+          dueDate,
           nullableString(pick(fields, "dueTime", "due_time")) ?? null,
           nullableString(pick(fields, "completedAt", "completed_at")) ?? null,
           nullableString(pick(fields, "archivedAt", "archived_at")) ?? null,
@@ -4411,10 +4485,10 @@ export class SyncMaterializer {
         }
       }
       if (has(fields, "dueDate") || has(fields, "due_date")) {
-        const dueDate = nullableString(pick(fields, "dueDate", "due_date"));
-        if (dueDate !== undefined) {
+        const dueDateResult = validateDueDate(pick(fields, "dueDate", "due_date"));
+        if (dueDateResult.ok) {
           sets.push("due_date = ?");
-          values.push(dueDate);
+          values.push(dueDateResult.value);
         }
       }
       if (has(fields, "dueTime") || has(fields, "due_time")) {
@@ -4526,7 +4600,7 @@ export class SyncMaterializer {
     this.syncTaskAssignees(task, doc, timestamp);
     this.syncTaskTags(task, doc, timestamp);
     this.syncTaskChecklists(task, doc, timestamp);
-    this.syncTaskComments(task, doc, timestamp, options);
+    const pendingCommentNotifications = this.syncTaskComments(task, doc, timestamp, options);
     this.syncTaskFieldValues(task, doc, timestamp);
 
     if (!options?.skipAutomations) {
@@ -4630,6 +4704,49 @@ export class SyncMaterializer {
           });
           collect(result);
         }
+      }
+    }
+
+    if (!options?.skipNotifications) {
+      const updatedTask = this.getTask(taskId);
+      const nextAssignedUsers = new Set<string>();
+      if (updatedTask?.responsible_user_id) {
+        nextAssignedUsers.add(updatedTask.responsible_user_id);
+      }
+      const nextAssigneeRows = this.db
+        .prepare("SELECT user_id FROM task_assignees WHERE task_id = ?")
+        .all(taskId) as unknown as { user_id: string }[];
+      for (const row of nextAssigneeRows) {
+        nextAssignedUsers.add(row.user_id);
+      }
+      const fallbackActorId =
+        options?.automationActorId !== undefined
+          ? options.automationActorId
+          : (updatedTask?.created_by ?? task.created_by);
+      const occurrence = automationTransitionId ?? (wasExisting ? "update" : "create");
+      const addedByActor = new Map<string | null, string[]>();
+      for (const assignedUserId of nextAssignedUsers) {
+        if (previousAssignedUsers.has(assignedUserId)) {
+          continue;
+        }
+        const actorId = options?.assignmentWriters?.get(assignedUserId) ?? fallbackActorId;
+        if (assignedUserId === actorId) {
+          continue;
+        }
+        const group = addedByActor.get(actorId) ?? [];
+        group.push(assignedUserId);
+        addedByActor.set(actorId, group);
+      }
+      for (const [actorId, recipientUserIds] of addedByActor) {
+        this.notifications.notifyTaskAssignment({
+          taskId,
+          actorId,
+          recipientUserIds,
+          occurrence,
+        });
+      }
+      for (const comment of pendingCommentNotifications) {
+        this.notifications.notifyCommentCreated(comment);
       }
     }
 
@@ -4818,11 +4935,12 @@ export class SyncMaterializer {
     doc: Y.Doc,
     timestamp: string,
     options?: ApplyDocumentOptions,
-  ): void {
+  ): NotifyCommentCreatedInput[] {
     const array = sharedArray(doc, "comments");
     if (!array) {
-      return;
+      return [];
     }
+    const pendingNotifications: NotifyCommentCreatedInput[] = [];
     const actorFor = (commentId: string): TaskCommentActor | undefined =>
       options?.commentWriters?.get(commentId) ?? options?.commentActor;
     const seen = new Set<string>();
@@ -4896,6 +5014,19 @@ export class SyncMaterializer {
               "edited_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
           )
           .run(id, task.id, authorId, body, mentions, createdAt, editedAt);
+        if (!options?.skipNotifications) {
+          const parsedMentions = parseJsonValue(mentions);
+          const mentionIds = Array.isArray(parsedMentions)
+            ? parsedMentions.filter((entry): entry is string => typeof entry === "string")
+            : [];
+          pendingNotifications.push({
+            taskId: task.id,
+            commentId: id,
+            authorId,
+            mentions: mentionIds,
+            body,
+          });
+        }
       }
       seen.add(id);
     }
@@ -4919,6 +5050,7 @@ export class SyncMaterializer {
       }
       remove.run(row.id, task.id);
     }
+    return pendingNotifications;
   }
 
   private syncTaskFieldValues(task: TaskRow, doc: Y.Doc, timestamp: string): void {

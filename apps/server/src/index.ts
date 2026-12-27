@@ -5,15 +5,21 @@ import { createApp } from "./app";
 import { AutomationsService } from "./automations";
 import { loadServerConfig } from "./config";
 import { openDatabase, runMigrations } from "./db";
+import { createMailerFromEnv, NotificationService } from "./notifications";
 import { ConnectionRegistry, SyncGateway } from "./sync";
 
 const config = loadServerConfig();
 const db = openDatabase(config.databasePath);
 runMigrations(db);
 const registry = new ConnectionRegistry();
-const gateway = new SyncGateway({ db, registry });
+const notificationsService = new NotificationService({
+  db,
+  mailer: createMailerFromEnv(process.env),
+});
+const gateway = new SyncGateway({ db, registry, notifications: notificationsService });
 const app = createApp({
   db,
+  notifications: notificationsService,
   syncAccessRevoker: registry,
   onTaskPlaceChanged: (documentName) => gateway.refreshTaskPlace(documentName),
 });
@@ -29,12 +35,23 @@ const automationSweepTimer = setInterval(() => {
 }, automationSweepIntervalMs);
 automationSweepTimer.unref?.();
 
+const notificationSweepIntervalMs = 60_000;
+const notificationSweepTimer = setInterval(() => {
+  try {
+    notificationsService.runScheduledNotifications();
+  } catch (error) {
+    console.error("notification sweep failed", error instanceof Error ? error.message : error);
+  }
+}, notificationSweepIntervalMs);
+notificationSweepTimer.unref?.();
+
 const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
   console.log(`${APP_NAME} server listening on http://localhost:${info.port}`);
 }) as unknown as HttpServer;
 
 server.on("close", () => {
   clearInterval(automationSweepTimer);
+  clearInterval(notificationSweepTimer);
 });
 
 server.on("upgrade", (request, socket, head) => {

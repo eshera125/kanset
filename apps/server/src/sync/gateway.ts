@@ -6,6 +6,7 @@ import { Hocuspocus } from "@hocuspocus/server";
 import { WebSocketServer } from "ws";
 import * as Y from "yjs";
 import { AuthService, SESSION_COOKIE_NAME } from "../auth";
+import type { NotificationService } from "../notifications/service";
 import {
   canWriteNoteProject,
   parseDocumentName,
@@ -13,6 +14,7 @@ import {
   type SyncDocumentAccessAllowed,
 } from "./acl";
 import {
+  diffTaskAssignedUsers,
   diffTaskComments,
   getChangedNoteProjectTargets,
   isNoteContentTransitionAllowed,
@@ -25,6 +27,7 @@ import {
   readProjectFieldsSnapshot,
   readProjectMetaSnapshot,
   readProjectRolesSnapshot,
+  readTaskAutomationTriggerFields,
   readTaskCommentsSnapshot,
   SyncMaterializer,
   type ApplyDocumentOptions,
@@ -43,6 +46,7 @@ export interface SyncGatewayOptions {
   readonly registry?: ConnectionRegistry;
   readonly persistence?: SyncPersistence;
   readonly materializer?: SyncMaterializer;
+  readonly notifications?: NotificationService;
   readonly debounce?: number;
   readonly maxDebounce?: number;
   readonly path?: string;
@@ -383,6 +387,11 @@ interface PendingWrite {
   readonly noteProjectWriter?: SyncConnectionContext;
 }
 
+interface TaskAutomationWriters {
+  columnWriter?: SyncConnectionContext;
+  completedWriter?: SyncConnectionContext;
+}
+
 export class SyncGateway {
   readonly registry: ConnectionRegistry;
   readonly persistence: SyncPersistence;
@@ -398,6 +407,8 @@ export class SyncGateway {
   private readonly pendingWrites = new Map<string, PendingWrite>();
   private readonly pendingNoteValidationDocs = new Map<string, Y.Doc>();
   private readonly pendingCommentWriters = new Map<string, Map<string, SyncConnectionContext>>();
+  private readonly pendingAssignmentWriters = new Map<string, Map<string, SyncConnectionContext>>();
+  private readonly pendingTaskAutomationWriters = new Map<string, TaskAutomationWriters>();
   private readonly acceptedDocumentStates = new Map<string, Uint8Array>();
   private readonly acceptedProjectMeta = new Map<string, string>();
   private readonly acceptedProjectRoles = new Map<string, string | null>();
@@ -406,13 +417,14 @@ export class SyncGateway {
   private destroyed = false;
 
   constructor(options: SyncGatewayOptions) {
-    const { db, now, registry, persistence, materializer, path, allowedOrigins } = options;
+    const { db, now, registry, persistence, materializer, notifications, path, allowedOrigins } =
+      options;
     this.db = db;
     this.now = now ?? (() => new Date());
     this.authService = new AuthService({ db, now: this.now });
     this.registry = registry ?? new ConnectionRegistry();
     this.persistence = persistence ?? new SqliteSyncPersistence({ db, now: this.now });
-    this.materializer = materializer ?? new SyncMaterializer({ db, now: this.now });
+    this.materializer = materializer ?? new SyncMaterializer({ db, now: this.now, notifications });
     this.path = path ?? "/sync";
     const configuredOrigins =
       allowedOrigins ?? parseAllowedOrigins(process.env.SYNC_ALLOWED_ORIGINS);
@@ -464,6 +476,8 @@ export class SyncGateway {
     await this.flushPendingWrites();
     this.pendingWrites.clear();
     this.pendingCommentWriters.clear();
+    this.pendingAssignmentWriters.clear();
+    this.pendingTaskAutomationWriters.clear();
     this.acceptedDocumentStates.clear();
     this.acceptedProjectMeta.clear();
     this.acceptedProjectRoles.clear();
@@ -889,6 +903,8 @@ export class SyncGateway {
     if (this.pendingWrites.get(documentName) === pending) {
       this.pendingWrites.delete(documentName);
       this.pendingCommentWriters.delete(documentName);
+      this.pendingAssignmentWriters.delete(documentName);
+      this.pendingTaskAutomationWriters.delete(documentName);
     }
   }
 
@@ -1153,6 +1169,51 @@ export class SyncGateway {
         }
       }
 
+      let assignmentWriters: Map<string, string | null> | undefined;
+      let automationActorId = access.userId;
+      if (access.kind === "task") {
+        const recordedAssignments = this.pendingAssignmentWriters.get(documentName);
+        if (recordedAssignments && recordedAssignments.size > 0) {
+          assignmentWriters = new Map<string, string | null>();
+          for (const [assignedUserId, writerCtx] of recordedAssignments) {
+            if (writerCtx.userId) {
+              assignmentWriters.set(assignedUserId, writerCtx.userId);
+            }
+          }
+        }
+        const automationWriters = this.pendingTaskAutomationWriters.get(documentName);
+        if (automationWriters?.columnWriter || automationWriters?.completedWriter) {
+          const mergedTrigger = readTaskAutomationTriggerFields(mergedDoc);
+          let prevColumnId: string | null;
+          let prevCompletedAt: string | null;
+          if (baselineDoc) {
+            const baselineTrigger = readTaskAutomationTriggerFields(baselineDoc);
+            prevColumnId = baselineTrigger.columnId;
+            prevCompletedAt = baselineTrigger.completedAt;
+          } else {
+            const taskRow = this.db
+              .prepare("SELECT column_id, completed_at FROM tasks WHERE id = ?")
+              .get(access.documentId) as
+              { column_id: string | null; completed_at: string | null } | undefined;
+            prevColumnId = taskRow?.column_id ?? null;
+            prevCompletedAt = taskRow?.completed_at ?? null;
+          }
+          const columnChanged = mergedTrigger.columnId !== prevColumnId;
+          const completedChanged = mergedTrigger.completedAt !== prevCompletedAt;
+          const triggerWriter = columnChanged
+            ? automationWriters.columnWriter
+            : completedChanged
+              ? automationWriters.completedWriter
+              : undefined;
+          if (triggerWriter) {
+            const triggerAccess = this.getAuthorizedWriterAccess(documentName, triggerWriter);
+            if (triggerAccess) {
+              automationActorId = triggerAccess.userId;
+            }
+          }
+        }
+      }
+
       const update = Y.encodeStateAsUpdate(mergedDoc);
       const timestamp = this.now().toISOString();
       const applyOptions: ApplyDocumentOptions | undefined =
@@ -1170,8 +1231,9 @@ export class SyncGateway {
             ? {
                 commentActor: this.toCommentActor(access),
                 commentWriters,
+                assignmentWriters,
                 deletableCommentIds,
-                automationActorId: access.userId,
+                automationActorId,
                 automationTransitionId: `yjs:${syncStateChecksum(update)}`,
               }
             : access.kind === "note"
@@ -1492,6 +1554,82 @@ export class SyncGateway {
     }
   }
 
+  private recordTaskAssignmentWriters(
+    payload: BeforeHandleMessagePayload,
+    access: SyncDocumentAccessAllowed,
+  ): void {
+    if (access.kind !== "task" || access.readOnly || !payload.context) {
+      return;
+    }
+    if (!(payload.update instanceof Uint8Array) || !payload.document) {
+      return;
+    }
+    let incomingUpdate: Uint8Array | null;
+    try {
+      incomingUpdate = extractIncomingYjsUpdate(payload.update, payload.documentName);
+    } catch {
+      return;
+    }
+    if (incomingUpdate === null) {
+      return;
+    }
+    const currentState = Y.encodeStateAsUpdate(payload.document);
+    const beforeDoc = new Y.Doc();
+    const afterDoc = new Y.Doc();
+    try {
+      if (currentState.length > 0) {
+        Y.applyUpdate(beforeDoc, currentState);
+        Y.applyUpdate(afterDoc, currentState);
+      }
+      try {
+        Y.applyUpdate(afterDoc, incomingUpdate);
+      } catch {
+        return;
+      }
+      const assignmentDiff = diffTaskAssignedUsers(beforeDoc, afterDoc);
+      if (assignmentDiff.added.length > 0 || assignmentDiff.removed.length > 0) {
+        let map = this.pendingAssignmentWriters.get(payload.documentName);
+        if (!map && assignmentDiff.added.length > 0) {
+          map = new Map<string, SyncConnectionContext>();
+          this.pendingAssignmentWriters.set(payload.documentName, map);
+        }
+        if (map) {
+          for (const userId of assignmentDiff.removed) {
+            map.delete(userId);
+          }
+          for (const userId of assignmentDiff.added) {
+            if (!map.has(userId)) {
+              map.set(userId, payload.context);
+            }
+          }
+          if (map.size === 0) {
+            this.pendingAssignmentWriters.delete(payload.documentName);
+          }
+        }
+      }
+      const beforeTrigger = readTaskAutomationTriggerFields(beforeDoc);
+      const afterTrigger = readTaskAutomationTriggerFields(afterDoc);
+      const columnChanged = beforeTrigger.columnId !== afterTrigger.columnId;
+      const completedChanged = beforeTrigger.completedAt !== afterTrigger.completedAt;
+      if (columnChanged || completedChanged) {
+        let writers = this.pendingTaskAutomationWriters.get(payload.documentName);
+        if (!writers) {
+          writers = {};
+          this.pendingTaskAutomationWriters.set(payload.documentName, writers);
+        }
+        if (columnChanged) {
+          writers.columnWriter = payload.context;
+        }
+        if (completedChanged) {
+          writers.completedWriter = payload.context;
+        }
+      }
+    } finally {
+      beforeDoc.destroy();
+      afterDoc.destroy();
+    }
+  }
+
   private enforceNoteImmutableFields(
     payload: BeforeHandleMessagePayload,
     access: SyncDocumentAccessAllowed,
@@ -1636,6 +1774,7 @@ export class SyncGateway {
       this.enforceProjectWritePermissions(payload, access);
       this.enforceTaskImmutableFields(payload, access);
       this.enforceTaskCommentPermissions(payload, access);
+      this.recordTaskAssignmentWriters(payload, access);
       this.enforceNoteImmutableFields(payload, access);
       return;
     }
@@ -1676,6 +1815,7 @@ export class SyncGateway {
     this.enforceProjectWritePermissions(payload, access);
     this.enforceTaskImmutableFields(payload, access);
     this.enforceTaskCommentPermissions(payload, access);
+    this.recordTaskAssignmentWriters(payload, access);
     this.enforceNoteImmutableFields(payload, access);
   }
 
@@ -1684,6 +1824,8 @@ export class SyncGateway {
     this.pendingNoteValidationDocs.delete(documentName);
     this.pendingWrites.delete(documentName);
     this.pendingCommentWriters.delete(documentName);
+    this.pendingAssignmentWriters.delete(documentName);
+    this.pendingTaskAutomationWriters.delete(documentName);
     this.acceptedDocumentStates.delete(documentName);
     this.acceptedProjectMeta.delete(documentName);
     this.acceptedProjectRoles.delete(documentName);

@@ -38,6 +38,7 @@ import {
 } from "@kanset/shared";
 import { HttpError } from "../errors";
 import { AutomationEngine, type AutomationExecutionResult } from "../automations/engine";
+import { NotificationService } from "../notifications/service";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
 import { SyncMaterializer, type SyncDocumentFromReadModelOptions } from "../sync/materializer";
 import type { SyncAccessRevoker } from "../sync/registry";
@@ -76,6 +77,7 @@ export interface TaskServiceOptions {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
   readonly revoker?: SyncAccessRevoker;
+  readonly notifications?: NotificationService;
 }
 
 export interface CreateColumnInput {
@@ -527,13 +529,19 @@ export class TaskService {
   private readonly revoker?: SyncAccessRevoker;
   private readonly syncMaterializer: SyncMaterializer;
   private readonly automations: AutomationEngine;
+  private readonly notifications: NotificationService;
   private transactionDepth = 0;
 
-  constructor({ db, now, revoker }: TaskServiceOptions) {
+  constructor({ db, now, revoker, notifications }: TaskServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
-    this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
+    this.notifications = notifications ?? new NotificationService({ db, now: this.now });
+    this.syncMaterializer = new SyncMaterializer({
+      db,
+      now: this.now,
+      notifications: this.notifications,
+    });
     this.automations = new AutomationEngine({ db, now: this.now });
   }
 
@@ -2147,6 +2155,16 @@ export class TaskService {
         type: "task_created",
         changes: createdChanges,
       });
+      const assignedUserIds = new Set<string>(onCreate.finalAssigneeIds);
+      if (responsible !== null) {
+        assignedUserIds.add(responsible);
+      }
+      this.notifications.notifyTaskAssignment({
+        taskId,
+        actorId: userId,
+        recipientUserIds: [...assignedUserIds],
+        occurrence: "create",
+      });
       this.syncSnapshotNow(`task:${taskId}`, { createIfMissing: true });
       this.syncAutomationSnapshots(onCreate);
       return this.getTaskDtoOrThrow(userId, taskId);
@@ -2176,6 +2194,7 @@ export class TaskService {
       ) {
         return this.toTaskDto(userId, task);
       }
+      const previousAssignedUsers = this.collectAssignedUsers(taskId, task.responsible_user_id);
       const changes: ActivityChanges = {};
       let nextTitle = task.title;
       let nextDescription = task.description;
@@ -2444,6 +2463,7 @@ export class TaskService {
           userId,
         );
       }
+      this.notifyAddedAssignments(taskId, userId, previousAssignedUsers, activityId);
       this.syncSnapshotNow(`task:${taskId}`, { createIfMissing: true });
       this.syncAutomationSnapshots(automationResult);
       return this.getTaskDtoOrThrow(userId, taskId);
@@ -2480,6 +2500,7 @@ export class TaskService {
         }
         return this.toTaskDto(userId, task);
       }
+      const previousAssignedUsers = this.collectAssignedUsers(taskId, task.responsible_user_id);
       const transitionId =
         idempotencyKey !== undefined ? restTransitionId(idempotencyKey) : undefined;
       automationResult = this.automations.runTaskCompleted({
@@ -2487,6 +2508,12 @@ export class TaskService {
         actorId: userId,
         transitionId,
       });
+      this.notifyAddedAssignments(
+        taskId,
+        userId,
+        previousAssignedUsers,
+        transitionId ?? automationResult.runs[0]?.id ?? "complete",
+      );
       if (idempotencyKey !== undefined) {
         this.recordTaskIdempotencyKey(
           project.workspace_id,
@@ -2517,6 +2544,7 @@ export class TaskService {
       ) {
         return this.toTaskDto(userId, task);
       }
+      const previousAssignedUsers = this.collectAssignedUsers(taskId, task.responsible_user_id);
       const transitionId =
         idempotencyKey !== undefined ? restTransitionId(idempotencyKey) : undefined;
       automationResult = this.automations.runTaskUncompleted({
@@ -2524,6 +2552,12 @@ export class TaskService {
         actorId: userId,
         transitionId,
       });
+      this.notifyAddedAssignments(
+        taskId,
+        userId,
+        previousAssignedUsers,
+        transitionId ?? automationResult.runs[0]?.id ?? "uncomplete",
+      );
       if (idempotencyKey !== undefined) {
         this.recordTaskIdempotencyKey(
           project.workspace_id,
@@ -2539,6 +2573,41 @@ export class TaskService {
     });
     this.revokeAutomationAccess(automationResult);
     return result;
+  }
+
+  private collectAssignedUsers(taskId: string, responsibleUserId: string | null): Set<string> {
+    const users = new Set<string>();
+    if (responsibleUserId !== null) {
+      users.add(responsibleUserId);
+    }
+    for (const assignedUserId of this.loadTaskAssignees(taskId)) {
+      users.add(assignedUserId);
+    }
+    return users;
+  }
+
+  private notifyAddedAssignments(
+    taskId: string,
+    actorId: string,
+    previousAssignedUsers: ReadonlySet<string>,
+    occurrence: string,
+  ): void {
+    const updatedTask = this.getTaskRow(taskId);
+    const finalAssignedUsers = this.collectAssignedUsers(
+      taskId,
+      updatedTask?.responsible_user_id ?? null,
+    );
+    const addedUserIds = [...finalAssignedUsers].filter(
+      (assignedUserId) => !previousAssignedUsers.has(assignedUserId) && assignedUserId !== actorId,
+    );
+    if (addedUserIds.length > 0) {
+      this.notifications.notifyTaskAssignment({
+        taskId,
+        actorId,
+        recipientUserIds: addedUserIds,
+        occurrence,
+      });
+    }
   }
 
   archiveTask(userId: string, taskId: string): TaskDto {
@@ -2963,6 +3032,13 @@ export class TaskService {
           body: { from: null, to: body },
           mentions: { from: [], to: mentions },
         },
+      });
+      this.notifications.notifyCommentCreated({
+        taskId,
+        commentId,
+        authorId: userId,
+        mentions,
+        body,
       });
       return this.toCommentDto(this.getCommentRow(taskId, commentId) as CommentRow);
     });

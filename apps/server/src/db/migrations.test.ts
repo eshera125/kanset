@@ -115,6 +115,9 @@ describe("migration runner", () => {
         "places",
         "calendar_feed_tokens",
         "calendar_subscriptions",
+        "notification_preferences",
+        "notifications",
+        "task_due_reminders",
       ]) {
         expect(tables).toContain(table);
       }
@@ -435,7 +438,54 @@ describe("migration runner", () => {
           "updated_at",
         ]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(13);
+      expect(columnNames(db, "notification_preferences")).toEqual(
+        expect.arrayContaining([
+          "user_id",
+          "in_app_assignment",
+          "email_assignment",
+          "in_app_mention",
+          "email_mention",
+          "in_app_comment",
+          "email_comment",
+          "in_app_due_reminder",
+          "email_due_reminder",
+          "due_reminder_before_minutes",
+          "updated_at",
+        ]),
+      );
+      expect(columnNames(db, "notifications")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "user_id",
+          "workspace_id",
+          "project_id",
+          "task_id",
+          "comment_id",
+          "actor_id",
+          "kind",
+          "title",
+          "body",
+          "data",
+          "in_app",
+          "dedupe_key",
+          "read_at",
+          "email_status",
+          "email_sent_at",
+          "email_error",
+          "created_at",
+        ]),
+      );
+      expect(columnNames(db, "task_due_reminders")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "task_id",
+          "user_id",
+          "reminder_kind",
+          "due_occurrence",
+          "sent_at",
+        ]),
+      );
+      expect(migrations[migrations.length - 1]?.version).toBe(14);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -1586,7 +1636,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([10, 11, 12, 13]);
+      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14]);
       expect(
         db
           .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
@@ -1984,6 +2034,150 @@ describe("migration runner", () => {
       run(db, "DELETE FROM users WHERE id = 'u1'");
       expect(count(db, "SELECT COUNT(*) AS count FROM calendar_feed_tokens")).toBe(0);
       expect(count(db, "SELECT COUNT(*) AS count FROM calendar_subscriptions")).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v14 notification preferences, notifications and due reminders", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u2', 'b@example.com', 'B', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W1', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) " +
+          "VALUES ('w1', 'u1', 'owner')",
+      );
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) " +
+          "VALUES ('w1', 'u2', 'member')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c1', 'w1', 'p1', 'Todo', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t1', 'w1', 'p1', 'KAN-1', 'Task', 'c1', 'u1')",
+      );
+
+      run(db, "INSERT INTO notification_preferences (user_id) VALUES ('u1')");
+      const preferences = db
+        .prepare(
+          "SELECT in_app_assignment, email_assignment, in_app_mention, email_mention, " +
+            "in_app_comment, email_comment, in_app_due_reminder, email_due_reminder, " +
+            "due_reminder_before_minutes FROM notification_preferences WHERE user_id = 'u1'",
+        )
+        .get();
+      expect(preferences).toEqual({
+        in_app_assignment: 0,
+        email_assignment: 0,
+        in_app_mention: 0,
+        email_mention: 0,
+        in_app_comment: 0,
+        email_comment: 0,
+        in_app_due_reminder: 0,
+        email_due_reminder: 0,
+        due_reminder_before_minutes: 60,
+      });
+      expect(() =>
+        run(
+          db,
+          "UPDATE notification_preferences SET due_reminder_before_minutes = 43201 " +
+            "WHERE user_id = 'u1'",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(db, "UPDATE notification_preferences SET in_app_assignment = 2 WHERE user_id = 'u1'"),
+      ).toThrow();
+
+      run(
+        db,
+        "INSERT INTO notifications (id, user_id, workspace_id, project_id, task_id, actor_id, " +
+          "kind, title, body, dedupe_key) VALUES ('n1', 'u1', 'w1', 'p1', 't1', 'u2', " +
+          "'assignment', 'Assigned', 'Body', 'assignment:1')",
+      );
+      expect(
+        db
+          .prepare("SELECT in_app, data, email_status, read_at FROM notifications WHERE id = 'n1'")
+          .get(),
+      ).toEqual({ in_app: 1, data: "{}", email_status: null, read_at: null });
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO notifications (id, user_id, workspace_id, kind, title, body, dedupe_key) " +
+            "VALUES ('n1-dup', 'u1', 'w1', 'assignment', 'T', 'B', 'assignment:1')",
+        ),
+      ).toThrow(/UNIQUE constraint failed/);
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO notifications (id, user_id, workspace_id, kind, title, body, dedupe_key) " +
+            "VALUES ('n-bad-kind', 'u1', 'w1', 'bogus', 'T', 'B', 'bad-kind')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO notifications (id, user_id, workspace_id, kind, title, body, dedupe_key, " +
+            "email_status) VALUES ('n-bad-status', 'u1', 'w1', 'comment', 'T', 'B', " +
+            "'bad-status', 'bogus')",
+        ),
+      ).toThrow();
+
+      run(
+        db,
+        "INSERT INTO task_due_reminders (id, task_id, user_id, reminder_kind, due_occurrence) " +
+          "VALUES ('r1', 't1', 'u1', 'before', '2026-05-01T00:00:00.000Z')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO task_due_reminders (id, task_id, user_id, reminder_kind, due_occurrence) " +
+            "VALUES ('r2', 't1', 'u1', 'before', '2026-05-01T00:00:00.000Z')",
+        ),
+      ).toThrow(/UNIQUE constraint failed/);
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO task_due_reminders (id, task_id, user_id, reminder_kind, due_occurrence) " +
+            "VALUES ('r3', 't1', 'u1', 'bogus', '2026-05-02T00:00:00.000Z')",
+        ),
+      ).toThrow();
+
+      run(db, "DELETE FROM tasks WHERE id = 't1'");
+      expect(db.prepare("SELECT task_id FROM notifications WHERE id = 'n1'").get()).toEqual({
+        task_id: null,
+      });
+      expect(count(db, "SELECT COUNT(*) AS count FROM task_due_reminders")).toBe(0);
+
+      run(db, "UPDATE workspaces SET owner_id = 'u2' WHERE id = 'w1'");
+      run(db, "DELETE FROM users WHERE id = 'u1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM notifications WHERE user_id = 'u1'")).toBe(0);
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM notification_preferences WHERE user_id = 'u1'"),
+      ).toBe(0);
     } finally {
       db.close();
     }
