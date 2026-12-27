@@ -42,6 +42,7 @@ import {
   canManageProjectFields as hasManageFieldsPermission,
   canManageWorkspaceFields,
 } from "../lib/fields";
+import { decideNoteNavigationGuard } from "../lib/notes";
 import {
   buildBoardParams,
   buildPaginationParams,
@@ -68,16 +69,18 @@ import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
 import { FieldSettingsPanel } from "./FieldSettingsPanel";
 import { NewTaskModal } from "./NewTaskModal";
+import { NotesPanel } from "./NotesPanel";
 import { SavedViewDialog, type SavedViewDialogData } from "./SavedViewDialog";
 import { TableView } from "./TableView";
 import { WallpaperPanel } from "./WallpaperPanel";
 
-type WorkspaceTab = "board" | "table" | "calendar";
+type WorkspaceTab = "board" | "table" | "calendar" | "notes";
 
 const WORKSPACE_TABS: readonly { value: WorkspaceTab; label: string }[] = [
   { value: "board", label: "Доска" },
   { value: "table", label: "Таблица" },
   { value: "calendar", label: "Календарь" },
+  { value: "notes", label: "Заметки" },
 ];
 
 interface ProjectWorkspaceProps {
@@ -87,6 +90,8 @@ interface ProjectWorkspaceProps {
   refreshToken: number;
   theme?: ResolvedTheme;
   onOpenTask: (taskId: string) => void;
+  onOpenProject?: (projectId: string, options?: { readonly discardConfirmed?: boolean }) => void;
+  onNotesDirtyChange?: (dirty: boolean, noteId?: string | null) => void;
   onProjectUpdated?: (project: ProjectDto) => void;
 }
 
@@ -103,6 +108,8 @@ export function ProjectWorkspace({
   refreshToken,
   theme = "dark",
   onOpenTask,
+  onOpenProject,
+  onNotesDirtyChange,
   onProjectUpdated,
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
@@ -155,6 +162,14 @@ export function ProjectWorkspace({
   const [calendarLoaded, setCalendarLoaded] = useState(false);
   const [calendarError, setCalendarError] = useState<string | null>(null);
   const calendarScopeKeyRef = useRef<string | null>(null);
+  const notesDirtyRef = useRef(false);
+  const handleNotesDirtyChange = useCallback(
+    (dirty: boolean, noteId: string | null = null) => {
+      notesDirtyRef.current = dirty;
+      onNotesDirtyChange?.(dirty, noteId);
+    },
+    [onNotesDirtyChange],
+  );
   const [localRefresh, setLocalRefresh] = useState(0);
   const [actionError, setActionError] = useState<string | null>(null);
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
@@ -532,11 +547,33 @@ export function ProjectWorkspace({
     setActionError(null);
   };
 
-  const switchTab = (nextTab: WorkspaceTab) => {
+  const switchTab = (nextTab: WorkspaceTab): boolean => {
+    if (nextTab === tab) {
+      return false;
+    }
+    if (tab === "notes") {
+      const decision = decideNoteNavigationGuard({
+        isDirty: notesDirtyRef.current,
+        switchesEditorHost: true,
+      });
+      if (decision === "confirm_required") {
+        const confirmed = window.confirm("Есть несохранённые изменения. Переключить вкладку?");
+        if (
+          decideNoteNavigationGuard({
+            isDirty: notesDirtyRef.current,
+            switchesEditorHost: true,
+            confirmedDiscard: confirmed,
+          }) === "blocked_dirty"
+        ) {
+          return false;
+        }
+      }
+    }
     setTab(nextTab);
     if (activeView && activeView.kind !== nextTab) {
       setActiveView(null);
     }
+    return true;
   };
 
   const togglePin = async () => {
@@ -868,8 +905,34 @@ export function ProjectWorkspace({
     onOpenTask(task.id);
   };
 
+  const knownProjectTasks = useMemo(() => {
+    const map = new Map<string, TaskDto>();
+    if (board) {
+      for (const group of board.columns) {
+        for (const task of group.tasks) {
+          map.set(task.id, task);
+        }
+      }
+    }
+    if (multiBoardTasks) {
+      for (const task of multiBoardTasks) {
+        map.set(task.id, task);
+      }
+    }
+    if (tableResult) {
+      for (const task of tableResult.tasks) {
+        map.set(task.id, task);
+      }
+    }
+    for (const task of calendarTasks) {
+      map.set(task.id, task);
+    }
+    return [...map.values()];
+  }, [board, multiBoardTasks, tableResult, calendarTasks]);
+
   const dialogInitialName = dialogMode === "edit" && activeView ? activeView.name : "";
-  const dialogInitialKind: ViewKind = dialogMode === "edit" && activeView ? activeView.kind : tab;
+  const dialogInitialKind: ViewKind =
+    dialogMode === "edit" && activeView ? activeView.kind : tab === "notes" ? "board" : tab;
   const dialogInitialScope: "project" | "workspace" =
     dialogMode === "edit" && activeView && activeView.scopeKind === "workspace"
       ? "workspace"
@@ -960,7 +1023,9 @@ export function ProjectWorkspace({
     if (!nextTab) {
       return;
     }
-    switchTab(nextTab.value);
+    if (!switchTab(nextTab.value)) {
+      return;
+    }
     const target = event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(
       `button[role="tab"][data-tab="${nextTab.value}"]`,
     );
@@ -1054,7 +1119,7 @@ export function ProjectWorkspace({
         <button
           type="button"
           className="ghost small"
-          disabled={tab === "calendar"}
+          disabled={tab === "calendar" || tab === "notes"}
           title={
             tab === "calendar" ? "Сохранение календарных представлений пока недоступно." : undefined
           }
@@ -1379,6 +1444,20 @@ export function ProjectWorkspace({
     </>
   );
 
+  const renderNotes = () => (
+    <NotesPanel
+      workspace={workspace}
+      projectId={project.id}
+      projectPermissions={permissions}
+      projects={projectList}
+      tasks={knownProjectTasks}
+      currentUserId={permissions?.userId ?? ""}
+      onOpenTask={onOpenTask}
+      onOpenProject={onOpenProject}
+      onDirtyChange={handleNotesDirtyChange}
+    />
+  );
+
   const calendarMatchesScope = calendarTasksScopeKey === activeCalendarScopeKey;
 
   const renderCalendar = () => (
@@ -1529,14 +1608,20 @@ export function ProjectWorkspace({
               </button>
             </div>
           ) : null}
-          {renderViewsBar()}
+          {tab !== "notes" ? renderViewsBar() : null}
           <div
             role="tabpanel"
             id="workspace-tabpanel"
             aria-labelledby={`workspace-tab-${tab}`}
             className="tab-panel"
           >
-            {tab === "board" ? renderBoard() : tab === "table" ? renderTable() : renderCalendar()}
+            {tab === "board"
+              ? renderBoard()
+              : tab === "table"
+                ? renderTable()
+                : tab === "calendar"
+                  ? renderCalendar()
+                  : renderNotes()}
           </div>
         </>
       )}

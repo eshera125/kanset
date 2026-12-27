@@ -17,6 +17,7 @@ import type {
   CreateChecklistRequest,
   CreateCommentRequest,
   CreateFieldRequest,
+  CreateNoteRequest,
   CreateProjectRequest,
   CreateSavedViewRequest,
   CreateTaskRequest,
@@ -26,6 +27,11 @@ import type {
   FieldDefinitionResponse,
   LoginRequest,
   MeResponse,
+  NoteDto,
+  NoteLinkDto,
+  NoteLinksResponse,
+  NoteListResponse,
+  NoteResponse,
   OnDropRuleDto,
   OnDropRuleInput,
   OnDropRuleListResponse,
@@ -59,6 +65,7 @@ import type {
   TransferRuleResponse,
   UpdateChecklistItemRequest,
   UpdateFieldRequest,
+  UpdateNoteRequest,
   UpdateProjectRequest,
   UpdateSavedViewRequest,
   UpdateTaskRequest,
@@ -414,6 +421,39 @@ export const api = {
     request<AutomationRunListResponse>(`/api/projects/${segment(projectId)}/automations/runs`, {
       query,
     }),
+
+  listWorkspaceNotes: (workspaceId: string, query?: URLSearchParams): Promise<NoteListResponse> =>
+    request<NoteListResponse>(
+      `/api/workspaces/${segment(workspaceId)}/notes`,
+      query && query.toString().length > 0 ? { query } : {},
+    ),
+  createWorkspaceNote: (workspaceId: string, input: CreateNoteRequest): Promise<NoteDto> =>
+    ok<NoteResponse>(`/api/workspaces/${segment(workspaceId)}/notes`, input).then(
+      (res) => res.note,
+    ),
+  listProjectNotes: (projectId: string, query?: URLSearchParams): Promise<NoteListResponse> =>
+    request<NoteListResponse>(
+      `/api/projects/${segment(projectId)}/notes`,
+      query && query.toString().length > 0 ? { query } : {},
+    ),
+  createProjectNote: (projectId: string, input: CreateNoteRequest): Promise<NoteDto> =>
+    ok<NoteResponse>(`/api/projects/${segment(projectId)}/notes`, input).then((res) => res.note),
+  getNote: (noteId: string): Promise<NoteDto> =>
+    request<NoteResponse>(`/api/notes/${segment(noteId)}`).then((res) => res.note),
+  updateNote: (noteId: string, input: UpdateNoteRequest): Promise<NoteDto> =>
+    patch<NoteResponse>(`/api/notes/${segment(noteId)}`, input).then((res) => res.note),
+  deleteNote: (noteId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/notes/${segment(noteId)}`).then(() => undefined),
+  getNoteLinks: (noteId: string): Promise<NoteLinkDto[]> =>
+    request<NoteLinksResponse>(`/api/notes/${segment(noteId)}/links`).then((res) => res.links),
+  getNoteBacklinks: (noteId: string): Promise<NoteLinkDto[]> =>
+    request<NoteLinksResponse>(`/api/notes/${segment(noteId)}/backlinks`).then((res) => res.links),
+  getTaskBacklinks: (taskId: string): Promise<NoteLinkDto[]> =>
+    request<NoteLinksResponse>(`/api/tasks/${segment(taskId)}/backlinks`).then((res) => res.links),
+  getProjectBacklinks: (projectId: string): Promise<NoteLinkDto[]> =>
+    request<NoteLinksResponse>(`/api/projects/${segment(projectId)}/backlinks`).then(
+      (res) => res.links,
+    ),
 
   myTasks: (query: URLSearchParams): Promise<TaskListResponse> =>
     request<TaskListResponse>("/api/me/tasks", { query }),

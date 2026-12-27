@@ -5,6 +5,8 @@ import {
   type ChecklistDto,
   type ColumnDto,
   type CommentDto,
+  type NoteDto,
+  type NoteLinkDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
   type TagDto,
@@ -27,6 +29,7 @@ import {
 } from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { activityLabel, formatDateTime, summarizeActivityChanges } from "../lib/format";
+import { backlinkLabel, groupBacklinks } from "../lib/notes";
 import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/view-utils";
 import { FieldChips } from "./FieldChips";
@@ -37,6 +40,7 @@ interface TaskPanelProps {
   onClose: () => void;
   onChanged: () => void;
   onOpenTask: (taskId: string) => void;
+  onOpenNote?: (noteId: string) => void;
 }
 
 interface TaskDraft {
@@ -78,7 +82,14 @@ const toDraft = (task: TaskDto): TaskDraft => ({
   parentId: task.parentId ?? "",
 });
 
-export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: TaskPanelProps) {
+export function TaskPanel({
+  taskId,
+  userId,
+  onClose,
+  onChanged,
+  onOpenTask,
+  onOpenNote,
+}: TaskPanelProps) {
   const [task, setTask] = useState<TaskDto | null>(null);
   const [draft, setDraft] = useState<TaskDraft>(createEmptyDraft);
   const [loadLoading, setLoadLoading] = useState(true);
@@ -102,6 +113,8 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
   const [fieldErrors, setFieldErrors] = useState<Record<string, string | null>>({});
   const [activity, setActivity] = useState<ActivityEventDto[]>([]);
   const [activityError, setActivityError] = useState<string | null>(null);
+  const [noteBacklinks, setNoteBacklinks] = useState<NoteLinkDto[]>([]);
+  const [backlinkNotes, setBacklinkNotes] = useState<Record<string, NoteDto>>({});
   const [metaVersion, setMetaVersion] = useState(0);
   const [commentsVersion, setCommentsVersion] = useState(0);
   const [activityVersion, setActivityVersion] = useState(0);
@@ -165,6 +178,8 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
     setCommentsError(null);
     setActivity([]);
     setActivityError(null);
+    setNoteBacklinks([]);
+    setBacklinkNotes({});
     setFieldSettings([]);
     setFieldValues({});
     setFieldDrafts({});
@@ -357,6 +372,61 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
       cancelled = true;
     };
   }, [taskId, activityVersion]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getTaskBacklinks(taskId)
+      .then((links) => {
+        if (!cancelled) {
+          setNoteBacklinks(links);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setNoteBacklinks([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [taskId, metaVersion]);
+
+  useEffect(() => {
+    const missing = [...new Set(noteBacklinks.map((link) => link.sourceNoteId))].filter(
+      (sourceId) => backlinkNotes[sourceId] === undefined,
+    );
+    if (missing.length === 0) {
+      return;
+    }
+    let cancelled = false;
+    Promise.all(
+      missing.map((sourceId) =>
+        api
+          .getNote(sourceId)
+          .then((note) => [sourceId, note] as const)
+          .catch(() => null),
+      ),
+    ).then((results) => {
+      if (cancelled) {
+        return;
+      }
+      const loaded = results.filter((entry): entry is readonly [string, NoteDto] => entry !== null);
+      if (loaded.length === 0) {
+        return;
+      }
+      setBacklinkNotes((current) => {
+        const next = { ...current };
+        for (const [sourceId, note] of loaded) {
+          next[sourceId] = note;
+        }
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [noteBacklinks, backlinkNotes]);
 
   const flags = task ? resolveTaskFlags(permissions, task, userId) : null;
   const canEdit = flags?.edit_tasks ?? false;
@@ -1465,6 +1535,37 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
                 </div>
               ) : null}
             </section>
+
+            {noteBacklinks.length > 0 ? (
+              <section className="panel-section">
+                <h3>Упоминания в заметках</h3>
+                <ul className="note-backlink-list">
+                  {groupBacklinks(noteBacklinks).map((group) => {
+                    const source = backlinkNotes[group.sourceNoteId];
+                    const sourceLabel =
+                      source?.title ?? `Заметка ${group.sourceNoteId.slice(0, 8)}`;
+                    return (
+                      <li key={group.sourceNoteId} className="note-backlink-group">
+                        {onOpenNote ? (
+                          <button
+                            type="button"
+                            className="link-button"
+                            onClick={() => onOpenNote?.(group.sourceNoteId)}
+                          >
+                            {sourceLabel}
+                          </button>
+                        ) : (
+                          <span>{sourceLabel}</span>
+                        )}
+                        <span className="muted small">
+                          {group.links.map((link) => backlinkLabel(link)).join(", ")}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            ) : null}
 
             <section className="panel-section">
               <h3>Комментарии</h3>

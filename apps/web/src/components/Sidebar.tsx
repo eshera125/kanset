@@ -27,8 +27,9 @@ interface SidebarProps {
   selectedProjectId: string | null;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
-  navMode: "project" | "my-tasks";
+  navMode: "project" | "my-tasks" | "notes";
   onSelectMyTasks: () => void;
+  onSelectNotes: () => void;
   onLogout: () => void;
   open?: boolean;
   onClose?: () => void;
@@ -56,6 +57,7 @@ export function Sidebar({
   onCreateProject,
   navMode,
   onSelectMyTasks,
+  onSelectNotes,
   onLogout,
   open = false,
   onClose,
@@ -294,9 +296,18 @@ export function Sidebar({
         >
           <span className="item-title">Мои задачи</span>
         </button>
+        {selectedWorkspace?.kind === "team" ? (
+          <button
+            type="button"
+            className={`sidebar-item ${navMode === "notes" ? "active" : ""}`}
+            onClick={onSelectNotes}
+          >
+            <span className="item-title">Заметки</span>
+          </button>
+        ) : null}
         {selectedWorkspace?.kind === "personal" ? (
           <p className="muted small">
-            Личное пространство не поддерживает доски и задачи в этом этапе.
+            Личное пространство не поддерживает доски, задачи и заметки в этом этапе.
           </p>
         ) : null}
       </nav>

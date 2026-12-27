@@ -35,6 +35,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   project_prefix_invalid: "Префикс должен начинаться с буквы и содержать буквы и цифры.",
   prefix_taken: "Такой префикс уже используется в пространстве.",
   task_not_found: "Задача не найдена или недоступна.",
+  note_not_found: "Заметка не найдена или недоступна.",
   view_not_found: "Представление не найдено или недоступно.",
   column_not_found: "Колонка не найдена.",
   column_in_use: "Колонка не пуста.",

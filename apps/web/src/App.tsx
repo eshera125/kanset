@@ -3,6 +3,7 @@ import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { api } from "./api";
 import { AuthScreen } from "./components/AuthScreen";
 import { MyTasksView } from "./components/MyTasksView";
+import { NotesPanel } from "./components/NotesPanel";
 import { PersonalNotice } from "./components/PersonalNotice";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { Sidebar } from "./components/Sidebar";
@@ -11,6 +12,12 @@ import { ThemeSwitcher } from "./components/ThemeSwitcher";
 import { errorMessage } from "./lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "./lib/escape-stack";
 import { attachFocusTrap } from "./lib/focus-trap";
+import {
+  decideNoteNavigationGuard,
+  resolveCreateWorkspaceTransition,
+  resolveOpenNoteFromTaskTransition,
+  type NoteFocusRequest,
+} from "./lib/notes";
 import { isBrowserOffline, resolveBootFailure } from "./lib/offline";
 import {
   applyTheme,
@@ -53,7 +60,7 @@ const removeStored = (key: string): void => {
   }
 };
 
-type NavMode = "project" | "my-tasks";
+type NavMode = "project" | "my-tasks" | "notes";
 
 export function App() {
   const [booting, setBooting] = useState(true);
@@ -71,6 +78,7 @@ export function App() {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [navMode, setNavMode] = useState<NavMode>("project");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [notesFocus, setNotesFocus] = useState<NoteFocusRequest | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -84,6 +92,45 @@ export function App() {
   const syncClientRef = useRef<SyncClient | null>(null);
   const sidebarToggleRef = useRef<HTMLButtonElement | null>(null);
   const sidebarRef = useRef<HTMLElement | null>(null);
+  const notesFocusNonceRef = useRef(0);
+  const notesDirtyRef = useRef<{ dirty: boolean; noteId: string | null }>({
+    dirty: false,
+    noteId: null,
+  });
+
+  const handleNotesDirtyChange = useCallback((dirty: boolean, noteId: string | null = null) => {
+    notesDirtyRef.current = { dirty, noteId };
+  }, []);
+
+  const confirmLeaveNotes = useCallback(
+    (
+      switchesEditorHost: boolean,
+      message: string,
+      options?: { readonly discardConfirmed?: boolean; readonly targetNoteId?: string | null },
+    ): boolean => {
+      const decision = decideNoteNavigationGuard({
+        isDirty: notesDirtyRef.current.dirty,
+        switchesEditorHost,
+        activeNoteId: notesDirtyRef.current.noteId,
+        targetNoteId: options?.targetNoteId ?? null,
+        confirmedDiscard: options?.discardConfirmed,
+      });
+      if (decision === "confirm_required") {
+        const confirmed = window.confirm(message);
+        return (
+          decideNoteNavigationGuard({
+            isDirty: notesDirtyRef.current.dirty,
+            switchesEditorHost,
+            activeNoteId: notesDirtyRef.current.noteId,
+            targetNoteId: options?.targetNoteId ?? null,
+            confirmedDiscard: confirmed,
+          }) !== "blocked_dirty"
+        );
+      }
+      return decision !== "blocked_dirty";
+    },
+    [],
+  );
 
   useEffect(() => {
     applyTheme(resolvedTheme);
@@ -337,6 +384,9 @@ export function App() {
   };
 
   const handleLogout = async () => {
+    if (!confirmLeaveNotes(true, "Есть несохранённые изменения. Выйти из аккаунта?")) {
+      return;
+    }
     try {
       await api.logout();
     } catch {
@@ -359,29 +409,60 @@ export function App() {
     setProjectsError(null);
     setSelectedProjectId(null);
     setSelectedTaskId(null);
+    setNotesFocus(null);
+    notesDirtyRef.current = { dirty: false, noteId: null };
     setNavMode("project");
     setSidebarOpen(false);
     removeStored(SELECTED_WORKSPACE_KEY);
   };
 
   const handleSelectWorkspace = (workspaceId: string) => {
+    const switchesHost = workspaceId !== selectedWorkspaceId || navMode !== "project";
+    if (
+      switchesHost &&
+      !confirmLeaveNotes(true, "Есть несохранённые изменения. Сменить пространство?")
+    ) {
+      return;
+    }
     setSelectedWorkspaceId(workspaceId);
     setSelectedTaskId(null);
+    setNotesFocus(null);
     setNavMode("project");
     setSidebarOpen(false);
   };
 
   const handleCreateWorkspace = async (name: string) => {
+    const transition = resolveCreateWorkspaceTransition({
+      isDirty: notesDirtyRef.current.dirty,
+      confirmDiscard: (message) => window.confirm(message),
+    });
+    if (transition === "blocked") {
+      return;
+    }
     const workspace = await api.createWorkspace({ name });
     await loadWorkspaces(workspace.id);
     setNavMode("project");
     setSelectedTaskId(null);
+    setNotesFocus(null);
   };
 
-  const handleSelectProject = (projectId: string) => {
+  const handleSelectProject = (
+    projectId: string,
+    options?: { readonly discardConfirmed?: boolean },
+  ) => {
+    const switchesHost = navMode !== "project" || selectedProjectId !== projectId;
+    if (
+      switchesHost &&
+      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к проекту?", {
+        discardConfirmed: options?.discardConfirmed,
+      })
+    ) {
+      return;
+    }
     setSelectedProjectId(projectId);
     setNavMode("project");
     setSelectedTaskId(null);
+    setNotesFocus(null);
     setSidebarOpen(false);
   };
 
@@ -404,13 +485,60 @@ export function App() {
   };
 
   const handleSelectMyTasks = () => {
+    const switchesHost = navMode !== "my-tasks";
+    if (
+      switchesHost &&
+      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к задачам?")
+    ) {
+      return;
+    }
     setNavMode("my-tasks");
     setSelectedTaskId(null);
+    setNotesFocus(null);
+    setSidebarOpen(false);
+  };
+
+  const handleSelectNotes = () => {
+    const switchesHost = navMode !== "notes";
+    if (
+      switchesHost &&
+      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к заметкам пространства?")
+    ) {
+      return;
+    }
+    setNavMode("notes");
+    setSelectedTaskId(null);
+    setNotesFocus(null);
     setSidebarOpen(false);
   };
 
   const handleOpenTask = (taskId: string) => {
     setSelectedTaskId(taskId);
+  };
+
+  const handleOpenNoteFromTask = (noteId: string) => {
+    const action = resolveOpenNoteFromTaskTransition({
+      workspaceKind: selectedWorkspace?.kind ?? null,
+      navMode,
+      noteId,
+      lastNonce: notesFocusNonceRef.current,
+      isDirty: notesDirtyRef.current.dirty,
+      activeNoteId: notesDirtyRef.current.noteId,
+      confirmDiscard: (message) => window.confirm(message),
+    });
+    if (action.kind === "ignore" || action.kind === "blocked") {
+      return;
+    }
+    if (action.kind === "stay_close_task") {
+      setSelectedTaskId(null);
+      setSidebarOpen(false);
+      return;
+    }
+    notesFocusNonceRef.current = action.focus.nonce;
+    setNavMode("notes");
+    setSelectedTaskId(null);
+    setNotesFocus(action.focus);
+    setSidebarOpen(false);
   };
 
   const handleTaskChanged = () => {
@@ -493,6 +621,45 @@ export function App() {
   }
 
   const renderMain = () => {
+    if (navMode === "notes") {
+      if (!selectedWorkspace) {
+        return (
+          <div className="state-wrap">
+            <div className="state-card">Выберите пространство.</div>
+          </div>
+        );
+      }
+      if (selectedWorkspace.kind === "personal") {
+        return (
+          <PersonalNotice
+            workspace={selectedWorkspace}
+            teamWorkspaces={teamWorkspaces}
+            onSelectWorkspace={handleSelectWorkspace}
+            heading="Заметки"
+          />
+        );
+      }
+      return (
+        <section className="project-workspace notes-workspace">
+          <header className="topbar">
+            <div>
+              <p className="breadcrumb">{selectedWorkspace.name}</p>
+              <h1 className="project-title">Заметки</h1>
+            </div>
+          </header>
+          <NotesPanel
+            workspace={selectedWorkspace}
+            projects={projects}
+            currentUserId={user.id}
+            initialNoteFocus={notesFocus}
+            onManualNoteSelect={() => setNotesFocus(null)}
+            onOpenTask={handleOpenTask}
+            onOpenProject={handleSelectProject}
+            onDirtyChange={handleNotesDirtyChange}
+          />
+        </section>
+      );
+    }
     if (navMode === "my-tasks") {
       if (!selectedWorkspace) {
         return (
@@ -566,6 +733,8 @@ export function App() {
         refreshToken={refreshToken}
         theme={resolvedTheme}
         onOpenTask={handleOpenTask}
+        onOpenProject={handleSelectProject}
+        onNotesDirtyChange={handleNotesDirtyChange}
         onProjectUpdated={handleProjectUpdated}
       />
     );
@@ -615,6 +784,7 @@ export function App() {
         navMode={navMode}
         syncStatus={syncStatus}
         onSelectMyTasks={handleSelectMyTasks}
+        onSelectNotes={handleSelectNotes}
         onLogout={() => {
           void handleLogout();
         }}
@@ -635,6 +805,7 @@ export function App() {
           onClose={() => setSelectedTaskId(null)}
           onChanged={handleTaskChanged}
           onOpenTask={handleOpenTask}
+          onOpenNote={handleOpenNoteFromTask}
         />
       ) : null}
     </div>
