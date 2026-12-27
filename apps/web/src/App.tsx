@@ -36,7 +36,13 @@ import {
   writeThemePreference,
   type ThemePreference,
 } from "./lib/theme";
-import { readWallpaperHidden, wallpaperBackground, writeWallpaperHidden } from "./lib/wallpapers";
+import {
+  readWallpaperHidden,
+  resolveActiveUploadWallpaperUrl,
+  wallpaperBackground,
+  wallpaperUploadBackground,
+  writeWallpaperHidden,
+} from "./lib/wallpapers";
 import { SyncClient, type SyncStatus } from "./sync/client";
 import { projectDocumentName } from "./sync/documents";
 
@@ -98,6 +104,8 @@ export function App() {
   );
   const [systemDark, setSystemDark] = useState<boolean>(() => systemPrefersDark());
   const [hideWallpaper, setHideWallpaper] = useState<boolean>(() => readWallpaperHidden());
+  const [failedWallpaperUrl, setFailedWallpaperUrl] = useState<string | null>(null);
+  const [wallpaperChecksums, setWallpaperChecksums] = useState<Record<string, string>>({});
   const resolvedTheme = resolveTheme(themePreference, systemDark);
   const authTokenRef = useRef<string | null>(null);
   const syncClientRef = useRef<SyncClient | null>(null);
@@ -372,9 +380,48 @@ export function App() {
 
   const selectedWorkspace = workspaces.find((item) => item.id === selectedWorkspaceId) ?? null;
   const selectedProject = projects.find((item) => item.id === selectedProjectId) ?? null;
+  const uploadWallpaperUrl = resolveActiveUploadWallpaperUrl({
+    projectId: selectedProject?.id,
+    background: selectedProject?.background,
+    checksum: selectedProject ? (wallpaperChecksums[selectedProject.id] ?? null) : null,
+    hideWallpaper: hideWallpaper || navMode !== "project",
+  });
+
+  useEffect(() => {
+    if (!uploadWallpaperUrl || hideWallpaper) {
+      return;
+    }
+    let cancelled = false;
+    const image = new Image();
+    image.onload = () => {
+      if (!cancelled) {
+        setFailedWallpaperUrl((current) => (current === uploadWallpaperUrl ? null : current));
+      }
+    };
+    image.onerror = () => {
+      if (!cancelled) {
+        setFailedWallpaperUrl(uploadWallpaperUrl);
+      }
+    };
+    image.src = uploadWallpaperUrl;
+    return () => {
+      cancelled = true;
+      image.onload = null;
+      image.onerror = null;
+    };
+  }, [uploadWallpaperUrl, hideWallpaper]);
+
+  const presetWallpaperImage =
+    navMode === "project" && selectedProject
+      ? wallpaperBackground(selectedProject.background, resolvedTheme)
+      : undefined;
+  const uploadBackground =
+    uploadWallpaperUrl && failedWallpaperUrl !== uploadWallpaperUrl
+      ? wallpaperUploadBackground(uploadWallpaperUrl, resolvedTheme)
+      : undefined;
   const wallpaperImage =
     navMode === "project" && selectedProject && !hideWallpaper
-      ? wallpaperBackground(selectedProject.background, resolvedTheme)
+      ? (presetWallpaperImage ?? uploadBackground)
       : undefined;
   const teamWorkspaces = workspaces.filter((item) => item.kind === "team");
 
@@ -427,6 +474,8 @@ export function App() {
     setProjects([]);
     setProjectsError(null);
     setSelectedProjectId(null);
+    setFailedWallpaperUrl(null);
+    setWallpaperChecksums({});
     setSelectedTaskId(null);
     setNotesFocus(null);
     notesDirtyRef.current = { dirty: false, noteId: null };
@@ -490,10 +539,26 @@ export function App() {
     setSidebarOpen(false);
   };
 
-  const handleProjectUpdated = (updated: ProjectDto) => {
+  const handleProjectUpdated = (
+    updated: ProjectDto,
+    options?: { readonly wallpaperChecksum?: string | null },
+  ) => {
     setProjects((current) =>
       current.map((project) => (project.id === updated.id ? updated : project)),
     );
+    if (options && "wallpaperChecksum" in options) {
+      setWallpaperChecksums((current) => {
+        if (options.wallpaperChecksum) {
+          return { ...current, [updated.id]: options.wallpaperChecksum };
+        }
+        if (!(updated.id in current)) {
+          return current;
+        }
+        const next = { ...current };
+        delete next[updated.id];
+        return next;
+      });
+    }
   };
 
   const handleCreateProject = async (name: string, prefix: string | undefined) => {
@@ -891,6 +956,7 @@ export function App() {
         workspace={selectedWorkspace}
         refreshToken={refreshToken}
         theme={resolvedTheme}
+        wallpaperChecksum={wallpaperChecksums[selectedProject.id] ?? null}
         onOpenTask={handleOpenTask}
         onOpenProject={handleSelectProject}
         onNotesDirtyChange={handleNotesDirtyChange}

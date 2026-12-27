@@ -1,11 +1,16 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  isProjectWallpaperMime,
   makeProjectPermissionFlags,
+  makeProjectWallpaperMarker,
+  parseProjectWallpaperUploadMarker,
   PROJECT_PERMISSION_FLAGS,
   PROJECT_PREFIX_MAX_LENGTH,
   PROJECT_PRESET_FLAGS,
   PROJECT_ROLE_PRESETS,
+  PROJECT_WALLPAPER_MAX_SIZE_BYTES,
+  projectWallpaperUrl,
   validateGroupId,
   validateProjectBackground,
   validateProjectBoardSettings,
@@ -26,18 +31,29 @@ import {
   type ProjectPermissionsDto,
   type ProjectRoleDto,
   type ProjectRolePreset,
+  type ProjectWallpaperDto,
+  type ProjectWallpaperMimeType,
+  type ProjectWallpaperResponse,
   type ValidationResult,
   type WorkspaceRole,
 } from "@kanset/shared";
+import { loadWallpapersDir } from "../config";
 import { HttpError } from "../errors";
 import { recalculateWorkspaceNoteLinks } from "../notes/links";
-import { SyncMaterializer } from "../sync/materializer";
+import { SyncMaterializer, type SyncDocumentFromReadModelOptions } from "../sync/materializer";
 import type { SyncAccessRevoker } from "../sync/registry";
 import { resolveProjectPermissions, type ProjectPermissions } from "./permissions";
+import {
+  detectProjectWallpaperMime,
+  projectWallpaperChecksum,
+  ProjectWallpaperStore,
+  sanitizeProjectWallpaperFilename,
+} from "./wallpaper-store";
 
 export type ProjectErrorCode =
   | "invalid_input"
   | "workspace_not_found"
+  | "workspace_not_team"
   | "forbidden"
   | "project_not_found"
   | "prefix_taken"
@@ -51,6 +67,9 @@ export type ProjectErrorCode =
   | "user_not_found"
   | "member_not_found"
   | "group_not_found"
+  | "wallpaper_type_invalid"
+  | "wallpaper_too_large"
+  | "wallpaper_not_found"
   | "service_unavailable";
 
 export class ProjectError extends HttpError {
@@ -67,6 +86,21 @@ export interface ProjectServiceOptions {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
   readonly revoker?: SyncAccessRevoker;
+  readonly wallpapersDir?: string;
+}
+
+export interface UploadProjectWallpaperInput {
+  readonly contentType?: string | null;
+  readonly bytes?: Uint8Array;
+  readonly filename?: string | null;
+}
+
+export interface ProjectWallpaperFile {
+  readonly bytes: Buffer;
+  readonly mime: ProjectWallpaperMimeType;
+  readonly checksum: string;
+  readonly updatedAt: string;
+  readonly size: number;
 }
 
 export interface CreateProjectInput {
@@ -158,6 +192,18 @@ interface ProjectMemberRow {
   role_id: string;
   role_name: string;
   role_preset: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ProjectWallpaperRow {
+  project_id: string;
+  storage_key: string;
+  filename: string;
+  mime: ProjectWallpaperMimeType;
+  size_bytes: number;
+  checksum: string;
+  uploaded_by: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -367,16 +413,18 @@ export class ProjectService {
   private readonly now: () => Date;
   private readonly revoker?: SyncAccessRevoker;
   private readonly syncMaterializer: SyncMaterializer;
+  private readonly wallpaperStore: ProjectWallpaperStore;
 
-  constructor({ db, now, revoker }: ProjectServiceOptions) {
+  constructor({ db, now, revoker, wallpapersDir }: ProjectServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
     this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
+    this.wallpaperStore = new ProjectWallpaperStore(wallpapersDir ?? loadWallpapersDir());
   }
 
-  private syncSnapshot(documentName: string): void {
-    this.syncMaterializer.syncDocumentFromReadModel(documentName);
+  private syncSnapshot(documentName: string, options?: SyncDocumentFromReadModelOptions): void {
+    this.syncMaterializer.syncDocumentFromReadModel(documentName, options);
   }
 
   private nowIso(): string {
@@ -460,6 +508,169 @@ export class ProjectService {
       throw new ProjectError("forbidden", 403);
     }
     return access;
+  }
+
+  private requireWallpaperTeamAccess(
+    userId: string,
+    projectId: string,
+  ): { project: ProjectRow; permissions: ProjectPermissions } {
+    const access = this.requireProjectAccess(userId, projectId);
+    const workspace = this.db
+      .prepare("SELECT kind FROM workspaces WHERE id = ?")
+      .get(access.project.workspace_id) as { kind: string } | undefined;
+    if (workspace?.kind !== "team") {
+      throw new ProjectError("workspace_not_team", 400);
+    }
+    return access;
+  }
+
+  private requireWallpaperManageAccess(
+    userId: string,
+    projectId: string,
+  ): { project: ProjectRow; permissions: ProjectPermissions } {
+    const access = this.requireWallpaperTeamAccess(userId, projectId);
+    if (!access.permissions.canProject("manage_board")) {
+      throw new ProjectError("forbidden", 403);
+    }
+    return access;
+  }
+
+  assertCanManageWallpaper(userId: string, projectId: string): void {
+    this.requireWallpaperManageAccess(userId, projectId);
+  }
+
+  private getWallpaperRow(projectId: string): ProjectWallpaperRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT project_id, storage_key, filename, mime, size_bytes, checksum, uploaded_by, " +
+          "created_at, updated_at FROM project_wallpapers WHERE project_id = ?",
+      )
+      .get(projectId) as unknown as ProjectWallpaperRow | undefined;
+  }
+
+  uploadWallpaper(
+    userId: string,
+    projectId: string,
+    input: UploadProjectWallpaperInput,
+  ): ProjectWallpaperResponse {
+    this.requireWallpaperManageAccess(userId, projectId);
+    const rawContentType = (input.contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!isProjectWallpaperMime(rawContentType)) {
+      throw new ProjectError("wallpaper_type_invalid", 400);
+    }
+    const mime = rawContentType;
+    const bytes = input.bytes ?? new Uint8Array();
+    if (bytes.length === 0 || bytes.length > PROJECT_WALLPAPER_MAX_SIZE_BYTES) {
+      throw new ProjectError(
+        bytes.length > PROJECT_WALLPAPER_MAX_SIZE_BYTES
+          ? "wallpaper_too_large"
+          : "wallpaper_type_invalid",
+        bytes.length > PROJECT_WALLPAPER_MAX_SIZE_BYTES ? 413 : 400,
+      );
+    }
+    if (detectProjectWallpaperMime(bytes) !== mime) {
+      throw new ProjectError("wallpaper_type_invalid", 400);
+    }
+    const checksum = projectWallpaperChecksum(bytes);
+    const storageKey = this.wallpaperStore.write(bytes, mime);
+    let committed: { result: ProjectWallpaperResponse; previousStorageKey: string | null };
+    try {
+      committed = this.transaction(() => {
+        this.requireWallpaperManageAccess(userId, projectId);
+        const existing = this.getWallpaperRow(projectId);
+        const now = this.nowIso();
+        this.db
+          .prepare(
+            "INSERT INTO project_wallpapers (project_id, storage_key, filename, mime, " +
+              "size_bytes, checksum, uploaded_by, created_at, updated_at) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+              "ON CONFLICT(project_id) DO UPDATE SET storage_key = excluded.storage_key, " +
+              "filename = excluded.filename, mime = excluded.mime, " +
+              "size_bytes = excluded.size_bytes, checksum = excluded.checksum, " +
+              "uploaded_by = excluded.uploaded_by, updated_at = excluded.updated_at",
+          )
+          .run(
+            projectId,
+            storageKey,
+            sanitizeProjectWallpaperFilename(input.filename, mime),
+            mime,
+            bytes.length,
+            checksum,
+            userId,
+            now,
+            now,
+          );
+        this.db
+          .prepare("UPDATE projects SET background = ?, updated_at = ? WHERE id = ?")
+          .run(makeProjectWallpaperMarker(projectId), now, projectId);
+        const project = this.getProjectDtoOrThrow(projectId);
+        const wallpaper: ProjectWallpaperDto = {
+          url: projectWallpaperUrl(projectId, checksum),
+          mime,
+          size: bytes.length,
+          checksum,
+          updatedAt: now,
+        };
+        return {
+          result: { project, wallpaper },
+          previousStorageKey: existing?.storage_key ?? null,
+        };
+      });
+    } catch (error) {
+      this.wallpaperStore.remove(storageKey);
+      throw error;
+    }
+    if (committed.previousStorageKey && committed.previousStorageKey !== storageKey) {
+      this.wallpaperStore.remove(committed.previousStorageKey);
+    }
+    this.syncSnapshot(`project:${projectId}`, { createIfMissing: true });
+    return committed.result;
+  }
+
+  getWallpaper(userId: string, projectId: string): ProjectWallpaperFile {
+    this.requireWallpaperTeamAccess(userId, projectId);
+    const row = this.getWallpaperRow(projectId);
+    if (!row) {
+      throw new ProjectError("wallpaper_not_found", 404);
+    }
+    const bytes = this.wallpaperStore.read(row.storage_key);
+    if (!bytes) {
+      throw new ProjectError("wallpaper_not_found", 404);
+    }
+    return {
+      bytes,
+      mime: row.mime,
+      checksum: row.checksum,
+      updatedAt: row.updated_at,
+      size: Number(row.size_bytes),
+    };
+  }
+
+  deleteWallpaper(userId: string, projectId: string): ProjectDto {
+    this.requireWallpaperManageAccess(userId, projectId);
+    const committed = this.transaction(() => {
+      const access = this.requireWallpaperManageAccess(userId, projectId);
+      const row = this.getWallpaperRow(projectId);
+      const hasMarker = parseProjectWallpaperUploadMarker(access.project.background) !== null;
+      if (!row && !hasMarker) {
+        throw new ProjectError("wallpaper_not_found", 404);
+      }
+      if (row) {
+        this.db.prepare("DELETE FROM project_wallpapers WHERE project_id = ?").run(projectId);
+      }
+      this.db
+        .prepare("UPDATE projects SET background = NULL, updated_at = ? WHERE id = ?")
+        .run(this.nowIso(), projectId);
+      return {
+        project: this.getProjectDtoOrThrow(projectId),
+        previousStorageKey: row?.storage_key ?? null,
+      };
+    });
+    if (committed.previousStorageKey) {
+      this.wallpaperStore.remove(committed.previousStorageKey);
+    }
+    this.syncSnapshot(`project:${projectId}`);
+    return committed.project;
   }
 
   private hasPrefixConflict(
@@ -606,7 +817,9 @@ export class ProjectService {
     const color = unwrap(validateProjectColor(input.color));
     const icon = unwrap(validateProjectIcon(input.icon));
     const description = unwrap(validateProjectDescription(input.description));
-    const background = unwrap(validateProjectBackground(input.background));
+    const background = unwrap(
+      validateProjectBackground(input.background, { allowUploadMarker: false }),
+    );
     const boardSettings = unwrap(validateProjectBoardSettings(input.boardSettings));
     const createdAt = this.nowIso();
     const projectId = randomUUID();
@@ -715,7 +928,9 @@ export class ProjectService {
       hasChanges = true;
     }
     if (input.background !== undefined) {
-      nextBackground = unwrap(validateProjectBackground(input.background));
+      nextBackground = unwrap(
+        validateProjectBackground(input.background, { allowUploadMarker: false }),
+      );
       hasChanges = true;
     }
     if (input.boardSettings !== undefined) {
@@ -732,14 +947,14 @@ export class ProjectService {
       hasChanges = true;
     }
 
-    const result = this.transaction(() => {
+    const committed = this.transaction(() => {
       if (nextPrefix !== project.prefix) {
         if (this.hasPrefixConflict(project.workspace_id, nextPrefix, projectId)) {
           throw new ProjectError("prefix_taken", 409);
         }
       }
       if (!hasChanges) {
-        return toProjectDto(project);
+        return { project: toProjectDto(project), removedWallpaperKey: null };
       }
       this.db
         .prepare(
@@ -760,11 +975,23 @@ export class ProjectService {
           this.nowIso(),
           projectId,
         );
-      return this.getProjectDtoOrThrow(projectId);
+      let removedWallpaperKey: string | null = null;
+      if (input.background !== undefined && nextBackground !== project.background) {
+        const wallpaper = this.getWallpaperRow(projectId);
+        if (wallpaper) {
+          removedWallpaperKey = wallpaper.storage_key;
+          this.db.prepare("DELETE FROM project_wallpapers WHERE project_id = ?").run(projectId);
+        }
+      }
+      return { project: this.getProjectDtoOrThrow(projectId), removedWallpaperKey };
     });
+    if (committed.removedWallpaperKey) {
+      this.wallpaperStore.remove(committed.removedWallpaperKey);
+    }
     if (hasChanges) {
       this.syncSnapshot(`project:${projectId}`);
     }
+    const result = committed.project;
     if (project.archived_at === null && result.archivedAt !== null) {
       this.revoker?.revokeProject(projectId);
     }
@@ -801,7 +1028,7 @@ export class ProjectService {
   deleteProject(userId: string, projectId: string): void {
     const { project } = this.requireProjectFlag(userId, projectId, "manage_members");
     const now = this.nowIso();
-    const { taskIds, noteIds } = this.transaction(() => {
+    const { taskIds, noteIds, wallpaperKey } = this.transaction(() => {
       const ids = (
         this.db.prepare("SELECT id FROM tasks WHERE project_id = ?").all(projectId) as unknown as {
           id: string;
@@ -812,14 +1039,21 @@ export class ProjectService {
           id: string;
         }[]
       ).map((item) => item.id);
+      const wallpaper = this.getWallpaperRow(projectId);
+      this.db.prepare("DELETE FROM project_wallpapers WHERE project_id = ?").run(projectId);
       this.db.prepare("DELETE FROM project_members WHERE project_id = ?").run(projectId);
       this.db.prepare("DELETE FROM project_roles WHERE project_id = ?").run(projectId);
       this.db.prepare("DELETE FROM projects WHERE id = ?").run(projectId);
       if (keptNoteIds.length > 0) {
         recalculateWorkspaceNoteLinks(this.db, project.workspace_id, now);
       }
-      return { taskIds: ids, noteIds: keptNoteIds };
+      return {
+        taskIds: ids,
+        noteIds: keptNoteIds,
+        wallpaperKey: wallpaper?.storage_key ?? null,
+      };
     });
+    this.wallpaperStore.remove(wallpaperKey);
     this.syncSnapshot(`project:${projectId}`);
     for (const taskId of taskIds) {
       this.syncSnapshot(`task:${taskId}`);

@@ -17,12 +17,25 @@ describe("server config", () => {
     const config = loadServerConfig({});
     expect(config.port).toBe(3000);
     expect(config.databasePath.endsWith("/data/kanset.db")).toBe(true);
+    expect(config.wallpapersDir.endsWith("/data/wallpapers")).toBe(true);
     expect(config.maps).toEqual(defaultMaps);
   });
 
   it("reads PORT and KANSET_DATABASE_PATH", () => {
     const config = loadServerConfig({ PORT: "4000", KANSET_DATABASE_PATH: "/tmp/x.db" });
-    expect(config).toEqual({ port: 4000, databasePath: "/tmp/x.db", maps: defaultMaps });
+    expect(config).toEqual({
+      port: 4000,
+      databasePath: "/tmp/x.db",
+      wallpapersDir: "/tmp/wallpapers",
+      maps: defaultMaps,
+    });
+  });
+
+  it("reads KANSET_WALLPAPERS_DIR and resolves it", () => {
+    const config = loadServerConfig({ KANSET_WALLPAPERS_DIR: "custom/wallpapers" });
+    expect(config.wallpapersDir).toBe(`${process.cwd()}/custom/wallpapers`);
+    const explicit = loadServerConfig({ KANSET_WALLPAPERS_DIR: "/var/data/walls" });
+    expect(explicit.wallpapersDir).toBe("/var/data/walls");
   });
 
   it("enables maps and the geocoder only when configured", () => {

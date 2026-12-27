@@ -7,6 +7,19 @@ export const PROJECT_ICON_MAX_LENGTH = 100;
 export const PROJECT_PREFIX_MAX_LENGTH = 10;
 export const PROJECT_DESCRIPTION_MAX_LENGTH = 2000;
 export const PROJECT_BACKGROUND_MAX_LENGTH = 500;
+export const PROJECT_WALLPAPER_PRESET_IDS = [
+  "aurora",
+  "sunset",
+  "ocean",
+  "forest",
+  "dusk",
+  "graphite",
+] as const;
+export type ProjectWallpaperPresetId = (typeof PROJECT_WALLPAPER_PRESET_IDS)[number];
+export const PROJECT_WALLPAPER_UPLOAD_PREFIX = "upload:";
+export const PROJECT_WALLPAPER_MIME_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+export type ProjectWallpaperMimeType = (typeof PROJECT_WALLPAPER_MIME_TYPES)[number];
+export const PROJECT_WALLPAPER_MAX_SIZE_BYTES = 5 * 1024 * 1024;
 export const PROJECT_BOARD_FIELD_MAX_LENGTH = 100;
 export const PROJECT_ROLE_NAME_MAX_LENGTH = 100;
 
@@ -84,6 +97,19 @@ export interface ProjectListResponse {
 
 export interface ProjectResponse {
   project: ProjectDto;
+}
+
+export interface ProjectWallpaperDto {
+  url: string;
+  mime: ProjectWallpaperMimeType;
+  size: number;
+  checksum: string;
+  updatedAt: string;
+}
+
+export interface ProjectWallpaperResponse {
+  project: ProjectDto;
+  wallpaper: ProjectWallpaperDto;
 }
 
 export interface CreateProjectRequest {
@@ -288,7 +314,40 @@ export function validateProjectDescription(description: unknown): ValidationResu
   return { ok: true, value };
 }
 
-export function validateProjectBackground(background: unknown): ValidationResult<string | null> {
+const PROJECT_WALLPAPER_UPLOAD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+export const makeProjectWallpaperMarker = (projectId: string): string =>
+  `${PROJECT_WALLPAPER_UPLOAD_PREFIX}${projectId}`;
+
+export const parseProjectWallpaperUploadMarker = (value: unknown): string | null => {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!trimmed.startsWith(PROJECT_WALLPAPER_UPLOAD_PREFIX)) {
+    return null;
+  }
+  const projectId = trimmed.slice(PROJECT_WALLPAPER_UPLOAD_PREFIX.length);
+  return PROJECT_WALLPAPER_UPLOAD_ID_PATTERN.test(projectId) ? projectId : null;
+};
+
+export const isProjectWallpaperMime = (value: unknown): value is ProjectWallpaperMimeType =>
+  typeof value === "string" &&
+  (PROJECT_WALLPAPER_MIME_TYPES as readonly string[]).includes(value.toLowerCase());
+
+export const projectWallpaperUrl = (projectId: string, version?: string | null): string => {
+  const base = `/api/projects/${encodeURIComponent(projectId)}/wallpaper`;
+  return version ? `${base}?v=${encodeURIComponent(version)}` : base;
+};
+
+export interface ValidateProjectBackgroundOptions {
+  readonly allowUploadMarker?: boolean;
+}
+
+export function validateProjectBackground(
+  background: unknown,
+  options: ValidateProjectBackgroundOptions = {},
+): ValidationResult<string | null> {
   if (background === undefined || background === null) {
     return { ok: true, value: null };
   }
@@ -301,6 +360,18 @@ export function validateProjectBackground(background: unknown): ValidationResult
   }
   if (value.length > PROJECT_BACKGROUND_MAX_LENGTH) {
     return { ok: false, error: "project_background_too_long" };
+  }
+  if (value.startsWith(PROJECT_WALLPAPER_UPLOAD_PREFIX)) {
+    if (options.allowUploadMarker === false) {
+      return { ok: false, error: "project_background_invalid" };
+    }
+    if (parseProjectWallpaperUploadMarker(value) === null) {
+      return { ok: false, error: "project_background_invalid" };
+    }
+    return { ok: true, value };
+  }
+  if (!(PROJECT_WALLPAPER_PRESET_IDS as readonly string[]).includes(value)) {
+    return { ok: false, error: "project_background_invalid" };
   }
   return { ok: true, value };
 }

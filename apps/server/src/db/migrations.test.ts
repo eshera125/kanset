@@ -118,6 +118,7 @@ describe("migration runner", () => {
         "notification_preferences",
         "notifications",
         "task_due_reminders",
+        "project_wallpapers",
       ]) {
         expect(tables).toContain(table);
       }
@@ -485,7 +486,20 @@ describe("migration runner", () => {
           "sent_at",
         ]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(14);
+      expect(columnNames(db, "project_wallpapers")).toEqual(
+        expect.arrayContaining([
+          "project_id",
+          "storage_key",
+          "filename",
+          "mime",
+          "size_bytes",
+          "checksum",
+          "uploaded_by",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(migrations[migrations.length - 1]?.version).toBe(15);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -1636,7 +1650,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14]);
+      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14, 15]);
       expect(
         db
           .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
@@ -2178,6 +2192,60 @@ describe("migration runner", () => {
       expect(
         count(db, "SELECT COUNT(*) AS count FROM notification_preferences WHERE user_id = 'u1'"),
       ).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces project wallpaper constraints and cascades", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u2', 'b@example.com', 'B', 'ph')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ('w1', 'u1', 'owner')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO project_wallpapers (project_id, storage_key, filename, mime, size_bytes, " +
+            "checksum, uploaded_by) VALUES ('p1', 'k1.png', 'a.png', 'image/svg+xml', 10, 'c', 'u1')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO project_wallpapers (project_id, storage_key, filename, mime, size_bytes, " +
+            "checksum, uploaded_by) VALUES ('p1', 'k1.png', 'a.png', 'image/png', 0, 'c', 'u1')",
+        ),
+      ).toThrow();
+      run(
+        db,
+        "INSERT INTO project_wallpapers (project_id, storage_key, filename, mime, size_bytes, " +
+          "checksum, uploaded_by) VALUES ('p1', 'k1.png', 'a.png', 'image/png', 10, 'c', 'u2')",
+      );
+      run(db, "DELETE FROM users WHERE id = 'u2'");
+      expect(
+        db.prepare("SELECT uploaded_by FROM project_wallpapers WHERE project_id = 'p1'").get(),
+      ).toEqual({ uploaded_by: null });
+      run(db, "DELETE FROM projects WHERE id = 'p1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM project_wallpapers")).toBe(0);
     } finally {
       db.close();
     }

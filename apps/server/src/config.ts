@@ -1,3 +1,4 @@
+import { dirname, join, resolve } from "node:path";
 import { loadDatabaseConfig } from "./db/config";
 
 export type GeocoderProvider = "photon" | "nominatim";
@@ -16,6 +17,7 @@ export interface MapsConfig {
 export interface ServerConfig {
   readonly port: number;
   readonly databasePath: string;
+  readonly wallpapersDir: string;
   readonly maps: MapsConfig;
 }
 
@@ -134,10 +136,24 @@ export const loadMapsConfig = (env: NodeJS.ProcessEnv = process.env): MapsConfig
   };
 };
 
+export const loadWallpapersDir = (env: NodeJS.ProcessEnv = process.env): string => {
+  const configured = env.KANSET_WALLPAPERS_DIR?.trim();
+  if (configured) {
+    return resolve(configured);
+  }
+  return join(dirname(loadDatabaseConfig(env).path), "wallpapers");
+};
+
 export const loadServerConfig = (env: NodeJS.ProcessEnv = process.env): ServerConfig => {
   const port = Number(env.PORT ?? 3000);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new Error(`Invalid PORT: ${env.PORT}`);
   }
-  return { port, databasePath: loadDatabaseConfig(env).path, maps: loadMapsConfig(env) };
+  const databasePath = loadDatabaseConfig(env).path;
+  return {
+    port,
+    databasePath,
+    wallpapersDir: loadWallpapersDir(env),
+    maps: loadMapsConfig(env),
+  };
 };

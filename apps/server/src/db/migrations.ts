@@ -1249,4 +1249,21 @@ export const migrations: readonly Migration[] = [
       CREATE INDEX idx_task_due_reminders_user_id ON task_due_reminders (user_id);
     `,
   },
+  {
+    version: 15,
+    name: "project_wallpapers",
+    sql: `
+      CREATE TABLE project_wallpapers (
+        project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+        storage_key TEXT NOT NULL UNIQUE,
+        filename TEXT NOT NULL CHECK (length(filename) BETWEEN 1 AND 200),
+        mime TEXT NOT NULL CHECK (mime IN ('image/png', 'image/jpeg', 'image/webp')),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+        checksum TEXT NOT NULL CHECK (length(checksum) BETWEEN 1 AND 128),
+        uploaded_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+    `,
+  },
 ];

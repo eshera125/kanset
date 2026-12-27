@@ -4,7 +4,7 @@ import { APP_NAME, APP_VERSION, type HealthResponse } from "@kanset/shared";
 import { AuthService, registerAuthRoutes } from "./auth";
 import { AutomationsService, registerAutomationRoutes } from "./automations";
 import { CalendarService, registerCalendarRoutes, type CalendarFetchOptions } from "./calendar";
-import { loadMapsConfig, type MapsConfig } from "./config";
+import { loadMapsConfig, loadWallpapersDir, type MapsConfig } from "./config";
 import { FieldsService, registerFieldRoutes } from "./fields";
 import { NotesService, registerNoteRoutes } from "./notes";
 import {
@@ -30,6 +30,7 @@ export interface CreateAppOptions {
   readonly calendarFetch?: CalendarFetchOptions;
   readonly mailer?: Mailer;
   readonly notifications?: NotificationService;
+  readonly wallpapersDir?: string;
 }
 
 export const createApp = (options: CreateAppOptions = {}): Hono => {
@@ -46,6 +47,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         db: options.db,
         now: options.now,
         revoker: options.syncAccessRevoker,
+        wallpapersDir: options.wallpapersDir ?? loadWallpapersDir(process.env),
       })
     : null;
   const projectService = options.db
@@ -53,6 +55,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         db: options.db,
         now: options.now,
         revoker: options.syncAccessRevoker,
+        wallpapersDir: options.wallpapersDir ?? loadWallpapersDir(process.env),
       })
     : null;
   const notificationsService = options.db

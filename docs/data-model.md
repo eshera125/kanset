@@ -23,7 +23,11 @@ encrypted on the client.
 ### Projects and views
 
 - `Project`: workspace_id, name, color, icon, prefix (task ID), description, archived_at,
-  background (wallpaper reference), board settings (default group field, done column).
+  background (preset ID or `upload:<projectId>` marker), board settings (default group
+  field, done column).
+- `ProjectWallpaper`: project_id (PK), storage_key, filename, mime (`image/png`,
+  `image/jpeg`, `image/webp`), size_bytes, checksum, uploaded_by, timestamps; file lives
+  under `KANSET_WALLPAPERS_DIR` (see D42).
 - `ProjectMember`: project_id, user_id or group_id, role_id.
 - `ProjectRole`: project_id, name, permission flags, `own_only` visibility mode.
 - `SavedView`: workspace/project scope, kind (`board` | `table` | `calendar`), grouping

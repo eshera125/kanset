@@ -1409,6 +1409,75 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
     ).toBeUndefined();
   });
 
+  it("keeps project background REST-only for Yjs writers without manage_board", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const alice = await register(context.app, "alice@example.com", "Alice");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, alice.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Background guard",
+      prefix: "BGG",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    await addProjectMember(
+      context.app,
+      owner.token,
+      project.id,
+      alice.id,
+      roleByPreset(roles, "member").id,
+    );
+
+    const patchRes = await context.app.request(`/api/projects/${project.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ background: "sunset" }),
+    });
+    expect(patchRes.status).toBe(200);
+
+    const documentName = `project:${project.id}`;
+    const ownerClient = await connect(context, owner.token, documentName);
+    await waitFor(() => ownerClient.doc.getMap("meta").get("background") === "sunset");
+
+    const aliceClient = await connect(context, alice.token, documentName);
+    await waitFor(() => aliceClient.doc.getMap("meta").get("background") === "sunset");
+    aliceClient.doc.transact(() => {
+      aliceClient.doc.getMap("meta").set("background", "upload:forged");
+      aliceClient.doc.getMap("meta").set("name", "Member edit");
+    });
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT name FROM projects WHERE id = ?").get(project.id) as
+            { name?: string } | undefined
+        )?.name === "Member edit",
+    );
+    await waitFor(() => aliceClient.doc.getMap("meta").get("background") === "sunset");
+    await waitFor(() => ownerClient.doc.getMap("meta").get("background") === "sunset");
+    expect(
+      (
+        context.db.prepare("SELECT background FROM projects WHERE id = ?").get(project.id) as {
+          background: string | null;
+        }
+      ).background,
+    ).toBe("sunset");
+
+    context.gateway.rebuildAll();
+    expect(
+      (
+        context.db.prepare("SELECT background FROM projects WHERE id = ?").get(project.id) as {
+          background: string | null;
+        }
+      ).background,
+    ).toBe("sunset");
+
+    aliceClient.provider.destroy();
+    aliceClient.socket.destroy();
+    ownerClient.provider.destroy();
+    ownerClient.socket.destroy();
+  });
+
   it("blocks project role changes from writers without manage_members", async () => {
     const context = await setup({ debounce: 50 });
     const owner = await register(context.app, "owner@example.com", "Owner");

@@ -35,7 +35,7 @@ import {
 } from "@kanset/shared";
 import { api } from "../api";
 import { calendarScopeKey } from "../lib/calendar";
-import { errorMessage } from "../lib/errors";
+import { describeApiError, errorMessage } from "../lib/errors";
 import { TASK_SORT_LABELS } from "../lib/format";
 import {
   buildBoardGroupingOptions,
@@ -64,6 +64,7 @@ import {
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
 import type { ResolvedTheme } from "../lib/theme";
+import { validateWallpaperFile } from "../lib/wallpapers";
 import { AutomationDialog } from "./AutomationDialog";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
@@ -89,10 +90,14 @@ interface ProjectWorkspaceProps {
   workspace: WorkspaceDto;
   refreshToken: number;
   theme?: ResolvedTheme;
+  wallpaperChecksum?: string | null;
   onOpenTask: (taskId: string) => void;
   onOpenProject?: (projectId: string, options?: { readonly discardConfirmed?: boolean }) => void;
   onNotesDirtyChange?: (dirty: boolean, noteId?: string | null) => void;
-  onProjectUpdated?: (project: ProjectDto) => void;
+  onProjectUpdated?: (
+    project: ProjectDto,
+    options?: { readonly wallpaperChecksum?: string | null },
+  ) => void;
 }
 
 const defaultFilters = (): ViewFiltersDto => ({ archived: "active" });
@@ -107,6 +112,7 @@ export function ProjectWorkspace({
   workspace,
   refreshToken,
   theme = "dark",
+  wallpaperChecksum = null,
   onOpenTask,
   onOpenProject,
   onNotesDirtyChange,
@@ -177,7 +183,13 @@ export function ProjectWorkspace({
   const [dialogMode, setDialogMode] = useState<"create" | "edit" | null>(null);
   const [wallpaperOpen, setWallpaperOpen] = useState(false);
   const [wallpaperSaving, setWallpaperSaving] = useState(false);
+  const [wallpaperUploading, setWallpaperUploading] = useState(false);
   const [wallpaperError, setWallpaperError] = useState<string | null>(null);
+  const [wallpaperMeta, setWallpaperMeta] = useState<{
+    readonly mime: string;
+    readonly size: number;
+    readonly checksum: string;
+  } | null>(null);
 
   const loadViews = useCallback(async () => {
     try {
@@ -993,8 +1005,52 @@ export function ProjectWorkspace({
     setWallpaperError(null);
     try {
       const updated = await api.updateProject(project.id, { background });
-      onProjectUpdated?.(updated);
+      setWallpaperMeta(null);
+      onProjectUpdated?.(updated, { wallpaperChecksum: null });
       setWallpaperOpen(false);
+    } catch (caught) {
+      setWallpaperError(errorMessage(caught));
+    } finally {
+      setWallpaperSaving(false);
+    }
+  };
+
+  const handleUploadWallpaper = async (file: File) => {
+    if (!canManageProjectBoard) {
+      return;
+    }
+    const validation = validateWallpaperFile(file);
+    if (!validation.ok) {
+      setWallpaperError(describeApiError(400, validation.error));
+      return;
+    }
+    setWallpaperUploading(true);
+    setWallpaperError(null);
+    try {
+      const response = await api.uploadProjectWallpaper(project.id, file, validation.mime);
+      setWallpaperMeta({
+        mime: response.wallpaper.mime,
+        size: response.wallpaper.size,
+        checksum: response.wallpaper.checksum,
+      });
+      onProjectUpdated?.(response.project, { wallpaperChecksum: response.wallpaper.checksum });
+    } catch (caught) {
+      setWallpaperError(errorMessage(caught));
+    } finally {
+      setWallpaperUploading(false);
+    }
+  };
+
+  const handleDeleteWallpaper = async () => {
+    if (!canManageProjectBoard) {
+      return;
+    }
+    setWallpaperSaving(true);
+    setWallpaperError(null);
+    try {
+      const updated = await api.deleteProjectWallpaper(project.id);
+      setWallpaperMeta(null);
+      onProjectUpdated?.(updated, { wallpaperChecksum: null });
     } catch (caught) {
       setWallpaperError(errorMessage(caught));
     } finally {
@@ -1572,10 +1628,16 @@ export function ProjectWorkspace({
           theme={theme}
           canEdit={canManageProjectBoard}
           saving={wallpaperSaving}
+          uploading={wallpaperUploading}
           error={wallpaperError}
+          projectId={project.id}
+          wallpaperVersion={wallpaperMeta?.checksum ?? wallpaperChecksum ?? null}
+          uploadedMeta={wallpaperMeta}
           onSelect={(id) => {
             void handleSelectWallpaper(id);
           }}
+          onUpload={handleUploadWallpaper}
+          onDeleteUpload={handleDeleteWallpaper}
           onClose={() => setWallpaperOpen(false)}
         />
       ) : null}

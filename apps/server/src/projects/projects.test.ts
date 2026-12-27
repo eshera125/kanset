@@ -1,35 +1,45 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   makeProjectPermissionFlags,
   PROJECT_PRESET_FLAGS,
+  PROJECT_WALLPAPER_MAX_SIZE_BYTES,
   type GroupDto,
   type ProjectDto,
   type ProjectMemberDto,
   type ProjectPermissionsDto,
   type ProjectRoleDto,
+  type ProjectWallpaperResponse,
   type WorkspaceDto,
   type WorkspaceRole,
 } from "@kanset/shared";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as Y from "yjs";
 import { createApp } from "../app";
 import { openDatabase, runMigrations } from "../db";
 import { resolveProjectPermissions } from "./permissions";
+import { ProjectWallpaperStore } from "./wallpaper-store";
 
 type App = ReturnType<typeof createApp>;
 
 const openDatabases: { db: DatabaseSync; dir: string }[] = [];
 
-const setup = (): { app: App; db: DatabaseSync; clock: { current: Date } } => {
+const setup = (): {
+  app: App;
+  db: DatabaseSync;
+  clock: { current: Date };
+  wallpapersDir: string;
+} => {
   const dir = mkdtempSync(join(tmpdir(), "kanset-projects-"));
   const db = openDatabase(join(dir, "kanset.db"));
   openDatabases.push({ db, dir });
   runMigrations(db);
   const clock = { current: new Date("2026-01-01T00:00:00.000Z") };
-  const app = createApp({ db, now: () => clock.current });
-  return { app, db, clock };
+  const wallpapersDir = join(dir, "wallpapers");
+  const app = createApp({ db, now: () => clock.current, wallpapersDir });
+  return { app, db, clock, wallpapersDir };
 };
 
 afterEach(() => {
@@ -251,7 +261,7 @@ describe("project CRUD, privacy and access visibility", () => {
           color: "#112233",
           icon: "kanban",
           description: "  Product roadmap  ",
-          background: "wall-1",
+          background: "aurora",
           boardSettings: { defaultGroupField: "priority", doneColumnId: "done-col" },
         },
         creator.token,
@@ -266,7 +276,7 @@ describe("project CRUD, privacy and access visibility", () => {
       color: "#112233",
       icon: "kanban",
       description: "Product roadmap",
-      background: "wall-1",
+      background: "aurora",
       archivedAt: null,
       boardSettings: { defaultGroupField: "priority", doneColumnId: "done-col" },
       createdAt: "2026-01-01T00:00:00.000Z",
@@ -514,7 +524,7 @@ describe("project CRUD, privacy and access visibility", () => {
         color: null,
         icon: null,
         description: "Updated",
-        background: "wall-2",
+        background: "ocean",
         boardSettings: { defaultGroupField: "assignee", doneColumnId: "col-done" },
       }),
     );
@@ -526,7 +536,7 @@ describe("project CRUD, privacy and access visibility", () => {
       color: null,
       icon: null,
       description: "Updated",
-      background: "wall-2",
+      background: "ocean",
       boardSettings: { defaultGroupField: "assignee", doneColumnId: "col-done" },
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-02T00:00:00.000Z",
@@ -1937,5 +1947,527 @@ describe("effective project permissions and own_only", () => {
         )
       ).status,
     ).toBe(201);
+  });
+});
+
+const PNG_FIXTURE = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+]);
+const JPEG_FIXTURE = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+const WEBP_FIXTURE = new Uint8Array([
+  0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+]);
+
+const uploadWallpaperRequest = (
+  app: App,
+  token: string,
+  projectId: string,
+  bytes: Uint8Array,
+  contentType = "image/png",
+) =>
+  app.request(`/api/projects/${projectId}/wallpaper`, {
+    method: "POST",
+    headers: { "content-type": contentType, ...authHeaders(token) },
+    body: bytes,
+  });
+
+const getWallpaperRequest = (app: App, token: string, projectId: string, headers = {}) =>
+  app.request(`/api/projects/${projectId}/wallpaper`, {
+    headers: { ...authHeaders(token), ...headers },
+  });
+
+const deleteWallpaperRequest = (app: App, token: string, projectId: string) =>
+  app.request(`/api/projects/${projectId}/wallpaper`, {
+    method: "DELETE",
+    headers: authHeaders(token),
+  });
+
+const wallpaperStorageKey = (db: DatabaseSync, projectId: string): string | null => {
+  const row = db
+    .prepare("SELECT storage_key FROM project_wallpapers WHERE project_id = ?")
+    .get(projectId) as { storage_key: string } | undefined;
+  return row?.storage_key ?? null;
+};
+
+const hasProjectSnapshot = (db: DatabaseSync, projectId: string): boolean => {
+  const row = db
+    .prepare("SELECT document_name FROM yjs_documents WHERE document_name = ?")
+    .get(`project:${projectId}`);
+  return row !== undefined;
+};
+
+const readProjectSnapshotBackground = (db: DatabaseSync, projectId: string): unknown => {
+  const row = db
+    .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+    .get(`project:${projectId}`) as { state: Uint8Array } | undefined;
+  if (!row) {
+    return undefined;
+  }
+  const doc = new Y.Doc();
+  try {
+    Y.applyUpdate(doc, new Uint8Array(row.state));
+    return doc.getMap("meta").get("background");
+  } finally {
+    doc.destroy();
+  }
+};
+
+describe("project wallpapers", () => {
+  it("uploads PNG/JPEG/WebP, replaces files, serves with cache headers and cleans up", async () => {
+    const { app, db, wallpapersDir } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const manager = await register(app, "manager@example.com", "Manager");
+    const team = await createTeam(app, owner.token);
+    await ensureWorkspaceMember(app, owner.token, team.id, manager.id);
+    const project = await createProject(app, manager.token, team.id, {
+      name: "Walls",
+      prefix: "WAL",
+    });
+    expect(hasProjectSnapshot(db, project.id)).toBe(false);
+
+    const pngResponse = await uploadWallpaperRequest(app, manager.token, project.id, PNG_FIXTURE);
+    expect(pngResponse.status).toBe(200);
+    const pngBody = (await pngResponse.json()) as ProjectWallpaperResponse;
+    expect(pngBody.project.background).toBe(`upload:${project.id}`);
+    expect(pngBody.wallpaper).toMatchObject({
+      mime: "image/png",
+      size: PNG_FIXTURE.length,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(pngBody.wallpaper.checksum).toMatch(/^[a-f0-9]{64}$/);
+    expect(pngBody.wallpaper.url).toBe(
+      `/api/projects/${project.id}/wallpaper?v=${pngBody.wallpaper.checksum}`,
+    );
+    const pngKey = wallpaperStorageKey(db, project.id);
+    expect(pngKey).toBeTruthy();
+    expect(existsSync(join(wallpapersDir, pngKey!))).toBe(true);
+    expect(readdirSync(wallpapersDir)).toHaveLength(1);
+    expect(hasProjectSnapshot(db, project.id)).toBe(true);
+    expect(readProjectSnapshotBackground(db, project.id)).toBe(`upload:${project.id}`);
+
+    const getResponse = await getWallpaperRequest(app, manager.token, project.id);
+    expect(getResponse.status).toBe(200);
+    expect(getResponse.headers.get("content-type")).toBe("image/png");
+    expect(getResponse.headers.get("content-length")).toBe(String(PNG_FIXTURE.length));
+    expect(getResponse.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(getResponse.headers.get("etag")).toBe(`"${pngBody.wallpaper.checksum}"`);
+    expect(getResponse.headers.get("cache-control")).toContain("private");
+    expect(getResponse.headers.get("cache-control")).toContain("no-cache");
+    expect(getResponse.headers.get("last-modified")).toBeNull();
+    expect(new Uint8Array(await getResponse.arrayBuffer())).toEqual(PNG_FIXTURE);
+
+    const cached = await getWallpaperRequest(app, manager.token, project.id, {
+      "if-none-match": `"${pngBody.wallpaper.checksum}"`,
+    });
+    expect(cached.status).toBe(304);
+    expect((await cached.arrayBuffer()).byteLength).toBe(0);
+
+    const sameSecondDate = new Date(pngBody.wallpaper.updatedAt).toUTCString();
+    const ignoredIfModifiedSince = await getWallpaperRequest(app, manager.token, project.id, {
+      "if-modified-since": sameSecondDate,
+    });
+    expect(ignoredIfModifiedSince.status).toBe(200);
+    expect(new Uint8Array(await ignoredIfModifiedSince.arrayBuffer())).toEqual(PNG_FIXTURE);
+
+    const jpegResponse = await uploadWallpaperRequest(
+      app,
+      manager.token,
+      project.id,
+      JPEG_FIXTURE,
+      "image/jpeg",
+    );
+    expect(jpegResponse.status).toBe(200);
+    const jpegBody = (await jpegResponse.json()) as ProjectWallpaperResponse;
+    expect(jpegBody.wallpaper.mime).toBe("image/jpeg");
+    expect(jpegBody.wallpaper.updatedAt).toBe(pngBody.wallpaper.updatedAt);
+
+    const replacedWithSameSecondDate = await getWallpaperRequest(app, manager.token, project.id, {
+      "if-modified-since": sameSecondDate,
+    });
+    expect(replacedWithSameSecondDate.status).toBe(200);
+    expect(new Uint8Array(await replacedWithSameSecondDate.arrayBuffer())).toEqual(JPEG_FIXTURE);
+
+    const staleEtag = await getWallpaperRequest(app, manager.token, project.id, {
+      "if-none-match": `"${pngBody.wallpaper.checksum}"`,
+    });
+    expect(staleEtag.status).toBe(200);
+    expect(new Uint8Array(await staleEtag.arrayBuffer())).toEqual(JPEG_FIXTURE);
+
+    const jpegCached = await getWallpaperRequest(app, manager.token, project.id, {
+      "if-none-match": `"${jpegBody.wallpaper.checksum}"`,
+    });
+    expect(jpegCached.status).toBe(304);
+    expect((await jpegCached.arrayBuffer()).byteLength).toBe(0);
+    const jpegKey = wallpaperStorageKey(db, project.id);
+    expect(jpegKey).not.toBe(pngKey);
+    expect(existsSync(join(wallpapersDir, pngKey!))).toBe(false);
+    expect(existsSync(join(wallpapersDir, jpegKey!))).toBe(true);
+    expect(readdirSync(wallpapersDir)).toHaveLength(1);
+
+    const webpResponse = await uploadWallpaperRequest(
+      app,
+      manager.token,
+      project.id,
+      WEBP_FIXTURE,
+      "image/webp",
+    );
+    expect(webpResponse.status).toBe(200);
+    const webpBody = (await webpResponse.json()) as ProjectWallpaperResponse;
+    expect(webpBody.wallpaper.mime).toBe("image/webp");
+    expect(existsSync(join(wallpapersDir, jpegKey!))).toBe(false);
+    expect(readdirSync(wallpapersDir)).toHaveLength(1);
+
+    const deleteResponse = await deleteWallpaperRequest(app, manager.token, project.id);
+    expect(deleteResponse.status).toBe(200);
+    const deleted = (await deleteResponse.json()) as { project: ProjectDto };
+    expect(deleted.project.background).toBeNull();
+    expect(wallpaperStorageKey(db, project.id)).toBeNull();
+    expect(readdirSync(wallpapersDir)).toHaveLength(0);
+    expect(hasProjectSnapshot(db, project.id)).toBe(true);
+    expect(readProjectSnapshotBackground(db, project.id)).toBeNull();
+    expect((await getWallpaperRequest(app, manager.token, project.id)).status).toBe(404);
+    const repeatDelete = await deleteWallpaperRequest(app, manager.token, project.id);
+    expect(repeatDelete.status).toBe(404);
+    expect(await repeatDelete.json()).toEqual({ error: "wallpaper_not_found" });
+  });
+
+  it("rejects bad content types, mismatched magic bytes, SVG and oversized payloads", async () => {
+    const { app, db, wallpapersDir } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const team = await createTeam(app, owner.token);
+    const project = await createProject(app, owner.token, team.id, { name: "Bad", prefix: "BAD" });
+
+    const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+    const cases: { bytes: Uint8Array; contentType: string }[] = [
+      { bytes: svg, contentType: "image/svg+xml" },
+      { bytes: new TextEncoder().encode("<html></html>"), contentType: "text/html" },
+      { bytes: svg, contentType: "image/png" },
+      { bytes: PNG_FIXTURE, contentType: "image/jpeg" },
+      { bytes: PNG_FIXTURE, contentType: "application/octet-stream" },
+      { bytes: new Uint8Array(), contentType: "image/png" },
+    ];
+    for (const item of cases) {
+      const response = await uploadWallpaperRequest(
+        app,
+        owner.token,
+        project.id,
+        item.bytes,
+        item.contentType,
+      );
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "wallpaper_type_invalid" });
+    }
+
+    const oversized = new Uint8Array(PROJECT_WALLPAPER_MAX_SIZE_BYTES + 1);
+    oversized.set(PNG_FIXTURE);
+    const tooLarge = await uploadWallpaperRequest(
+      app,
+      owner.token,
+      project.id,
+      oversized,
+      "image/png",
+    );
+    expect(tooLarge.status).toBe(413);
+    expect(await tooLarge.json()).toEqual({ error: "wallpaper_too_large" });
+
+    expect(wallpaperStorageKey(db, project.id)).toBeNull();
+    expect(existsSync(wallpapersDir) ? readdirSync(wallpapersDir) : []).toHaveLength(0);
+    expect((await getWallpaperRequest(app, owner.token, project.id)).status).toBe(404);
+    const missingDelete = await deleteWallpaperRequest(app, owner.token, project.id);
+    expect(missingDelete.status).toBe(404);
+    expect(await missingDelete.json()).toEqual({ error: "wallpaper_not_found" });
+  });
+
+  it("aborts oversized streamed uploads without Content-Length before reading the whole body", async () => {
+    const { app, db, wallpapersDir } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const team = await createTeam(app, owner.token);
+    const project = await createProject(app, owner.token, team.id, {
+      name: "Stream",
+      prefix: "STR",
+    });
+
+    const chunk = new Uint8Array(2 * 1024 * 1024);
+    chunk.set(PNG_FIXTURE);
+    let pulls = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls += 1;
+          if (pulls <= 10) {
+            controller.enqueue(chunk);
+            return;
+          }
+          controller.close();
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const requestInit: RequestInit & { duplex: "half" } = {
+      method: "POST",
+      headers: {
+        ...authHeaders(owner.token),
+        "content-type": "image/png",
+      },
+      body: stream,
+      duplex: "half",
+    };
+    const request = new Request(
+      `http://localhost/api/projects/${project.id}/wallpaper`,
+      requestInit,
+    );
+    expect(request.headers.get("content-length")).toBeNull();
+
+    const response = await app.request(request);
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({ error: "wallpaper_too_large" });
+    expect(cancelled).toBe(true);
+    expect(pulls).toBe(3);
+    expect(wallpaperStorageKey(db, project.id)).toBeNull();
+    expect(existsSync(wallpapersDir) ? readdirSync(wallpapersDir) : []).toHaveLength(0);
+  });
+
+  it("enforces manage_board for writes, view_project for reads, hidden 404 and team workspaces", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const manager = await register(app, "manager@example.com", "Manager");
+    const member = await register(app, "member@example.com", "Member");
+    const viewer = await register(app, "viewer@example.com", "Viewer");
+    const ownViewer = await register(app, "own@example.com", "Own Viewer");
+    const hidden = await register(app, "hidden@example.com", "Hidden");
+    const outsider = await register(app, "outsider@example.com", "Outsider");
+    const team = await createTeam(app, owner.token);
+    await ensureWorkspaceMember(app, owner.token, team.id, manager.id);
+    await ensureWorkspaceMember(app, owner.token, team.id, member.id);
+    await ensureWorkspaceMember(app, owner.token, team.id, viewer.id);
+    await ensureWorkspaceMember(app, owner.token, team.id, ownViewer.id);
+    await ensureWorkspaceMember(app, owner.token, team.id, hidden.id);
+    const project = await createProject(app, manager.token, team.id, {
+      name: "Perm",
+      prefix: "PRM",
+    });
+    const roles = await listRoles(app, manager.token, project.id);
+    const memberRole = roleByPreset(roles, "member");
+    const viewerRole = roleByPreset(roles, "viewer");
+    for (const entry of [
+      { userId: member.id, roleId: memberRole.id },
+      { userId: viewer.id, roleId: viewerRole.id },
+    ]) {
+      expect(
+        (
+          await app.request(
+            `/api/projects/${project.id}/members`,
+            jsonRequest(entry, manager.token),
+          )
+        ).status,
+      ).toBe(201);
+    }
+    const ownRole = await createRole(app, manager.token, project.id, {
+      name: "Own Viewer",
+      flags: { view_project: true },
+      ownOnly: true,
+    });
+    expect(
+      (
+        await app.request(
+          `/api/projects/${project.id}/members`,
+          jsonRequest({ userId: ownViewer.id, roleId: ownRole.id }, manager.token),
+        )
+      ).status,
+    ).toBe(201);
+
+    for (const token of [member.token, viewer.token, hidden.token, outsider.token]) {
+      const denied = await uploadWallpaperRequest(app, token, project.id, PNG_FIXTURE);
+      expect(denied.status).toBe(token === hidden.token || token === outsider.token ? 404 : 403);
+    }
+    expect(
+      (await uploadWallpaperRequest(app, ownViewer.token, project.id, PNG_FIXTURE)).status,
+    ).toBe(403);
+    const ownerUpload = await uploadWallpaperRequest(app, owner.token, project.id, PNG_FIXTURE);
+    expect(ownerUpload.status).toBe(200);
+
+    for (const token of [manager.token, member.token, viewer.token, ownViewer.token]) {
+      const allowed = await getWallpaperRequest(app, token, project.id);
+      expect(allowed.status).toBe(200);
+    }
+    expect((await getWallpaperRequest(app, hidden.token, project.id)).status).toBe(404);
+    expect((await getWallpaperRequest(app, outsider.token, project.id)).status).toBe(404);
+    expect((await getWallpaperRequest(app, manager.token, "missing")).status).toBe(404);
+    const hiddenUpload = await uploadWallpaperRequest(app, hidden.token, project.id, PNG_FIXTURE);
+    expect(hiddenUpload.status).toBe(404);
+    const outsiderUpload = await uploadWallpaperRequest(
+      app,
+      outsider.token,
+      project.id,
+      PNG_FIXTURE,
+    );
+    expect(outsiderUpload.status).toBe(404);
+    expect((await uploadWallpaperRequest(app, member.token, project.id, PNG_FIXTURE)).status).toBe(
+      403,
+    );
+    for (const token of [member.token, viewer.token, hidden.token, outsider.token]) {
+      const deniedDelete = await deleteWallpaperRequest(app, token, project.id);
+      expect(deniedDelete.status).toBe(
+        token === hidden.token || token === outsider.token ? 404 : 403,
+      );
+    }
+    expect((await deleteWallpaperRequest(app, manager.token, project.id)).status).toBe(200);
+
+    const workspacesResponse = await app.request("/api/workspaces", {
+      headers: authHeaders(owner.token),
+    });
+    const workspaces = ((await workspacesResponse.json()) as { workspaces: WorkspaceDto[] })
+      .workspaces;
+    const personal = workspaces.find((item) => item.kind === "personal");
+    expect(personal).toBeTruthy();
+    const personalProject = await createProject(app, owner.token, personal!.id, {
+      name: "Personal",
+      prefix: "PSN",
+    });
+    const personalUpload = await uploadWallpaperRequest(
+      app,
+      owner.token,
+      personalProject.id,
+      PNG_FIXTURE,
+    );
+    expect(personalUpload.status).toBe(400);
+    expect(await personalUpload.json()).toEqual({ error: "workspace_not_team" });
+    expect((await getWallpaperRequest(app, owner.token, personalProject.id)).status).toBe(400);
+    expect((await deleteWallpaperRequest(app, owner.token, personalProject.id)).status).toBe(400);
+  });
+
+  it("cleans uploaded wallpapers on PATCH preset, project delete and workspace delete", async () => {
+    const { app, db, wallpapersDir } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const team = await createTeam(app, owner.token);
+    const project = await createProject(app, owner.token, team.id, {
+      name: "Cleanup",
+      prefix: "CLN",
+    });
+
+    const forgedCreate = await app.request(
+      `/api/workspaces/${team.id}/projects`,
+      jsonRequest(
+        { name: "Forged", prefix: "FRG", background: "upload:some-project" },
+        owner.token,
+      ),
+    );
+    expect(forgedCreate.status).toBe(400);
+    expect(await forgedCreate.json()).toEqual({ error: "invalid_input" });
+
+    const firstUpload = await uploadWallpaperRequest(app, owner.token, project.id, PNG_FIXTURE);
+    expect(firstUpload.status).toBe(200);
+    const firstKey = wallpaperStorageKey(db, project.id)!;
+    expect(existsSync(join(wallpapersDir, firstKey))).toBe(true);
+
+    const forgedPatch = await app.request(
+      `/api/projects/${project.id}`,
+      methodRequest("PATCH", owner.token, { background: `upload:${project.id}` }),
+    );
+    expect(forgedPatch.status).toBe(400);
+    expect(await forgedPatch.json()).toEqual({ error: "invalid_input" });
+    expect(wallpaperStorageKey(db, project.id)).toBe(firstKey);
+
+    const presetPatch = await app.request(
+      `/api/projects/${project.id}`,
+      methodRequest("PATCH", owner.token, { background: "sunset" }),
+    );
+    expect(presetPatch.status).toBe(200);
+    expect(((await presetPatch.json()) as { project: ProjectDto }).project.background).toBe(
+      "sunset",
+    );
+    expect(wallpaperStorageKey(db, project.id)).toBeNull();
+    expect(existsSync(join(wallpapersDir, firstKey))).toBe(false);
+
+    const jpegUpload = await uploadWallpaperRequest(
+      app,
+      owner.token,
+      project.id,
+      JPEG_FIXTURE,
+      "image/jpeg",
+    );
+    expect(jpegUpload.status).toBe(200);
+    const secondKey = wallpaperStorageKey(db, project.id)!;
+    expect(existsSync(join(wallpapersDir, secondKey))).toBe(true);
+    const deleteProjectResponse = await app.request(`/api/projects/${project.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(deleteProjectResponse.status).toBe(200);
+    expect(wallpaperStorageKey(db, project.id)).toBeNull();
+    expect(existsSync(join(wallpapersDir, secondKey))).toBe(false);
+
+    const otherProject = await createProject(app, owner.token, team.id, {
+      name: "Other",
+      prefix: "OTH",
+    });
+    const webpUpload = await uploadWallpaperRequest(
+      app,
+      owner.token,
+      otherProject.id,
+      WEBP_FIXTURE,
+      "image/webp",
+    );
+    expect(webpUpload.status).toBe(200);
+    const workspaceKey = wallpaperStorageKey(db, otherProject.id)!;
+    expect(existsSync(join(wallpapersDir, workspaceKey))).toBe(true);
+    const deleteWorkspaceResponse = await app.request(`/api/workspaces/${team.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(deleteWorkspaceResponse.status).toBe(200);
+    expect(existsSync(join(wallpapersDir, workspaceKey))).toBe(false);
+  });
+
+  it("rejects path traversal keys in ProjectWallpaperStore", () => {
+    const root = mkdtempSync(join(tmpdir(), "kanset-wallpaper-store-"));
+    try {
+      const store = new ProjectWallpaperStore(join(root, "wallpapers"));
+      const outsidePath = join(root, "secret.png");
+      writeFileSync(outsidePath, PNG_FIXTURE);
+
+      const savedKey = store.write(PNG_FIXTURE, "image/png");
+      expect(store.read(savedKey)).toEqual(Buffer.from(PNG_FIXTURE));
+
+      const unsafeKeys = [
+        "../secret.png",
+        "..\\secret.png",
+        "sub/secret.png",
+        "sub\\secret.png",
+        "..",
+        ".hidden",
+        "a..b.png",
+        outsidePath,
+      ];
+      for (const key of unsafeKeys) {
+        expect(store.read(key)).toBeNull();
+        store.remove(key);
+      }
+
+      expect(existsSync(outsidePath)).toBe(true);
+      expect(store.read(savedKey)).toEqual(Buffer.from(PNG_FIXTURE));
+      store.remove(savedKey);
+      expect(store.read(savedKey)).toBeNull();
+
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        store.remove("missing-file.png");
+        expect(errorSpy).not.toHaveBeenCalled();
+
+        mkdirSync(join(store.dir, "stuck-dir.png"), { recursive: true });
+        store.remove("stuck-dir.png");
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy.mock.calls[0]?.[0]).toBe("failed to remove wallpaper file");
+        expect(errorSpy.mock.calls[0]?.[1]).toBe("stuck-dir.png");
+      } finally {
+        errorSpy.mockRestore();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

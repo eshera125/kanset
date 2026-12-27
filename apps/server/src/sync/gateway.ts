@@ -1095,6 +1095,7 @@ export class SyncGateway {
       let taskFieldValuesNormalized = false;
       let noteFieldsNormalized = false;
       let projectFieldSettingsNormalized = false;
+      let projectBackgroundNormalized = false;
       if (access.kind === "task") {
         const normalized = this.materializer.normalizeTaskImmutableFields(
           access.documentId,
@@ -1129,6 +1130,10 @@ export class SyncGateway {
         noteFieldsNormalized = normalized.changed;
       } else if (access.kind === "project") {
         projectFieldSettingsNormalized = this.materializer.normalizeProjectFieldSettings(
+          access.documentId,
+          mergedDoc,
+        ).changed;
+        projectBackgroundNormalized = this.materializer.normalizeProjectBackground(
           access.documentId,
           mergedDoc,
         ).changed;
@@ -1313,6 +1318,7 @@ export class SyncGateway {
         noteFieldsNormalized ||
         noteSynced ||
         projectFieldSettingsNormalized ||
+        projectBackgroundNormalized ||
         automationChanged
       ) {
         const diffUpdate = Y.encodeStateAsUpdate(mergedDoc, Y.encodeStateVector(document));

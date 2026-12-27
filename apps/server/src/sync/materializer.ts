@@ -1375,6 +1375,28 @@ export class SyncMaterializer {
     return { valid: true, changed };
   }
 
+  normalizeProjectBackground(projectId: string, doc: Y.Doc): { readonly changed: boolean } {
+    const project = this.getProject(projectId);
+    if (!project) {
+      return { changed: false };
+    }
+    const meta = sharedMap(doc, "meta");
+    if (!meta) {
+      return { changed: false };
+    }
+    const hasBackground = meta.has("background");
+    if (project.background === null && !hasBackground) {
+      return { changed: false };
+    }
+    if (hasBackground && valuesEqual(meta.get("background"), project.background)) {
+      return { changed: false };
+    }
+    doc.transact(() => {
+      meta.set("background", project.background);
+    }, "hydrate");
+    return { changed: true };
+  }
+
   normalizeTaskImmutableFields(
     taskId: string,
     doc: Y.Doc,
@@ -2962,7 +2984,12 @@ export class SyncMaterializer {
         if (mergeScalar(meta, baseMeta, currMeta, "description", project.description)) {
           restApplied = true;
         }
-        if (mergeScalar(meta, baseMeta, currMeta, "background", project.background)) {
+        const hasBackground = meta.has("background");
+        if (
+          (project.background !== null || hasBackground) &&
+          (!hasBackground || !valuesEqual(meta.get("background"), project.background))
+        ) {
+          meta.set("background", project.background);
           restApplied = true;
         }
         if (
@@ -3697,7 +3724,7 @@ export class SyncMaterializer {
       const color = nullableString(meta.color) ?? null;
       const icon = nullableString(meta.icon) ?? null;
       const description = nullableString(meta.description) ?? null;
-      const background = nullableString(meta.background) ?? null;
+      const background = null;
       const archivedAt = nullableString(pick(meta, "archivedAt", "archived_at")) ?? null;
       this.db
         .prepare(
@@ -3771,13 +3798,6 @@ export class SyncMaterializer {
         if (description !== undefined) {
           sets.push("description = ?");
           values.push(description);
-        }
-      }
-      if (has(meta, "background")) {
-        const background = nullableString(meta.background);
-        if (background !== undefined) {
-          sets.push("background = ?");
-          values.push(background);
         }
       }
     }

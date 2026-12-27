@@ -72,6 +72,7 @@ import type {
   ProjectPermissionsDto,
   ProjectPermissionsResponse,
   ProjectResponse,
+  ProjectWallpaperResponse,
   RegisterRequest,
   RevokeCalendarFeedTokenResponse,
   SavedViewDto,
@@ -107,6 +108,7 @@ import type {
   WorkspaceMembersResponse,
   WorkspaceResponse,
 } from "@kanset/shared";
+import { projectWallpaperUrl } from "@kanset/shared";
 import { ApiError } from "./lib/errors";
 
 interface RequestOptions {
@@ -114,6 +116,28 @@ interface RequestOptions {
   readonly body?: unknown;
   readonly query?: URLSearchParams;
 }
+
+const parseResponse = async <T>(response: Response): Promise<T> => {
+  if (!response.ok) {
+    let code = `http_${response.status}`;
+    try {
+      const payload: unknown = await response.json();
+      if (payload !== null && typeof payload === "object" && "error" in payload) {
+        const errorValue = (payload as { error?: unknown }).error;
+        if (typeof errorValue === "string" && errorValue.length > 0) {
+          code = errorValue;
+        }
+      }
+    } catch {
+      // keep the fallback code
+    }
+    throw new ApiError(response.status, code);
+  }
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+};
 
 const request = async <T>(path: string, options: RequestOptions = {}): Promise<T> => {
   const query = options.query?.toString();
@@ -134,25 +158,22 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
   } catch {
     throw new ApiError(0, "network_error");
   }
-  if (!response.ok) {
-    let code = `http_${response.status}`;
-    try {
-      const payload: unknown = await response.json();
-      if (payload !== null && typeof payload === "object" && "error" in payload) {
-        const errorValue = (payload as { error?: unknown }).error;
-        if (typeof errorValue === "string" && errorValue.length > 0) {
-          code = errorValue;
-        }
-      }
-    } catch {
-      // keep the fallback code
-    }
-    throw new ApiError(response.status, code);
+  return parseResponse<T>(response);
+};
+
+const uploadBinary = async <T>(path: string, blob: Blob, contentType: string): Promise<T> => {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      credentials: "include",
+      headers: { accept: "application/json", "content-type": contentType },
+      body: blob,
+    });
+  } catch {
+    throw new ApiError(0, "network_error");
   }
-  if (response.status === 204) {
-    return undefined as T;
-  }
-  return (await response.json()) as T;
+  return parseResponse<T>(response);
 };
 
 const segment = (value: string): string => encodeURIComponent(value);
@@ -199,6 +220,22 @@ export const api = {
     ),
   updateProject: (projectId: string, input: UpdateProjectRequest): Promise<ProjectDto> =>
     patch<ProjectResponse>(`/api/projects/${segment(projectId)}`, input).then((res) => res.project),
+  uploadProjectWallpaper: (
+    projectId: string,
+    file: Blob,
+    mime?: string,
+  ): Promise<ProjectWallpaperResponse> =>
+    uploadBinary<ProjectWallpaperResponse>(
+      `/api/projects/${segment(projectId)}/wallpaper`,
+      file,
+      mime ?? (file.type || "application/octet-stream"),
+    ),
+  deleteProjectWallpaper: (projectId: string): Promise<ProjectDto> =>
+    remove<ProjectResponse>(`/api/projects/${segment(projectId)}/wallpaper`).then(
+      (res) => res.project,
+    ),
+  wallpaperUrl: (projectId: string, version?: string | null): string =>
+    projectWallpaperUrl(projectId, version),
   getPermissions: (projectId: string): Promise<ProjectPermissionsDto> =>
     request<ProjectPermissionsResponse>(`/api/projects/${segment(projectId)}/permissions`).then(
       (res) => res.permissions,

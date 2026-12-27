@@ -21,6 +21,7 @@ const app = createApp({
   db,
   notifications: notificationsService,
   syncAccessRevoker: registry,
+  wallpapersDir: config.wallpapersDir,
   onTaskPlaceChanged: (documentName) => gateway.refreshTaskPlace(documentName),
 });
 

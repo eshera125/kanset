@@ -14,6 +14,9 @@ describe("api error helpers", () => {
     expect(describeApiError(409, "subscription_url_taken")).toContain("уже добавлена");
     expect(describeApiError(502, "calendar_fetch_failed")).toContain("внешний календарь");
     expect(describeApiError(400, "calendar_subscription_url_protocol")).toContain("http(s)");
+    expect(describeApiError(400, "wallpaper_type_invalid")).toContain("PNG");
+    expect(describeApiError(413, "wallpaper_too_large")).toContain("5 МБ");
+    expect(describeApiError(404, "wallpaper_not_found")).toContain("обои");
     expect(describeApiError(0, "network_error")).toBe("Сервер недоступен. Проверьте подключение.");
   });
 

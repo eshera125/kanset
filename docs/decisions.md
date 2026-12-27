@@ -1144,3 +1144,49 @@ due_occurrence, sent_at)` with UNIQUE
   validators (`validateNotificationPreferencesUpdate`, `validateNotificationListQuery`,
   `validateNotificationEditRequest`, flag/kind/minutes validators). No web UI is
   added in this phase (2.13).
+
+## D42: Phase 2.14 — Custom project wallpapers (upload, storage and delivery)
+
+- **Upload contract (raw binary)**: `POST /api/projects/:projectId/wallpaper` accepts a raw
+  image body with `Content-Type: image/png | image/jpeg | image/webp` (no multipart
+  dependency; the web client sends the `File`/`Blob` directly). Allowed MIME types, the
+  5 MiB limit, preset IDs, the `upload:<projectId>` marker and DTO/URL helpers live in
+  `packages/shared/src/projects.ts`. The server checks `Content-Length` before reading and
+  the actual byte length after reading (`413 wallpaper_too_large`), validates the MIME
+  against the PNG/JPEG/WebP magic bytes (`400 wallpaper_type_invalid`), and rejects SVG,
+  HTML and empty bodies. The response is `{ project, wallpaper: { url, mime, size,
+checksum, updatedAt } }` where `url` is `/api/projects/:id/wallpaper?v=<sha256>`.
+- **Storage (schema v15, forward-only)**: `project_wallpapers` is keyed by `project_id`
+  (PK, FK projects `ON DELETE CASCADE`) with `storage_key` (UNIQUE), sanitized `filename`,
+  `mime` CHECK (`image/png|image/jpeg|image/webp`), `size_bytes > 0`, SHA-256 `checksum`,
+  `uploaded_by` (FK users `ON DELETE SET NULL`), `created_at`, `updated_at`. Files live on
+  disk under `KANSET_WALLPAPERS_DIR` (default `wallpapers/` next to the database path);
+  `createApp` accepts `wallpapersDir` for test injection. File names are random UUIDs with
+  a MIME-derived extension (never user filenames), writes are temp-file + atomic rename,
+  and reads resolve only safe keys inside the directory (no path traversal).
+- **Background field and marker**: `projects.background` remains the string source of
+  truth: built-in preset ID (`aurora`, `sunset`, `ocean`, `forest`, `dusk`, `graphite`),
+  `upload:<projectId>` marker set only by wallpaper upload, or `null`. Shared
+  `validateProjectBackground` accepts presets and valid upload markers, while project
+  create/`PATCH` pass `{ allowUploadMarker: false }` so clients cannot forge
+  `upload:*`; invalid backgrounds return `400 invalid_input`.
+- **Permissions and visibility**: upload/delete require `manage_board`; GET requires
+  `view_project`. Hidden or foreign projects return `404 project_not_found` (GET/DELETE
+  without wallpaper → `404 wallpaper_not_found`). Visible projects in personal workspaces
+  return `400 workspace_not_team`. Upload/delete update `projects.background`/`updated_at`
+  and call `syncSnapshot("project:<id>", { createIfMissing: true })` on upload (and
+  `syncSnapshot("project:<id>")` on delete) so the Yjs project document carries the marker.
+- **Delivery and caching**: `GET /api/projects/:projectId/wallpaper` returns the stored
+  bytes with the stored `Content-Type`, `Content-Length`, `X-Content-Type-Options: nosniff`,
+  strong `ETag` (`"<checksum>"`), and `Cache-Control: private, no-cache`; only
+  `If-None-Match` returns `304` (`Last-Modified`/`If-Modified-Since` are omitted to avoid
+  1-second collisions on same-second replacement). The web adds `?v=<checksum>` for cache
+  busting (without a checksum the URL has no version) and renders uploaded wallpapers as a
+  CSS `background-image` with a theme-aware contrast overlay, falling back to the default
+  background on load error and respecting the local hide-wallpaper toggle.
+- **Cleanup**: replacing a wallpaper removes the previous file after commit; DELETE removes
+  the row/file and resets `projects.background` to `null`; `PATCH` changing background to a
+  preset/`null` deletes the stored wallpaper row and file after commit; project deletion
+  and workspace deletion remove stored files (missing files are ignored). The web
+  `WallpaperPanel` shows the upload section (client-side MIME/extension/size validation,
+  preview, confirm-before-delete), gated by `manage_board`.
