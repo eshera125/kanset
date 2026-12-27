@@ -1266,4 +1266,102 @@ export const migrations: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 16,
+    name: "personal_e2ee_relay",
+    sql: `
+      CREATE TABLE encryption_key_records (
+        user_id TEXT PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+        key_version INTEGER NOT NULL CHECK (key_version >= 1),
+        wrapped_account_key BLOB NOT NULL CHECK (
+          typeof(wrapped_account_key) = 'blob' AND length(wrapped_account_key) > 0
+        ),
+        passphrase_salt BLOB NOT NULL CHECK (
+          typeof(passphrase_salt) = 'blob' AND length(passphrase_salt) > 0
+        ),
+        passphrase_params TEXT NOT NULL CHECK (
+          typeof(passphrase_params) = 'text' AND length(passphrase_params) > 0
+        ),
+        passphrase_iv BLOB NOT NULL CHECK (
+          typeof(passphrase_iv) = 'blob' AND length(passphrase_iv) = 12
+        ),
+        wrapped_recovery_key BLOB NOT NULL CHECK (
+          typeof(wrapped_recovery_key) = 'blob' AND length(wrapped_recovery_key) > 0
+        ),
+        recovery_salt BLOB NOT NULL CHECK (
+          typeof(recovery_salt) = 'blob' AND length(recovery_salt) > 0
+        ),
+        recovery_params TEXT NOT NULL CHECK (
+          typeof(recovery_params) = 'text' AND length(recovery_params) > 0
+        ),
+        recovery_iv BLOB NOT NULL CHECK (
+          typeof(recovery_iv) = 'blob' AND length(recovery_iv) = 12
+        ),
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+
+      CREATE TABLE e2ee_documents (
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        doc_name TEXT NOT NULL CHECK (length(doc_name) BETWEEN 1 AND 256),
+        snapshot_ciphertext BLOB,
+        snapshot_iv BLOB,
+        snapshot_key_version INTEGER,
+        snapshot_checksum TEXT,
+        snapshot_byte_length INTEGER,
+        snapshot_seq INTEGER NOT NULL DEFAULT 0 CHECK (snapshot_seq >= 0),
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (workspace_id, doc_name),
+        CHECK (
+          (
+            snapshot_seq = 0 AND
+            snapshot_ciphertext IS NULL AND
+            snapshot_iv IS NULL AND
+            snapshot_key_version IS NULL AND
+            snapshot_checksum IS NULL AND
+            snapshot_byte_length IS NULL
+          ) OR (
+            snapshot_seq >= 0 AND
+            snapshot_ciphertext IS NOT NULL AND
+            typeof(snapshot_ciphertext) = 'blob' AND
+            snapshot_iv IS NOT NULL AND
+            typeof(snapshot_iv) = 'blob' AND
+            length(snapshot_iv) = 12 AND
+            snapshot_key_version IS NOT NULL AND
+            snapshot_key_version >= 1 AND
+            snapshot_checksum IS NOT NULL AND
+            typeof(snapshot_checksum) = 'text' AND
+            length(snapshot_checksum) > 0 AND
+            snapshot_byte_length IS NOT NULL AND
+            snapshot_byte_length > 0 AND
+            length(snapshot_ciphertext) = snapshot_byte_length
+          )
+        )
+      );
+
+      CREATE TABLE e2ee_document_updates (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        doc_name TEXT NOT NULL,
+        device_id TEXT NOT NULL CHECK (length(device_id) BETWEEN 1 AND 128),
+        key_version INTEGER NOT NULL CHECK (key_version >= 1),
+        ciphertext BLOB NOT NULL CHECK (
+          typeof(ciphertext) = 'blob' AND length(ciphertext) > 0
+        ),
+        iv BLOB NOT NULL CHECK (typeof(iv) = 'blob' AND length(iv) = 12),
+        byte_length INTEGER NOT NULL CHECK (byte_length > 0),
+        checksum TEXT NOT NULL CHECK (
+          typeof(checksum) = 'text' AND length(checksum) > 0
+        ),
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        CHECK (length(ciphertext) = byte_length),
+        FOREIGN KEY (workspace_id, doc_name)
+          REFERENCES e2ee_documents (workspace_id, doc_name) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_e2ee_document_updates_workspace_doc_seq
+        ON e2ee_document_updates (workspace_id, doc_name, seq);
+    `,
+  },
 ];

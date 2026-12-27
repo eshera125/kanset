@@ -1224,3 +1224,94 @@ checksum, updatedAt } }` where `url` is `/api/projects/:id/wallpaper?v=<sha256>`
 - **Limitations**: no web push notifications, no native/App Store install flow, no runtime
   dependencies (no `vite-plugin-pwa`); installability relies on the browser's
   `beforeinstallprompt` event where supported and on manual Safari instructions on iOS.
+
+## D44: Phase 3.1 — Personal workspace E2EE relay and key management
+
+- **Schema (migration v16, forward-only)**:
+  - `encryption_key_records` (`user_id` PK FK users `ON DELETE CASCADE`, `key_version >= 1`,
+    `wrapped_account_key`, `passphrase_salt`, `passphrase_iv`, `wrapped_recovery_key`,
+    `recovery_salt` and `recovery_iv` as non-empty BLOBs with 12-byte IV CHECKs,
+    `passphrase_params`/`recovery_params` JSON text, `created_at`, `updated_at`). One key
+    record per user; no key history table.
+  - `e2ee_documents` (`workspace_id` FK workspaces `ON DELETE CASCADE`, `doc_name`, PK
+    `(workspace_id, doc_name)`, nullable snapshot BLOB `snapshot_ciphertext`, `snapshot_iv`,
+    `snapshot_key_version`, `snapshot_checksum`, `snapshot_byte_length`, `snapshot_seq`
+    default 0, timestamps). CHECK enforces either an all-NULL snapshot with
+    `snapshot_seq = 0` (auto-created on first update) or a complete non-NULL snapshot with a
+    12-byte IV, `snapshot_key_version >= 1`, and
+    `length(snapshot_ciphertext) = snapshot_byte_length`.
+  - `e2ee_document_updates` (`seq INTEGER PRIMARY KEY AUTOINCREMENT`, `workspace_id`,
+    `doc_name`, `device_id`, `key_version >= 1`, `ciphertext`/`iv` BLOBs with a 12-byte IV,
+    `byte_length`, SHA-256 `checksum`, `created_at`; composite FK to `e2ee_documents`
+    `ON DELETE CASCADE`; index on `(workspace_id, doc_name, seq)`).
+- **Compaction integrity**: `latestSeq = max(snapshot_seq, MAX(update seq))` is computed per
+  document, so pruning `seq <= coveredSeq` never rolls back the document sequence; a new
+  update after pruning receives a higher AUTOINCREMENT `seq`. `PUT /snapshot` requires
+  `snapshot_seq <= coveredSeq <= latestSeq`, atomically replaces the snapshot and deletes
+  only updates with `seq <= coveredSeq`, preserving concurrent updates above `coveredSeq`.
+  Documents auto-created by updates start with the all-NULL snapshot invariant
+  (`snapshot_seq = 0`). `seq` is global across documents for simplicity; a per-document
+  sequence would reduce stored metadata but complicate transaction and locking semantics.
+- **Storage without decryption**: wrapped keys, salts, ciphertexts and IVs are accepted and
+  returned as strict canonical base64, stored as raw BLOBs (saving the ~33% `TEXT` base64
+  overhead), and never decrypted, parsed, indexed or logged. Checksums are SHA-256 hex of
+  decoded ciphertext bytes; `byte_length` is the exact decoded byte count. Request bodies
+  are capped at 12 MiB before `JSON.parse` (base64 for an 8 MiB snapshot fits); no
+  encryption/decryption code is added server-side.
+- **Endpoints (all authenticated; `/api/me/e2ee/key` is user-scoped)**:
+  - `GET /api/me/e2ee/key` -> `{ keyRecord: EncryptionKeyRecordDto | null }`.
+  - `PUT /api/me/e2ee/key` initializes the single key record once (`keyVersion = 1`, all
+    wrapped material required), returning `201 { keyRecord }`; an existing record returns
+    `409 key_already_exists`.
+  - `PATCH /api/me/e2ee/key` requires optimistic `expectedVersion`; `keyVersion ===
+expectedVersion` re-wraps the same key version (partial material allowed, at least one
+    field required) and `keyVersion === expectedVersion + 1` rotates the account key (all
+    material required). Missing record -> `404 key_not_found`; stale expected version ->
+    `409 key_version_conflict`; other versions/invalid payloads -> `400 invalid_input`.
+  - `GET /api/workspaces/:workspaceId/e2ee/documents` -> metadata-only
+    `{ documents: E2eeDocumentSummaryDto[] }` (`docName`, `snapshotSeq`,
+    `snapshotByteLength`, `snapshotKeyVersion`, `latestSeq`, `updateCount`, `updatedAt`)
+    ordered by `doc_name`.
+  - `GET /api/workspaces/:workspaceId/e2ee/documents/:docName` ->
+    `{ document: E2eeDocumentStateDto, updates: E2eeDocumentUpdateDto[], latestSeq }`.
+    `?sinceSeq=<int>` filters `seq > sinceSeq` (default 0, ascending) and `?limit=<int>`
+    defaults to 200, max 500; an absent document -> `404 e2ee_document_not_found`; invalid
+    doc name or query -> `400 invalid_input`.
+  - `POST /api/workspaces/:workspaceId/e2ee/documents/:docName/updates` body
+    `{ deviceId, keyVersion, ciphertext, iv }` (<=1 MiB decoded ciphertext, 12-byte IV,
+    strict base64) requires an initialized key record with `1 <= keyVersion <=
+record.keyVersion` (missing key -> `409 key_not_initialized`), auto-creates the document
+    row inside `BEGIN IMMEDIATE`, computes SHA-256/`byte_length`, and returns
+    `201 { update }`.
+  - `PUT /api/workspaces/:workspaceId/e2ee/documents/:docName/snapshot` body
+    `{ keyVersion, ciphertext, iv, coveredSeq }` (<=8 MiB decoded ciphertext, 12-byte IV)
+    requires an existing document, an initialized key with `1 <= keyVersion <=
+record.keyVersion`, and `snapshot_seq <= coveredSeq <= latestSeq`; it atomically updates
+    the snapshot, prunes covered updates, and returns `{ document, prunedUpdates }`.
+  - `DELETE /api/workspaces/:workspaceId/e2ee/documents/:docName` deletes the document and
+    cascades updates; absent -> `404 e2ee_document_not_found`, else `{ ok: true }`.
+- **Workspace privacy gate**: every workspace E2EE route requires
+  `workspace.kind === 'personal'` and `workspace.owner_id === user.id`. Missing or foreign
+  workspaces return `404 workspace_not_found` (including foreign team workspaces and
+  invalid doc names on foreign workspaces, so existence is not leaked); an owned team
+  workspace returns `400 workspace_not_personal`. Existing team sync/ACL
+  `workspace_not_team` guards and `apps/web/` are unchanged in this stage.
+- **Bounds and limits**: strict base64 and 12-byte AES-GCM IV validators; KDF params are a
+  discriminated `PBKDF2-SHA256` (`iterations` 100,000..10,000,000) or `Argon2id`
+  (`memoryKiB` 8,192..1,048,576, `iterations` 1..20, `parallelism` 1..16) union; wrapped
+  keys are 16..1,024 decoded bytes, salts 8..256 bytes; doc names match
+  `^(workspace|project|task|note|view):[A-Za-z0-9_-]{1,128}$`; device ids match
+  `[A-Za-z0-9._:-]{1,128}`; sequences and key versions are safe integers (`key_version >=
+1`). Per-workspace document count is capped at 5,000 (`409
+e2ee_document_limit_reached` for new-document updates); uncompacted updates per document
+  are capped at 10,000 (`409 e2ee_update_limit_reached`); both limits leave `PUT /snapshot`
+  and `DELETE` unblocked so clients can compact or remove documents at the cap.
+- **Threat-model limits** (per `docs/permissions-and-privacy.md`): the server stores only
+  ciphertext and wrapped key records and cannot decrypt personal content; admins and the
+  operator cannot read it. The web app is server-delivered, so a compromised or malicious
+  server could serve modified client code and capture the passphrase/key on next load;
+  devices are the trust boundary (local storage holds plaintext on an unlocked device);
+  metadata and approximate content lengths are visible; losing both passphrase and
+  recovery key makes content unrecoverable; server-side search, calendar feeds, MCP writes
+  and automations cannot operate on personal content. No client E2EE UI/crypto or
+  attachment encryption is added in this phase.

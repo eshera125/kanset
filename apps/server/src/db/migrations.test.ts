@@ -119,6 +119,9 @@ describe("migration runner", () => {
         "notifications",
         "task_due_reminders",
         "project_wallpapers",
+        "encryption_key_records",
+        "e2ee_documents",
+        "e2ee_document_updates",
       ]) {
         expect(tables).toContain(table);
       }
@@ -499,7 +502,51 @@ describe("migration runner", () => {
           "updated_at",
         ]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(15);
+      expect(columnNames(db, "encryption_key_records")).toEqual(
+        expect.arrayContaining([
+          "user_id",
+          "key_version",
+          "wrapped_account_key",
+          "passphrase_salt",
+          "passphrase_params",
+          "passphrase_iv",
+          "wrapped_recovery_key",
+          "recovery_salt",
+          "recovery_params",
+          "recovery_iv",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(columnNames(db, "e2ee_documents")).toEqual(
+        expect.arrayContaining([
+          "workspace_id",
+          "doc_name",
+          "snapshot_ciphertext",
+          "snapshot_iv",
+          "snapshot_key_version",
+          "snapshot_checksum",
+          "snapshot_byte_length",
+          "snapshot_seq",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(columnNames(db, "e2ee_document_updates")).toEqual(
+        expect.arrayContaining([
+          "seq",
+          "workspace_id",
+          "doc_name",
+          "device_id",
+          "key_version",
+          "ciphertext",
+          "iv",
+          "byte_length",
+          "checksum",
+          "created_at",
+        ]),
+      );
+      expect(migrations[migrations.length - 1]?.version).toBe(16);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -1650,7 +1697,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14, 15]);
+      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14, 15, 16]);
       expect(
         db
           .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
@@ -2246,6 +2293,231 @@ describe("migration runner", () => {
       ).toEqual({ uploaded_by: null });
       run(db, "DELETE FROM projects WHERE id = 'p1'");
       expect(count(db, "SELECT COUNT(*) AS count FROM project_wallpapers")).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v16 E2EE key record, document snapshot and update constraints and cascades", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u2', 'b@example.com', 'B', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'P', 'personal', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w2', 'P2', 'personal', 'u2')",
+      );
+
+      const insertKey =
+        "INSERT INTO encryption_key_records (user_id, key_version, wrapped_account_key, " +
+        "passphrase_salt, passphrase_params, passphrase_iv, wrapped_recovery_key, " +
+        "recovery_salt, recovery_params, recovery_iv) " +
+        "VALUES (?, ?, X'01020304', X'05060708', '{\"algorithm\":\"PBKDF2-SHA256\"," +
+        "\"iterations\":210000}', X'000000000000000000000000', X'090a0b0c', X'0d0e0f10', " +
+        '\'{"algorithm":"Argon2id","memoryKiB":65536,"iterations":3,"parallelism":1}\', ' +
+        "X'1112131415161718191a1b1c')";
+      db.prepare(insertKey).run("u1", 1);
+      expect(() => db.prepare(insertKey).run("u1", 1)).toThrow();
+      expect(() => db.prepare(insertKey).run("u2", 0)).toThrow();
+      expect(() => db.prepare(insertKey).run("missing", 1)).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO encryption_key_records (user_id, key_version, wrapped_account_key, " +
+            "passphrase_salt, passphrase_params, passphrase_iv, wrapped_recovery_key, " +
+            "recovery_salt, recovery_params, recovery_iv) VALUES ('u2', 1, 'text', " +
+            "X'05060708', '{}', X'000000000000000000000000', X'090a0b0c', X'0d0e0f10', " +
+            "'{}', X'1112131415161718191a1b1c')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO encryption_key_records (user_id, key_version, wrapped_account_key, " +
+            "passphrase_salt, passphrase_params, passphrase_iv, wrapped_recovery_key, " +
+            "recovery_salt, recovery_params, recovery_iv) VALUES ('u2', 1, X'01020304', " +
+            "X'05060708', '{}', X'0000', X'090a0b0c', X'0d0e0f10', '{}', " +
+            "X'1112131415161718191a1b1c')",
+        ),
+      ).toThrow();
+
+      run(db, "INSERT INTO e2ee_documents (workspace_id, doc_name) VALUES ('w1', 'task:t1')");
+      expect(
+        db
+          .prepare(
+            "SELECT snapshot_seq, snapshot_ciphertext, snapshot_iv, snapshot_key_version, " +
+              "snapshot_checksum, snapshot_byte_length FROM e2ee_documents " +
+              "WHERE workspace_id = 'w1' AND doc_name = 'task:t1'",
+          )
+          .get(),
+      ).toEqual({
+        snapshot_seq: 0,
+        snapshot_ciphertext: null,
+        snapshot_iv: null,
+        snapshot_key_version: null,
+        snapshot_checksum: null,
+        snapshot_byte_length: null,
+      });
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO e2ee_documents (workspace_id, doc_name, snapshot_seq) " +
+            "VALUES ('w1', 'task:bad-seq', 1)",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO e2ee_documents (workspace_id, doc_name, snapshot_ciphertext, " +
+            "snapshot_seq) VALUES ('w1', 'task:partial', X'01', 1)",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO e2ee_documents (workspace_id, doc_name, snapshot_ciphertext, snapshot_iv, " +
+            "snapshot_key_version, snapshot_checksum, snapshot_byte_length, snapshot_seq) " +
+            "VALUES ('w1', 'task:bad-len', X'0102', X'000000000000000000000000', 1, 'c', 3, 1)",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO e2ee_documents (workspace_id, doc_name, snapshot_ciphertext, snapshot_iv, " +
+            "snapshot_key_version, snapshot_checksum, snapshot_byte_length, snapshot_seq) " +
+            "VALUES ('w1', 'task:bad-iv', X'0102', X'00', 1, 'c', 2, 1)",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO e2ee_documents (workspace_id, doc_name, snapshot_ciphertext, snapshot_iv, " +
+            "snapshot_key_version, snapshot_checksum, snapshot_byte_length, snapshot_seq) " +
+            "VALUES ('missing', 'task:bad-ws', X'0102', X'000000000000000000000000', 1, 'c', 2, 1)",
+        ),
+      ).toThrow();
+      run(
+        db,
+        "UPDATE e2ee_documents SET snapshot_ciphertext = X'0102', " +
+          "snapshot_iv = X'000000000000000000000000', snapshot_key_version = 1, " +
+          "snapshot_checksum = 'checksum', snapshot_byte_length = 2, snapshot_seq = 1 " +
+          "WHERE workspace_id = 'w1' AND doc_name = 'task:t1'",
+      );
+
+      const insertUpdate =
+        "INSERT INTO e2ee_document_updates (workspace_id, doc_name, device_id, key_version, " +
+        "ciphertext, iv, byte_length, checksum) VALUES ('w1', 'task:t1', 'device-1', 1, " +
+        "X'01020304', X'000000000000000000000000', 4, 'checksum-1')";
+      run(db, insertUpdate);
+      const firstSeq = Number(
+        (
+          db
+            .prepare(
+              "SELECT seq FROM e2ee_document_updates WHERE workspace_id = 'w1' " +
+                "AND doc_name = 'task:t1'",
+            )
+            .get() as { seq: number }
+        ).seq,
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO e2ee_document_updates (workspace_id, doc_name, device_id, key_version, " +
+            "ciphertext, iv, byte_length, checksum) VALUES ('w1', 'missing', 'device-1', 1, " +
+            "X'01', X'000000000000000000000000', 1, 'c')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO e2ee_document_updates (workspace_id, doc_name, device_id, key_version, " +
+            "ciphertext, iv, byte_length, checksum) VALUES ('w1', 'task:t1', 'device-1', 0, " +
+            "X'01', X'000000000000000000000000', 1, 'c')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO e2ee_document_updates (workspace_id, doc_name, device_id, key_version, " +
+            "ciphertext, iv, byte_length, checksum) VALUES ('w1', 'task:t1', 'device-1', 1, " +
+            "X'0102', X'000000000000000000000000', 3, 'c')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO e2ee_document_updates (workspace_id, doc_name, device_id, key_version, " +
+            "ciphertext, iv, byte_length, checksum) VALUES ('w1', 'task:t1', 'device-1', 1, " +
+            "X'0102', X'0000', 2, 'c')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO e2ee_document_updates (workspace_id, doc_name, device_id, key_version, " +
+            "ciphertext, iv, byte_length, checksum) VALUES ('w1', 'task:t1', '', 1, " +
+            "X'01', X'000000000000000000000000', 1, 'c')",
+        ),
+      ).toThrow();
+
+      run(db, "INSERT INTO e2ee_documents (workspace_id, doc_name) VALUES ('w2', 'note:n1')");
+      run(db, "DELETE FROM e2ee_documents WHERE workspace_id = 'w1' AND doc_name = 'task:t1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM e2ee_document_updates")).toBe(0);
+      run(
+        db,
+        "INSERT INTO e2ee_documents (workspace_id, doc_name, snapshot_ciphertext, snapshot_iv, " +
+          "snapshot_key_version, snapshot_checksum, snapshot_byte_length, snapshot_seq) " +
+          "VALUES ('w2', 'task:t2', X'01', X'000000000000000000000000', 1, 'c', 1, 1)",
+      );
+      run(
+        db,
+        "INSERT INTO e2ee_document_updates (workspace_id, doc_name, device_id, key_version, " +
+          "ciphertext, iv, byte_length, checksum) VALUES ('w2', 'task:t2', 'device-1', 1, " +
+          "X'01', X'000000000000000000000000', 1, 'c')",
+      );
+      const nextSeq = Number(
+        (
+          db
+            .prepare(
+              "SELECT seq FROM e2ee_document_updates WHERE workspace_id = 'w2' " +
+                "AND doc_name = 'task:t2'",
+            )
+            .get() as { seq: number }
+        ).seq,
+      );
+      expect(nextSeq).toBeGreaterThan(firstSeq);
+      run(db, "DELETE FROM workspaces WHERE id = 'w2'");
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM e2ee_documents WHERE workspace_id = 'w2'"),
+      ).toBe(0);
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM e2ee_document_updates WHERE workspace_id = 'w2'"),
+      ).toBe(0);
+
+      const indexes = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?")
+        .all("e2ee_document_updates")
+        .map((row) => String(row.name));
+      expect(indexes).toContain("idx_e2ee_document_updates_workspace_doc_seq");
+
+      run(db, "DELETE FROM workspaces WHERE id = 'w1'");
+      run(db, "DELETE FROM users WHERE id = 'u1'");
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM encryption_key_records WHERE user_id = 'u1'"),
+      ).toBe(0);
     } finally {
       db.close();
     }

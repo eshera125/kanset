@@ -5,6 +5,7 @@ import { AuthService, registerAuthRoutes } from "./auth";
 import { AutomationsService, registerAutomationRoutes } from "./automations";
 import { CalendarService, registerCalendarRoutes, type CalendarFetchOptions } from "./calendar";
 import { loadMapsConfig, loadWallpapersDir, type MapsConfig } from "./config";
+import { E2eeService, registerE2eeRoutes } from "./e2ee";
 import { FieldsService, registerFieldRoutes } from "./fields";
 import { NotesService, registerNoteRoutes } from "./notes";
 import {
@@ -120,6 +121,12 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         now: options.now,
       })
     : null;
+  const e2eeService = options.db
+    ? new E2eeService({
+        db: options.db,
+        now: options.now,
+      })
+    : null;
 
   app.get("/api/health", (c) => {
     const body: HealthResponse = {
@@ -135,6 +142,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
     secureCookies: options.secureCookies ?? process.env.NODE_ENV === "production",
   });
   registerWorkspaceRoutes(app, { authService: service, workspaceService });
+  registerE2eeRoutes(app, { authService: service, e2eeService });
   registerProjectRoutes(app, { authService: service, projectService });
   registerTaskRoutes(app, { authService: service, taskService });
   registerViewRoutes(app, { authService: service, viewsService });
