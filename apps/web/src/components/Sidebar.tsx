@@ -1,8 +1,10 @@
 import { useState, type RefObject } from "react";
 import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { errorMessage } from "../lib/errors";
+import type { InstallAffordance } from "../lib/pwa";
 import type { ThemePreference } from "../lib/theme";
 import type { SyncStatus } from "../sync/client";
+import { NotificationBell } from "./NotificationCenter";
 import { ThemeSwitcher } from "./ThemeSwitcher";
 
 const SYNC_STATUS_LABELS: Record<SyncStatus, string> = {
@@ -27,8 +29,14 @@ interface SidebarProps {
   selectedProjectId: string | null;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
-  navMode: "project" | "my-tasks";
+  navMode: "project" | "my-tasks" | "notes" | "places" | "calendar";
   onSelectMyTasks: () => void;
+  onSelectNotes: () => void;
+  onSelectPlaces: () => void;
+  onSelectCalendar: () => void;
+  notificationUnreadCount: number;
+  notificationsOpen: boolean;
+  onToggleNotifications: () => void;
   onLogout: () => void;
   open?: boolean;
   onClose?: () => void;
@@ -37,6 +45,8 @@ interface SidebarProps {
   onThemeChange: (preference: ThemePreference) => void;
   hideWallpaper: boolean;
   onToggleHideWallpaper: (hidden: boolean) => void;
+  installAffordance: InstallAffordance;
+  onInstall: () => void;
 }
 
 export function Sidebar({
@@ -56,6 +66,12 @@ export function Sidebar({
   onCreateProject,
   navMode,
   onSelectMyTasks,
+  onSelectNotes,
+  onSelectPlaces,
+  onSelectCalendar,
+  notificationUnreadCount,
+  notificationsOpen,
+  onToggleNotifications,
   onLogout,
   open = false,
   onClose,
@@ -64,7 +80,10 @@ export function Sidebar({
   onThemeChange,
   hideWallpaper,
   onToggleHideWallpaper,
+  installAffordance,
+  onInstall,
 }: SidebarProps) {
+  const [iosHintOpen, setIosHintOpen] = useState(false);
   const [workspaceFormOpen, setWorkspaceFormOpen] = useState(false);
   const [workspaceName, setWorkspaceName] = useState("");
   const [workspaceSubmitting, setWorkspaceSubmitting] = useState(false);
@@ -131,6 +150,11 @@ export function Sidebar({
           <strong>KanSet</strong>
           <span className="brand-note">задачи команды</span>
         </div>
+        <NotificationBell
+          unreadCount={notificationUnreadCount}
+          open={notificationsOpen}
+          onClick={onToggleNotifications}
+        />
         {onClose ? (
           <button
             type="button"
@@ -294,9 +318,35 @@ export function Sidebar({
         >
           <span className="item-title">Мои задачи</span>
         </button>
+        {selectedWorkspace?.kind === "team" ? (
+          <>
+            <button
+              type="button"
+              className={`sidebar-item ${navMode === "notes" ? "active" : ""}`}
+              onClick={onSelectNotes}
+            >
+              <span className="item-title">Заметки</span>
+            </button>
+            <button
+              type="button"
+              className={`sidebar-item ${navMode === "places" ? "active" : ""}`}
+              onClick={onSelectPlaces}
+            >
+              <span className="item-title">Места</span>
+            </button>
+            <button
+              type="button"
+              className={`sidebar-item ${navMode === "calendar" ? "active" : ""}`}
+              onClick={onSelectCalendar}
+            >
+              <span className="item-title">Календарь</span>
+            </button>
+          </>
+        ) : null}
         {selectedWorkspace?.kind === "personal" ? (
           <p className="muted small">
-            Личное пространство не поддерживает доски и задачи в этом этапе.
+            Личное пространство не поддерживает доски, задачи, заметки, места и календарь в этом
+            этапе.
           </p>
         ) : null}
       </nav>
@@ -315,6 +365,35 @@ export function Sidebar({
           <span>Скрыть обои</span>
         </label>
       </section>
+
+      {installAffordance ? (
+        <section className="sidebar-section pwa-install-section">
+          <div className="section-head">
+            <h2>Приложение</h2>
+          </div>
+          <button
+            type="button"
+            className="primary small pwa-install-button"
+            aria-expanded={installAffordance === "ios-hint" ? iosHintOpen : undefined}
+            aria-controls={installAffordance === "ios-hint" ? "pwa-install-hint" : undefined}
+            onClick={() => {
+              if (installAffordance === "ios-hint") {
+                setIosHintOpen((open) => !open);
+                return;
+              }
+              onInstall();
+            }}
+          >
+            Установить приложение
+          </button>
+          {installAffordance === "ios-hint" && iosHintOpen ? (
+            <p id="pwa-install-hint" className="muted small pwa-install-hint">
+              В Safari нажмите «Поделиться» → «На экран «Домой»», чтобы открыть KanSet как
+              приложение.
+            </p>
+          ) : null}
+        </section>
+      ) : null}
 
       <footer className="sidebar-footer">
         <div className="user-block">

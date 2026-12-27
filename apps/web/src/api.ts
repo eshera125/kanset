@@ -1,8 +1,19 @@
 import type {
   ActivityEventDto,
   AuthResponse,
+  AutomationRunListResponse,
+  BoardAutomationSettingsDto,
+  BoardAutomationSettingsInput,
+  BoardAutomationSettingsResponse,
   BoardDto,
   BoardMoveRequest,
+  CalendarEventsResponse,
+  CalendarFeedTokenDto,
+  CalendarFeedTokenListResponse,
+  CalendarSubscriptionDto,
+  CalendarSubscriptionListResponse,
+  CalendarSubscriptionRefreshResponse,
+  CalendarSubscriptionResponse,
   ChecklistDto,
   ChecklistItem,
   ColumnDto,
@@ -12,18 +23,58 @@ import type {
   CreateChecklistItemRequest,
   CreateChecklistRequest,
   CreateCommentRequest,
+  CreateFieldRequest,
+  CreateCalendarFeedTokenRequest,
+  CreateCalendarFeedTokenResponse,
+  CreateCalendarSubscriptionRequest,
+  CreateNoteRequest,
+  CreatePlaceRequest,
   CreateProjectRequest,
   CreateSavedViewRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
+  FieldDefinitionDto,
+  FieldDefinitionListResponse,
+  FieldDefinitionResponse,
+  GeocodeResultDto,
+  GeocodeReverseResponse,
+  GeocodeSearchResponse,
   LoginRequest,
+  MapsConfigDto,
+  MapsConfigResponse,
   MeResponse,
+  NoteDto,
+  NoteLinkDto,
+  NoteLinksResponse,
+  NoteListResponse,
+  NoteResponse,
+  NotificationDto,
+  NotificationEditRequest,
+  NotificationListResponse,
+  NotificationPreferencesDto,
+  NotificationPreferencesResponse,
+  NotificationReadAllResponse,
+  NotificationResponse,
+  OnDropRuleDto,
+  OnDropRuleInput,
+  OnDropRuleListResponse,
+  OnDropRulePatch,
+  OnDropRuleResponse,
+  PlaceDto,
+  PlaceListResponse,
+  PlaceResponse,
+  PlaceTasksResponse,
   ProjectDto,
+  ProjectFieldSettingDto,
+  ProjectFieldSettingsRequest,
+  ProjectFieldSettingsResponse,
   ProjectListResponse,
   ProjectPermissionsDto,
   ProjectPermissionsResponse,
   ProjectResponse,
+  ProjectWallpaperResponse,
   RegisterRequest,
+  RevokeCalendarFeedTokenResponse,
   SavedViewDto,
   SavedViewListResponse,
   SavedViewResponse,
@@ -32,9 +83,21 @@ import type {
   TagListResponse,
   TaskActivityResponse,
   TaskDto,
+  TaskFieldValuesDto,
+  TaskFieldValuesRequest,
   TaskListResponse,
   TaskResponse,
+  TransferRuleDto,
+  TransferRuleInput,
+  TransferRuleListResponse,
+  TransferRulePatch,
+  TransferRuleResponse,
+  UpdateCalendarSubscriptionRequest,
   UpdateChecklistItemRequest,
+  UpdateFieldRequest,
+  UpdateNoteRequest,
+  UpdateNotificationPreferencesRequest,
+  UpdatePlaceRequest,
   UpdateProjectRequest,
   UpdateSavedViewRequest,
   UpdateTaskRequest,
@@ -45,33 +108,16 @@ import type {
   WorkspaceMembersResponse,
   WorkspaceResponse,
 } from "@kanset/shared";
+import { projectWallpaperUrl } from "@kanset/shared";
 import { ApiError } from "./lib/errors";
 
 interface RequestOptions {
-  readonly method?: "GET" | "POST" | "PATCH" | "DELETE";
+  readonly method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
   readonly body?: unknown;
   readonly query?: URLSearchParams;
 }
 
-const request = async <T>(path: string, options: RequestOptions = {}): Promise<T> => {
-  const query = options.query?.toString();
-  const url = query ? `${path}?${query}` : path;
-  const headers: Record<string, string> = { accept: "application/json" };
-  const init: RequestInit = {
-    method: options.method ?? "GET",
-    credentials: "include",
-    headers,
-  };
-  if (options.body !== undefined) {
-    headers["content-type"] = "application/json";
-    init.body = JSON.stringify(options.body);
-  }
-  let response: Response;
-  try {
-    response = await fetch(url, init);
-  } catch {
-    throw new ApiError(0, "network_error");
-  }
+const parseResponse = async <T>(response: Response): Promise<T> => {
   if (!response.ok) {
     let code = `http_${response.status}`;
     try {
@@ -93,6 +139,43 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
   return (await response.json()) as T;
 };
 
+const request = async <T>(path: string, options: RequestOptions = {}): Promise<T> => {
+  const query = options.query?.toString();
+  const url = query ? `${path}?${query}` : path;
+  const headers: Record<string, string> = { accept: "application/json" };
+  const init: RequestInit = {
+    method: options.method ?? "GET",
+    credentials: "include",
+    headers,
+  };
+  if (options.body !== undefined) {
+    headers["content-type"] = "application/json";
+    init.body = JSON.stringify(options.body);
+  }
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch {
+    throw new ApiError(0, "network_error");
+  }
+  return parseResponse<T>(response);
+};
+
+const uploadBinary = async <T>(path: string, blob: Blob, contentType: string): Promise<T> => {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      credentials: "include",
+      headers: { accept: "application/json", "content-type": contentType },
+      body: blob,
+    });
+  } catch {
+    throw new ApiError(0, "network_error");
+  }
+  return parseResponse<T>(response);
+};
+
 const segment = (value: string): string => encodeURIComponent(value);
 
 const ok = <T>(path: string, body: unknown): Promise<T> =>
@@ -100,6 +183,9 @@ const ok = <T>(path: string, body: unknown): Promise<T> =>
 
 const patch = <T>(path: string, body: unknown): Promise<T> =>
   request<T>(path, { method: "PATCH", body });
+
+const put = <T>(path: string, body: unknown): Promise<T> =>
+  request<T>(path, { method: "PUT", body });
 
 const remove = <T>(path: string): Promise<T> => request<T>(path, { method: "DELETE" });
 
@@ -134,6 +220,22 @@ export const api = {
     ),
   updateProject: (projectId: string, input: UpdateProjectRequest): Promise<ProjectDto> =>
     patch<ProjectResponse>(`/api/projects/${segment(projectId)}`, input).then((res) => res.project),
+  uploadProjectWallpaper: (
+    projectId: string,
+    file: Blob,
+    mime?: string,
+  ): Promise<ProjectWallpaperResponse> =>
+    uploadBinary<ProjectWallpaperResponse>(
+      `/api/projects/${segment(projectId)}/wallpaper`,
+      file,
+      mime ?? (file.type || "application/octet-stream"),
+    ),
+  deleteProjectWallpaper: (projectId: string): Promise<ProjectDto> =>
+    remove<ProjectResponse>(`/api/projects/${segment(projectId)}/wallpaper`).then(
+      (res) => res.project,
+    ),
+  wallpaperUrl: (projectId: string, version?: string | null): string =>
+    projectWallpaperUrl(projectId, version),
   getPermissions: (projectId: string): Promise<ProjectPermissionsDto> =>
     request<ProjectPermissionsResponse>(`/api/projects/${segment(projectId)}/permissions`).then(
       (res) => res.permissions,
@@ -264,6 +366,270 @@ export const api = {
   getViewTasks: (viewId: string, query: URLSearchParams): Promise<SavedViewTasksResponse> =>
     request<SavedViewTasksResponse>(`/api/views/${segment(viewId)}/tasks`, { query }),
 
+  listFields: (workspaceId: string, includeArchived = false): Promise<FieldDefinitionDto[]> => {
+    const query = new URLSearchParams();
+    if (includeArchived) {
+      query.set("includeArchived", "true");
+    }
+    return request<FieldDefinitionListResponse>(
+      `/api/workspaces/${segment(workspaceId)}/fields`,
+      query.toString().length > 0 ? { query } : {},
+    ).then((res) => res.fields);
+  },
+  createField: (workspaceId: string, input: CreateFieldRequest): Promise<FieldDefinitionDto> =>
+    ok<FieldDefinitionResponse>(`/api/workspaces/${segment(workspaceId)}/fields`, input).then(
+      (res) => res.field,
+    ),
+  updateField: (fieldId: string, input: UpdateFieldRequest): Promise<FieldDefinitionDto> =>
+    patch<FieldDefinitionResponse>(`/api/fields/${segment(fieldId)}`, input).then(
+      (res) => res.field,
+    ),
+  deleteField: (fieldId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/fields/${segment(fieldId)}`).then(() => undefined),
+  listProjectFields: (projectId: string): Promise<ProjectFieldSettingDto[]> =>
+    request<ProjectFieldSettingsResponse>(`/api/projects/${segment(projectId)}/fields`).then(
+      (res) => res.fields,
+    ),
+  updateProjectFields: (
+    projectId: string,
+    input: ProjectFieldSettingsRequest,
+    method: "PUT" | "PATCH" = "PUT",
+  ): Promise<ProjectFieldSettingDto[]> => {
+    const path = `/api/projects/${segment(projectId)}/fields`;
+    if (method === "PATCH") {
+      return patch<ProjectFieldSettingsResponse>(path, input).then((res) => res.fields);
+    }
+    return put<ProjectFieldSettingsResponse>(path, input).then((res) => res.fields);
+  },
+  getTaskFieldValues: (taskId: string): Promise<TaskFieldValuesDto> =>
+    request<TaskFieldValuesDto>(`/api/tasks/${segment(taskId)}/fields`),
+  updateTaskFieldValues: (
+    taskId: string,
+    input: TaskFieldValuesRequest,
+    method: "PUT" | "PATCH" = "PATCH",
+  ): Promise<TaskFieldValuesDto> => {
+    const path = `/api/tasks/${segment(taskId)}/fields`;
+    if (method === "PUT") {
+      return put<TaskFieldValuesDto>(path, input);
+    }
+    return patch<TaskFieldValuesDto>(path, input);
+  },
+
+  getAutomationSettings: (projectId: string): Promise<BoardAutomationSettingsDto> =>
+    request<BoardAutomationSettingsResponse>(
+      `/api/projects/${segment(projectId)}/automations/settings`,
+    ).then((res) => res.settings),
+  putAutomationSettings: (
+    projectId: string,
+    input: BoardAutomationSettingsInput,
+  ): Promise<BoardAutomationSettingsDto> =>
+    put<BoardAutomationSettingsResponse>(
+      `/api/projects/${segment(projectId)}/automations/settings`,
+      input,
+    ).then((res) => res.settings),
+  patchAutomationSettings: (
+    projectId: string,
+    input: BoardAutomationSettingsInput,
+  ): Promise<BoardAutomationSettingsDto> =>
+    patch<BoardAutomationSettingsResponse>(
+      `/api/projects/${segment(projectId)}/automations/settings`,
+      input,
+    ).then((res) => res.settings),
+
+  listTransferRules: (projectId: string): Promise<TransferRuleDto[]> =>
+    request<TransferRuleListResponse>(
+      `/api/projects/${segment(projectId)}/automations/transfer-rules`,
+    ).then((res) => res.rules),
+  createTransferRule: (projectId: string, input: TransferRuleInput): Promise<TransferRuleDto> =>
+    ok<TransferRuleResponse>(
+      `/api/projects/${segment(projectId)}/automations/transfer-rules`,
+      input,
+    ).then((res) => res.rule),
+  updateTransferRule: (
+    projectId: string,
+    ruleId: string,
+    input: TransferRulePatch,
+  ): Promise<TransferRuleDto> =>
+    patch<TransferRuleResponse>(
+      `/api/projects/${segment(projectId)}/automations/transfer-rules/${segment(ruleId)}`,
+      input,
+    ).then((res) => res.rule),
+  deleteTransferRule: (projectId: string, ruleId: string): Promise<void> =>
+    remove<{ ok: boolean }>(
+      `/api/projects/${segment(projectId)}/automations/transfer-rules/${segment(ruleId)}`,
+    ).then(() => undefined),
+
+  listOnDropRules: (projectId: string): Promise<OnDropRuleDto[]> =>
+    request<OnDropRuleListResponse>(
+      `/api/projects/${segment(projectId)}/automations/on-drop-rules`,
+    ).then((res) => res.rules),
+  createOnDropRule: (projectId: string, input: OnDropRuleInput): Promise<OnDropRuleDto> =>
+    ok<OnDropRuleResponse>(
+      `/api/projects/${segment(projectId)}/automations/on-drop-rules`,
+      input,
+    ).then((res) => res.rule),
+  updateOnDropRule: (
+    projectId: string,
+    ruleId: string,
+    input: OnDropRulePatch,
+  ): Promise<OnDropRuleDto> =>
+    patch<OnDropRuleResponse>(
+      `/api/projects/${segment(projectId)}/automations/on-drop-rules/${segment(ruleId)}`,
+      input,
+    ).then((res) => res.rule),
+  deleteOnDropRule: (projectId: string, ruleId: string): Promise<void> =>
+    remove<{ ok: boolean }>(
+      `/api/projects/${segment(projectId)}/automations/on-drop-rules/${segment(ruleId)}`,
+    ).then(() => undefined),
+
+  listAutomationRuns: (
+    projectId: string,
+    query: URLSearchParams,
+  ): Promise<AutomationRunListResponse> =>
+    request<AutomationRunListResponse>(`/api/projects/${segment(projectId)}/automations/runs`, {
+      query,
+    }),
+
+  listWorkspaceNotes: (workspaceId: string, query?: URLSearchParams): Promise<NoteListResponse> =>
+    request<NoteListResponse>(
+      `/api/workspaces/${segment(workspaceId)}/notes`,
+      query && query.toString().length > 0 ? { query } : {},
+    ),
+  createWorkspaceNote: (workspaceId: string, input: CreateNoteRequest): Promise<NoteDto> =>
+    ok<NoteResponse>(`/api/workspaces/${segment(workspaceId)}/notes`, input).then(
+      (res) => res.note,
+    ),
+  listProjectNotes: (projectId: string, query?: URLSearchParams): Promise<NoteListResponse> =>
+    request<NoteListResponse>(
+      `/api/projects/${segment(projectId)}/notes`,
+      query && query.toString().length > 0 ? { query } : {},
+    ),
+  createProjectNote: (projectId: string, input: CreateNoteRequest): Promise<NoteDto> =>
+    ok<NoteResponse>(`/api/projects/${segment(projectId)}/notes`, input).then((res) => res.note),
+  getNote: (noteId: string): Promise<NoteDto> =>
+    request<NoteResponse>(`/api/notes/${segment(noteId)}`).then((res) => res.note),
+  updateNote: (noteId: string, input: UpdateNoteRequest): Promise<NoteDto> =>
+    patch<NoteResponse>(`/api/notes/${segment(noteId)}`, input).then((res) => res.note),
+  deleteNote: (noteId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/notes/${segment(noteId)}`).then(() => undefined),
+  getNoteLinks: (noteId: string): Promise<NoteLinkDto[]> =>
+    request<NoteLinksResponse>(`/api/notes/${segment(noteId)}/links`).then((res) => res.links),
+  getNoteBacklinks: (noteId: string): Promise<NoteLinkDto[]> =>
+    request<NoteLinksResponse>(`/api/notes/${segment(noteId)}/backlinks`).then((res) => res.links),
+  getTaskBacklinks: (taskId: string): Promise<NoteLinkDto[]> =>
+    request<NoteLinksResponse>(`/api/tasks/${segment(taskId)}/backlinks`).then((res) => res.links),
+  getProjectBacklinks: (projectId: string): Promise<NoteLinkDto[]> =>
+    request<NoteLinksResponse>(`/api/projects/${segment(projectId)}/backlinks`).then(
+      (res) => res.links,
+    ),
+
+  getMapsConfig: (): Promise<MapsConfigDto> => request<MapsConfigResponse>("/api/maps/config"),
+  listPlaces: (workspaceId: string, query?: URLSearchParams): Promise<PlaceListResponse> =>
+    request<PlaceListResponse>(
+      `/api/workspaces/${segment(workspaceId)}/places`,
+      query && query.toString().length > 0 ? { query } : {},
+    ),
+  createPlace: (workspaceId: string, input: CreatePlaceRequest): Promise<PlaceDto> =>
+    ok<PlaceResponse>(`/api/workspaces/${segment(workspaceId)}/places`, input).then(
+      (res) => res.place,
+    ),
+  updatePlace: (placeId: string, input: UpdatePlaceRequest): Promise<PlaceDto> =>
+    patch<PlaceResponse>(`/api/places/${segment(placeId)}`, input).then((res) => res.place),
+  deletePlace: (placeId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/places/${segment(placeId)}`).then(() => undefined),
+  getPlaceTasks: (placeId: string, query?: URLSearchParams): Promise<PlaceTasksResponse> =>
+    request<PlaceTasksResponse>(
+      `/api/places/${segment(placeId)}/tasks`,
+      query && query.toString().length > 0 ? { query } : {},
+    ),
+  geocodeSearch: (q: string, limit?: number): Promise<GeocodeResultDto[]> => {
+    const query = new URLSearchParams();
+    query.set("q", q);
+    if (limit !== undefined) {
+      query.set("limit", String(limit));
+    }
+    return request<GeocodeSearchResponse>("/api/geocode/search", { query }).then(
+      (res) => res.results,
+    );
+  },
+  geocodeReverse: (lat: number, lon: number): Promise<GeocodeResultDto | null> => {
+    const query = new URLSearchParams();
+    query.set("lat", String(lat));
+    query.set("lon", String(lon));
+    return request<GeocodeReverseResponse>("/api/geocode/reverse", { query }).then(
+      (res) => res.result,
+    );
+  },
+
   myTasks: (query: URLSearchParams): Promise<TaskListResponse> =>
     request<TaskListResponse>("/api/me/tasks", { query }),
+
+  getNotificationPreferences: (): Promise<NotificationPreferencesDto> =>
+    request<NotificationPreferencesResponse>("/api/me/notifications/preferences").then(
+      (res) => res.preferences,
+    ),
+  updateNotificationPreferences: (
+    input: UpdateNotificationPreferencesRequest,
+    method: "PATCH" | "PUT" = "PATCH",
+  ): Promise<NotificationPreferencesDto> => {
+    const path = "/api/me/notifications/preferences";
+    if (method === "PUT") {
+      return put<NotificationPreferencesResponse>(path, input).then((res) => res.preferences);
+    }
+    return patch<NotificationPreferencesResponse>(path, input).then((res) => res.preferences);
+  },
+  listNotifications: (query?: URLSearchParams): Promise<NotificationListResponse> =>
+    request<NotificationListResponse>(
+      "/api/me/notifications",
+      query && query.toString().length > 0 ? { query } : {},
+    ),
+  updateNotification: (
+    notificationId: string,
+    input: NotificationEditRequest,
+  ): Promise<NotificationDto> =>
+    patch<NotificationResponse>(`/api/me/notifications/${segment(notificationId)}`, input).then(
+      (res) => res.notification,
+    ),
+  markAllNotificationsRead: (): Promise<NotificationReadAllResponse> =>
+    request<NotificationReadAllResponse>("/api/me/notifications/read-all", { method: "POST" }),
+
+  listFeedTokens: (): Promise<CalendarFeedTokenDto[]> =>
+    request<CalendarFeedTokenListResponse>("/api/calendar/feed-tokens").then((res) => res.tokens),
+  createFeedToken: (
+    input: CreateCalendarFeedTokenRequest = {},
+  ): Promise<CreateCalendarFeedTokenResponse> =>
+    ok<CreateCalendarFeedTokenResponse>("/api/calendar/feed-tokens", input),
+  revokeFeedToken: (tokenId: string): Promise<CalendarFeedTokenDto> =>
+    remove<RevokeCalendarFeedTokenResponse>(`/api/calendar/feed-tokens/${segment(tokenId)}`).then(
+      (res) => res.token,
+    ),
+  listSubscriptions: (): Promise<CalendarSubscriptionDto[]> =>
+    request<CalendarSubscriptionListResponse>("/api/calendar/subscriptions").then(
+      (res) => res.subscriptions,
+    ),
+  createSubscription: (
+    input: CreateCalendarSubscriptionRequest,
+  ): Promise<CalendarSubscriptionDto> =>
+    ok<CalendarSubscriptionResponse>("/api/calendar/subscriptions", input).then(
+      (res) => res.subscription,
+    ),
+  updateSubscription: (
+    subscriptionId: string,
+    input: UpdateCalendarSubscriptionRequest,
+  ): Promise<CalendarSubscriptionDto> =>
+    patch<CalendarSubscriptionResponse>(
+      `/api/calendar/subscriptions/${segment(subscriptionId)}`,
+      input,
+    ).then((res) => res.subscription),
+  deleteSubscription: (subscriptionId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/calendar/subscriptions/${segment(subscriptionId)}`).then(
+      () => undefined,
+    ),
+  refreshSubscription: (subscriptionId: string): Promise<CalendarSubscriptionRefreshResponse> =>
+    ok<CalendarSubscriptionRefreshResponse>(
+      `/api/calendar/subscriptions/${segment(subscriptionId)}/refresh`,
+      {},
+    ),
+  getCalendarEvents: (query: URLSearchParams): Promise<CalendarEventsResponse> =>
+    request<CalendarEventsResponse>("/api/calendar/events", { query }),
 };

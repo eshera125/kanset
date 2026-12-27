@@ -4,14 +4,18 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type {
-  GroupDto,
-  ProjectDto,
-  ProjectRoleDto,
-  SavedViewDto,
-  TaskDto,
-  WorkspaceDto,
-  WorkspaceRole,
+import {
+  NOTE_BODY_MAX_LENGTH,
+  NOTE_TITLE_MAX_LENGTH,
+  type GroupDto,
+  type NoteDto,
+  type PlaceDto,
+  type ProjectDto,
+  type ProjectRoleDto,
+  type SavedViewDto,
+  type TaskDto,
+  type WorkspaceDto,
+  type WorkspaceRole,
 } from "@kanset/shared";
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from "@hocuspocus/provider";
 import { afterEach, describe, expect, it } from "vitest";
@@ -62,7 +66,6 @@ const setup = async (options?: {
   const clock = { current: new Date("2026-03-01T00:00:00.000Z") };
   const now = () => clock.current;
   const registry = new ConnectionRegistry();
-  const app = createApp({ db, now, syncAccessRevoker: registry });
   const materializer = options?.createMaterializer?.(db, now);
   const gateway = new SyncGateway({
     db,
@@ -71,6 +74,12 @@ const setup = async (options?: {
     debounce: options?.debounce,
     persistence: options?.persistence,
     materializer,
+  });
+  const app = createApp({
+    db,
+    now,
+    syncAccessRevoker: registry,
+    onTaskPlaceChanged: (documentName) => gateway.refreshTaskPlace(documentName),
   });
   const server = createServer();
   server.on("upgrade", (request, socket, head) => gateway.handleUpgrade(request, socket, head));
@@ -233,6 +242,20 @@ const createTask = async (
   const response = await app.request(`/api/projects/${projectId}/tasks`, jsonRequest(body, token));
   expect(response.status).toBe(201);
   return ((await response.json()) as { task: TaskDto }).task;
+};
+
+const createPlace = async (
+  app: App,
+  token: string,
+  workspaceId: string,
+  body: Record<string, unknown>,
+): Promise<PlaceDto> => {
+  const response = await app.request(
+    `/api/workspaces/${workspaceId}/places`,
+    jsonRequest(body, token),
+  );
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { place: PlaceDto }).place;
 };
 
 const createGroup = async (
@@ -465,7 +488,7 @@ describe("sync gateway authentication and ACL", () => {
     await expect(connect(context, owner.token, "task:missing-task")).rejects.toThrow(
       "auth_failed:document_not_found",
     );
-    await expect(connect(context, owner.token, "note:reserved-id")).rejects.toThrow(
+    await expect(connect(context, owner.token, "note:missing-note")).rejects.toThrow(
       "auth_failed:document_not_found",
     );
     await expect(connect(context, owner.token, "bad:document")).rejects.toThrow(
@@ -1384,6 +1407,75 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
         .prepare("SELECT 1 AS ok FROM yjs_documents WHERE document_name = ?")
         .get(documentName),
     ).toBeUndefined();
+  });
+
+  it("keeps project background REST-only for Yjs writers without manage_board", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const alice = await register(context.app, "alice@example.com", "Alice");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, alice.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Background guard",
+      prefix: "BGG",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    await addProjectMember(
+      context.app,
+      owner.token,
+      project.id,
+      alice.id,
+      roleByPreset(roles, "member").id,
+    );
+
+    const patchRes = await context.app.request(`/api/projects/${project.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ background: "sunset" }),
+    });
+    expect(patchRes.status).toBe(200);
+
+    const documentName = `project:${project.id}`;
+    const ownerClient = await connect(context, owner.token, documentName);
+    await waitFor(() => ownerClient.doc.getMap("meta").get("background") === "sunset");
+
+    const aliceClient = await connect(context, alice.token, documentName);
+    await waitFor(() => aliceClient.doc.getMap("meta").get("background") === "sunset");
+    aliceClient.doc.transact(() => {
+      aliceClient.doc.getMap("meta").set("background", "upload:forged");
+      aliceClient.doc.getMap("meta").set("name", "Member edit");
+    });
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT name FROM projects WHERE id = ?").get(project.id) as
+            { name?: string } | undefined
+        )?.name === "Member edit",
+    );
+    await waitFor(() => aliceClient.doc.getMap("meta").get("background") === "sunset");
+    await waitFor(() => ownerClient.doc.getMap("meta").get("background") === "sunset");
+    expect(
+      (
+        context.db.prepare("SELECT background FROM projects WHERE id = ?").get(project.id) as {
+          background: string | null;
+        }
+      ).background,
+    ).toBe("sunset");
+
+    context.gateway.rebuildAll();
+    expect(
+      (
+        context.db.prepare("SELECT background FROM projects WHERE id = ?").get(project.id) as {
+          background: string | null;
+        }
+      ).background,
+    ).toBe("sunset");
+
+    aliceClient.provider.destroy();
+    aliceClient.socket.destroy();
+    ownerClient.provider.destroy();
+    ownerClient.socket.destroy();
   });
 
   it("blocks project role changes from writers without manage_members", async () => {
@@ -2367,6 +2459,8 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
       acceptedProjectBoard: Map<string, string>;
       pendingWrites: Map<string, unknown>;
       pendingCommentWriters: Map<string, unknown>;
+      pendingAssignmentWriters: Map<string, unknown>;
+      pendingTaskAutomationWriters: Map<string, unknown>;
     };
     expect(caches.acceptedDocumentStates.has(projectDocName)).toBe(true);
     expect(caches.acceptedProjectRoles.has(projectDocName)).toBe(true);
@@ -2388,6 +2482,8 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
     expect(caches.pendingWrites.has(projectDocName)).toBe(false);
     expect(caches.pendingWrites.has(taskDocName)).toBe(false);
     expect(caches.pendingCommentWriters.has(taskDocName)).toBe(false);
+    expect(caches.pendingAssignmentWriters.has(taskDocName)).toBe(false);
+    expect(caches.pendingTaskAutomationWriters.has(taskDocName)).toBe(false);
   });
 
   it("blocks WS immutable task field changes and restores row on rebuild", async () => {
@@ -2574,5 +2670,2980 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
           .all(task.id) as unknown as { user_id: string }[]
       ).map((row) => row.user_id),
     ).toEqual([owner.id]);
+  });
+});
+
+describe("sync custom fields materialization and ACL", () => {
+  it("guards fieldSettings with manage_fields and materializes fieldValues", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const fieldManager = await register(context.app, "manager@example.com", "Manager");
+    const editor = await register(context.app, "editor@example.com", "Editor");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, fieldManager.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, editor.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Fields sync",
+      prefix: "FLD",
+    });
+    const managerRole = await createRole(context.app, owner.token, project.id, {
+      name: "Fields manager",
+      flags: { view_project: true, manage_fields: true },
+    });
+    const editorRole = await createRole(context.app, owner.token, project.id, {
+      name: "Editor",
+      flags: { view_project: true, edit_tasks: true },
+    });
+    await addProjectMember(context.app, owner.token, project.id, fieldManager.id, managerRole.id);
+    await addProjectMember(context.app, owner.token, project.id, editor.id, editorRole.id);
+
+    const fieldResponse = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Stage",
+          type: "select",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+        },
+        owner.token,
+      ),
+    );
+    expect(fieldResponse.status).toBe(201);
+    const field = ((await fieldResponse.json()) as { field: { id: string } }).field;
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Custom field task",
+      assignees: [owner.id],
+    });
+
+    const projectDocName = `project:${project.id}`;
+    const ownerProject = await connect(context, owner.token, projectDocName);
+    const settingMap = new Y.Map<unknown>();
+    settingMap.set("fieldId", field.id);
+    settingMap.set("position", 0);
+    settingMap.set("visible", true);
+    settingMap.set("label", "WS label");
+    settingMap.set("required", true);
+    settingMap.set("showOnCard", false);
+    ownerProject.doc.getArray("fieldSettings").push([settingMap]);
+    await waitFor(() =>
+      context.db
+        .prepare(
+          "SELECT label, required, show_on_card FROM project_field_settings " +
+            "WHERE project_id = ? AND field_id = ?",
+        )
+        .get(project.id, field.id),
+    );
+    expect(
+      context.db
+        .prepare(
+          "SELECT label, required, show_on_card FROM project_field_settings " +
+            "WHERE project_id = ? AND field_id = ?",
+        )
+        .get(project.id, field.id),
+    ).toEqual({ label: "WS label", required: 1, show_on_card: 0 });
+
+    const managerProject = await connect(context, fieldManager.token, projectDocName);
+    await waitFor(() => managerProject.doc.getArray("fieldSettings").length === 1);
+    (managerProject.doc.getArray("fieldSettings").get(0) as Y.Map<unknown>).set(
+      "label",
+      "Manager label",
+    );
+    await waitFor(() => {
+      const row = context.db
+        .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+        .get(project.id, field.id) as { label?: string } | undefined;
+      return row?.label === "Manager label";
+    });
+
+    const editorProject = await connect(context, editor.token, projectDocName);
+    await waitFor(() => editorProject.doc.getArray("fieldSettings").length === 1);
+    const editorDisconnected = waitForDisconnect(editorProject.provider);
+    (editorProject.doc.getArray("fieldSettings").get(0) as Y.Map<unknown>).set(
+      "label",
+      "Hacked label",
+    );
+    await editorDisconnected;
+    editorProject.provider.destroy();
+    editorProject.socket.destroy();
+    const editedSettingRow = context.db
+      .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+      .get(project.id, field.id) as { label: string };
+    expect(editedSettingRow.label).toBe("Manager label");
+
+    const managerBoardClient = await connect(context, fieldManager.token, projectDocName);
+    await waitFor(() => managerBoardClient.doc.getArray("columns").length > 0);
+    const boardDisconnected = waitForDisconnect(managerBoardClient.provider);
+    const evilColumn = new Y.Map<unknown>();
+    evilColumn.set("id", "c-evil");
+    evilColumn.set("name", "Unauthorized column");
+    evilColumn.set("position", 99);
+    managerBoardClient.doc.getArray("columns").push([evilColumn]);
+    await boardDisconnected;
+    managerBoardClient.provider.destroy();
+    managerBoardClient.socket.destroy();
+    expect(
+      context.db
+        .prepare("SELECT 1 AS ok FROM columns WHERE id = 'c-evil' AND project_id = ?")
+        .get(project.id),
+    ).toBeUndefined();
+
+    const taskDocName = `task:${task.id}`;
+    const ownerTask = await connect(context, owner.token, taskDocName);
+    ownerTask.doc.getMap("fieldValues").set(field.id, "low");
+    ownerTask.doc.getMap("fieldValues").set("missing-field", "ignored");
+    ownerTask.doc.getMap("fieldValues").set("invalid-value", { nested: true });
+    await waitFor(() =>
+      context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field.id),
+    );
+    expect(
+      context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field.id),
+    ).toEqual({ value: '"low"' });
+    expect(
+      context.db
+        .prepare("SELECT 1 AS ok FROM task_field_values WHERE field_id = 'missing-field'")
+        .get(),
+    ).toBeUndefined();
+
+    context.db.prepare("DELETE FROM task_field_values WHERE task_id = ?").run(task.id);
+    context.db.prepare("DELETE FROM project_field_settings WHERE project_id = ?").run(project.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(
+      context.db
+        .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+        .get(project.id, field.id),
+    ).toEqual({ label: "Manager label" });
+    expect(
+      context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field.id),
+    ).toEqual({ value: '"low"' });
+
+    ownerProject.provider.destroy();
+    ownerProject.socket.destroy();
+    managerProject.provider.destroy();
+    managerProject.socket.destroy();
+    ownerTask.provider.destroy();
+    ownerTask.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("merges REST fieldSettings and fieldValues changes into open WS docs", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Merge fields",
+      prefix: "MGF",
+    });
+    const fieldResponse = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Stage",
+          type: "select",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+        },
+        owner.token,
+      ),
+    );
+    expect(fieldResponse.status).toBe(201);
+    const field = ((await fieldResponse.json()) as { field: { id: string } }).field;
+    const putProjectRes = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ fields: [{ fieldId: field.id, label: "Initial label" }] }),
+    });
+    expect(putProjectRes.status).toBe(200);
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial title",
+      assignees: [owner.id],
+    });
+    const putTaskRes = await context.app.request(`/api/tasks/${task.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ values: { [field.id]: "low" } }),
+    });
+    expect(putTaskRes.status).toBe(200);
+
+    const projectClient = await connect(context, owner.token, `project:${project.id}`);
+    await waitFor(() => projectClient.doc.getArray("fieldSettings").length === 1);
+    const taskClient = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => taskClient.doc.getMap("fieldValues").get(field.id) === "low");
+
+    const restProjectPatch = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ fields: [{ fieldId: field.id, label: "REST merged label" }] }),
+    });
+    expect(restProjectPatch.status).toBe(200);
+    const restTaskPatch = await context.app.request(`/api/tasks/${task.id}/fields`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ [field.id]: "high" }),
+    });
+    expect(restTaskPatch.status).toBe(200);
+
+    projectClient.doc.getMap("meta").set("name", "WS renamed");
+    taskClient.doc.getMap("fields").set("title", "WS retitled");
+
+    await waitFor(() => {
+      const proj = context.db.prepare("SELECT name FROM projects WHERE id = ?").get(project.id) as
+        { name?: string } | undefined;
+      const tsk = context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+        { title?: string } | undefined;
+      return proj?.name === "WS renamed" && tsk?.title === "WS retitled";
+    });
+    expect(
+      context.db
+        .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+        .get(project.id, field.id),
+    ).toEqual({ label: "REST merged label" });
+    expect(
+      context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field.id),
+    ).toEqual({ value: '"high"' });
+    await waitFor(() => taskClient.doc.getMap("fieldValues").get(field.id) === "high");
+    await waitFor(() => {
+      const entry = projectClient.doc.getArray("fieldSettings").get(0) as
+        Y.Map<unknown> | undefined;
+      return entry?.get("label") === "REST merged label";
+    });
+
+    projectClient.provider.destroy();
+    projectClient.socket.destroy();
+    taskClient.provider.destroy();
+    taskClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("blocks manage_fields-only role from project meta while keeping editor rights", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const fieldManager = await register(context.app, "fields@example.com", "Fields");
+    const editor = await register(context.app, "editor@example.com", "Editor");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, fieldManager.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, editor.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Original name",
+      prefix: "ORG",
+      description: "Original description",
+    });
+    const managerRole = await createRole(context.app, owner.token, project.id, {
+      name: "Fields only",
+      flags: { view_project: true, manage_fields: true },
+    });
+    const editorRole = await createRole(context.app, owner.token, project.id, {
+      name: "Task editor",
+      flags: { view_project: true, edit_tasks: true },
+    });
+    await addProjectMember(context.app, owner.token, project.id, fieldManager.id, managerRole.id);
+    await addProjectMember(context.app, owner.token, project.id, editor.id, editorRole.id);
+
+    const projectDocName = `project:${project.id}`;
+    const ownerProject = await connect(context, owner.token, projectDocName);
+    await waitFor(() => ownerProject.doc.getMap("meta").get("name") === "Original name");
+
+    for (const [key, value] of [
+      ["name", "Renamed by fields role"],
+      ["prefix", "HACK"],
+      ["description", "Edited by fields role"],
+    ] as const) {
+      const client = await connect(context, fieldManager.token, projectDocName);
+      await waitFor(() => client.doc.getMap("meta").get("name") === "Original name");
+      const disconnected = waitForDisconnect(client.provider);
+      client.doc.getMap("meta").set(key, value);
+      await disconnected;
+      client.provider.destroy();
+      client.socket.destroy();
+    }
+
+    const extraClient = await connect(context, fieldManager.token, projectDocName);
+    await waitFor(() => extraClient.doc.getMap("meta").get("name") === "Original name");
+    const extraDisconnected = waitForDisconnect(extraClient.provider);
+    extraClient.doc.getMap("extra").set("key", "blocked");
+    await extraDisconnected;
+    extraClient.provider.destroy();
+    extraClient.socket.destroy();
+
+    expect(
+      context.db
+        .prepare("SELECT name, prefix, description FROM projects WHERE id = ?")
+        .get(project.id),
+    ).toEqual({
+      name: "Original name",
+      prefix: "ORG",
+      description: "Original description",
+    });
+
+    const editorClient = await connect(context, editor.token, projectDocName);
+    await waitFor(() => editorClient.doc.getMap("meta").get("name") === "Original name");
+    editorClient.doc.getMap("meta").set("name", "Editor renamed");
+    await waitFor(() => {
+      const row = context.db.prepare("SELECT name FROM projects WHERE id = ?").get(project.id) as
+        { name?: string } | undefined;
+      return row?.name === "Editor renamed";
+    });
+
+    ownerProject.provider.destroy();
+    ownerProject.socket.destroy();
+    editorClient.provider.destroy();
+    editorClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("merges concurrent REST and WS changes to different fields by fieldId", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Per-field merge",
+      prefix: "PFM",
+    });
+
+    const field1Res = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Stage",
+          type: "select",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+        },
+        owner.token,
+      ),
+    );
+    expect(field1Res.status).toBe(201);
+    const field1 = ((await field1Res.json()) as { field: { id: string } }).field;
+
+    const field2Res = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Group",
+          type: "select",
+          options: [
+            { id: "alpha", label: "Alpha" },
+            { id: "beta", label: "Beta" },
+          ],
+        },
+        owner.token,
+      ),
+    );
+    expect(field2Res.status).toBe(201);
+    const field2 = ((await field2Res.json()) as { field: { id: string } }).field;
+
+    const putProjectRes = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({
+        fields: [
+          { fieldId: field1.id, label: "Init 1" },
+          { fieldId: field2.id, label: "Init 2" },
+        ],
+      }),
+    });
+    expect(putProjectRes.status).toBe(200);
+
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Merge task",
+      assignees: [owner.id],
+    });
+    const putTaskRes = await context.app.request(`/api/tasks/${task.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ values: { [field1.id]: "low", [field2.id]: "alpha" } }),
+    });
+    expect(putTaskRes.status).toBe(200);
+
+    const projectClient = await connect(context, owner.token, `project:${project.id}`);
+    await waitFor(() => projectClient.doc.getArray("fieldSettings").length === 2);
+    const taskClient = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(
+      () =>
+        taskClient.doc.getMap("fieldValues").get(field1.id) === "low" &&
+        taskClient.doc.getMap("fieldValues").get(field2.id) === "alpha",
+    );
+
+    const restProjectPatch = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ fields: [{ fieldId: field1.id, label: "REST 1" }] }),
+    });
+    expect(restProjectPatch.status).toBe(200);
+    const restTaskPatch = await context.app.request(`/api/tasks/${task.id}/fields`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({ [field1.id]: "high" }),
+    });
+    expect(restTaskPatch.status).toBe(200);
+
+    const wsSettings = projectClient.doc.getArray("fieldSettings");
+    const wsField2Entry = wsSettings
+      .toArray()
+      .find((entry) => entry instanceof Y.Map && entry.get("fieldId") === field2.id) as
+      Y.Map<unknown> | undefined;
+    expect(wsField2Entry).toBeDefined();
+    wsField2Entry?.set("label", "WS 2");
+    taskClient.doc.getMap("fieldValues").set(field2.id, "beta");
+
+    await waitFor(() => {
+      const f2Setting = context.db
+        .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+        .get(project.id, field2.id) as { label?: string } | undefined;
+      const f2Value = context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field2.id) as { value?: string } | undefined;
+      return f2Setting?.label === "WS 2" && f2Value?.value === '"beta"';
+    });
+
+    expect(
+      context.db
+        .prepare("SELECT label FROM project_field_settings WHERE project_id = ? AND field_id = ?")
+        .get(project.id, field1.id),
+    ).toEqual({ label: "REST 1" });
+    expect(
+      context.db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?")
+        .get(task.id, field1.id),
+    ).toEqual({ value: '"high"' });
+    await waitFor(() => taskClient.doc.getMap("fieldValues").get(field1.id) === "high");
+    await waitFor(() => {
+      const f1Entry = projectClient.doc
+        .getArray("fieldSettings")
+        .toArray()
+        .find((entry) => entry instanceof Y.Map && entry.get("fieldId") === field1.id) as
+        Y.Map<unknown> | undefined;
+      return f1Entry?.get("label") === "REST 1";
+    });
+
+    projectClient.provider.destroy();
+    projectClient.socket.destroy();
+    taskClient.provider.destroy();
+    taskClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("preserves saved task field values when WS sends an invalid value", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Keep valid value",
+      prefix: "KVV",
+    });
+
+    const selectRes = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Stage",
+          type: "select",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+        },
+        owner.token,
+      ),
+    );
+    expect(selectRes.status).toBe(201);
+    const selectField = ((await selectRes.json()) as { field: { id: string } }).field;
+
+    const personRes = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest({ name: "Reviewer", type: "person" }, owner.token),
+    );
+    expect(personRes.status).toBe(201);
+    const personField = ((await personRes.json()) as { field: { id: string } }).field;
+
+    const emptyNumberRes = await context.app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest({ name: "Estimate", type: "number" }, owner.token),
+    );
+    expect(emptyNumberRes.status).toBe(201);
+    const emptyNumberField = ((await emptyNumberRes.json()) as { field: { id: string } }).field;
+
+    const putProjectRes = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({
+        fields: [
+          { fieldId: selectField.id },
+          { fieldId: personField.id },
+          { fieldId: emptyNumberField.id },
+        ],
+      }),
+    });
+    expect(putProjectRes.status).toBe(200);
+
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial",
+      assignees: [owner.id],
+    });
+    const putTaskRes = await context.app.request(`/api/tasks/${task.id}/fields`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(owner.token),
+      },
+      body: JSON.stringify({
+        values: { [selectField.id]: "low", [personField.id]: owner.id },
+      }),
+    });
+    expect(putTaskRes.status).toBe(200);
+
+    const taskClient = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(
+      () =>
+        taskClient.doc.getMap("fieldValues").get(selectField.id) === "low" &&
+        taskClient.doc.getMap("fieldValues").get(personField.id) === owner.id,
+    );
+
+    taskClient.doc.getMap("fieldValues").set(selectField.id, "not-an-option");
+    taskClient.doc.getMap("fieldValues").set(personField.id, "outsider-id");
+    taskClient.doc.getMap("fieldValues").set(emptyNumberField.id, "not-a-number");
+    taskClient.doc.getMap("fieldValues").set("unknown-field", "ignored");
+    taskClient.doc.getMap("fields").set("title", "Retitled");
+
+    await waitFor(() => {
+      const row = context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+        { title?: string } | undefined;
+      return row?.title === "Retitled";
+    });
+    await waitFor(
+      () =>
+        taskClient.doc.getMap("fieldValues").get(selectField.id) === "low" &&
+        taskClient.doc.getMap("fieldValues").get(personField.id) === owner.id &&
+        !taskClient.doc.getMap("fieldValues").has(emptyNumberField.id) &&
+        !taskClient.doc.getMap("fieldValues").has("unknown-field"),
+    );
+
+    const readTaskFieldValues = () =>
+      context.db
+        .prepare(
+          "SELECT field_id, value FROM task_field_values WHERE task_id = ? ORDER BY field_id",
+        )
+        .all(task.id) as { field_id: string; value: string }[];
+    const expectedValues = readTaskFieldValues();
+    expect(expectedValues).toEqual(
+      [
+        { field_id: selectField.id, value: '"low"' },
+        { field_id: personField.id, value: JSON.stringify(owner.id) },
+      ].sort((left, right) => left.field_id.localeCompare(right.field_id)),
+    );
+
+    const storedDocRow = context.db
+      .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+      .get(`task:${task.id}`) as { state: Uint8Array };
+    const storedDoc = new Y.Doc();
+    Y.applyUpdate(storedDoc, new Uint8Array(storedDocRow.state));
+    expect(storedDoc.getMap("fieldValues").toJSON()).toEqual({
+      [selectField.id]: "low",
+      [personField.id]: owner.id,
+    });
+    storedDoc.destroy();
+
+    context.db.prepare("DELETE FROM task_field_values WHERE task_id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(readTaskFieldValues()).toEqual(expectedValues);
+
+    taskClient.provider.destroy();
+    taskClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("normalizes invalid project fieldSettings before persisting and rebuilding", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const outsider = await register(context.app, "outsider@example.com", "Outsider");
+    const team = await createTeam(context.app, owner.token);
+    const outsiderTeam = await createTeam(context.app, outsider.token, "Outsider team");
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Normalize settings",
+      prefix: "NFS",
+    });
+
+    const createField = async (
+      token: string,
+      workspaceId: string,
+      body: Record<string, unknown>,
+    ): Promise<{ id: string }> => {
+      const response = await context.app.request(
+        `/api/workspaces/${workspaceId}/fields`,
+        jsonRequest(body, token),
+      );
+      expect(response.status).toBe(201);
+      return ((await response.json()) as { field: { id: string } }).field;
+    };
+    const stageA = await createField(owner.token, team.id, { name: "Stage A", type: "text" });
+    const stageB = await createField(owner.token, team.id, { name: "Stage B", type: "text" });
+    const archivedField = await createField(owner.token, team.id, {
+      name: "Archived",
+      type: "text",
+    });
+    const foreignField = await createField(outsider.token, outsiderTeam.id, {
+      name: "Foreign",
+      type: "text",
+    });
+    const archiveRes = await context.app.request(`/api/fields/${archivedField.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ archived: true }),
+    });
+    expect(archiveRes.status).toBe(200);
+
+    const putSettingsRes = await context.app.request(`/api/projects/${project.id}/fields`, {
+      method: "PUT",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({
+        fields: [
+          { fieldId: stageA.id, position: 0, label: "Saved A" },
+          { fieldId: stageB.id, position: 1, label: "Saved B" },
+        ],
+      }),
+    });
+    expect(putSettingsRes.status).toBe(200);
+
+    const projectDocName = `project:${project.id}`;
+    const projectClient = await connect(context, owner.token, projectDocName);
+    await waitFor(() => projectClient.doc.getArray("fieldSettings").length === 2);
+    const settings = projectClient.doc.getArray("fieldSettings");
+    const firstSetting = settings.get(0) as Y.Map<unknown>;
+    const unknownSetting = new Y.Map<unknown>();
+    unknownSetting.set("fieldId", "missing-field");
+    unknownSetting.set("position", 2);
+    const foreignSetting = new Y.Map<unknown>();
+    foreignSetting.set("fieldId", foreignField.id);
+    foreignSetting.set("position", 3);
+    const archivedSetting = new Y.Map<unknown>();
+    archivedSetting.set("fieldId", archivedField.id);
+    archivedSetting.set("position", 4);
+    const duplicateSetting = new Y.Map<unknown>();
+    duplicateSetting.set("fieldId", stageA.id);
+    duplicateSetting.set("label", "Duplicate");
+    projectClient.doc.transact(() => {
+      firstSetting.set("label", "x".repeat(101));
+      settings.push([unknownSetting, foreignSetting, archivedSetting, duplicateSetting]);
+    });
+
+    await waitFor(() => {
+      const current = settings.toJSON() as Record<string, unknown>[];
+      return (
+        current.length === 2 &&
+        current.some((entry) => entry.fieldId === stageA.id && entry.label === "Saved A") &&
+        current.some((entry) => entry.fieldId === stageB.id && entry.label === "Saved B")
+      );
+    });
+
+    const readSettings = () =>
+      context.db
+        .prepare(
+          "SELECT field_id, position, visible, label, color, icon, required, show_on_card " +
+            "FROM project_field_settings WHERE project_id = ? ORDER BY position, field_id",
+        )
+        .all(project.id) as {
+        field_id: string;
+        position: number;
+        visible: number;
+        label: string | null;
+        color: string | null;
+        icon: string | null;
+        required: number;
+        show_on_card: number;
+      }[];
+    const expectedSettings = [
+      {
+        field_id: stageA.id,
+        position: 0,
+        visible: 1,
+        label: "Saved A",
+        color: null,
+        icon: null,
+        required: 0,
+        show_on_card: 1,
+      },
+      {
+        field_id: stageB.id,
+        position: 1,
+        visible: 1,
+        label: "Saved B",
+        color: null,
+        icon: null,
+        required: 0,
+        show_on_card: 1,
+      },
+    ];
+    await waitFor(() => {
+      const rows = readSettings();
+      return (
+        rows.length === 2 &&
+        rows[0]?.field_id === stageA.id &&
+        rows[0]?.label === "Saved A" &&
+        rows[1]?.field_id === stageB.id &&
+        rows[1]?.label === "Saved B"
+      );
+    });
+    expect(readSettings()).toEqual(expectedSettings);
+
+    const storedDocRow = context.db
+      .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+      .get(projectDocName) as { state: Uint8Array };
+    const storedDoc = new Y.Doc();
+    Y.applyUpdate(storedDoc, new Uint8Array(storedDocRow.state));
+    const storedSettings = storedDoc.getArray("fieldSettings").toJSON() as Record<
+      string,
+      unknown
+    >[];
+    expect(storedSettings).toHaveLength(2);
+    expect(storedSettings.map((entry) => entry.fieldId)).toEqual([stageA.id, stageB.id]);
+    storedDoc.destroy();
+
+    context.db.prepare("DELETE FROM project_field_settings WHERE project_id = ?").run(project.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(readSettings()).toEqual(expectedSettings);
+
+    projectClient.provider.destroy();
+    projectClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+});
+
+describe("sync notes ACL, materialization and backlinks", () => {
+  const createProjectNote = async (
+    app: App,
+    token: string,
+    projectId: string,
+    body: Record<string, unknown>,
+  ): Promise<NoteDto> => {
+    const response = await app.request(
+      `/api/projects/${projectId}/notes`,
+      jsonRequest(body, token),
+    );
+    expect(response.status).toBe(201);
+    return ((await response.json()) as { note: NoteDto }).note;
+  };
+
+  const createWorkspaceNote = async (
+    app: App,
+    token: string,
+    workspaceId: string,
+    body: Record<string, unknown>,
+  ): Promise<NoteDto> => {
+    const response = await app.request(
+      `/api/workspaces/${workspaceId}/notes`,
+      jsonRequest(body, token),
+    );
+    expect(response.status).toBe(201);
+    return ((await response.json()) as { note: NoteDto }).note;
+  };
+
+  const patchNote = async (
+    app: App,
+    token: string,
+    noteId: string,
+    body: Record<string, unknown>,
+  ): Promise<void> => {
+    const response = await app.request(`/api/notes/${noteId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(token) },
+      body: JSON.stringify(body),
+    });
+    expect(response.status).toBe(200);
+  };
+
+  const noteRow = (db: DatabaseSync, noteId: string) =>
+    db.prepare("SELECT title, body, pinned, project_id FROM notes WHERE id = ?").get(noteId) as
+      { title: string; body: string; pinned: number; project_id: string | null } | undefined;
+
+  const noteLinkCount = (
+    db: DatabaseSync,
+    sourceNoteId: string,
+    targetKind: string,
+    targetId: string,
+  ): number =>
+    Number(
+      (
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM note_links WHERE source_note_id = ? " +
+              "AND target_kind = ? AND target_id = ?",
+          )
+          .get(sourceNoteId, targetKind, targetId) as { count: number }
+      ).count,
+    );
+
+  it("syncs note documents with ACL, scope revocation and delete", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const alice = await register(context.app, "alice@example.com", "Alice");
+    const viewer = await register(context.app, "viewer@example.com", "Viewer");
+    const outsider = await register(context.app, "out@example.com", "Out");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, alice.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, viewer.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Notes",
+      prefix: "NOT",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    await addProjectMember(
+      context.app,
+      owner.token,
+      project.id,
+      alice.id,
+      roleByPreset(roles, "member").id,
+    );
+    await addProjectMember(
+      context.app,
+      owner.token,
+      project.id,
+      viewer.id,
+      roleByPreset(roles, "viewer").id,
+    );
+    const note = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Project note",
+      body: "seed",
+    });
+    const documentName = `note:${note.id}`;
+
+    const ownerClient = await connect(context, owner.token, documentName);
+    await waitFor(() => ownerClient.doc.getMap("meta").get("title") === "Project note");
+    ownerClient.doc.getMap("meta").set("title", "Edited note");
+    ownerClient.doc.getText("body").insert(0, "WS body ");
+    await waitFor(() => noteRow(context.db, note.id)?.title === "Edited note");
+    await waitFor(() => noteRow(context.db, note.id)?.body === "WS body seed");
+
+    const aliceClient = await connect(context, alice.token, documentName);
+    await waitFor(() => aliceClient.doc.getMap("meta").get("title") === "Edited note");
+    const viewerClient = await connect(context, viewer.token, documentName);
+    viewerClient.doc.getMap("meta").set("title", "Viewer hack");
+    await delay(250);
+    expect(noteRow(context.db, note.id)?.title).toBe("Edited note");
+
+    await expect(connect(context, outsider.token, documentName)).rejects.toThrow(
+      "auth_failed:document_not_found",
+    );
+    await expect(connect(context, owner.token, "note:missing-note")).rejects.toThrow(
+      "auth_failed:document_not_found",
+    );
+
+    const workspacesRes = await context.app.request("/api/workspaces", {
+      headers: authHeaders(owner.token),
+    });
+    const workspacesBody = (await workspacesRes.json()) as { workspaces: WorkspaceDto[] };
+    const personal = workspacesBody.workspaces.find((workspace) => workspace.kind === "personal");
+    expect(personal).toBeTruthy();
+    const now = context.clock.current.toISOString();
+    context.db
+      .prepare(
+        "INSERT INTO notes (id, workspace_id, project_id, title, body, pinned, created_by, " +
+          "created_at, updated_at) VALUES ('personal-note', ?, NULL, 'Personal', '', 0, ?, ?, ?)",
+      )
+      .run(personal?.id ?? "", owner.id, now, now);
+    await expect(connect(context, owner.token, "note:personal-note")).rejects.toThrow(
+      "auth_failed:workspace_not_team",
+    );
+
+    const ownerClose = waitForDisconnect(ownerClient.provider);
+    const aliceClose = waitForDisconnect(aliceClient.provider);
+    const viewerClose = waitForDisconnect(viewerClient.provider);
+    await patchNote(context.app, owner.token, note.id, { projectId: null });
+    await Promise.all([ownerClose, aliceClose, viewerClose]);
+    ownerClient.provider.destroy();
+    ownerClient.socket.destroy();
+    aliceClient.provider.destroy();
+    aliceClient.socket.destroy();
+    viewerClient.provider.destroy();
+    viewerClient.socket.destroy();
+    expect(noteRow(context.db, note.id)?.project_id).toBeNull();
+
+    const aliceStandalone = await connect(context, alice.token, documentName);
+    aliceStandalone.doc.getMap("meta").set("title", "Alice hack");
+    await delay(250);
+    expect(noteRow(context.db, note.id)?.title).toBe("Edited note");
+    const ownerStandalone = await connect(context, owner.token, documentName);
+    const viewerStandalone = await connect(context, viewer.token, documentName);
+    expect(viewerStandalone.provider).toBeTruthy();
+    ownerStandalone.doc.getMap("meta").set("title", "Owner standalone");
+    await waitFor(() => noteRow(context.db, note.id)?.title === "Owner standalone");
+
+    const standaloneOwnerClose = waitForDisconnect(ownerStandalone.provider);
+    const standaloneAliceClose = waitForDisconnect(aliceStandalone.provider);
+    const standaloneViewerClose = waitForDisconnect(viewerStandalone.provider);
+    await patchNote(context.app, owner.token, note.id, { projectId: project.id });
+    await Promise.all([standaloneOwnerClose, standaloneAliceClose, standaloneViewerClose]);
+    ownerStandalone.provider.destroy();
+    ownerStandalone.socket.destroy();
+    aliceStandalone.provider.destroy();
+    aliceStandalone.socket.destroy();
+    viewerStandalone.provider.destroy();
+    viewerStandalone.socket.destroy();
+
+    const ownerBack = await connect(context, owner.token, documentName);
+    const deleteClose = waitForDisconnect(ownerBack.provider);
+    const deleteRes = await context.app.request(`/api/notes/${note.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(deleteRes.status).toBe(200);
+    await deleteClose;
+    ownerBack.provider.destroy();
+    ownerBack.socket.destroy();
+    expect(
+      context.db
+        .prepare("SELECT 1 AS ok FROM yjs_documents WHERE document_name = ?")
+        .get(documentName),
+    ).toBeUndefined();
+    await expect(connect(context, owner.token, documentName)).rejects.toThrow(
+      "auth_failed:document_not_found",
+    );
+  });
+
+  it("materializes note Yjs edits, guards immutables and rebuilds links", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const alice = await register(context.app, "alice@example.com", "Alice");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, alice.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Note rebuild",
+      prefix: "NRB",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    await addProjectMember(
+      context.app,
+      owner.token,
+      project.id,
+      alice.id,
+      roleByPreset(roles, "member").id,
+    );
+    const task = await createTask(context.app, owner.token, project.id, { title: "Linked task" });
+    const target = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Title of A",
+    });
+    const source = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Source",
+      body: "initial",
+    });
+    const documentName = `note:${source.id}`;
+    const ownerClient = await connect(context, owner.token, documentName);
+    await waitFor(() => ownerClient.doc.getText("body").toString() === "initial");
+
+    const nextBody = `[[Title of A]] [[${task.humanId}]]`;
+    const bodyText = ownerClient.doc.getText("body");
+    bodyText.delete(0, bodyText.length);
+    bodyText.insert(0, nextBody);
+    ownerClient.doc.getMap("meta").set("pinned", true);
+    await waitFor(() => noteRow(context.db, source.id)?.body === nextBody);
+    await waitFor(() => noteRow(context.db, source.id)?.pinned === 1);
+    await waitFor(() => noteLinkCount(context.db, source.id, "note", target.id) === 1);
+    await waitFor(() => noteLinkCount(context.db, source.id, "task", task.id) === 1);
+
+    const aliceClient = await connect(context, alice.token, documentName);
+    await waitFor(() => aliceClient.doc.getMap("meta").get("workspaceId") === team.id);
+    const forgedClose = waitForDisconnect(aliceClient.provider);
+    aliceClient.doc.getMap("meta").set("workspaceId", "forged-team");
+    await forgedClose;
+    aliceClient.provider.destroy();
+    aliceClient.socket.destroy();
+    const aliceAgain = await connect(context, alice.token, documentName);
+    await waitFor(() => aliceAgain.doc.getMap("meta").get("workspaceId") === team.id);
+    expect(aliceAgain.doc.getMap("meta").get("createdBy")).toBe(owner.id);
+
+    await patchNote(context.app, owner.token, source.id, { title: "REST title" });
+    ownerClient.doc.getMap("meta").set("pinned", false);
+    await waitFor(() => ownerClient.doc.getMap("meta").get("title") === "REST title");
+    await waitFor(() => noteRow(context.db, source.id)?.title === "REST title");
+    await waitFor(() => noteRow(context.db, source.id)?.pinned === 0);
+
+    context.db.prepare("DELETE FROM notes").run();
+    const linkCount = context.db.prepare("SELECT COUNT(*) AS count FROM note_links").get() as {
+      count: number;
+    };
+    expect(linkCount.count).toBe(0);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(noteRow(context.db, target.id)?.title).toBe("Title of A");
+    expect(noteRow(context.db, source.id)).toEqual({
+      title: "REST title",
+      body: nextBody,
+      pinned: 0,
+      project_id: project.id,
+    });
+    const rebuiltLinks = context.db
+      .prepare(
+        "SELECT target_kind, target_id FROM note_links WHERE source_note_id = ? " +
+          "ORDER BY target_kind, target_id",
+      )
+      .all(source.id) as { target_kind: string; target_id: string }[];
+    expect(rebuiltLinks).toEqual(
+      expect.arrayContaining([
+        { target_kind: "note", target_id: target.id },
+        { target_kind: "task", target_id: task.id },
+      ]),
+    );
+    const backlinksRes = await context.app.request(`/api/notes/${target.id}/backlinks`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(backlinksRes.status).toBe(200);
+    const backlinks = ((await backlinksRes.json()) as { links: { sourceNoteId: string }[] }).links;
+    expect(backlinks.map((link) => link.sourceNoteId)).toEqual([source.id]);
+
+    ownerClient.doc.getMap("meta").set("projectId", "nonexistent-project");
+    await delay(250);
+    expect(noteRow(context.db, source.id)?.project_id).toBe(project.id);
+
+    aliceAgain.provider.destroy();
+    aliceAgain.socket.destroy();
+    ownerClient.provider.destroy();
+    ownerClient.socket.destroy();
+  });
+
+  it("revokes note connections on project archive and workspace member removal", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const alice = await register(context.app, "alice@example.com", "Alice");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, alice.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Archive notes",
+      prefix: "ARN",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    await addProjectMember(
+      context.app,
+      owner.token,
+      project.id,
+      alice.id,
+      roleByPreset(roles, "member").id,
+    );
+    const note = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Archive note",
+    });
+    const documentName = `note:${note.id}`;
+
+    const aliceClient = await connect(context, alice.token, documentName);
+    const archiveClose = waitForDisconnect(aliceClient.provider);
+    const archiveRes = await context.app.request(`/api/projects/${project.id}/archive`, {
+      method: "POST",
+      headers: authHeaders(owner.token),
+    });
+    expect(archiveRes.status).toBe(200);
+    await archiveClose;
+    aliceClient.provider.destroy();
+    aliceClient.socket.destroy();
+    await expect(connect(context, alice.token, documentName)).rejects.toThrow(
+      "auth_failed:document_not_found",
+    );
+    const restoreRes = await context.app.request(`/api/projects/${project.id}/restore`, {
+      method: "POST",
+      headers: authHeaders(owner.token),
+    });
+    expect(restoreRes.status).toBe(200);
+
+    const aliceClientAgain = await connect(context, alice.token, documentName);
+    const removeClose = waitForDisconnect(aliceClientAgain.provider);
+    const removeRes = await context.app.request(`/api/workspaces/${team.id}/members/${alice.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(removeRes.status).toBe(200);
+    await removeClose;
+    aliceClientAgain.provider.destroy();
+    aliceClientAgain.socket.destroy();
+    await expect(connect(context, alice.token, documentName)).rejects.toThrow(
+      "auth_failed:document_not_found",
+    );
+  });
+
+  it("keeps own_only project notes and non-creator standalone notes read-only", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const alice = await register(context.app, "alice@example.com", "Alice");
+    const charlie = await register(context.app, "charlie@example.com", "Charlie");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, alice.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, charlie.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Own notes",
+      prefix: "OWN",
+    });
+    const ownRole = await createRole(context.app, owner.token, project.id, {
+      name: "Own only notes",
+      flags: { view_project: true, edit_tasks: true },
+      ownOnly: true,
+    });
+    await addProjectMember(context.app, owner.token, project.id, alice.id, ownRole.id);
+    const note = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Project note",
+    });
+    const projectDocName = `note:${note.id}`;
+    const aliceClient = await connect(context, alice.token, projectDocName);
+    aliceClient.doc.getMap("meta").set("title", "Own hack");
+    await delay(250);
+    expect(noteRow(context.db, note.id)?.title).toBe("Project note");
+    const ownerClient = await connect(context, owner.token, projectDocName);
+    ownerClient.doc.getMap("meta").set("title", "Owner edit");
+    await waitFor(() => noteRow(context.db, note.id)?.title === "Owner edit");
+
+    const standalone = await createWorkspaceNote(context.app, alice.token, team.id, {
+      title: "Alice standalone",
+    });
+    const standaloneDocName = `note:${standalone.id}`;
+    const aliceStandalone = await connect(context, alice.token, standaloneDocName);
+    aliceStandalone.doc.getMap("meta").set("title", "Alice edits");
+    await waitFor(() => noteRow(context.db, standalone.id)?.title === "Alice edits");
+    const charlieStandalone = await connect(context, charlie.token, standaloneDocName);
+    charlieStandalone.doc.getMap("meta").set("title", "Charlie hack");
+    await delay(250);
+    expect(noteRow(context.db, standalone.id)?.title).toBe("Alice edits");
+    const ownerStandalone = await connect(context, owner.token, standaloneDocName);
+    ownerStandalone.doc.getMap("meta").set("title", "Owner admin edit");
+    await waitFor(() => noteRow(context.db, standalone.id)?.title === "Owner admin edit");
+
+    const projectDeleteClose = waitForDisconnect(aliceClient.provider);
+    const projectDeleteOwnerClose = waitForDisconnect(ownerClient.provider);
+    const deleteProjectRes = await context.app.request(`/api/projects/${project.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(deleteProjectRes.status).toBe(200);
+    await Promise.all([projectDeleteClose, projectDeleteOwnerClose]);
+    expect(noteRow(context.db, note.id)?.project_id).toBeNull();
+    const afterProjectDelete = await connect(context, owner.token, projectDocName);
+    await waitFor(() => afterProjectDelete.doc.getMap("meta").get("projectId") === null);
+
+    afterProjectDelete.provider.destroy();
+    afterProjectDelete.socket.destroy();
+    aliceClient.provider.destroy();
+    aliceClient.socket.destroy();
+    ownerClient.provider.destroy();
+    ownerClient.socket.destroy();
+    aliceStandalone.provider.destroy();
+    aliceStandalone.socket.destroy();
+    charlieStandalone.provider.destroy();
+    charlieStandalone.socket.destroy();
+    ownerStandalone.provider.destroy();
+    ownerStandalone.socket.destroy();
+  });
+
+  it("rejects WS and materialized note moves without destination write access", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const alice = await register(context.app, "alice@example.com", "Alice");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, alice.id);
+    const projectA = await createProject(context.app, owner.token, team.id, {
+      name: "Source project",
+      prefix: "SRC",
+    });
+    const projectB = await createProject(context.app, owner.token, team.id, {
+      name: "Viewer project",
+      prefix: "VWR",
+    });
+    const projectC = await createProject(context.app, owner.token, team.id, {
+      name: "Archived project",
+      prefix: "ARC",
+    });
+    const rolesA = await listRoles(context.app, owner.token, projectA.id);
+    const rolesB = await listRoles(context.app, owner.token, projectB.id);
+    await addProjectMember(
+      context.app,
+      owner.token,
+      projectA.id,
+      alice.id,
+      roleByPreset(rolesA, "member").id,
+    );
+    await addProjectMember(
+      context.app,
+      owner.token,
+      projectB.id,
+      alice.id,
+      roleByPreset(rolesB, "viewer").id,
+    );
+    const archiveRes = await context.app.request(`/api/projects/${projectC.id}/archive`, {
+      method: "POST",
+      headers: authHeaders(owner.token),
+    });
+    expect(archiveRes.status).toBe(200);
+
+    const note = await createProjectNote(context.app, owner.token, projectA.id, {
+      title: "Guarded move",
+    });
+    const documentName = `note:${note.id}`;
+
+    const aliceClient = await connect(context, alice.token, documentName);
+    await waitFor(() => aliceClient.doc.getMap("meta").get("projectId") === projectA.id);
+    const moveClose = waitForDisconnect(aliceClient.provider);
+    aliceClient.doc.getMap("meta").set("projectId", projectB.id);
+    await moveClose;
+    aliceClient.provider.destroy();
+    aliceClient.socket.destroy();
+    await delay(150);
+    expect(noteRow(context.db, note.id)?.project_id).toBe(projectA.id);
+
+    const forgedDoc = new Y.Doc();
+    forgedDoc.getMap("meta").set("projectId", projectB.id);
+    const materializer = new SyncMaterializer({ db: context.db, now: () => context.clock.current });
+    const deniedResult = materializer.materializeDocument(
+      documentName,
+      forgedDoc,
+      context.clock.current.toISOString(),
+      { noteActorId: alice.id },
+    );
+    expect(deniedResult.applied).toBe(true);
+    expect(noteRow(context.db, note.id)?.project_id).toBe(projectA.id);
+    forgedDoc.destroy();
+
+    const archivedDoc = new Y.Doc();
+    archivedDoc.getMap("meta").set("projectId", projectC.id);
+    materializer.materializeDocument(
+      documentName,
+      archivedDoc,
+      context.clock.current.toISOString(),
+      { noteActorId: owner.id },
+    );
+    expect(noteRow(context.db, note.id)?.project_id).toBe(projectA.id);
+    archivedDoc.destroy();
+
+    const ownerDoc = new Y.Doc();
+    ownerDoc.getMap("meta").set("projectId", projectB.id);
+    materializer.materializeDocument(documentName, ownerDoc, context.clock.current.toISOString(), {
+      noteActorId: owner.id,
+    });
+    expect(noteRow(context.db, note.id)?.project_id).toBe(projectB.id);
+    ownerDoc.destroy();
+  });
+
+  it("handles Y.AbstractType body updates across materialize, snapshot and rebuild", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const note = await createWorkspaceNote(context.app, owner.token, team.id, {
+      title: "Body check",
+      body: "initial body",
+    });
+    const documentName = `note:${note.id}`;
+    const materializer = new SyncMaterializer({ db: context.db, now: () => context.clock.current });
+
+    const clientDoc = new Y.Doc();
+    const meta = clientDoc.getMap("meta");
+    meta.set("workspaceId", team.id);
+    meta.set("title", "Body check");
+    meta.set("pinned", false);
+    meta.set("createdBy", owner.id);
+    meta.set("createdAt", note.createdAt);
+    clientDoc.getText("body").insert(0, "binary body");
+    const encodedUpdate = Y.encodeStateAsUpdate(clientDoc);
+    clientDoc.destroy();
+
+    const materialized = materializer.materializeDocument(
+      documentName,
+      encodedUpdate,
+      context.clock.current.toISOString(),
+    );
+    expect(materialized.applied).toBe(true);
+    expect(noteRow(context.db, note.id)?.body).toBe("binary body");
+
+    context.db
+      .prepare("UPDATE yjs_documents SET state = ?, checksum = ? WHERE document_name = ?")
+      .run(encodedUpdate, syncStateChecksum(encodedUpdate), documentName);
+    await patchNote(context.app, owner.token, note.id, { body: "REST updated body" });
+    const stored = context.db
+      .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+      .get(documentName) as { state: Uint8Array };
+    const decoded = new Y.Doc();
+    Y.applyUpdate(decoded, new Uint8Array(stored.state));
+    expect(decoded.getText("body").toString()).toBe("REST updated body");
+    decoded.destroy();
+
+    const emptyDoc = new Y.Doc();
+    emptyDoc.getText("body").insert(0, "temp");
+    emptyDoc.getText("body").delete(0, 4);
+    const clearedUpdate = Y.encodeStateAsUpdate(emptyDoc);
+    emptyDoc.destroy();
+    const cleared = materializer.materializeDocument(
+      documentName,
+      clearedUpdate,
+      context.clock.current.toISOString(),
+    );
+    expect(cleared.applied).toBe(true);
+    expect(noteRow(context.db, note.id)?.body).toBe("");
+  });
+
+  it("denies archived notes in ACL, revokes connections and clears links on archive", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const alice = await register(context.app, "alice@example.com", "Alice");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, alice.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Archive target",
+      prefix: "ART",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    await addProjectMember(
+      context.app,
+      owner.token,
+      project.id,
+      alice.id,
+      roleByPreset(roles, "member").id,
+    );
+    const task = await createTask(context.app, owner.token, project.id, { title: "Target task" });
+    const source = await createProjectNote(context.app, owner.token, project.id, {
+      title: "To archive",
+      body: `[[task:${task.id}]]`,
+    });
+    const referrer = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Referrer",
+      body: `[[note:${source.id}]]`,
+    });
+    expect(noteLinkCount(context.db, source.id, "task", task.id)).toBe(1);
+    expect(noteLinkCount(context.db, referrer.id, "note", source.id)).toBe(1);
+
+    const documentName = `note:${source.id}`;
+    const ownerClient = await connect(context, owner.token, documentName);
+    const aliceClient = await connect(context, alice.token, documentName);
+    const ownerClose = waitForDisconnect(ownerClient.provider);
+    const aliceClose = waitForDisconnect(aliceClient.provider);
+    ownerClient.doc.getMap("meta").set("archivedAt", "2026-03-02T00:00:00.000Z");
+    await Promise.all([ownerClose, aliceClose]);
+    ownerClient.provider.destroy();
+    ownerClient.socket.destroy();
+    aliceClient.provider.destroy();
+    aliceClient.socket.destroy();
+
+    const archivedRow = context.db
+      .prepare("SELECT archived_at FROM notes WHERE id = ?")
+      .get(source.id) as { archived_at: string | null };
+    expect(archivedRow.archived_at).toBe("2026-03-02T00:00:00.000Z");
+    expect(noteLinkCount(context.db, source.id, "task", task.id)).toBe(0);
+    expect(noteLinkCount(context.db, referrer.id, "note", source.id)).toBe(0);
+
+    await expect(connect(context, owner.token, documentName)).rejects.toThrow(
+      "auth_failed:document_not_found",
+    );
+    await expect(connect(context, alice.token, documentName)).rejects.toThrow(
+      "auth_failed:document_not_found",
+    );
+
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(noteLinkCount(context.db, source.id, "task", task.id)).toBe(0);
+    expect(noteLinkCount(context.db, referrer.id, "note", source.id)).toBe(0);
+  });
+
+  it("enforces note title and body limits in WS and materialization", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const note = await createWorkspaceNote(context.app, owner.token, team.id, {
+      title: "Valid title",
+      body: "seed",
+    });
+    const documentName = `note:${note.id}`;
+    const readStoredDoc = (): { title: unknown; body: string } => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(documentName) as { state: Uint8Array };
+      const decoded = new Y.Doc();
+      Y.applyUpdate(decoded, new Uint8Array(row.state));
+      const result = {
+        title: decoded.getMap("meta").get("title"),
+        body: decoded.getText("body").toString(),
+      };
+      decoded.destroy();
+      return result;
+    };
+
+    const overTitleClient = await connect(context, owner.token, documentName);
+    await waitFor(() => overTitleClient.doc.getMap("meta").get("title") === "Valid title");
+    const overTitleClose = waitForDisconnect(overTitleClient.provider);
+    overTitleClient.doc.getMap("meta").set("title", "T".repeat(NOTE_TITLE_MAX_LENGTH + 1));
+    await overTitleClose;
+    overTitleClient.provider.destroy();
+    overTitleClient.socket.destroy();
+    await delay(150);
+    expect(noteRow(context.db, note.id)?.title).toBe("Valid title");
+    expect(readStoredDoc().title).toBe("Valid title");
+
+    const emptyTitleClient = await connect(context, owner.token, documentName);
+    await waitFor(() => emptyTitleClient.doc.getMap("meta").get("title") === "Valid title");
+    const emptyTitleClose = waitForDisconnect(emptyTitleClient.provider);
+    emptyTitleClient.doc.getMap("meta").set("title", "   ");
+    await emptyTitleClose;
+    emptyTitleClient.provider.destroy();
+    emptyTitleClient.socket.destroy();
+    await delay(150);
+    expect(noteRow(context.db, note.id)?.title).toBe("Valid title");
+    expect(readStoredDoc().title).toBe("Valid title");
+
+    const deleteTitleClient = await connect(context, owner.token, documentName);
+    await waitFor(() => deleteTitleClient.doc.getMap("meta").get("title") === "Valid title");
+    const deleteTitleClose = waitForDisconnect(deleteTitleClient.provider);
+    deleteTitleClient.doc.getMap("meta").delete("title");
+    await deleteTitleClose;
+    deleteTitleClient.provider.destroy();
+    deleteTitleClient.socket.destroy();
+    await delay(150);
+    expect(noteRow(context.db, note.id)?.title).toBe("Valid title");
+    expect(readStoredDoc().title).toBe("Valid title");
+
+    const overBodyClient = await connect(context, owner.token, documentName);
+    await waitFor(() => overBodyClient.doc.getText("body").toString() === "seed");
+    const overBodyClose = waitForDisconnect(overBodyClient.provider);
+    overBodyClient.doc.getText("body").insert(0, "B".repeat(NOTE_BODY_MAX_LENGTH + 1));
+    await overBodyClose;
+    overBodyClient.provider.destroy();
+    overBodyClient.socket.destroy();
+    await delay(150);
+    expect(noteRow(context.db, note.id)?.body).toBe("seed");
+    expect(readStoredDoc().body).toBe("seed");
+
+    const materializer = new SyncMaterializer({ db: context.db, now: () => context.clock.current });
+    const now = context.clock.current.toISOString();
+
+    const badTitleUpdate = new Y.Doc();
+    badTitleUpdate.getMap("meta").set("title", "T".repeat(NOTE_TITLE_MAX_LENGTH + 1));
+    expect(materializer.materializeDocument(documentName, badTitleUpdate, now)).toMatchObject({
+      applied: false,
+      reason: "invalid_data",
+    });
+    badTitleUpdate.destroy();
+    expect(noteRow(context.db, note.id)?.title).toBe("Valid title");
+
+    const badBodyUpdate = new Y.Doc();
+    badBodyUpdate.getText("body").insert(0, "B".repeat(NOTE_BODY_MAX_LENGTH + 1));
+    expect(materializer.materializeDocument(documentName, badBodyUpdate, now)).toMatchObject({
+      applied: false,
+      reason: "invalid_data",
+    });
+    badBodyUpdate.destroy();
+    expect(noteRow(context.db, note.id)?.body).toBe("seed");
+
+    const badInsert = new Y.Doc();
+    const badMeta = badInsert.getMap("meta");
+    badMeta.set("workspaceId", team.id);
+    badMeta.set("title", "T".repeat(NOTE_TITLE_MAX_LENGTH + 1));
+    badMeta.set("createdBy", owner.id);
+    expect(materializer.materializeDocument("note:too-long-title", badInsert, now)).toMatchObject({
+      applied: false,
+      reason: "invalid_data",
+    });
+    badInsert.destroy();
+    expect(noteRow(context.db, "too-long-title")).toBeUndefined();
+
+    const badBodyInsert = new Y.Doc();
+    const badBodyMeta = badBodyInsert.getMap("meta");
+    badBodyMeta.set("workspaceId", team.id);
+    badBodyMeta.set("title", "Ok title");
+    badBodyMeta.set("createdBy", owner.id);
+    badBodyInsert.getText("body").insert(0, "B".repeat(NOTE_BODY_MAX_LENGTH + 1));
+    expect(
+      materializer.materializeDocument("note:too-long-body", badBodyInsert, now),
+    ).toMatchObject({
+      applied: false,
+      reason: "invalid_data",
+    });
+    badBodyInsert.destroy();
+    expect(noteRow(context.db, "too-long-body")).toBeUndefined();
+
+    const maxTitle = "M".repeat(NOTE_TITLE_MAX_LENGTH);
+    const maxBody = "X".repeat(NOTE_BODY_MAX_LENGTH);
+    const boundaryDoc = new Y.Doc();
+    boundaryDoc.getMap("meta").set("title", maxTitle);
+    boundaryDoc.getText("body").insert(0, maxBody);
+    expect(materializer.materializeDocument(documentName, boundaryDoc, now).applied).toBe(true);
+    boundaryDoc.destroy();
+    expect(noteRow(context.db, note.id)?.title).toBe(maxTitle);
+    expect(noteRow(context.db, note.id)?.body).toBe(maxBody);
+  });
+
+  it("skips rebuilding a project note when its project is missing", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Missing project",
+      prefix: "MSP",
+    });
+    const note = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Scoped secret",
+      body: "confidential",
+    });
+    const documentName = `note:${note.id}`;
+
+    const materializer = new SyncMaterializer({ db: context.db, now: () => context.clock.current });
+    const directDoc = new Y.Doc();
+    const directMeta = directDoc.getMap("meta");
+    directMeta.set("workspaceId", team.id);
+    directMeta.set("projectId", "nonexistent-project");
+    directMeta.set("title", "Orphan project note");
+    directMeta.set("createdBy", owner.id);
+    expect(
+      materializer.materializeDocument(
+        "note:orphan-project-note",
+        directDoc,
+        context.clock.current.toISOString(),
+      ),
+    ).toMatchObject({ applied: false, reason: "missing_entity" });
+    directDoc.destroy();
+    expect(noteRow(context.db, "orphan-project-note")).toBeUndefined();
+
+    context.db.prepare("DELETE FROM notes WHERE id = ?").run(note.id);
+    context.db.prepare("DELETE FROM projects WHERE id = ?").run(project.id);
+    context.db
+      .prepare("DELETE FROM yjs_documents WHERE document_name = ?")
+      .run(`project:${project.id}`);
+
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toContainEqual({
+      documentName,
+      reason: "missing_entity",
+    });
+    expect(noteRow(context.db, note.id)).toBeUndefined();
+
+    const missingProjectIdDoc = new Y.Doc();
+    const missingProjectIdMeta = missingProjectIdDoc.getMap("meta");
+    missingProjectIdMeta.set("workspaceId", team.id);
+    missingProjectIdMeta.set("title", "Missing projectId");
+    missingProjectIdMeta.set("createdBy", owner.id);
+    const missingProjectIdState = Y.encodeStateAsUpdate(missingProjectIdDoc);
+    expect(
+      materializer.materializeDocument(
+        "note:missing-project-id",
+        missingProjectIdDoc,
+        context.clock.current.toISOString(),
+      ),
+    ).toMatchObject({ applied: false, reason: "missing_entity" });
+    missingProjectIdDoc.destroy();
+    expect(noteRow(context.db, "missing-project-id")).toBeUndefined();
+
+    context.db
+      .prepare(
+        "INSERT INTO yjs_documents (document_name, state, version, checksum, updated_at) " +
+          "VALUES (?, ?, 1, ?, ?)",
+      )
+      .run(
+        "note:missing-project-id",
+        missingProjectIdState,
+        syncStateChecksum(missingProjectIdState),
+        context.clock.current.toISOString(),
+      );
+    const rebuiltMissingProjectId = context.gateway.rebuildAll();
+    expect(rebuiltMissingProjectId.skipped).toContainEqual({
+      documentName: "note:missing-project-id",
+      reason: "missing_entity",
+    });
+    expect(noteRow(context.db, "missing-project-id")).toBeUndefined();
+
+    const standaloneDoc = new Y.Doc();
+    const standaloneMeta = standaloneDoc.getMap("meta");
+    standaloneMeta.set("workspaceId", team.id);
+    standaloneMeta.set("projectId", null);
+    standaloneMeta.set("title", "Explicit standalone");
+    standaloneMeta.set("createdBy", owner.id);
+    expect(
+      materializer.materializeDocument(
+        "note:explicit-standalone",
+        standaloneDoc,
+        context.clock.current.toISOString(),
+      ),
+    ).toMatchObject({ applied: true });
+    standaloneDoc.destroy();
+    expect(noteRow(context.db, "explicit-standalone")).toMatchObject({
+      title: "Explicit standalone",
+      project_id: null,
+    });
+  });
+
+  it("normalizes boolean archivedAt consistently on update and rebuild insert", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Boolean archive",
+      prefix: "BAR",
+    });
+    const task = await createTask(context.app, owner.token, project.id, { title: "Target task" });
+    const note = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Archive bool",
+      body: `[[task:${task.id}]]`,
+    });
+    const documentName = `note:${note.id}`;
+    const archiveTimestamp = "2026-03-03T00:00:00.000Z";
+
+    const doc = new Y.Doc();
+    const meta = doc.getMap("meta");
+    meta.set("workspaceId", team.id);
+    meta.set("projectId", project.id);
+    meta.set("title", note.title);
+    meta.set("pinned", false);
+    meta.set("createdBy", owner.id);
+    meta.set("createdAt", note.createdAt);
+    meta.set("archivedAt", true);
+    doc.getText("body").insert(0, note.body);
+    const encoded = Y.encodeStateAsUpdate(doc);
+    doc.destroy();
+
+    const materializer = new SyncMaterializer({ db: context.db, now: () => context.clock.current });
+    const updated = materializer.materializeDocument(documentName, encoded, archiveTimestamp);
+    expect(updated.applied).toBe(true);
+    const updatedRow = context.db
+      .prepare("SELECT archived_at FROM notes WHERE id = ?")
+      .get(note.id) as { archived_at: string | null };
+    expect(updatedRow.archived_at).toBe(archiveTimestamp);
+    expect(noteLinkCount(context.db, note.id, "task", task.id)).toBe(0);
+
+    context.db
+      .prepare(
+        "UPDATE yjs_documents SET state = ?, checksum = ?, updated_at = ? WHERE document_name = ?",
+      )
+      .run(encoded, syncStateChecksum(encoded), archiveTimestamp, documentName);
+    context.db.prepare("DELETE FROM notes WHERE id = ?").run(note.id);
+
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    const rebuiltRow = context.db
+      .prepare("SELECT archived_at FROM notes WHERE id = ?")
+      .get(note.id) as { archived_at: string | null };
+    expect(rebuiltRow.archived_at).toBe(archiveTimestamp);
+    expect(noteLinkCount(context.db, note.id, "task", task.id)).toBe(0);
+    await expect(connect(context, owner.token, documentName)).rejects.toThrow(
+      "auth_failed:document_not_found",
+    );
+
+    const aliasDoc = new Y.Doc();
+    const aliasMeta = aliasDoc.getMap("meta");
+    aliasMeta.set("workspaceId", team.id);
+    aliasMeta.set("projectId", null);
+    aliasMeta.set("title", "Archived alias");
+    aliasMeta.set("createdBy", owner.id);
+    aliasMeta.set("archived", true);
+    expect(
+      materializer.materializeDocument("note:archived-alias", aliasDoc, archiveTimestamp).applied,
+    ).toBe(true);
+    aliasDoc.destroy();
+    const aliasRow = context.db
+      .prepare("SELECT archived_at FROM notes WHERE id = ?")
+      .get("archived-alias") as { archived_at: string | null };
+    expect(aliasRow.archived_at).toBe(archiveTimestamp);
+  });
+
+  it("blocks deleting required note meta fields over WS and keeps scope on rebuild", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Required meta",
+      prefix: "RQM",
+    });
+    const note = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Scoped note",
+      body: "secret",
+    });
+    const documentName = `note:${note.id}`;
+    const readStoredMeta = (): {
+      hasProjectId: boolean;
+      projectId: unknown;
+      title: unknown;
+      workspaceId: unknown;
+    } => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(documentName) as { state: Uint8Array };
+      const decoded = new Y.Doc();
+      Y.applyUpdate(decoded, new Uint8Array(row.state));
+      const meta = decoded.getMap("meta");
+      const result = {
+        hasProjectId: meta.has("projectId"),
+        projectId: meta.get("projectId"),
+        title: meta.get("title"),
+        workspaceId: meta.get("workspaceId"),
+      };
+      decoded.destroy();
+      return result;
+    };
+
+    const deleteProjectClient = await connect(context, owner.token, documentName);
+    await waitFor(() => deleteProjectClient.doc.getMap("meta").get("projectId") === project.id);
+    const deleteProjectClose = waitForDisconnect(deleteProjectClient.provider);
+    deleteProjectClient.doc.getMap("meta").delete("projectId");
+    await deleteProjectClose;
+    deleteProjectClient.provider.destroy();
+    deleteProjectClient.socket.destroy();
+    await delay(150);
+
+    const deleteTitleClient = await connect(context, owner.token, documentName);
+    await waitFor(() => deleteTitleClient.doc.getMap("meta").get("title") === "Scoped note");
+    const deleteTitleClose = waitForDisconnect(deleteTitleClient.provider);
+    deleteTitleClient.doc.getMap("meta").delete("title");
+    await deleteTitleClose;
+    deleteTitleClient.provider.destroy();
+    deleteTitleClient.socket.destroy();
+    await delay(150);
+
+    const deleteWorkspaceClient = await connect(context, owner.token, documentName);
+    await waitFor(() => deleteWorkspaceClient.doc.getMap("meta").get("workspaceId") === team.id);
+    const deleteWorkspaceClose = waitForDisconnect(deleteWorkspaceClient.provider);
+    deleteWorkspaceClient.doc.getMap("meta").delete("workspaceId");
+    await deleteWorkspaceClose;
+    deleteWorkspaceClient.provider.destroy();
+    deleteWorkspaceClient.socket.destroy();
+    await delay(150);
+
+    expect(readStoredMeta()).toEqual({
+      hasProjectId: true,
+      projectId: project.id,
+      title: "Scoped note",
+      workspaceId: team.id,
+    });
+
+    context.db.prepare("DELETE FROM notes WHERE id = ?").run(note.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(noteRow(context.db, note.id)).toMatchObject({
+      title: "Scoped note",
+      body: "secret",
+      project_id: project.id,
+    });
+  });
+
+  it("rejects empty and whitespace projectId on insert, update, WS and rebuild", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Strict scope",
+      prefix: "STR",
+    });
+    const note = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Project scoped",
+      body: "private",
+    });
+    const documentName = `note:${note.id}`;
+    const materializer = new SyncMaterializer({ db: context.db, now: () => context.clock.current });
+    const now = context.clock.current.toISOString();
+
+    for (const [label, invalidValue] of [
+      ["empty", ""],
+      ["whitespace", "   "],
+    ] as const) {
+      const wsClient = await connect(context, owner.token, documentName);
+      await waitFor(() => wsClient.doc.getMap("meta").get("projectId") === project.id);
+      const wsClose = waitForDisconnect(wsClient.provider);
+      wsClient.doc.getMap("meta").set("projectId", invalidValue);
+      await wsClose;
+      wsClient.provider.destroy();
+      wsClient.socket.destroy();
+      await delay(150);
+      expect(noteRow(context.db, note.id)?.project_id).toBe(project.id);
+
+      const updateDoc = new Y.Doc();
+      updateDoc.getMap("meta").set("projectId", invalidValue);
+      updateDoc.getMap("meta").set("title", `Updated ${label}`);
+      const updateResult = materializer.materializeDocument(documentName, updateDoc, now);
+      updateDoc.destroy();
+      expect(updateResult.applied).toBe(true);
+      expect(noteRow(context.db, note.id)).toMatchObject({
+        project_id: project.id,
+        title: `Updated ${label}`,
+      });
+
+      const insertId = `invalid-project-${label}`;
+      const insertDoc = new Y.Doc();
+      const insertMeta = insertDoc.getMap("meta");
+      insertMeta.set("workspaceId", team.id);
+      insertMeta.set("projectId", invalidValue);
+      insertMeta.set("title", `Bad insert ${label}`);
+      insertMeta.set("createdBy", owner.id);
+      const insertState = Y.encodeStateAsUpdate(insertDoc);
+      const insertResult = materializer.materializeDocument(`note:${insertId}`, insertDoc, now);
+      insertDoc.destroy();
+      expect(insertResult).toMatchObject({ applied: false, reason: "invalid_data" });
+      expect(noteRow(context.db, insertId)).toBeUndefined();
+
+      context.db
+        .prepare(
+          "INSERT INTO yjs_documents (document_name, state, version, checksum, updated_at) " +
+            "VALUES (?, ?, 1, ?, ?)",
+        )
+        .run(`note:${insertId}`, insertState, syncStateChecksum(insertState), now);
+    }
+
+    const snakeUpdateDoc = new Y.Doc();
+    snakeUpdateDoc.getMap("meta").set("project_id", "   ");
+    const snakeUpdateResult = materializer.materializeDocument(documentName, snakeUpdateDoc, now);
+    snakeUpdateDoc.destroy();
+    expect(snakeUpdateResult.applied).toBe(true);
+    expect(noteRow(context.db, note.id)?.project_id).toBe(project.id);
+
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual(
+      expect.arrayContaining([
+        { documentName: "note:invalid-project-empty", reason: "invalid_data" },
+        { documentName: "note:invalid-project-whitespace", reason: "invalid_data" },
+      ]),
+    );
+    expect(noteRow(context.db, "invalid-project-empty")).toBeUndefined();
+    expect(noteRow(context.db, "invalid-project-whitespace")).toBeUndefined();
+  });
+
+  it("blocks deleting or invalidating note pinned and normalizes consistently", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Pinned check",
+      prefix: "PIN",
+    });
+    const note = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Pinned note",
+      body: "keep",
+      pinned: true,
+    });
+    const documentName = `note:${note.id}`;
+    const readStoredPinned = (): { hasPinned: boolean; pinned: unknown } => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(documentName) as { state: Uint8Array };
+      const decoded = new Y.Doc();
+      Y.applyUpdate(decoded, new Uint8Array(row.state));
+      const meta = decoded.getMap("meta");
+      const result = { hasPinned: meta.has("pinned"), pinned: meta.get("pinned") };
+      decoded.destroy();
+      return result;
+    };
+
+    const deleteClient = await connect(context, owner.token, documentName);
+    await waitFor(() => deleteClient.doc.getMap("meta").get("pinned") === true);
+    const deleteClose = waitForDisconnect(deleteClient.provider);
+    deleteClient.doc.getMap("meta").delete("pinned");
+    await deleteClose;
+    deleteClient.provider.destroy();
+    deleteClient.socket.destroy();
+    await delay(150);
+
+    for (const invalidPinned of ["yes", 1, null] as const) {
+      const invalidClient = await connect(context, owner.token, documentName);
+      await waitFor(() => invalidClient.doc.getMap("meta").get("pinned") === true);
+      const invalidClose = waitForDisconnect(invalidClient.provider);
+      invalidClient.doc.getMap("meta").set("pinned", invalidPinned);
+      await invalidClose;
+      invalidClient.provider.destroy();
+      invalidClient.socket.destroy();
+      await delay(150);
+    }
+
+    expect(readStoredPinned()).toEqual({ hasPinned: true, pinned: true });
+    expect(noteRow(context.db, note.id)?.pinned).toBe(1);
+
+    context.db.prepare("DELETE FROM notes WHERE id = ?").run(note.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(noteRow(context.db, note.id)?.pinned).toBe(1);
+
+    const materializer = new SyncMaterializer({ db: context.db, now: () => context.clock.current });
+    const now = context.clock.current.toISOString();
+
+    const missingPinUpdate = new Y.Doc();
+    missingPinUpdate.getMap("meta").set("title", "Still pinned");
+    expect(materializer.materializeDocument(documentName, missingPinUpdate, now).applied).toBe(
+      true,
+    );
+    expect(noteRow(context.db, note.id)?.pinned).toBe(1);
+    expect(missingPinUpdate.getMap("meta").get("pinned")).toBe(true);
+    missingPinUpdate.destroy();
+
+    const invalidPinUpdate = new Y.Doc();
+    invalidPinUpdate.getMap("meta").set("pinned", "yes");
+    expect(materializer.materializeDocument(documentName, invalidPinUpdate, now).applied).toBe(
+      true,
+    );
+    expect(noteRow(context.db, note.id)?.pinned).toBe(1);
+    expect(invalidPinUpdate.getMap("meta").get("pinned")).toBe(true);
+    invalidPinUpdate.destroy();
+
+    const insertPinned = new Y.Doc();
+    const insertPinnedMeta = insertPinned.getMap("meta");
+    insertPinnedMeta.set("workspaceId", team.id);
+    insertPinnedMeta.set("projectId", null);
+    insertPinnedMeta.set("title", "Inserted pinned");
+    insertPinnedMeta.set("pinned", true);
+    insertPinnedMeta.set("createdBy", owner.id);
+    expect(
+      materializer.materializeDocument("note:insert-pinned-true", insertPinned, now).applied,
+    ).toBe(true);
+    expect(noteRow(context.db, "insert-pinned-true")?.pinned).toBe(1);
+    expect(insertPinned.getMap("meta").get("pinned")).toBe(true);
+    insertPinned.destroy();
+
+    const insertMissingPin = new Y.Doc();
+    const insertMissingPinMeta = insertMissingPin.getMap("meta");
+    insertMissingPinMeta.set("workspaceId", team.id);
+    insertMissingPinMeta.set("projectId", null);
+    insertMissingPinMeta.set("title", "Inserted missing pin");
+    insertMissingPinMeta.set("createdBy", owner.id);
+    expect(
+      materializer.materializeDocument("note:insert-pinned-missing", insertMissingPin, now).applied,
+    ).toBe(true);
+    expect(noteRow(context.db, "insert-pinned-missing")?.pinned).toBe(0);
+    expect(insertMissingPin.getMap("meta").get("pinned")).toBe(false);
+    insertMissingPin.destroy();
+
+    const insertInvalidPin = new Y.Doc();
+    const insertInvalidPinMeta = insertInvalidPin.getMap("meta");
+    insertInvalidPinMeta.set("workspaceId", team.id);
+    insertInvalidPinMeta.set("projectId", null);
+    insertInvalidPinMeta.set("title", "Inserted invalid pin");
+    insertInvalidPinMeta.set("pinned", "yes");
+    insertInvalidPinMeta.set("createdBy", owner.id);
+    expect(
+      materializer.materializeDocument("note:insert-pinned-invalid", insertInvalidPin, now).applied,
+    ).toBe(true);
+    expect(noteRow(context.db, "insert-pinned-invalid")?.pinned).toBe(0);
+    expect(insertInvalidPin.getMap("meta").get("pinned")).toBe(false);
+    insertInvalidPin.destroy();
+  });
+
+  it("syncs meta.updatedAt in Yjs snapshot and live client with REST after WS edit", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const note = await createWorkspaceNote(context.app, owner.token, team.id, {
+      title: "Initial",
+      body: "seed",
+    });
+    const documentName = `note:${note.id}`;
+    const readStoredUpdatedAt = (): unknown => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(documentName) as { state: Uint8Array };
+      const decoded = new Y.Doc();
+      Y.applyUpdate(decoded, new Uint8Array(row.state));
+      const updatedAt = decoded.getMap("meta").get("updatedAt");
+      decoded.destroy();
+      return updatedAt;
+    };
+
+    const client = await connect(context, owner.token, documentName);
+    await waitFor(() => client.doc.getMap("meta").get("title") === "Initial");
+    const initialUpdatedAt = note.updatedAt;
+
+    const firstEditAt = "2026-03-01T00:05:00.000Z";
+    context.clock.current = new Date(firstEditAt);
+    client.doc.getMap("meta").set("title", "Edited via WS");
+    await waitFor(() => noteRow(context.db, note.id)?.title === "Edited via WS");
+    await waitFor(() => readStoredUpdatedAt() === firstEditAt);
+    await waitFor(() => client.doc.getMap("meta").get("updatedAt") === firstEditAt);
+
+    const restRes = await context.app.request(`/api/notes/${note.id}`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(restRes.status).toBe(200);
+    const restNote = ((await restRes.json()) as { note: NoteDto }).note;
+    expect(restNote.updatedAt).toBe(firstEditAt);
+    expect(restNote.updatedAt).not.toBe(initialUpdatedAt);
+    expect(readStoredUpdatedAt()).toBe(restNote.updatedAt);
+
+    const secondEditAt = "2026-03-01T00:10:00.000Z";
+    context.clock.current = new Date(secondEditAt);
+    const bodyText = client.doc.getText("body");
+    bodyText.insert(bodyText.length, " updated");
+    await waitFor(() => noteRow(context.db, note.id)?.body === "seed updated");
+    await waitFor(() => readStoredUpdatedAt() === secondEditAt);
+    await waitFor(() => client.doc.getMap("meta").get("updatedAt") === secondEditAt);
+
+    const restRes2 = await context.app.request(`/api/notes/${note.id}`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(restRes2.status).toBe(200);
+    const restNote2 = ((await restRes2.json()) as { note: NoteDto }).note;
+    expect(restNote2.updatedAt).toBe(secondEditAt);
+    expect(readStoredUpdatedAt()).toBe(restNote2.updatedAt);
+
+    client.provider.destroy();
+    client.socket.destroy();
+  });
+
+  it("restores note updated_at from meta.updatedAt on rebuildAll and keeps ordering stable", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const first = await createWorkspaceNote(context.app, owner.token, team.id, {
+      title: "First",
+      body: "a",
+    });
+    const second = await createWorkspaceNote(context.app, owner.token, team.id, {
+      title: "Second",
+      body: "b",
+    });
+    const firstDocument = `note:${first.id}`;
+    const secondDocument = `note:${second.id}`;
+    const readStoredUpdatedAt = (documentName: string): unknown => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(documentName) as { state: Uint8Array };
+      const decoded = new Y.Doc();
+      Y.applyUpdate(decoded, new Uint8Array(row.state));
+      const updatedAt = decoded.getMap("meta").get("updatedAt");
+      decoded.destroy();
+      return updatedAt;
+    };
+    const getUpdatedAt = (noteId: string): string => {
+      const row = context.db.prepare("SELECT updated_at FROM notes WHERE id = ?").get(noteId) as {
+        updated_at: string;
+      };
+      return row.updated_at;
+    };
+    const listNotes = async (): Promise<NoteDto[]> => {
+      const response = await context.app.request(`/api/workspaces/${team.id}/notes`, {
+        headers: authHeaders(owner.token),
+      });
+      expect(response.status).toBe(200);
+      return ((await response.json()) as { notes: NoteDto[] }).notes;
+    };
+
+    const firstEditAt = "2026-03-01T00:05:00.000Z";
+    const firstClient = await connect(context, owner.token, firstDocument);
+    await waitFor(() => firstClient.doc.getMap("meta").get("title") === "First");
+    context.clock.current = new Date(firstEditAt);
+    firstClient.doc.getMap("meta").set("title", "First edited");
+    await waitFor(() => noteRow(context.db, first.id)?.title === "First edited");
+    await waitFor(() => readStoredUpdatedAt(firstDocument) === firstEditAt);
+
+    const secondEditAt = "2026-03-01T00:10:00.000Z";
+    const secondClient = await connect(context, owner.token, secondDocument);
+    await waitFor(() => secondClient.doc.getMap("meta").get("title") === "Second");
+    context.clock.current = new Date(secondEditAt);
+    secondClient.doc.getMap("meta").set("title", "Second edited");
+    await waitFor(() => noteRow(context.db, second.id)?.title === "Second edited");
+    await waitFor(() => readStoredUpdatedAt(secondDocument) === secondEditAt);
+    firstClient.provider.destroy();
+    firstClient.socket.destroy();
+    secondClient.provider.destroy();
+    secondClient.socket.destroy();
+
+    expect(getUpdatedAt(first.id)).toBe(firstEditAt);
+    expect(getUpdatedAt(second.id)).toBe(secondEditAt);
+    context.db
+      .prepare("UPDATE yjs_documents SET updated_at = ? WHERE document_name = ?")
+      .run("2026-03-04T00:00:00.000Z", firstDocument);
+
+    const before = await listNotes();
+    expect(before.map((note) => note.id)).toEqual([second.id, first.id]);
+    expect(before.map((note) => note.updatedAt)).toEqual([secondEditAt, firstEditAt]);
+
+    context.db.prepare("DELETE FROM notes").run();
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(getUpdatedAt(first.id)).toBe(firstEditAt);
+    expect(getUpdatedAt(second.id)).toBe(secondEditAt);
+    expect(readStoredUpdatedAt(firstDocument)).toBe(firstEditAt);
+
+    const after = await listNotes();
+    expect(after.map((note) => ({ id: note.id, updatedAt: note.updatedAt }))).toEqual(
+      before.map((note) => ({ id: note.id, updatedAt: note.updatedAt })),
+    );
+    expect(after.map((note) => note.id)).toEqual([second.id, first.id]);
+  });
+
+  it("clears note body and backlinks when document has no body on apply and rebuild", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Empty body",
+      prefix: "EBY",
+    });
+    const task = await createTask(context.app, owner.token, project.id, { title: "Linked task" });
+    const linkBody = `[[task:${task.id}]]`;
+    const applyNote = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Apply empty",
+      body: linkBody,
+    });
+    const rebuildNote = await createProjectNote(context.app, owner.token, project.id, {
+      title: "Rebuild empty",
+      body: linkBody,
+    });
+    expect(noteLinkCount(context.db, applyNote.id, "task", task.id)).toBe(1);
+    expect(noteLinkCount(context.db, rebuildNote.id, "task", task.id)).toBe(1);
+
+    const buildDocWithoutBody = (note: NoteDto): Y.Doc => {
+      const doc = new Y.Doc();
+      const meta = doc.getMap("meta");
+      meta.set("workspaceId", note.workspaceId);
+      meta.set("projectId", note.projectId);
+      meta.set("title", note.title);
+      meta.set("pinned", note.pinned);
+      meta.set("createdBy", note.createdBy);
+      meta.set("createdAt", note.createdAt);
+      meta.set("updatedAt", note.updatedAt);
+      meta.set("archivedAt", note.archivedAt);
+      return doc;
+    };
+
+    const materializer = new SyncMaterializer({ db: context.db, now: () => context.clock.current });
+    const now = context.clock.current.toISOString();
+    const applyDoc = buildDocWithoutBody(applyNote);
+    const applyResult = materializer.materializeDocument(`note:${applyNote.id}`, applyDoc, now);
+    expect(applyResult.applied).toBe(true);
+    applyDoc.destroy();
+    expect(noteRow(context.db, applyNote.id)?.body).toBe("");
+    expect(noteLinkCount(context.db, applyNote.id, "task", task.id)).toBe(0);
+
+    const rebuildDoc = buildDocWithoutBody(rebuildNote);
+    const rebuildState = Y.encodeStateAsUpdate(rebuildDoc);
+    rebuildDoc.destroy();
+    context.db
+      .prepare(
+        "UPDATE yjs_documents SET state = ?, checksum = ?, updated_at = ? WHERE document_name = ?",
+      )
+      .run(rebuildState, syncStateChecksum(rebuildState), now, `note:${rebuildNote.id}`);
+    expect(noteRow(context.db, rebuildNote.id)?.body).toBe(linkBody);
+    expect(noteLinkCount(context.db, rebuildNote.id, "task", task.id)).toBe(1);
+
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(noteRow(context.db, rebuildNote.id)?.body).toBe("");
+    expect(noteLinkCount(context.db, rebuildNote.id, "task", task.id)).toBe(0);
+  });
+});
+
+describe("sync task place and location fields", () => {
+  it("materializes placeId, address and coordinates from REST and WS and rebuilds safely", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const otherTeam = await createTeam(context.app, owner.token, "Other team");
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Location project",
+      prefix: "LOC",
+    });
+    const place = await createPlace(context.app, owner.token, team.id, {
+      name: "Warehouse",
+      address: "Warehouse 1",
+      lat: 55.75,
+      lon: 37.62,
+    });
+    const foreignPlace = await createPlace(context.app, owner.token, otherTeam.id, {
+      name: "Foreign",
+    });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Located task",
+      placeId: place.id,
+      address: "Dock 1",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+
+    const decodeTaskFields = (taskId: string): Record<string, unknown> => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${taskId}`) as { state: Uint8Array } | undefined;
+      if (!row) {
+        throw new Error("missing task snapshot");
+      }
+      const snapshot = new Y.Doc();
+      Y.applyUpdate(snapshot, row.state);
+      const fields = snapshot.getMap("fields");
+      const values = {
+        placeId: fields.get("placeId"),
+        address: fields.get("address"),
+        latitude: fields.get("latitude"),
+        longitude: fields.get("longitude"),
+      };
+      snapshot.destroy();
+      return values;
+    };
+
+    expect(decodeTaskFields(task.id)).toEqual({
+      placeId: place.id,
+      address: "Dock 1",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+
+    const client = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => client.doc.getMap("fields").get("placeId") === place.id);
+    expect(client.doc.getMap("fields").get("address")).toBe("Dock 1");
+    expect(client.doc.getMap("fields").get("latitude")).toBe(55.75);
+    expect(client.doc.getMap("fields").get("longitude")).toBe(37.62);
+
+    client.doc.getMap("fields").set("placeId", foreignPlace.id);
+    client.doc.getMap("fields").set("address", "WS dock");
+    client.doc.getMap("fields").set("latitude", 10);
+    client.doc.getMap("fields").set("longitude", 20);
+    await waitFor(() => {
+      const row = context.db
+        .prepare("SELECT place_id, address, latitude, longitude FROM tasks WHERE id = ?")
+        .get(task.id) as Record<string, unknown> | undefined;
+      return (
+        row !== undefined &&
+        row.place_id === null &&
+        row.address === "WS dock" &&
+        row.latitude === 10 &&
+        row.longitude === 20
+      );
+    });
+    expect(
+      context.db
+        .prepare("SELECT place_id, address, latitude, longitude FROM tasks WHERE id = ?")
+        .get(task.id),
+    ).toEqual({
+      place_id: null,
+      address: "WS dock",
+      latitude: 10,
+      longitude: 20,
+    });
+    expect(decodeTaskFields(task.id)).toEqual({
+      placeId: null,
+      address: "WS dock",
+      latitude: 10,
+      longitude: 20,
+    });
+    await waitFor(() => client.doc.getMap("fields").get("placeId") === null);
+
+    const rebuiltForeign = context.gateway.rebuildAll();
+    expect(rebuiltForeign.skipped).toEqual([]);
+    expect(
+      (
+        context.db.prepare("SELECT place_id FROM tasks WHERE id = ?").get(task.id) as {
+          place_id: string | null;
+        }
+      ).place_id,
+    ).toBeNull();
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    const patchRes = await context.app.request(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({
+        placeId: place.id,
+        address: "REST dock",
+        latitude: -12.5,
+        longitude: 130.1,
+      }),
+    });
+    expect(patchRes.status).toBe(200);
+    expect(decodeTaskFields(task.id)).toEqual({
+      placeId: place.id,
+      address: "REST dock",
+      latitude: -12.5,
+      longitude: 130.1,
+    });
+
+    context.db.prepare("DELETE FROM tasks WHERE id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(
+      context.db
+        .prepare("SELECT place_id, address, latitude, longitude FROM tasks WHERE id = ?")
+        .get(task.id),
+    ).toEqual({
+      place_id: place.id,
+      address: "REST dock",
+      latitude: -12.5,
+      longitude: 130.1,
+    });
+
+    const deleteClient = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => deleteClient.doc.getMap("fields").get("placeId") === place.id);
+
+    const deleteRes = await context.app.request(`/api/places/${place.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(deleteRes.status).toBe(200);
+    expect(decodeTaskFields(task.id).placeId).toBeNull();
+    expect(
+      (
+        context.db.prepare("SELECT place_id FROM tasks WHERE id = ?").get(task.id) as {
+          place_id: string | null;
+        }
+      ).place_id,
+    ).toBeNull();
+    await waitFor(() => deleteClient.doc.getMap("fields").get("placeId") === null);
+
+    deleteClient.doc.getMap("fields").set("address", "WS after delete");
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT address FROM tasks WHERE id = ?").get(task.id) as
+            { address: string | null } | undefined
+        )?.address === "WS after delete",
+    );
+    expect(deleteClient.doc.getMap("fields").get("placeId")).toBeNull();
+    expect(deleteClient.doc.getMap("fields").get("address")).toBe("WS after delete");
+    expect(
+      context.db.prepare("SELECT place_id, address FROM tasks WHERE id = ?").get(task.id),
+    ).toEqual({
+      place_id: null,
+      address: "WS after delete",
+    });
+
+    deleteClient.provider.destroy();
+    deleteClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("clears stale live placeId when REST changes place and deletes the new place while connected", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Stale place project",
+      prefix: "STL",
+    });
+    const placeA = await createPlace(context.app, owner.token, team.id, { name: "Place A" });
+    const placeB = await createPlace(context.app, owner.token, team.id, { name: "Place B" });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Stale place task",
+      placeId: placeA.id,
+    });
+
+    const decodeTaskPlaceId = (taskId: string): unknown => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${taskId}`) as { state: Uint8Array } | undefined;
+      if (!row) {
+        throw new Error("missing task snapshot");
+      }
+      const snapshot = new Y.Doc();
+      Y.applyUpdate(snapshot, row.state);
+      const placeId = snapshot.getMap("fields").get("placeId");
+      snapshot.destroy();
+      return placeId;
+    };
+
+    const client = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => client.doc.getMap("fields").get("placeId") === placeA.id);
+
+    const patchRes = await context.app.request(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ placeId: placeB.id }),
+    });
+    expect(patchRes.status).toBe(200);
+    expect(decodeTaskPlaceId(task.id)).toBe(placeB.id);
+    expect(client.doc.getMap("fields").get("placeId")).toBe(placeA.id);
+
+    const clientUpdates: unknown[] = [];
+    const onClientUpdate = (): void => {
+      clientUpdates.push(client.doc.getMap("fields").get("placeId"));
+    };
+    client.doc.on("update", onClientUpdate);
+
+    const deleteRes = await context.app.request(`/api/places/${placeB.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(deleteRes.status).toBe(200);
+    await waitFor(() => client.doc.getMap("fields").get("placeId") === null);
+    expect(clientUpdates).toContain(null);
+    client.doc.off("update", onClientUpdate);
+
+    expect(decodeTaskPlaceId(task.id)).toBeNull();
+    expect(
+      (
+        context.db.prepare("SELECT place_id FROM tasks WHERE id = ?").get(task.id) as {
+          place_id: string | null;
+        }
+      ).place_id,
+    ).toBeNull();
+
+    const getRes = await context.app.request(`/api/tasks/${task.id}`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as { task: TaskDto };
+    expect(getBody.task.placeId).toBeNull();
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("normalizes invalid WS address and coordinates before saving snapshot and rebuildAll", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Location normalization",
+      prefix: "LNM",
+    });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial task",
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+
+    const decodeTaskLocation = (taskId: string): Record<string, unknown> => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${taskId}`) as { state: Uint8Array } | undefined;
+      if (!row) {
+        throw new Error("missing task snapshot");
+      }
+      const snapshot = new Y.Doc();
+      Y.applyUpdate(snapshot, row.state);
+      const fields = snapshot.getMap("fields");
+      const values = {
+        address: fields.get("address"),
+        latitude: fields.get("latitude"),
+        longitude: fields.get("longitude"),
+        lat: fields.get("lat"),
+        lon: fields.get("lon"),
+      };
+      snapshot.destroy();
+      return values;
+    };
+
+    const client = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => client.doc.getMap("fields").get("address") === "Original address");
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("address", "a".repeat(501));
+      client.doc.getMap("fields").set("latitude", 95);
+      client.doc.getMap("fields").set("longitude", 190);
+      client.doc.getMap("fields").set("lat", 12);
+      client.doc.getMap("fields").set("lon", 34);
+      client.doc.getMap("fields").set("title", "Updated title");
+    });
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+            { title: string } | undefined
+        )?.title === "Updated title",
+    );
+    await waitFor(() => client.doc.getMap("fields").get("address") === "Original address");
+    await waitFor(
+      () =>
+        client.doc.getMap("fields").get("latitude") === 55.75 &&
+        client.doc.getMap("fields").get("longitude") === 37.62 &&
+        client.doc.getMap("fields").get("lat") === undefined &&
+        client.doc.getMap("fields").get("lon") === undefined,
+    );
+    expect(decodeTaskLocation(task.id)).toEqual({
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+      lat: undefined,
+      lon: undefined,
+    });
+
+    // Incomplete coordinate pair is also reverted to the saved SQLite values.
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("latitude", null);
+      client.doc.getMap("fields").set("title", "After incomplete coords");
+    });
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+            { title: string } | undefined
+        )?.title === "After incomplete coords",
+    );
+    await waitFor(() => client.doc.getMap("fields").get("latitude") === 55.75);
+    expect(decodeTaskLocation(task.id)).toEqual({
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+      lat: undefined,
+      lon: undefined,
+    });
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    context.db.prepare("DELETE FROM tasks WHERE id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(
+      context.db
+        .prepare("SELECT title, address, latitude, longitude FROM tasks WHERE id = ?")
+        .get(task.id),
+    ).toEqual({
+      title: "After incomplete coords",
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+  });
+
+  it("restores deleted WS location keys across live doc, snapshot and rebuildAll", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "owner@example.com", "Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Location delete",
+      prefix: "LDL",
+    });
+    const place = await createPlace(context.app, owner.token, team.id, {
+      name: "HQ",
+      address: "HQ 1",
+      lat: 55.75,
+      lon: 37.62,
+    });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial task",
+      placeId: place.id,
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+
+    const decodeTaskLocation = (taskId: string): Record<string, unknown> => {
+      const row = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${taskId}`) as { state: Uint8Array } | undefined;
+      if (!row) {
+        throw new Error("missing task snapshot");
+      }
+      const snapshot = new Y.Doc();
+      Y.applyUpdate(snapshot, row.state);
+      const fields = snapshot.getMap("fields");
+      const values = {
+        placeId: fields.get("placeId"),
+        address: fields.get("address"),
+        latitude: fields.get("latitude"),
+        longitude: fields.get("longitude"),
+      };
+      snapshot.destroy();
+      return values;
+    };
+
+    const client = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => client.doc.getMap("fields").get("placeId") === place.id);
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").delete("placeId");
+      client.doc.getMap("fields").delete("address");
+      client.doc.getMap("fields").delete("latitude");
+      client.doc.getMap("fields").delete("longitude");
+      client.doc.getMap("fields").set("title", "After deleting location keys");
+    });
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+            { title: string } | undefined
+        )?.title === "After deleting location keys",
+    );
+    await waitFor(
+      () =>
+        client.doc.getMap("fields").get("placeId") === place.id &&
+        client.doc.getMap("fields").get("address") === "Original address" &&
+        client.doc.getMap("fields").get("latitude") === 55.75 &&
+        client.doc.getMap("fields").get("longitude") === 37.62,
+    );
+    expect(decodeTaskLocation(task.id)).toEqual({
+      placeId: place.id,
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    context.db.prepare("DELETE FROM tasks WHERE id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(
+      context.db
+        .prepare("SELECT title, place_id, address, latitude, longitude FROM tasks WHERE id = ?")
+        .get(task.id),
+    ).toEqual({
+      title: "After deleting location keys",
+      place_id: place.id,
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+    expect(decodeTaskLocation(task.id)).toEqual({
+      placeId: place.id,
+      address: "Original address",
+      latitude: 55.75,
+      longitude: 37.62,
+    });
+  });
+
+  it("preserves assignment author when another user edits task before persist", async () => {
+    const context = await setup({ debounce: 250 });
+    const owner = await register(context.app, "owner-assign@example.com", "Owner");
+    const member = await register(context.app, "member-assign@example.com", "Member");
+    const observer = await register(context.app, "observer-assign@example.com", "Observer");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, member.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, observer.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Assignment actor",
+      prefix: "ASG",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    const memberRoleId = roleByPreset(roles, "member").id;
+    await addProjectMember(context.app, owner.token, project.id, member.id, memberRoleId);
+    await addProjectMember(context.app, owner.token, project.id, observer.id, memberRoleId);
+
+    for (const user of [owner, member, observer]) {
+      const prefRes = await context.app.request("/api/me/notifications/preferences", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          ...authHeaders(user.token),
+        },
+        body: JSON.stringify({ inAppAssignment: true }),
+      });
+      expect(prefRes.status).toBe(200);
+    }
+
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial title",
+      assignees: [],
+    });
+    const ownerClient = await connect(context, owner.token, `task:${task.id}`);
+    const memberClient = await connect(context, member.token, `task:${task.id}`);
+    await waitFor(() => memberClient.doc.getMap("fields").get("title") === "Initial title");
+
+    // Owner assigns member and self-assigns responsible while member edits title.
+    ownerClient.doc.transact(() => {
+      ownerClient.doc.getArray("assignees").push([member.id]);
+      ownerClient.doc.getMap("fields").set("responsible", owner.id);
+    });
+    await waitFor(() => memberClient.doc.getArray("assignees").toArray().includes(member.id));
+    memberClient.doc.getMap("fields").set("title", "Edited by assignee");
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+            { title: string } | undefined
+        )?.title === "Edited by assignee",
+    );
+
+    const rows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(task.id) as unknown as { user_id: string; actor_id: string | null; kind: string }[];
+    expect(rows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
+
+    // Separate task: owner sets responsible to member while observer edits title.
+    const secondTask = await createTask(context.app, owner.token, project.id, {
+      title: "Second initial",
+      assignees: [],
+    });
+    const ownerSecond = await connect(context, owner.token, `task:${secondTask.id}`);
+    const observerSecond = await connect(context, observer.token, `task:${secondTask.id}`);
+    await waitFor(() => observerSecond.doc.getMap("fields").get("title") === "Second initial");
+
+    ownerSecond.doc.getMap("fields").set("responsible", member.id);
+    await waitFor(() => observerSecond.doc.getMap("fields").get("responsible") === member.id);
+    observerSecond.doc.getMap("fields").set("title", "Edited by observer");
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(secondTask.id) as
+            { title: string } | undefined
+        )?.title === "Edited by observer",
+    );
+
+    const secondRows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(secondTask.id) as unknown as {
+      user_id: string;
+      actor_id: string | null;
+      kind: string;
+    }[];
+    expect(secondRows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
+  });
+
+  it("preserves assignment author when assignee sets responsible before persist", async () => {
+    const context = await setup({ debounce: 400 });
+    const owner = await register(context.app, "owner-union@example.com", "Owner");
+    const member = await register(context.app, "member-union@example.com", "Member");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, member.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Assignment union actor",
+      prefix: "AUA",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    await addProjectMember(
+      context.app,
+      owner.token,
+      project.id,
+      member.id,
+      roleByPreset(roles, "member").id,
+    );
+
+    const prefRes = await context.app.request("/api/me/notifications/preferences", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders(member.token),
+      },
+      body: JSON.stringify({ inAppAssignment: true }),
+    });
+    expect(prefRes.status).toBe(200);
+
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Union initial",
+      assignees: [],
+    });
+    const ownerClient = await connect(context, owner.token, `task:${task.id}`);
+    const memberClient = await connect(context, member.token, `task:${task.id}`);
+    await waitFor(() => memberClient.doc.getMap("fields").get("title") === "Union initial");
+
+    // Owner assigns member as assignee; before persist, member also sets self as responsible.
+    ownerClient.doc.getArray("assignees").push([member.id]);
+    await waitFor(() => memberClient.doc.getArray("assignees").toArray().includes(member.id));
+    memberClient.doc.getMap("fields").set("responsible", member.id);
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT responsible_user_id FROM tasks WHERE id = ?").get(task.id) as
+            { responsible_user_id: string | null } | undefined
+        )?.responsible_user_id === member.id,
+    );
+
+    const rows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(task.id) as unknown as { user_id: string; actor_id: string | null; kind: string }[];
+    expect(rows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
+  });
+
+  it("preserves automation actor when another user edits task before persist", async () => {
+    const context = await setup({ debounce: 400 });
+    const owner = await register(context.app, "owner-auto@example.com", "Owner");
+    const member = await register(context.app, "member-auto@example.com", "Member");
+    const observer = await register(context.app, "observer-auto@example.com", "Observer");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, member.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, observer.id);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Automation actor",
+      prefix: "AMA",
+    });
+    const roles = await listRoles(context.app, owner.token, project.id);
+    const memberRoleId = roleByPreset(roles, "member").id;
+    await addProjectMember(context.app, owner.token, project.id, member.id, memberRoleId);
+    await addProjectMember(context.app, owner.token, project.id, observer.id, memberRoleId);
+
+    for (const user of [owner, member, observer]) {
+      const prefRes = await context.app.request("/api/me/notifications/preferences", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          ...authHeaders(user.token),
+        },
+        body: JSON.stringify({ inAppAssignment: true }),
+      });
+      expect(prefRes.status).toBe(200);
+    }
+
+    const columnsRes = await context.app.request(`/api/projects/${project.id}/columns`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(columnsRes.status).toBe(200);
+    const columnsBody = (await columnsRes.json()) as {
+      columns: { id: string; isDoneColumn?: boolean }[];
+    };
+    const doneColumn = columnsBody.columns[columnsBody.columns.length - 1];
+    if (!doneColumn) {
+      throw new Error("missing done column");
+    }
+
+    const settingsRes = await context.app.request(
+      `/api/projects/${project.id}/automations/settings`,
+      {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          ...authHeaders(owner.token),
+        },
+        body: JSON.stringify({ autoMoveOnComplete: true }),
+      },
+    );
+    expect(settingsRes.status).toBe(200);
+
+    const ruleRes = await context.app.request(
+      `/api/projects/${project.id}/automations/on-drop-rules`,
+      jsonRequest(
+        {
+          columnId: doneColumn.id,
+          setColumnId: null,
+          dueDate: null,
+          dueTime: null,
+          assigneeUserId: member.id,
+          fieldValues: {},
+        },
+        owner.token,
+      ),
+    );
+    expect(ruleRes.status).toBe(201);
+
+    // Case 1: owner moves task to drop column; assigned member edits title before persist.
+    const firstTask = await createTask(context.app, owner.token, project.id, {
+      title: "Auto first initial",
+      assignees: [],
+    });
+    const ownerFirst = await connect(context, owner.token, `task:${firstTask.id}`);
+    const memberFirst = await connect(context, member.token, `task:${firstTask.id}`);
+    await waitFor(() => memberFirst.doc.getMap("fields").get("title") === "Auto first initial");
+
+    ownerFirst.doc.getMap("fields").set("columnId", doneColumn.id);
+    await waitFor(() => memberFirst.doc.getMap("fields").get("columnId") === doneColumn.id);
+    memberFirst.doc.getMap("fields").set("title", "Edited by auto assignee");
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(firstTask.id) as
+            { title: string } | undefined
+        )?.title === "Edited by auto assignee",
+    );
+
+    const firstRows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(firstTask.id) as unknown as {
+      user_id: string;
+      actor_id: string | null;
+      kind: string;
+    }[];
+    expect(firstRows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
+
+    // Case 2: owner moves task to drop column; third user edits title before persist.
+    const secondTask = await createTask(context.app, owner.token, project.id, {
+      title: "Auto second initial",
+      assignees: [],
+    });
+    const ownerSecond = await connect(context, owner.token, `task:${secondTask.id}`);
+    const observerSecond = await connect(context, observer.token, `task:${secondTask.id}`);
+    await waitFor(() => observerSecond.doc.getMap("fields").get("title") === "Auto second initial");
+
+    ownerSecond.doc.getMap("fields").set("columnId", doneColumn.id);
+    await waitFor(() => observerSecond.doc.getMap("fields").get("columnId") === doneColumn.id);
+    observerSecond.doc.getMap("fields").set("title", "Edited by third user");
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(secondTask.id) as
+            { title: string } | undefined
+        )?.title === "Edited by third user",
+    );
+
+    const secondRows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(secondTask.id) as unknown as {
+      user_id: string;
+      actor_id: string | null;
+      kind: string;
+    }[];
+    expect(secondRows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
+
+    // Case 3: owner completes task (auto-move triggers on-drop); member edits title before persist.
+    const thirdTask = await createTask(context.app, owner.token, project.id, {
+      title: "Auto third initial",
+      assignees: [],
+    });
+    const ownerThird = await connect(context, owner.token, `task:${thirdTask.id}`);
+    const memberThird = await connect(context, member.token, `task:${thirdTask.id}`);
+    await waitFor(() => memberThird.doc.getMap("fields").get("title") === "Auto third initial");
+
+    const completedAt = "2026-03-01T01:00:00.000Z";
+    ownerThird.doc.getMap("fields").set("completedAt", completedAt);
+    await waitFor(() => memberThird.doc.getMap("fields").get("completedAt") === completedAt);
+    memberThird.doc.getMap("fields").set("title", "Edited after complete");
+
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(thirdTask.id) as
+            { title: string } | undefined
+        )?.title === "Edited after complete",
+    );
+
+    const thirdRows = context.db
+      .prepare(
+        "SELECT user_id, actor_id, kind FROM notifications " +
+          "WHERE task_id = ? ORDER BY user_id ASC",
+      )
+      .all(thirdTask.id) as unknown as {
+      user_id: string;
+      actor_id: string | null;
+      kind: string;
+    }[];
+    expect(thirdRows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
   });
 });

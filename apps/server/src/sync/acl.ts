@@ -23,8 +23,10 @@ export interface SyncDocumentAccessAllowed {
   readonly projectIds: readonly string[];
   readonly readOnly: boolean;
   readonly ownOnly: boolean;
+  readonly canEditProject: boolean;
   readonly canManageBoard: boolean;
   readonly canManageRoles: boolean;
+  readonly canManageFields: boolean;
   readonly canComment: boolean;
   readonly canModerateComments: boolean;
 }
@@ -79,6 +81,15 @@ interface TaskAccessRow {
   workspace_role: WorkspaceRole | null;
 }
 
+interface NoteAccessRow {
+  id: string;
+  workspace_id: string;
+  project_id: string | null;
+  created_by: string;
+  workspace_kind: string;
+  workspace_role: WorkspaceRole | null;
+}
+
 const denied = (reason: SyncAccessDeniedReason): SyncDocumentAccess => ({
   allowed: false,
   reason,
@@ -114,8 +125,10 @@ const resolveWorkspaceAccess = (
     projectIds: [],
     readOnly: row.role !== "owner",
     ownOnly: false,
+    canEditProject: false,
     canManageBoard: false,
     canManageRoles: false,
+    canManageFields: false,
     canComment: false,
     canModerateComments: false,
   };
@@ -149,11 +162,13 @@ const resolveProjectAccess = (
   if (!permissions || !permissions.canView()) {
     return denied("document_not_found");
   }
-  const canWrite =
-    !permissions.ownOnly &&
-    (permissions.can("edit_tasks", false) || permissions.canProject("manage_board"));
   const canManageBoard = !permissions.ownOnly && permissions.canProject("manage_board");
   const canManageRoles = !permissions.ownOnly && permissions.canProject("manage_members");
+  const canManageFields = !permissions.ownOnly && permissions.canProject("manage_fields");
+  const canEditProject =
+    !permissions.ownOnly &&
+    (permissions.can("edit_tasks", false) || permissions.canProject("manage_board"));
+  const canWrite = canEditProject || canManageFields;
   return {
     allowed: true,
     userId,
@@ -165,8 +180,10 @@ const resolveProjectAccess = (
     projectIds: [row.id],
     readOnly: !canWrite,
     ownOnly: permissions.ownOnly,
+    canEditProject,
     canManageBoard,
     canManageRoles,
+    canManageFields,
     canComment: false,
     canModerateComments: false,
   };
@@ -220,10 +237,114 @@ const resolveTaskAccess = (
     projectIds: [row.project_id],
     readOnly: !canWrite,
     ownOnly: permissions.ownOnly,
+    canEditProject: false,
     canManageBoard: false,
     canManageRoles: false,
+    canManageFields: false,
     canComment,
     canModerateComments,
+  };
+};
+
+export const canWriteNoteProject = (
+  db: DatabaseSync,
+  userId: string,
+  workspaceId: string,
+  projectId: string,
+): boolean => {
+  const project = db
+    .prepare("SELECT id, workspace_id, archived_at FROM projects WHERE id = ?")
+    .get(projectId) as { id: string; workspace_id: string; archived_at: string | null } | undefined;
+  if (!project || project.workspace_id !== workspaceId || project.archived_at !== null) {
+    return false;
+  }
+  const permissions = resolveProjectPermissions({ db, projectId, userId });
+  return (
+    permissions !== null &&
+    permissions.canView() &&
+    !permissions.ownOnly &&
+    (permissions.canProject("edit_tasks") || permissions.canProject("manage_board"))
+  );
+};
+
+const resolveNoteAccess = (
+  db: DatabaseSync,
+  userId: string,
+  id: string,
+  documentName: string,
+): SyncDocumentAccess => {
+  const row = db
+    .prepare(
+      "SELECT n.id, n.workspace_id, n.project_id, n.created_by, " +
+        "w.kind AS workspace_kind, wm.role AS workspace_role " +
+        "FROM notes n JOIN workspaces w ON w.id = n.workspace_id " +
+        "LEFT JOIN workspace_members wm ON wm.workspace_id = n.workspace_id " +
+        "AND wm.user_id = ? WHERE n.id = ? AND n.archived_at IS NULL",
+    )
+    .get(userId, id) as unknown as NoteAccessRow | undefined;
+  if (!row || row.workspace_role === null) {
+    return denied("document_not_found");
+  }
+  if (row.workspace_kind !== "team") {
+    return denied("workspace_not_team");
+  }
+  const role = row.workspace_role;
+  if (row.project_id === null) {
+    const canWrite = row.created_by === userId || role === "owner" || role === "admin";
+    return {
+      allowed: true,
+      userId,
+      documentName,
+      kind: "note",
+      documentId: row.id,
+      workspaceId: row.workspace_id,
+      projectId: null,
+      projectIds: [],
+      readOnly: !canWrite,
+      ownOnly: false,
+      canEditProject: canWrite,
+      canManageBoard: false,
+      canManageRoles: false,
+      canManageFields: false,
+      canComment: false,
+      canModerateComments: false,
+    };
+  }
+  const project = db
+    .prepare("SELECT id, workspace_id, archived_at FROM projects WHERE id = ?")
+    .get(row.project_id) as
+    { id: string; workspace_id: string; archived_at: string | null } | undefined;
+  if (!project || project.workspace_id !== row.workspace_id || project.archived_at !== null) {
+    return denied("document_not_found");
+  }
+  const permissions = resolveProjectPermissions({
+    db,
+    projectId: row.project_id,
+    userId,
+  });
+  if (!permissions || !permissions.canView()) {
+    return denied("document_not_found");
+  }
+  const canWrite =
+    !permissions.ownOnly &&
+    (permissions.canProject("edit_tasks") || permissions.canProject("manage_board"));
+  return {
+    allowed: true,
+    userId,
+    documentName,
+    kind: "note",
+    documentId: row.id,
+    workspaceId: row.workspace_id,
+    projectId: row.project_id,
+    projectIds: [row.project_id],
+    readOnly: !canWrite,
+    ownOnly: permissions.ownOnly,
+    canEditProject: canWrite,
+    canManageBoard: false,
+    canManageRoles: false,
+    canManageFields: false,
+    canComment: false,
+    canModerateComments: false,
   };
 };
 
@@ -244,8 +365,9 @@ export const resolveSyncDocumentAccess = ({
     case "task":
       return resolveTaskAccess(db, userId, parsed.id, parsed.name);
     case "note":
+      return resolveNoteAccess(db, userId, parsed.id, parsed.name);
     case "view":
-      // Reserved prefixes: notes arrive in Phase 2; view: requires per-user scope filtering.
+      // Reserved prefix: view: requires per-user scope filtering.
       return denied("document_not_found");
   }
 };

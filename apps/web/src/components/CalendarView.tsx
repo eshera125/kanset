@@ -18,6 +18,7 @@ interface CalendarViewProps {
   error: string | null;
   projects: ProjectDto[];
   multiProject: boolean;
+  savedViewName?: string | null;
   onOpenTask: (taskId: string) => void;
   onRetry: () => void;
 }
@@ -28,6 +29,7 @@ export function CalendarView({
   error,
   projects,
   multiProject,
+  savedViewName,
   onOpenTask,
   onRetry,
 }: CalendarViewProps) {
@@ -69,6 +71,11 @@ export function CalendarView({
   if (!loading && !error && tasks.length === 0) {
     return (
       <div className="calendar-view">
+        {savedViewName ? (
+          <div className="banner muted-banner">
+            <span>Представление: {savedViewName}</span>
+          </div>
+        ) : null}
         <div className="state-wrap">
           <div className="state-card">
             Задач пока нет. Создайте задачу со сроком, чтобы увидеть её в календаре.
@@ -80,6 +87,11 @@ export function CalendarView({
 
   return (
     <div className="calendar-view">
+      {savedViewName ? (
+        <div className="banner muted-banner">
+          <span>Представление: {savedViewName}</span>
+        </div>
+      ) : null}
       {error ? (
         <div className="banner error">
           <span>{error}</span>

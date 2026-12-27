@@ -176,9 +176,14 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
         responsible: body.responsible,
         responsibleUserId: body.responsibleUserId,
         parentId: body.parentId,
+        placeId: body.placeId,
+        address: body.address,
+        latitude: body.latitude,
+        longitude: body.longitude,
         tags: body.tags,
         tagIds: body.tagIds,
         position: body.position,
+        fieldValues: body.fieldValues,
       });
       return c.json({ task }, 201);
     } catch (error) {
@@ -200,24 +205,33 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
     try {
       const { user } = requireUser(c, authService);
       const body = await parseJsonBody(c);
-      const task = requireService().updateTask(user.id, c.req.param("id"), {
-        title: body.title,
-        description: body.description,
-        status: body.status,
-        columnId: body.columnId,
-        priority: body.priority,
-        dueDate: body.dueDate,
-        dueTime: body.dueTime,
-        assignees: body.assignees,
-        assigneeIds: body.assigneeIds,
-        responsible: body.responsible,
-        responsibleUserId: body.responsibleUserId,
-        parentId: body.parentId,
-        tags: body.tags,
-        tagIds: body.tagIds,
-        position: body.position,
-        archived: body.archived,
-      });
+      const task = requireService().updateTask(
+        user.id,
+        c.req.param("id"),
+        {
+          title: body.title,
+          description: body.description,
+          status: body.status,
+          columnId: body.columnId,
+          priority: body.priority,
+          dueDate: body.dueDate,
+          dueTime: body.dueTime,
+          assignees: body.assignees,
+          assigneeIds: body.assigneeIds,
+          responsible: body.responsible,
+          responsibleUserId: body.responsibleUserId,
+          parentId: body.parentId,
+          placeId: body.placeId,
+          address: body.address,
+          latitude: body.latitude,
+          longitude: body.longitude,
+          tags: body.tags,
+          tagIds: body.tagIds,
+          position: body.position,
+          archived: body.archived,
+        },
+        { idempotencyKey: c.req.header("idempotency-key") },
+      );
       return c.json({ task }, 200);
     } catch (error) {
       return handleApiError(c, error);
@@ -240,7 +254,9 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
   app.post("/api/tasks/:id/complete", (c) => {
     try {
       const { user } = requireUser(c, authService);
-      const task = requireService().completeTask(user.id, c.req.param("id"));
+      const task = requireService().completeTask(user.id, c.req.param("id"), {
+        idempotencyKey: c.req.header("idempotency-key"),
+      });
       return c.json({ task }, 200);
     } catch (error) {
       return handleApiError(c, error);
@@ -250,7 +266,9 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
   app.post("/api/tasks/:id/uncomplete", (c) => {
     try {
       const { user } = requireUser(c, authService);
-      const task = requireService().uncompleteTask(user.id, c.req.param("id"));
+      const task = requireService().uncompleteTask(user.id, c.req.param("id"), {
+        idempotencyKey: c.req.header("idempotency-key"),
+      });
       return c.json({ task }, 200);
     } catch (error) {
       return handleApiError(c, error);

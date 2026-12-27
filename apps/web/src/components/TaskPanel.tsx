@@ -1,10 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  PLACE_ADDRESS_MAX_LENGTH,
   TASK_PRIORITIES,
   type ActivityEventDto,
   type ChecklistDto,
   type ColumnDto,
   type CommentDto,
+  type GeocodeResultDto,
+  type MapsConfigDto,
+  type NoteDto,
+  type NoteLinkDto,
+  type PlaceDto,
+  type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
   type TagDto,
   type TaskDto,
@@ -13,12 +20,37 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { api } from "../api";
-import { errorMessage } from "../lib/errors";
+import { describeApiError, errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import {
+  buildFieldChips,
+  buildFieldEditorDrafts,
+  fieldEditorValue,
+  parseFieldEditorValue,
+  resolveFieldLabel,
+  toggleMultiSelectValue,
+  type FieldEditorValue,
+} from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { activityLabel, formatDateTime, summarizeActivityChanges } from "../lib/format";
+import { backlinkLabel, groupBacklinks } from "../lib/notes";
+import {
+  applyGeocodeResultToTaskLocationDraft,
+  buildPlacesQuery,
+  buildTaskLocationPayload,
+  fetchAllPaginatedPlaces,
+  formatCoordinateValue,
+  formatCoordinates,
+  parseCoordinatesInput,
+  placeSummary,
+  taskLocationDraftFromTask,
+  validateTaskLocationDraft,
+  type Coordinates,
+} from "../lib/places";
 import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/view-utils";
+import { FieldChips } from "./FieldChips";
+import { PlaceLocationPicker } from "./PlaceLocationPicker";
 
 interface TaskPanelProps {
   taskId: string;
@@ -26,6 +58,7 @@ interface TaskPanelProps {
   onClose: () => void;
   onChanged: () => void;
   onOpenTask: (taskId: string) => void;
+  onOpenNote?: (noteId: string) => void;
 }
 
 interface TaskDraft {
@@ -39,6 +72,10 @@ interface TaskDraft {
   responsible: string;
   tagIds: string[];
   parentId: string;
+  placeId: string;
+  address: string;
+  latitude: string;
+  longitude: string;
 }
 
 const createEmptyDraft = (): TaskDraft => ({
@@ -52,6 +89,10 @@ const createEmptyDraft = (): TaskDraft => ({
   responsible: "",
   tagIds: [],
   parentId: "",
+  placeId: "",
+  address: "",
+  latitude: "",
+  longitude: "",
 });
 
 const toDraft = (task: TaskDto): TaskDraft => ({
@@ -65,9 +106,17 @@ const toDraft = (task: TaskDto): TaskDraft => ({
   responsible: task.responsible ?? "",
   tagIds: task.tagIds,
   parentId: task.parentId ?? "",
+  ...taskLocationDraftFromTask(task),
 });
 
-export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: TaskPanelProps) {
+export function TaskPanel({
+  taskId,
+  userId,
+  onClose,
+  onChanged,
+  onOpenTask,
+  onOpenNote,
+}: TaskPanelProps) {
   const [task, setTask] = useState<TaskDto | null>(null);
   const [draft, setDraft] = useState<TaskDraft>(createEmptyDraft);
   const [loadLoading, setLoadLoading] = useState(true);
@@ -79,11 +128,27 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
   const [columns, setColumns] = useState<ColumnDto[]>([]);
   const [tags, setTags] = useState<TagDto[]>([]);
   const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
+  const [places, setPlaces] = useState<PlaceDto[]>([]);
+  const [placesLoading, setPlacesLoading] = useState(false);
+  const [placesError, setPlacesError] = useState<string | null>(null);
+  const [locationError, setLocationError] = useState<string | null>(null);
+  const [mapsConfig, setMapsConfig] = useState<MapsConfigDto | null>(null);
+  const [mapsConfigLoading, setMapsConfigLoading] = useState(true);
+  const [mapsConfigError, setMapsConfigError] = useState<string | null>(null);
   const [projectTasks, setProjectTasks] = useState<TaskDto[]>([]);
   const [comments, setComments] = useState<CommentDto[]>([]);
   const [commentsError, setCommentsError] = useState<string | null>(null);
+  const [fieldSettings, setFieldSettings] = useState<ProjectFieldSettingDto[]>([]);
+  const [fieldValues, setFieldValues] = useState<Record<string, unknown>>({});
+  const [fieldDrafts, setFieldDrafts] = useState<Record<string, FieldEditorValue>>({});
+  const [fieldsLoading, setFieldsLoading] = useState(false);
+  const [fieldsError, setFieldsError] = useState<string | null>(null);
+  const [fieldSaving, setFieldSaving] = useState<Record<string, boolean>>({});
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string | null>>({});
   const [activity, setActivity] = useState<ActivityEventDto[]>([]);
   const [activityError, setActivityError] = useState<string | null>(null);
+  const [noteBacklinks, setNoteBacklinks] = useState<NoteLinkDto[]>([]);
+  const [backlinkNotes, setBacklinkNotes] = useState<Record<string, NoteDto>>({});
   const [metaVersion, setMetaVersion] = useState(0);
   const [commentsVersion, setCommentsVersion] = useState(0);
   const [activityVersion, setActivityVersion] = useState(0);
@@ -96,6 +161,7 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
   const mountedRef = useRef(true);
   const taskIdRef = useRef(taskId);
   const panelRef = useRef<HTMLElement | null>(null);
+  const fieldSavingRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -141,11 +207,25 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
     setColumns([]);
     setTags([]);
     setMembers([]);
+    setPlaces([]);
+    setPlacesLoading(false);
+    setPlacesError(null);
+    setLocationError(null);
     setProjectTasks([]);
     setComments([]);
     setCommentsError(null);
     setActivity([]);
     setActivityError(null);
+    setNoteBacklinks([]);
+    setBacklinkNotes({});
+    setFieldSettings([]);
+    setFieldValues({});
+    setFieldDrafts({});
+    setFieldsLoading(false);
+    setFieldsError(null);
+    setFieldSaving({});
+    setFieldErrors({});
+    fieldSavingRef.current.clear();
     setActionError(null);
     setChecklistTitle("");
     setItemDrafts({});
@@ -175,6 +255,71 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
       cancelled = true;
     };
   }, [taskId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setMapsConfigLoading(true);
+    setMapsConfigError(null);
+    api
+      .getMapsConfig()
+      .then((config) => {
+        if (!cancelled) {
+          setMapsConfig(config);
+        }
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setMapsConfig(null);
+          setMapsConfigError(errorMessage(caught));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setMapsConfigLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const targetTaskId = task?.id;
+    const projectId = task?.projectId;
+    if (!targetTaskId || !projectId) {
+      return;
+    }
+    let cancelled = false;
+    setFieldsLoading(true);
+    setFieldsError(null);
+    Promise.all([api.listProjectFields(projectId), api.getTaskFieldValues(targetTaskId)])
+      .then(([settings, values]) => {
+        if (cancelled) {
+          return;
+        }
+        const visibleSettings = settings.filter((setting) => setting.visible);
+        setFieldSettings(settings);
+        setFieldValues(values.fieldValues);
+        setFieldDrafts(buildFieldEditorDrafts(visibleSettings, values.fieldValues));
+        setFieldErrors({});
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setFieldsError(errorMessage(caught));
+          setFieldSettings([]);
+          setFieldValues({});
+          setFieldDrafts({});
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setFieldsLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [task?.id, task?.projectId]);
 
   useEffect(() => {
     const projectId = task?.projectId;
@@ -252,6 +397,38 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
   }, [task?.projectId, metaVersion]);
 
   useEffect(() => {
+    const workspaceId = permissions?.workspaceId;
+    if (!workspaceId) {
+      return;
+    }
+    let cancelled = false;
+    setPlacesLoading(true);
+    setPlacesError(null);
+    fetchAllPaginatedPlaces((limit, offset) =>
+      api.listPlaces(workspaceId, buildPlacesQuery({ limit, offset })),
+    )
+      .then((loaded) => {
+        if (!cancelled) {
+          setPlaces(loaded);
+        }
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setPlaces([]);
+          setPlacesError(errorMessage(caught));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setPlacesLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [permissions?.workspaceId]);
+
+  useEffect(() => {
     let cancelled = false;
     api
       .listComments(taskId)
@@ -293,6 +470,61 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
     };
   }, [taskId, activityVersion]);
 
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getTaskBacklinks(taskId)
+      .then((links) => {
+        if (!cancelled) {
+          setNoteBacklinks(links);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setNoteBacklinks([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [taskId, metaVersion]);
+
+  useEffect(() => {
+    const missing = [...new Set(noteBacklinks.map((link) => link.sourceNoteId))].filter(
+      (sourceId) => backlinkNotes[sourceId] === undefined,
+    );
+    if (missing.length === 0) {
+      return;
+    }
+    let cancelled = false;
+    Promise.all(
+      missing.map((sourceId) =>
+        api
+          .getNote(sourceId)
+          .then((note) => [sourceId, note] as const)
+          .catch(() => null),
+      ),
+    ).then((results) => {
+      if (cancelled) {
+        return;
+      }
+      const loaded = results.filter((entry): entry is readonly [string, NoteDto] => entry !== null);
+      if (loaded.length === 0) {
+        return;
+      }
+      setBacklinkNotes((current) => {
+        const next = { ...current };
+        for (const [sourceId, note] of loaded) {
+          next[sourceId] = note;
+        }
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [noteBacklinks, backlinkNotes]);
+
   const flags = task ? resolveTaskFlags(permissions, task, userId) : null;
   const canEdit = flags?.edit_tasks ?? false;
   const canComment = flags?.comment ?? false;
@@ -313,9 +545,47 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
   );
   const parentOptions = projectTasks.filter((candidate) => !descendants.has(candidate.id));
   const subtasks = task ? projectTasks.filter((candidate) => candidate.parentId === task.id) : [];
+  const selectedPlace = places.find((place) => place.id === draft.placeId) ?? null;
+  const parsedLocationCoordinates = parseCoordinatesInput(draft.latitude, draft.longitude);
+  const locationCoordinates = parsedLocationCoordinates.ok ? parsedLocationCoordinates.value : null;
 
   const patchDraft = (patch: Partial<TaskDraft>) => {
     setDraft((current) => ({ ...current, ...patch }));
+    setLocationError(null);
+  };
+
+  const handlePlaceSelect = (placeId: string) => {
+    if (!placeId) {
+      patchDraft({ placeId: "" });
+      return;
+    }
+    const place = places.find((item) => item.id === placeId) ?? null;
+    if (!place) {
+      patchDraft({ placeId });
+      return;
+    }
+    patchDraft({
+      placeId: place.id,
+      address: place.address ?? "",
+      latitude: place.lat === null ? "" : formatCoordinateValue(place.lat),
+      longitude: place.lon === null ? "" : formatCoordinateValue(place.lon),
+    });
+  };
+
+  const handleClearLocation = () => {
+    patchDraft({ placeId: "", address: "", latitude: "", longitude: "" });
+  };
+
+  const handleTaskCoordinatesChange = (next: Coordinates) => {
+    patchDraft({
+      latitude: formatCoordinateValue(next.lat),
+      longitude: formatCoordinateValue(next.lon),
+    });
+  };
+
+  const handleTaskGeocodeResult = (result: GeocodeResultDto) => {
+    setDraft((current) => applyGeocodeResultToTaskLocationDraft(current, result));
+    setLocationError(null);
   };
 
   const refreshTask = async (targetTaskId = taskId) => {
@@ -343,6 +613,17 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
       setActionError("Укажите дату, чтобы задать время срока.");
       return;
     }
+    const location = validateTaskLocationDraft({
+      placeId: draft.placeId,
+      address: draft.address,
+      latitude: draft.latitude,
+      longitude: draft.longitude,
+    });
+    if (!location.ok) {
+      setLocationError(describeApiError(400, location.error));
+      return;
+    }
+    setLocationError(null);
     const currentTaskId = task.id;
     setBusy(true);
     setActionError(null);
@@ -356,6 +637,7 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
         assignees: draft.assignees,
         responsible: draft.responsible || null,
         tagIds: draft.tagIds,
+        ...buildTaskLocationPayload(location.value, task, draft),
       };
       if (draft.columnId) {
         payload.columnId = draft.columnId;
@@ -827,6 +1109,223 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
     );
   };
 
+  const commitFieldValue = async (setting: ProjectFieldSettingDto, rawValue: FieldEditorValue) => {
+    if (!task || !canEdit) {
+      return;
+    }
+    const fieldId = setting.fieldId;
+    if (fieldSavingRef.current.has(fieldId)) {
+      return;
+    }
+    const parsed = parseFieldEditorValue(
+      setting.field.type,
+      rawValue,
+      setting.field.options,
+      setting.required,
+    );
+    if (!parsed.ok) {
+      setFieldErrors((current) => ({
+        ...current,
+        [fieldId]: describeApiError(400, parsed.error),
+      }));
+      return;
+    }
+    const currentTaskId = task.id;
+    const previousValue = fieldValues[fieldId];
+    const previousDraft = fieldDrafts[fieldId];
+    fieldSavingRef.current.add(fieldId);
+    setFieldErrors((current) => ({ ...current, [fieldId]: null }));
+    setFieldSaving((current) => ({ ...current, [fieldId]: true }));
+    setFieldValues((current) => ({ ...current, [fieldId]: parsed.value }));
+    try {
+      const response = await api.updateTaskFieldValues(currentTaskId, {
+        values: { [fieldId]: parsed.value },
+      });
+      if (isCurrent(currentTaskId)) {
+        setFieldValues(response.fieldValues);
+        setFieldDrafts((current) => ({
+          ...current,
+          [fieldId]: fieldEditorValue(setting, response.fieldValues[fieldId]),
+        }));
+        setActivityVersion((value) => value + 1);
+        onChanged();
+      }
+    } catch (caught) {
+      if (isCurrent(currentTaskId)) {
+        setFieldValues((current) => {
+          const next = { ...current };
+          if (previousValue === undefined) {
+            delete next[fieldId];
+          } else {
+            next[fieldId] = previousValue;
+          }
+          return next;
+        });
+        setFieldDrafts((current) => ({
+          ...current,
+          [fieldId]: previousDraft ?? fieldEditorValue(setting, previousValue),
+        }));
+        setFieldErrors((current) => ({ ...current, [fieldId]: errorMessage(caught) }));
+      }
+    } finally {
+      fieldSavingRef.current.delete(fieldId);
+      if (isCurrent(currentTaskId)) {
+        setFieldSaving((current) => ({ ...current, [fieldId]: false }));
+      }
+    }
+  };
+
+  const renderFieldEditor = (setting: ProjectFieldSettingDto) => {
+    const fieldId = setting.fieldId;
+    const label = resolveFieldLabel(setting);
+    const requiredLabel = setting.required ? `${label} *` : label;
+    const saving = fieldSaving[fieldId] === true;
+    const disabled = !canEdit || saving;
+    const rawDraft = fieldDrafts[fieldId] ?? fieldEditorValue(setting, fieldValues[fieldId]);
+    const stringValue = typeof rawDraft === "string" ? rawDraft : "";
+    const multiValue = Array.isArray(rawDraft) ? rawDraft : [];
+    const boolValue = rawDraft === true;
+    const updateDraft = (value: FieldEditorValue) => {
+      setFieldDrafts((current) => ({ ...current, [fieldId]: value }));
+      setFieldErrors((current) => ({ ...current, [fieldId]: null }));
+    };
+    const commitString = (value: string) => {
+      if (value === fieldEditorValue(setting, fieldValues[fieldId])) {
+        return;
+      }
+      void commitFieldValue(setting, value);
+    };
+
+    switch (setting.field.type) {
+      case "text":
+      case "number":
+      case "date":
+      case "link": {
+        const inputType =
+          setting.field.type === "text"
+            ? "text"
+            : setting.field.type === "link"
+              ? "url"
+              : setting.field.type;
+        return (
+          <label className="field">
+            <span>{requiredLabel}</span>
+            <input
+              type={inputType}
+              step={setting.field.type === "number" ? "any" : undefined}
+              value={stringValue}
+              disabled={disabled}
+              placeholder={setting.field.type === "link" ? "https://" : undefined}
+              onChange={(event) => updateDraft(event.target.value)}
+              onBlur={(event) => commitString(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.currentTarget.blur();
+                }
+              }}
+            />
+          </label>
+        );
+      }
+      case "select":
+        return (
+          <label className="field">
+            <span>{requiredLabel}</span>
+            <select
+              value={stringValue}
+              disabled={disabled}
+              onChange={(event) => {
+                const next = event.target.value;
+                updateDraft(next);
+                void commitFieldValue(setting, next);
+              }}
+            >
+              <option value="">Не выбрано</option>
+              {setting.field.options.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        );
+      case "multi_select":
+        return (
+          <fieldset className="field task-field-editor" disabled={disabled}>
+            <legend>{requiredLabel}</legend>
+            {setting.field.options.length === 0 ? (
+              <span className="muted small">Варианты не заданы.</span>
+            ) : (
+              <div className="field-option-grid">
+                {setting.field.options.map((option) => (
+                  <label key={option.id} className="checkbox sticker-option">
+                    <input
+                      type="checkbox"
+                      checked={multiValue.includes(option.id)}
+                      disabled={disabled}
+                      onChange={() => {
+                        const next = toggleMultiSelectValue(multiValue, option.id);
+                        updateDraft(next);
+                        void commitFieldValue(setting, next);
+                      }}
+                    />
+                    <span style={option.color ? { color: option.color } : undefined}>
+                      {option.icon ? `${option.icon} ` : ""}
+                      {option.label}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </fieldset>
+        );
+      case "checkbox":
+        return (
+          <label className="checkbox task-field-checkbox">
+            <input
+              type="checkbox"
+              checked={boolValue}
+              disabled={disabled}
+              onChange={(event) => {
+                const next = event.target.checked;
+                updateDraft(next);
+                void commitFieldValue(setting, next);
+              }}
+            />
+            <span>{requiredLabel}</span>
+          </label>
+        );
+      case "person":
+        return (
+          <label className="field">
+            <span>{requiredLabel}</span>
+            <select
+              value={stringValue}
+              disabled={disabled}
+              onChange={(event) => {
+                const next = event.target.value;
+                updateDraft(next);
+                void commitFieldValue(setting, next);
+              }}
+            >
+              <option value="">Не выбран</option>
+              {stringValue && !members.some((member) => member.userId === stringValue) ? (
+                <option value={stringValue}>{nameForUser(stringValue)}</option>
+              ) : null}
+              {members.map((member) => (
+                <option key={member.userId} value={member.userId}>
+                  {member.displayName}
+                </option>
+              ))}
+            </select>
+          </label>
+        );
+    }
+  };
+
+  const visibleFieldSettings = fieldSettings.filter((setting) => setting.visible);
+
   return (
     <div
       className="panel-backdrop"
@@ -1058,6 +1557,106 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
                 </select>
               </label>
             </fieldset>
+            <fieldset className="task-form task-location-form" disabled={!canEdit || busy}>
+              <legend>Место</legend>
+              <label className="field">
+                <span>Сохранённое место</span>
+                <select
+                  value={draft.placeId}
+                  onChange={(event) => handlePlaceSelect(event.target.value)}
+                >
+                  <option value="">Не выбрано</option>
+                  {draft.placeId && !places.some((place) => place.id === draft.placeId) ? (
+                    <option value={draft.placeId}>
+                      {placesLoading ? "Загрузка места…" : draft.placeId}
+                    </option>
+                  ) : null}
+                  {places.map((place) => (
+                    <option key={place.id} value={place.id}>
+                      {place.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {placesError ? (
+                <p className="banner warning">Список мест недоступен: {placesError}</p>
+              ) : null}
+              {selectedPlace ? (
+                <p className="muted small">
+                  Выбрано место: <strong>{selectedPlace.name}</strong> ·{" "}
+                  {placeSummary(selectedPlace)}
+                </p>
+              ) : draft.placeId ? (
+                <p className="muted small">
+                  Выбрано место: <strong>{draft.placeId}</strong>
+                </p>
+              ) : (
+                <p className="muted small">Место не выбрано.</p>
+              )}
+              <label className="field">
+                <span>Адрес (ad-hoc)</span>
+                <input
+                  type="text"
+                  value={draft.address}
+                  maxLength={PLACE_ADDRESS_MAX_LENGTH}
+                  placeholder="Адрес или описание местоположения"
+                  onChange={(event) => patchDraft({ address: event.target.value })}
+                />
+              </label>
+              <div className="field-grid">
+                <label className="field">
+                  <span>Широта</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={draft.latitude}
+                    placeholder="55.7558"
+                    onChange={(event) => patchDraft({ latitude: event.target.value })}
+                  />
+                </label>
+                <label className="field">
+                  <span>Долгота</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={draft.longitude}
+                    placeholder="37.6173"
+                    onChange={(event) => patchDraft({ longitude: event.target.value })}
+                  />
+                </label>
+              </div>
+              <div className="place-coordinate-row">
+                <span className="chip place-coordinate-chip">
+                  {formatCoordinates(
+                    locationCoordinates?.lat ?? null,
+                    locationCoordinates?.lon ?? null,
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="ghost small"
+                  disabled={!canEdit || busy}
+                  onClick={handleClearLocation}
+                >
+                  Очистить место и адрес
+                </button>
+              </div>
+              <PlaceLocationPicker
+                config={mapsConfig}
+                configLoading={mapsConfigLoading}
+                configError={mapsConfigError}
+                coordinates={locationCoordinates}
+                disabled={!canEdit || busy}
+                compactMap
+                onCoordinatesChange={handleTaskCoordinatesChange}
+                onGeocodeResult={handleTaskGeocodeResult}
+              />
+              {locationError ? (
+                <p className="field-error small" role="alert">
+                  {locationError}
+                </p>
+              ) : null}
+            </fieldset>
             <div className="button-row end">
               <button
                 type="button"
@@ -1068,6 +1667,34 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
                 Сохранить изменения
               </button>
             </div>
+
+            {fieldsLoading || fieldsError || visibleFieldSettings.length > 0 ? (
+              <section className="panel-section task-fields-section">
+                <h3>Поля задачи</h3>
+                {fieldsLoading ? <p className="muted small">Загрузка полей…</p> : null}
+                {fieldsError ? <p className="banner warning">{fieldsError}</p> : null}
+                {visibleFieldSettings.map((setting) => {
+                  const fieldId = setting.fieldId;
+                  const chips = buildFieldChips(setting, fieldValues[fieldId], { members });
+                  const saving = fieldSaving[fieldId] === true;
+                  const fieldError = fieldErrors[fieldId];
+                  return (
+                    <div key={fieldId} className="task-field-row">
+                      {chips.length > 0 ? (
+                        <FieldChips chips={chips} className="task-field-chips" />
+                      ) : null}
+                      {renderFieldEditor(setting)}
+                      {saving ? <span className="muted small">Сохранение…</span> : null}
+                      {fieldError ? (
+                        <span className="field-error small" role="alert">
+                          {fieldError}
+                        </span>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </section>
+            ) : null}
 
             <section className="panel-section">
               <h3>Родитель и подзадачи</h3>
@@ -1155,6 +1782,37 @@ export function TaskPanel({ taskId, userId, onClose, onChanged, onOpenTask }: Ta
                 </div>
               ) : null}
             </section>
+
+            {noteBacklinks.length > 0 ? (
+              <section className="panel-section">
+                <h3>Упоминания в заметках</h3>
+                <ul className="note-backlink-list">
+                  {groupBacklinks(noteBacklinks).map((group) => {
+                    const source = backlinkNotes[group.sourceNoteId];
+                    const sourceLabel =
+                      source?.title ?? `Заметка ${group.sourceNoteId.slice(0, 8)}`;
+                    return (
+                      <li key={group.sourceNoteId} className="note-backlink-group">
+                        {onOpenNote ? (
+                          <button
+                            type="button"
+                            className="link-button"
+                            onClick={() => onOpenNote?.(group.sourceNoteId)}
+                          >
+                            {sourceLabel}
+                          </button>
+                        ) : (
+                          <span>{sourceLabel}</span>
+                        )}
+                        <span className="muted small">
+                          {group.links.map((link) => backlinkLabel(link)).join(", ")}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            ) : null}
 
             <section className="panel-section">
               <h3>Комментарии</h3>

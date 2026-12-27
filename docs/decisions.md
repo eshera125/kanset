@@ -3,42 +3,46 @@
 Short record of the product/architecture decisions agreed during discovery. The product
 spec is normative; this log explains the reasoning.
 
-| #   | Decision                                                                                                                                                                                 |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| D1  | Build a focused YouGile-inspired clone rather than forking OpenTodo. Reuse OpenTodo's architecture ideas, not its code or AGPL codebase.                                                 |
-| D2  | Local-first and offline-first are core requirements: full local copy, offline edits, merge via a ready-made CRDT (Yjs + Hocuspocus).                                                     |
-| D3  | One board per project; no multiple boards. Columns are grouped by status or another field (dotpm-style board structure), with drag changing the grouped field.                           |
-| D4  | Shared saved views can span a project, its sub-projects, selected projects or a workspace. Query-based summary columns are deferred.                                                     |
-| D5  | Views: Kanban primary, table/list secondary, calendar, notes. No Gantt, timeline, dependencies or milestones.                                                                            |
-| D6  | Workspaces: Personal plus team workspaces, members/groups/invite links, workspace roles and custom project roles with action flags, including "own tasks only".                          |
-| D7  | Personal workspaces are end-to-end encrypted and unreadable by anyone else, including the server owner/admin. Team workspaces are plaintext on the server for server-side features.      |
-| D8  | Sharing from a personal workspace is an explicit copy/move of a selected project; remaining personal data stays private.                                                                 |
-| D9  | Sync engine: Yjs + Hocuspocus, one Yjs document per entity, per-document authorization and read-only access; encrypted Yjs channel for personal E2EE.                                    |
-| D10 | Tech stack: TypeScript monorepo, React + Vite PWA, Node/TS server, SQLite, TipTap, Docker Compose; no native apps in v1.                                                                 |
-| D11 | Task model: subtasks to any depth, multiple checklists, rich description with history, tags, multiple assignees + responsible, one due date/time, recurrence, templates, attachments.    |
-| D12 | Stickers are typed custom fields scoped to a workspace and enabled per board; types include text, number (sum), date, single/multi-select, checkbox, link, person. No time tracking.     |
-| D13 | Automations are server-executed on accepted operations, including offline sync: auto-move/complete/archive, handoff rules, defaults/required stickers, on-drop rules.                    |
-| D14 | Comments show author; activity history and undo are included. No chats, direct messages, group chats or video.                                                                           |
-| D15 | Notifications are entirely opt-in and off by default: in-app and optional email/SMTP; web push later.                                                                                    |
-| D16 | Notes are a rich markdown knowledge base attached to projects or standalone in a workspace, with `[[links]]` and backlinks, no folders.                                                  |
-| D17 | Places are shared workspace locations (name/address/coordinates) with a map; tasks reference places; no geofences in v1.                                                                 |
-| D18 | Calendar: built-in calendar of due tasks plus read-only ICS feeds in both directions; two-way Google Calendar sync later.                                                                |
-| D19 | MCP: remote HTTP, read-only by default, opt-in writes with scoped tokens, audit and no outbound actions. Agent accounts and dev-project agent workflow are deferred.                     |
-| D20 | Backups: remote-only to Google Drive in v1, encrypted with an admin-held backup passphrase, retention configurable, no permanent local storage. Restore plus client re-seed.             |
-| D21 | License and commercial model: AGPL-3.0, free self-host unlimited users, paid managed Cloud with monthly team plans (single-tenant), no Pro add-on.                                       |
-| D22 | UI reference: YouGile-inspired visuals with per-project/board wallpapers, glass panels, compact cards and chips; no copied brand assets; no Unsplash integration in v1.                  |
-| D23 | Migration from OpenTodo is a one-off CLI, not a product feature.                                                                                                                         |
-| D24 | Deferred: dev-project agent workspace (VibeKanban-like claim/lease), summary query columns, reports, Gantt, time tracking, SSO, guests, issue-tracker sync, webhooks, S3/WebDAV backups. |
-| D25 | SQLite driver: built-in `node:sqlite` (DatabaseSync) instead of better-sqlite3; rationale below.                                                                                         |
-| D26 | Auth: `crypto.scrypt` password hashing, opaque 32-byte tokens hashed with SHA-256 in DB, httpOnly SameSite=Lax session cookie (plus Bearer header), single-use invite links.             |
-| D27 | Workspaces: auto Personal on register; owner manages settings/deletion and all roles, admin manages members (member role only), groups and invites; revocable invites; migration v3.     |
-| D28 | Projects: migration v4 (projects, project_roles, project_members); private by default; per-role permission resolver for own_only; built-in manager/member/viewer presets; migrate v4.    |
-| D29 | Tasks: migration v5; lazy default columns; atomic PREFIX-N IDs; role and own_only checks.                                                                                                |
-| D30 | Views: migration v6 (saved_views, columns.hidden); subset multi-project view access; sub-project scope deferred; board move via updateTask; virtual My tasks.                            |
-| D31 | Sync: Hocuspocus on `/sync` (HTTP upgrade), per-entity docs, ACL (workspace/project/task, note/view reserved), read-only viewers, own_only, live revocation, persistence hook.           |
-| D32 | Phase 1.6b: SQLite Yjs store `yjs_documents` (v7), atomic `BEGIN IMMEDIATE` save+materialize, `SyncMaterializer` mappings and rebuild.                                                   |
-| D33 | Phase 1.6c: client sync (`apps/web/src/sync`): Yjs/Hocuspocus provider, IndexedDB offline store, revocation/logout cleanup, status indicator and `/sync` WS proxy.                       |
-| D34 | Phase 1.7: PWA shell (zero-dependency Vite SW plugin, hashed precache, `/api`/`/sync` bypass), `[data-theme]` themes, built-in wallpaper presets, basic calendar tab.                    |
+| #   | Decision                                                                                                                                                                                    |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | Build a focused YouGile-inspired clone rather than forking OpenTodo. Reuse OpenTodo's architecture ideas, not its code or AGPL codebase.                                                    |
+| D2  | Local-first and offline-first are core requirements: full local copy, offline edits, merge via a ready-made CRDT (Yjs + Hocuspocus).                                                        |
+| D3  | One board per project; no multiple boards. Columns are grouped by status or another field (dotpm-style board structure), with drag changing the grouped field.                              |
+| D4  | Shared saved views can span a project, its sub-projects, selected projects or a workspace. Query-based summary columns are deferred.                                                        |
+| D5  | Views: Kanban primary, table/list secondary, calendar, notes. No Gantt, timeline, dependencies or milestones.                                                                               |
+| D6  | Workspaces: Personal plus team workspaces, members/groups/invite links, workspace roles and custom project roles with action flags, including "own tasks only".                             |
+| D7  | Personal workspaces are end-to-end encrypted and unreadable by anyone else, including the server owner/admin. Team workspaces are plaintext on the server for server-side features.         |
+| D8  | Sharing from a personal workspace is an explicit copy/move of a selected project; remaining personal data stays private.                                                                    |
+| D9  | Sync engine: Yjs + Hocuspocus, one Yjs document per entity, per-document authorization and read-only access; encrypted Yjs channel for personal E2EE.                                       |
+| D10 | Tech stack: TypeScript monorepo, React + Vite PWA, Node/TS server, SQLite, TipTap, Docker Compose; no native apps in v1.                                                                    |
+| D11 | Task model: subtasks to any depth, multiple checklists, rich description with history, tags, multiple assignees + responsible, one due date/time, recurrence, templates, attachments.       |
+| D12 | Stickers are typed custom fields scoped to a workspace and enabled per board; types include text, number (sum), date, single/multi-select, checkbox, link, person. No time tracking.        |
+| D13 | Automations are server-executed on accepted operations, including offline sync: auto-move/complete/archive, handoff rules, defaults/required stickers, on-drop rules.                       |
+| D14 | Comments show author; activity history and undo are included. No chats, direct messages, group chats or video.                                                                              |
+| D15 | Notifications are entirely opt-in and off by default: in-app and optional email/SMTP; web push later.                                                                                       |
+| D16 | Notes are a rich markdown knowledge base attached to projects or standalone in a workspace, with `[[links]]` and backlinks, no folders.                                                     |
+| D17 | Places are shared workspace locations (name/address/coordinates) with a map; tasks reference places; no geofences in v1.                                                                    |
+| D18 | Calendar: built-in calendar of due tasks plus read-only ICS feeds in both directions; two-way Google Calendar sync later.                                                                   |
+| D19 | MCP: remote HTTP, read-only by default, opt-in writes with scoped tokens, audit and no outbound actions. Agent accounts and dev-project agent workflow are deferred.                        |
+| D20 | Backups: remote-only to Google Drive in v1, encrypted with an admin-held backup passphrase, retention configurable, no permanent local storage. Restore plus client re-seed.                |
+| D21 | License and commercial model: AGPL-3.0, free self-host unlimited users, paid managed Cloud with monthly team plans (single-tenant), no Pro add-on.                                          |
+| D22 | UI reference: YouGile-inspired visuals with per-project/board wallpapers, glass panels, compact cards and chips; no copied brand assets; no Unsplash integration in v1.                     |
+| D23 | Migration from OpenTodo is a one-off CLI, not a product feature.                                                                                                                            |
+| D24 | Deferred: dev-project agent workspace (VibeKanban-like claim/lease), summary query columns, reports, Gantt, time tracking, SSO, guests, issue-tracker sync, webhooks, S3/WebDAV backups.    |
+| D25 | SQLite driver: built-in `node:sqlite` (DatabaseSync) instead of better-sqlite3; rationale below.                                                                                            |
+| D26 | Auth: `crypto.scrypt` password hashing, opaque 32-byte tokens hashed with SHA-256 in DB, httpOnly SameSite=Lax session cookie (plus Bearer header), single-use invite links.                |
+| D27 | Workspaces: auto Personal on register; owner manages settings/deletion and all roles, admin manages members (member role only), groups and invites; revocable invites; migration v3.        |
+| D28 | Projects: migration v4 (projects, project_roles, project_members); private by default; per-role permission resolver for own_only; built-in manager/member/viewer presets; migrate v4.       |
+| D29 | Tasks: migration v5; lazy default columns; atomic PREFIX-N IDs; role and own_only checks.                                                                                                   |
+| D30 | Views: migration v6 (saved_views, columns.hidden); subset multi-project view access; sub-project scope deferred; board move via updateTask; virtual My tasks.                               |
+| D31 | Sync: Hocuspocus on `/sync` (HTTP upgrade), per-entity docs, ACL (workspace/project/task, note/view reserved), read-only viewers, own_only, live revocation, persistence hook.              |
+| D32 | Phase 1.6b: SQLite Yjs store `yjs_documents` (v7), atomic `BEGIN IMMEDIATE` save+materialize, `SyncMaterializer` mappings and rebuild.                                                      |
+| D33 | Phase 1.6c: client sync (`apps/web/src/sync`): Yjs/Hocuspocus provider, IndexedDB offline store, revocation/logout cleanup, status indicator and `/sync` WS proxy.                          |
+| D34 | Phase 1.7: PWA shell (zero-dependency Vite SW plugin, hashed precache, `/api`/`/sync` bypass), `[data-theme]` themes, built-in wallpaper presets, basic calendar tab.                       |
+| D35 | Phase 2.1: migration v8 custom fields (workspace definitions, per-project enablement/order/overrides, typed task values), Yjs `fieldSettings`/`fieldValues`, `field:<id>` grouping.         |
+| D36 | Phase 2.3: migration v9 automation/transfer/on-drop/run storage, shared DTO/validators, REST CRUD, team-only ACL, idempotent run table for engine 2.4; watchers deferred.                   |
+| D37 | Phase 2.4: deterministic/idempotent automation engine over REST and Yjs materialization, run listing endpoint, required-field enforcement, auto-archive sweep; rebuildAll skips automation. |
+| D38 | Phase 2.6: migration v11 notes/note_links, shared note DTO/wiki parser, REST notes CRUD/search/permissions, `note:<id>` Yjs sync and two-pass backlinks; UI in 2.7.                         |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -293,16 +297,18 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
 - **Canonical Yjs document shapes** (camelCase map keys matching DTO/table fields):
   - `workspace:<id>`: `meta` map with `name`, `color`, `icon`. Only existing **team**
     workspaces are updated; owner/members/groups/invites are never touched.
-  - `project:<id>`: `meta` map with `name`, `color`, `icon`, `prefix`, `description`,
-    `background`, `archivedAt` (or `archived`), `workspaceId`/`boardDefaultGroupField`/
-    `boardDoneColumnId` (for creation/fallbacks); optional `board` map with
-    `defaultGroupField`, `doneColumnId`; `columns` Y.Array of maps with `id`, `name`,
-    `color`, `position`, `isDoneColumn`, `hidden`; `roles` Y.Array of maps with `id`,
-    `name`, `preset` (`manager|member|viewer` or `null`), `flags` (the snake_case
-    permission flags) and `ownOnly`. When a shared type is absent its SQLite rows are left
-    untouched; when present, its collection is upserted and extra child rows are removed
-    (columns by project; custom unreferenced roles only — referenced/builtin roles, members
-    and auth rows are preserved so `ON DELETE RESTRICT` and ACL reads stay intact).
+  - `project:<id>`: `meta` map with `name`, `color`, `icon`, `prefix`,
+    `description`, `background`, `archivedAt` (or `archived`),
+    `workspaceId`/`boardDefaultGroupField`/`boardDoneColumnId` (for creation/fallbacks); optional
+    `board` map with `defaultGroupField`, `doneColumnId`; `columns` Y.Array of maps with `id`,
+    `name`, `color`, `position`, `isDoneColumn`, `hidden`; `roles` Y.Array of maps with `id`,
+    `name`, `preset` (`manager|member|viewer` or `null`), `flags` (the snake_case permission flags)
+    and `ownOnly`; `fieldSettings` Y.Array of maps with `fieldId`, `position`, `visible`,
+    `label`, `color`, `icon`, `required`, `showOnCard`. When a shared type is absent its SQLite
+    rows are left untouched; when present, its collection is upserted and extra child rows are
+    removed (columns by project; custom unreferenced roles only — referenced/builtin roles,
+    members and auth rows are preserved so `ON DELETE RESTRICT` and ACL reads stay intact).
+    Unknown/foreign/archived `fieldId` entries in `fieldSettings` are skipped (D35).
   - `task:<id>`: `fields` map with `title`, `description`, `columnId` (or `status`),
     `priority`, `dueDate`, `dueTime`, `completedAt`, `archivedAt` (or `archived`),
     `responsible`/`responsibleUserId`, `parentId`, `position` (plus `projectId`, `humanId`,
@@ -310,10 +316,11 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
     ids; `tagIds` (or `tags`) Y.Array of tag ids; `checklists` Y.Array of maps with `id`,
     `title`, `position`, nested `items` array/Y.Array of `id`, `title`, `done`, `position`;
     `comments` Y.Array of maps with `id`, `authorId`, `body`, `mentions`, `createdAt`,
-    `editedAt`. Base fields upsert `tasks`; present child arrays replace/sync
-    `task_assignees`, `task_tags`, `checklists`, `checklist_items`, `comments` idempotently.
-    Unknown user/tag/column/parent references are skipped or nulled instead of violating
-    FKs.
+    `editedAt`; `fieldValues` Y.Map of `fieldId → typed value` (D35). Base fields upsert `tasks`;
+    present child arrays replace/sync `task_assignees`, `task_tags`, `checklists`,
+    `checklist_items`, `comments`, `task_field_values` idempotently. Unknown
+    user/tag/column/parent/field references or invalid typed values are skipped instead of
+    violating FKs or corrupting values.
   - `view:<id>`: `meta` map with `workspaceId`, `scopeKind`, `scopeProjectIds`, `kind`,
     `name`, `groupingField`, `filters`, `sort`, `hiddenColumns`, `columnOrder`, `pinned`,
     `createdBy`. Upserts `saved_views` (team workspace only) with JSON-encoded list/object
@@ -401,3 +408,819 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
 - **Accessibility and layout**: tabs use `tablist`/`tab`/`tabpanel` with arrow-key navigation;
   dialogs close on Escape; mobile sidebar becomes an off-canvas drawer with a backdrop and
   accessible toggle; `TaskPanel` remains a full-width sheet on narrow screens.
+
+## D35: Phase 2.1 — Custom fields (stickers), board settings, task values and grouping
+
+- **Schema (migration v8)**: `sticker_definitions` (`id`, `workspace_id` FK cascade, `name`
+  unique per workspace case-insensitively, `type` CHECK in
+  `text|number|date|select|multi_select|checkbox|link|person`, `options` JSON for
+  `{id,label,color,icon}`, `created_by`, timestamps, `archived_at`);
+  `project_field_settings` (`workspace_id`, `project_id`, `field_id` PK pair, `position`,
+  `visible`, `label`/`color`/`icon` overrides, `required`, `show_on_card`, cascades via
+  workspace-scoped composite FKs to `projects` and `sticker_definitions`); `task_field_values`
+  (`workspace_id`, `task_id` FK cascade, `field_id` workspace-scoped FK cascade, `value` JSON,
+  `updated_at`, PK `(task_id, field_id)`). All three are `team`-only in the REST/service layer
+  (`workspace_not_team` for members, 404 for non-members).
+- **Shared validation**: `packages/shared/src/fields.ts` exports DTOs, `FIELD_TYPES` and
+  validators for definitions/options, typed values (`select` one option, `multi_select`
+  unique option array, `number` finite, `date` strict calendar ISO date/date-time without
+  `Date.parse`, `checkbox` boolean, `link` http(s) URL, `person` id string, `text` trimmed
+  with length limit), project setting inputs and task value maps. `views.ts` accepts
+  `field:<fieldId>` in `validateBoardGroupField` as an additional `BoardGroupingField` while
+  keeping `BoardGroupField` literals intact for existing consumers. Minimal `apps/web` edits
+  (`BoardView.tsx` prop type and `view-utils.ts` parameter types plus
+  `isCustomFieldGroupField` union-narrowing guards) are a **forced compatibility minimum** for
+  `BoardDto.groupBy: BoardGroupingField`: `buildBoardMoveRequest` returns `null` instead of
+  issuing a wrong PATCH, and `buildBoardHiddenColumnOptions` lists only active-board groups for
+  custom fields. This is type-only/defensive compatibility, not sticker UI; the full
+  custom-field board UI is deferred to Phase 2.2.
+- **REST routes**: `GET/POST /api/workspaces/:workspaceId/fields` (**all** workspace members
+  read; `owner`/`admin` create; personal rejected), `PATCH/DELETE /api/fields/:id`
+  (`owner`/`admin`; archive via `archived`, updating `options` cleans/normalizes affected
+  `task_field_values` in the same transaction and syncs affected task snapshots, delete
+  cascades settings/values),
+  `GET/PUT/PATCH /api/projects/:projectId/fields` (`view_project` reads settings filtered to
+  same-workspace non-archived fields; `canProject("manage_fields")` enables/reorders/patches
+  overrides, `visible`, `required`, `showOnCard`, rejecting unknown/foreign/archived
+  fields), `GET/PUT/PATCH /api/tasks/:taskId/fields` (visibility follows the task/`own_only`
+  rule; writes require `can("edit_tasks", isAssigned)`; only enabled, non-archived fields of
+  the task's workspace are accepted with type/options/workspace-member validation; reads
+  validate stored values with the same rules as Yjs/rebuild; `null` clears; PUT replaces,
+  PATCH merges). Task and field deletions cascade.
+- **Board grouping**: `GET /api/projects/:projectId/board` accepts
+  `groupBy=field:<fieldId>` for fields enabled on the board (and project default grouping),
+  and `BoardDto.groupBy` uses `BoardGroupingField` directly without casts.
+  `select`/`multi_select` produce option groups (with option label/color) plus `none`;
+  other types group by stringified values with `none` for missing values; `person` values
+  are resolved against current workspace membership so removed members move to `none`. Raw
+  option IDs or values equal to `none` or starting with `value:` are escaped with a `value:`
+  prefix so group keys never collide with the empty `none` group.
+  Disabled/unknown custom fields return 400 `invalid_input`; existing `status`, `priority`,
+  `assignee`, `tag`, `responsible` groupings and `own_only`/visibility behavior are unchanged.
+- **Yjs materialization and ACL**: `project:<id>` adds a `fieldSettings` Y.Array (maps with
+  `fieldId`, `position`, `visible`, overrides, `required`, `showOnCard`); `task:<id>` adds a
+  `fieldValues` Y.Map (`fieldId → typed value`). Hydration mirrors read-model rows into
+  documents, REST writes call `syncDocumentFromReadModel`, `mergeRestChangesIntoDoc` restores
+  unseen REST edits, `normalizeProjectFieldSettings` sanitizes `project:<id>` `fieldSettings`
+  before persisting (removing malformed/unknown/foreign/archived/duplicate entries and
+  reverting invalid entries to the saved valid project setting, matching REST validation so
+  `rebuildAll` matches live materialization), `normalizeTaskFieldValues` sanitizes `task:<id>`
+  `fieldValues` before persisting (removing unknown/foreign/archived/disabled/null entries and
+  reverting invalid values to the saved valid value so `rebuildAll` matches live
+  materialization), and `applyProject`/`applyTask` materialize into
+  `project_field_settings`/`task_field_values` (validating `fieldSettings` via
+  `validateProjectFieldSettingInput` so `label`/`color`/`icon` limits and normalization match
+  REST while skipping invalid entries without deleting valid rows, skipping unknown, foreign,
+  archived or invalid field/value pairs, and respecting `project_field_settings` enablement). `rebuildAll`
+  replays these shapes. ACL resolves `manage_fields` on project documents:
+  `canManageFields` lets a role without `manage_board` write only `fieldSettings`;
+  `beforeHandleMessage` rejects field snapshot changes without `manage_fields` (and still
+  rejects column/role changes without `manage_board`/`manage_members`). `fieldValues` are
+  gated by existing task-document `edit_tasks`/`own_only` ACL. Personal workspaces are not
+  materialized.
+
+## D36: Phase 2.3 — Automation settings, transfer/on-drop rules and run storage
+
+- **Scope**: storage, validation and CRUD only. Engine execution is Phase 2.4 and web UI is
+  Phase 2.5; no Yjs materializer changes. Automations remain server-executed, deterministic
+  and idempotent, with no general visual rule builder: only the fixed settings/rules below.
+- **Schema (migration v9)**:
+  - Adds `idx_columns_workspace_project_id` (`UNIQUE` on
+    `columns(workspace_id, project_id, id)`) so workspace-scoped column references work.
+  - `board_automation_settings` (`workspace_id`, `project_id` PK, flags
+    `auto_move_on_complete`, `auto_complete_on_drop_to_done`, `auto_archive_completed`,
+    `auto_archive_delay_days` 0..3650, `on_create_assignee_mode` `none|author|specific`,
+    `on_create_assignee_user_id`, timestamps; project FK cascade). Child tables
+    `board_automation_default_fields` and `board_automation_required_fields` (`workspace_id`,
+    `project_id`, `field_id`, `position`) reference both workspace-scoped
+    `sticker_definitions` and `project_field_settings(project_id, field_id)` with
+    `ON DELETE CASCADE`, so fields must be enabled on the board and non-archived.
+  - `transfer_rules` (`id`, source `workspace_id`/`project_id`, `target_project_id`,
+    `target_column_id`, timestamps; `UNIQUE(workspace_id, project_id, id)`). Source columns
+    live in `transfer_rule_source_columns` (`rule_id`, `workspace_id`, `project_id`,
+    `column_id`, `position`); target project/column use workspace-scoped FKs (deleting the
+    target column deletes the rule). `transfer_rule_add_assignees` and
+    `transfer_rule_remove_assignees` reference `workspace_members` with cascade;
+    `transfer_rule_field_values` stores `field_id` + JSON `value` (a `null` value clears the
+    sticker) with `project_id` referencing the source rule's `project_id` and
+    workspace-scoped field cascade (field enablement is validated against
+    `target_project_id`).
+  - `on_drop_rules` (`id`, `workspace_id`, `project_id`, drop `column_id`, nullable
+    `set_column_id`, `due_date`, `due_time`, `assignee_user_id`, timestamps;
+    `UNIQUE(project_id, column_id)` allows one rule per column; `UNIQUE(workspace_id,
+project_id, id)`). `set_column_id` is `ON DELETE SET NULL` and `BEFORE INSERT`/`BEFORE UPDATE`
+    triggers constrain non-null values to the rule's `(workspace_id, project_id)`; drop-column
+    deletion deletes the rule. `on_drop_rule_field_values` stores field values with workspace-scoped
+    field cascade.
+  - `automation_runs` (`id`, `workspace_id`, `project_id`, `idempotency_key` UNIQUE,
+    `rule_kind` `board_settings|transfer_rule|on_drop_rule`, `rule_id`, `task_id`,
+    `actor_id`, `status` `applied|skipped|failed`, `result` JSON, `created_at`) is prepared
+    for the 2.4 engine. `task_id` and `actor_id` are `ON DELETE SET NULL`, and
+    `BEFORE INSERT`/`BEFORE UPDATE` triggers constrain non-null `task_id` values to the
+    run's `(workspace_id, project_id)`; project deletion cascades. No phase 2.3 endpoint
+    writes runs.
+- **Defaults**: `DEFAULT_BOARD_AUTOMATION_SETTINGS` keeps existing D29 behavior:
+  `autoMoveOnComplete=true` (complete moves to the project's done column),
+  `autoCompleteOnDropToDone=false`, `autoArchiveCompleted=false`,
+  `autoArchiveDelayDays=0`, empty default/required field lists, `onCreateAssigneeMode="none"`,
+  `onCreateAssigneeUserId=null`. Done-column resolution reuses
+  `projects.board_done_column_id` / `is_done_column`, not a separate automation column. GET
+  lazily creates the settings row with these defaults; PUT replaces omitted fields with
+  defaults; PATCH merges current values. Switching `onCreateAssigneeMode` away from
+  `specific` clears `onCreateAssigneeUserId`; `specific` requires a current workspace
+  member and other modes require `null`. PATCH replaces provided lists/maps wholesale.
+- **REST contract** (all under team project path; JSON request bodies are the DTO input
+  objects; responses wrap as shown):
+  - `GET/PUT/PATCH /api/projects/:projectId/automations/settings` →
+    `{ settings: BoardAutomationSettingsDto }`.
+  - `GET /api/projects/:projectId/automations/transfer-rules` → `{ rules: TransferRuleDto[] }`;
+    `POST` → 201 `{ rule }`; `PATCH/DELETE /:ruleId` → 200 `{ rule }` / `{ ok: true }`.
+    Body: `sourceColumnIds`, `targetProjectId`, `targetColumnId`, optional
+    `addAssigneeIds`, `removeAssigneeIds`, `fieldValues`.
+  - `GET /api/projects/:projectId/automations/on-drop-rules` → `{ rules: OnDropRuleDto[] }`;
+    `POST` → 201 `{ rule }`; `PATCH/DELETE /:ruleId` → 200 `{ rule }` / `{ ok: true }`.
+    Body: `columnId`, optional nullable `setColumnId`, `dueDate`, `dueTime`,
+    `assigneeUserId`, `fieldValues`. On-drop requires at least one action.
+  - Rules are returned ordered by `created_at ASC, id ASC`; source columns preserve input
+    order; assignee lists are ordered by user id; field value maps are keyed by field id.
+  - Separate transfer/on-drop routes were chosen over a single `/rules?kind=` endpoint for
+    stronger DTO types.
+- **Permissions and errors**: reading settings and rule lists requires `view_project`;
+  every mutation requires `canProject("manage_automations")` (so `own_only` does not block
+  project-level automation management, while a role without `view_project` is hidden).
+  Workspace `owner`/`admin` resolve as all flags; built-in `manager` has
+  `manage_automations`; `member`/`viewer` do not. Invisible or foreign projects/rules
+  return `project_not_found` (404) / `rule_not_found` (404); personal workspaces return
+  `workspace_not_team` (400) for members and 404 for non-members; missing permission returns
+  `forbidden` (403); duplicate on-drop column returns `rule_conflict` (409); validation
+  failures return `invalid_input` (400).
+- **Validation and limits**: shared `packages/shared/src/automations.ts` exposes DTOs,
+  enum constants, `DEFAULT_BOARD_AUTOMATION_SETTINGS`, and validators for settings, rules
+  and patches (unknown keys rejected, ids trimmed/validated, lists unique and capped at 100
+  entries, field value maps capped at 100 entries, delay 0..3650, combined rule cap 100 per
+  project across transfer and on-drop rules, 100-char ids). Server service checks same-workspace
+  references: source/transfer target
+  columns belong to their project, target project is in the same workspace and visible to
+  the caller via `view_project`; assignees are workspace members; settings/on-drop fields
+  are enabled on the project board and transfer fields on the target board, all
+  non-archived; typed values use `validateFieldValue`/`validateFieldOptions` (select option
+  membership, multi-select uniqueness, number/date/checkbox/link/text rules) and `person`
+  values must be workspace members; due date/time use shared `validateDueDate`/
+  `validateDueTime` and a time requires a date; transfer add/remove assignee sets cannot
+  overlap; on-drop duplicate columns conflict. Referenced ids from another workspace,
+  archived/disabled fields, invalid options/values, non-member assignees and cross-project
+  columns fail with 400. PATCH validates the merged result before writing.
+- **Cascades**: project deletion removes settings, child lists, transfer/on-drop rules,
+  child rows and runs; field deletion removes field references/values/settings lists and
+  deletes an on-drop rule if that field was its last action; deleting a source column removes
+  its source-row reference and deletes a transfer rule if that column was its last source,
+  deleting a transfer target column deletes the rule, deleting an on-drop drop column deletes
+  the rule, and deleting `set_column_id` clears it to NULL or deletes the rule if it was the
+  last action; settings and on-drop assignees reference `workspace_members` and enforce the
+  `on_create_assignee_mode` invariant (`specific` requires non-null user, `none`/`author`
+  require null). Removing a workspace member or deleting a user removes transfer assignee
+  rows, resets `board_automation_settings` from `specific` to `none`/NULL, and clears
+  `on_drop_rules.assignee_user_id` or deletes the rule if it was the last action.
+  `BEFORE DELETE` triggers run on parent tables (`columns`, `sticker_definitions`,
+  `project_field_settings`, `workspace_members`, `users`) so `PATCH` replacements of child
+  rows are unaffected. Disabling a field on a board (`DELETE` from `project_field_settings`
+  via `PUT /api/projects/:projectId/fields`) removes target-scoped transfer field values and
+  source-board on-drop field values (deleting an on-drop rule if that field was its last
+  action) while cascading board default/required settings; archiving a field
+  (`AFTER UPDATE OF archived_at` on `sticker_definitions`) cleans default/required lists,
+  transfer field values, and on-drop field values (deleting empty on-drop rules).
+  `PUT /api/projects/:projectId/fields` upserts retained `project_field_settings` rows and
+  deletes only removed ones, so replacing board fields preserves default/required automation
+  references for kept fields and cascades away only removed fields.
+- **Watchers deferred**: the product has no watchers model yet, so v9 adds no watchers
+  table or column and the shared/service layer rejects `watchers` as an unknown input key.
+  If watchers arrive with notifications, they can be added as a workspace-scoped child
+  table without changing rule storage; 2.4 ignores watchers.
+- **Execution boundary**: user references store workspace user ids; the 2.4 engine decides
+  whether each action maps to `responsible_user_id`, `task_assignees` or field values
+  consistently with D29/task services, and writes one `automation_runs` row per accepted
+  automated effect keyed by `idempotency_key`. This phase intentionally does not execute
+  settings/rules on task completion, drop, create, transfer, archive or any other operation.
+
+## D37: Phase 2.4 — Automation execution engine, handoff rules and idempotency
+
+- **Engine boundary (option A)**: `apps/server/src/automations/engine.ts` executes
+  synchronously inside the same SQLite transaction as the accepted live mutation:
+  `TaskService` hooks (create/update/complete/uncomplete and board move via updateTask),
+  `SyncMaterializer.applyTask` (including gateway live saves and offline document
+  acceptance) and `FieldsService` required-checking. `rebuildAll` and `rebuildDocument`
+  call `applyDocument` with `skipAutomations: true`, so replaying stored Yjs documents only
+  rebuilds read models and never repeats automation effects or consumes a new `human_id`.
+  Forward-only migration v10 adds immutable `task_ref_id` to both `automation_runs` and
+  `activity_events` (backfilled from `task_id`, populated on insert by trigger and
+  services/engine, never cleared by `ON DELETE SET NULL`, indexed), so run history,
+  `taskId` filtering, `own_only` checks, task activity/history endpoints and deduplication
+  survive task clears and `rebuildAll` (which also re-links `activity_events.task_id` when
+  re-creating a task row). Migration v10 also adds `task_idempotency_keys`
+  (`workspace_id`, `task_id`, `action` in `update|complete|uncomplete`, `idempotency_key`,
+  `actor_id`, `created_at`) keyed without a strict FK on `task_id` so REST request-level
+  idempotency survives task clears and rebuilds.
+- **Idempotency and determinism**: every accepted rule action inserts one `automation_runs`
+  row with a unique key `<ruleKind>|<ruleId>|<taskId>|<transition>`. Board settings use
+  action ids (`on_create_defaults`, `on_create_assignee`, `auto_move_on_complete`,
+  `auto_complete_on_drop`, `auto_archive_completed`), with transitions `create` (or
+  `create:<transitionId>:` for Yjs creates, storing `transitionId`, `columnId`,
+  `createdAt` and `createdBy` in `result`),
+  `move:<transitionId>:<fromColumnId>-><toColumnId>`,
+  `complete:<transitionId>:<from>-><to>` and `archive:<completedAt>`, where
+  `<transitionId>` uniquely identifies the accepted transition (REST `activity_events.id`
+  on column moves when no `Idempotency-Key` is sent, `rest:<sha256(Idempotency-Key)>` when
+  the header is supplied, optional caller-supplied id, or the deterministic Yjs state
+  checksum `yjs:<sha256>`). `PATCH /api/tasks/:id`, `POST /api/tasks/:id/complete` and
+  `POST /api/tasks/:id/uncomplete` accept an optional `Idempotency-Key` header (trimmed,
+  max 255 chars; blank treated as absent, invalid/too long → `400 invalid_input`) recorded
+  in `task_idempotency_keys` inside the same transaction as the mutation; replaying the
+  same key for the same workspace/task/action skips the mutation and automations and
+  returns the current task (after normal access checks). Without a key, or with a new key,
+  repeated transitions receive a new `transitionId` and run again. Repeated delivery of
+  the same document state, replay of the same `transitionId`, or rebuild finds the
+  existing run (or skips unchanged state) and performs no side effects; a legitimate
+  repeat transition `A->B` after returning to `A` receives a new `transitionId` and runs
+  again. Runs store `applied`/`skipped`/`failed`
+  and a JSON `result`; each run is also reflected in `activity_events` (`task_updated`,
+  `task_completed`, `task_archived`) with the triggering `actor_id` (null for the
+  scheduled sweep) and an `automation` marker `{ruleKind, ruleId}` in `changes`, plus the
+  concrete field changes. Loops are bounded by a max chain depth of 8 and a per-execution
+  visited-rule set; repeated rules or exhausted depth stop the chain and record a
+  `skipped` `loop_guard` run scoped to `<transitionId>` with
+  `reason: loop_detected|max_chain_depth`.
+- **Ordering**: completion auto-move happens inside `runTaskCompleted`; entering a column
+  runs `auto_complete_on_drop` first (sets `completed_at` only, mutually stable with
+  auto-move and never re-runs complete), then the column's `on_drop_rule`, then the
+  first matching `transfer_rule` (earliest `created_at, id`). An on-drop `setColumnId`
+  enqueues a new transition chain and suppresses the source column's transfer rule for
+  that arrival; transfer chains continue in the target project within the same depth/loop
+  guard. On-drop `setColumnId`/`dueDate`/`dueTime`/assignee/fieldValues are applied as one
+  run. `assignee_user_id` adds the user to `task_assignees` (union); transfer
+  `addAssigneeIds`/`removeAssigneeIds` add/remove `task_assignees`; `responsible_user_id`
+  is never overwritten by rules.
+- **Board settings**:
+  - `autoMoveOnComplete`: default true (preserves D29). Complete moves to the resolved
+    done column only when enabled; otherwise it only sets `completed_at`. Uncomplete clears
+    `completed_at` and moves out of the done column to the existing fallback column, then
+    runs the transition chain for the destination. Offline Yjs edits setting/clearing
+    `completedAt` invoke the same `runTaskCompleted`/`runTaskUncompleted` logic.
+  - `autoCompleteOnDropToDone`: when enabled, entering the resolved done column sets
+    `completed_at` (and records `task_completed` + run); already-completed tasks are
+    untouched, so auto-move and auto-complete cannot loop.
+  - On-create: `TaskService.createTask` and Yjs task creation accept optional
+    `fieldValues` (validated like `/tasks/:id/fields`). Default field ids receive
+    deterministic type defaults when no value was supplied: `checkbox=false`, `number=0`,
+    `multi_select=[]`, `select=first option id`; `text`/`date`/`link`/`person` have no
+    implicit value (null). Assignee modes: `none` preserves existing create behavior
+    (explicit assignees or `[actor]`, including the own-only self assignment); `author`
+    ensures `created_by` is in assignees; `specific` uses the configured workspace member
+    as the default assignee and ensures it is present when explicit assignees were sent
+    (preserving own-only self visibility regardless of `onCreateAssigneeMode`).
+    Configured automation actions produce `on_create_defaults`/`on_create_assignee` runs.
+- **Required fields**: the board settings `on_create_required_field_ids` list is enforced
+  on create (after defaults and supplied values, any still-missing/null value returns
+  `400 invalid_input` and rolls back the task creation) and on clearing: task field
+  PATCH/PUT (`PUT` missing a previously filled required field, or explicit `null`) returns
+  `invalid_input`. On the Yjs path `normalizeTaskFieldValues` reverts clears of required
+  fields to the saved value before persisting, and `syncTaskFieldValues` keeps the saved
+  row if a document omits or nulls a required value; new Yjs task creation missing a
+  required field is rejected with `applied: false, reason: "required_fields_missing"` and
+  rolled back. No task data is deleted. `project_field_settings.required` remains a
+  separate display/form flag and is not merged into board required fields.
+- **Transfer/handoff**: a transfer rule triggered on entering a source column keeps the
+  same task id and `task:<id>` document, allocates a new `human_id` from the target
+  project's `project_task_counters`, moves `project_id`/`column_id`, resets the task
+  `parent_id` and detaches in-project children, appends position in the target column,
+  applies add/remove assignees, removes task field values for fields not enabled on the
+  target board, and writes the rule's validated `fieldValues` to the target board. The
+  run is inserted under the source project **before** the `project_id` update (satisfying
+  the v9 task-project trigger); the activity event is recorded under the target project
+  with `projectId`/`humanId`/`status`/`parentId`/`assignees`/`fieldValues` changes and the
+  acting user id. If a non-null actor cannot view the target project (including an
+  `own_only` target role where the actor is not assigned after transfer),
+  the transfer is skipped safely with a `skipped` run
+  `{reason: "target_project_inaccessible"}` (no system privilege bypass and no data
+  disclosure); system/sweep actions with `actor_id = null` are allowed and audited with a
+  null actor. Removed assignees and transferred tasks trigger sync revocations
+  (`revokeUserOnTask`/`revokeTask` for task documents); target task fields are hydrated
+  into the Yjs document and `project_id`/`human_id` canonical fields are updated.
+- **Yjs/offline integration**: `SyncMaterializer.applyTask` invokes the engine inside the
+  persistence transaction for task creation, completion changes and column transitions
+  (gateway passes the connection user as `automationActorId`). When automation changes
+  occur, the gateway hydrates the merged Yjs task document from the read model and
+  `SqliteSyncPersistence.saveWithCallback` stores the updated state atomically; direct
+  `SyncMaterializer.materializeDocument(Uint8Array)` calls also hydrate and upsert the
+  canonical normalized Yjs state into `yjs_documents` inside the same transaction whenever
+  `automationsApplied` is true; connected clients receive the diff and later `rebuildAll`
+  sees the automated state without re-executing rules. `task:<id>` is updated by REST `syncDocumentFromReadModel` after
+  hooks (creating the snapshot with `createIfMissing: true` on task updates, completion,
+  archive, automation side effects and auto-archive sweeps so REST changes survive
+  `rebuildAll` even when no prior Yjs snapshot existed); transfer also syncs detached
+  child task documents with `createIfMissing: true`.
+- **Auto-archive sweep**: `AutomationEngine.sweepAutoArchive(now)` /
+  `AutomationsService.runScheduledAutomations(now)` scans team projects with
+  `auto_archive_completed=1`, archiving completed, non-archived tasks when
+  `completed_at + auto_archive_delay_days*24h <= now` (exact boundary inclusive; one ms
+  earlier is not archived), writes an applied run keyed `archive:<completedAt>`, records
+  `task_archived` with null actor, and the service syncs the task Yjs snapshot so the
+  state survives rebuild. Re-running is idempotent (run key/archived state). Only
+  `apps/server/src/index.ts` starts a periodic 60s timer; it is `unref()`'d and not
+  created by `createApp`, so tests leave no timers.
+- **Runs endpoint**: `GET /api/projects/:projectId/automations/runs` (requires
+  `view_project`, team project; hidden/foreign projects → 404 `project_not_found`;
+  `own_only` callers see only runs for tasks currently assigned to them) accepts
+  optional `taskId`, `ruleKind` (`board_settings|transfer_rule|on_drop_rule`), `status`
+  (`applied|skipped|failed`), `limit` (default 50, max 100) and `offset`; invalid values
+  return `400 invalid_input`. Response: `{ runs: AutomationRunDto[], total, limit, offset }`
+  ordered by `created_at ASC, rowid ASC`. `AutomationRunDto` fields match D36
+  (`id`, `workspaceId`, `projectId`, `idempotencyKey`, `ruleKind`, `ruleId`, `taskId`,
+  `actorId`, `status`, `result`, `createdAt`). Shared exports add
+  `AutomationRunListResponse`, `AutomationRunListFilter`,
+  `AUTOMATION_RUNS_DEFAULT_LIMIT`, `AUTOMATION_RUNS_MAX_LIMIT`; `CreateTaskRequest` adds
+  optional `fieldValues`.
+- **Permissions**: all existing management endpoints keep `manage_automations`; the engine
+  runs only after an accepted task mutation by a user with `edit_tasks` (or the server sync
+  materializer authorized through the same ACL), so `own_only` never bypasses task
+  visibility; rule-config permissions are unchanged (`member`/`viewer` cannot manage
+  rules).
+
+## D38: Phase 2.6 — Notes, wiki links, `note:<id>` sync and backlinks
+
+- **Migration v11**: adds `notes` (`id`, `workspace_id` FK cascade, nullable
+  `project_id` FK to `projects(id)` `ON DELETE SET NULL`, `title`, `body`, `pinned` 0/1,
+  `created_by` FK restrict, `created_at`, `updated_at`, `archived_at`; triggers reject a
+  `project_id` from another workspace) and `note_links` (`source_note_id` FK cascade,
+  `workspace_id` FK cascade, `target_kind` CHECK `note|task|project`, polymorphic
+  `target_id`, `raw`, nullable `label`, `position`, `created_at`, PK
+  `(source_note_id, target_kind, target_id)`; indexes by target and source/position).
+  Deleting a note cascades its outgoing links; `AFTER DELETE` triggers on `notes`,
+  `tasks` and `projects` remove incoming links for the polymorphic target. Deleting a
+  project keeps its notes as standalone workspace notes (`project_id -> NULL`) and
+  refreshes their Yjs snapshots; deleting a workspace cascades notes and links.
+  Deleting a team/project/workspace member or archived project still revokes sync
+  connections through the existing `SyncAccessRevoker` (note connections carry their
+  project id, so `revokeProject`/`revokeUserInProject` also close project notes);
+  explicit `revokeNote(noteId)` handles note scope changes and deletion.
+- **Wiki links (D16)**: shared pure `parseNoteWikiLinks(body)` recognizes, in order of
+  determinism: explicit `[[note:<id>]]`, `[[task:<id>]]`, `[[project:<id>]]`
+  (prefix case-insensitive, id trimmed), human task refs `[[KAN-42]]` -> parsed kind
+  `task_ref` normalized uppercase, and bare titles `[[Note title]]` -> parsed kind
+  `note_title` (whitespace collapsed, matched case-insensitively via
+  `noteTitleMatchKey`). Optional labels `[[target|label]]` are kept trimmed (`null` when
+  empty). Links across newlines, empty targets and invalid explicit targets are ignored
+  or returned as `unresolved`; `\[[` (odd number of backslashes) escapes a link. Results
+  are deduplicated by normalized kind+target, keeping first position/raw/label.
+  Resolution: explicit note/task/project links resolve to existing rows in the same
+  workspace; `task_ref` resolves via `tasks.human_id COLLATE NOCASE` to the task id;
+  `note_title` resolves to a non-archived note in the source note's scope (same project
+  for project notes, standalone notes for workspace notes), excluding itself, and only
+  when exactly one note matches that normalized title (ambiguous => unresolved).
+  Unresolved links never fail saves. Only resolved links are persisted in `note_links`
+  (unresolved links are not stored), so every link row points at a real same-workspace
+  target and maps 1:1 to `NoteLinkDto` (`sourceNoteId`, `workspaceId`, `targetKind`,
+  `targetId`, `raw`, `label`, `position`, `createdAt`). Links are recalculated in the
+  same transaction on note create/update/materialize; title or scope changes recalc the
+  workspace's notes, delete/project/task triggers clear dangling links, and `rebuildAll`
+  runs a second pass (`recalculateAllNoteLinks`) after every document is applied so
+  cross-note title/id links resolve regardless of document order.
+- **REST contract**: `GET/POST /api/workspaces/:workspaceId/notes` (team workspace notes
+  visible to the caller: standalone notes plus notes of projects the caller can view;
+  optional `projectId` filter narrows to one accessible, non-archived project; POST
+  creates a standalone note), `GET/POST /api/projects/:projectId/notes` (project notes;
+  `view_project` to read, `edit_tasks`/`manage_board` to create), `GET/PATCH/DELETE
+/api/notes/:id` (`PATCH` accepts `title`, `body`, `pinned`, `projectId` string/null to
+  move between project and standalone), `GET /api/notes/:id/links` (visible outgoing
+  links) and `GET /api/notes/:id/backlinks`, plus `GET /api/tasks/:taskId/backlinks` and
+  `GET /api/projects/:projectId/backlinks`. List query supports `q`/`search` (trimmed,
+  max 200), `pinned` (`true|false|1|0`), `limit` (default 50, max 100), `offset`; lists
+  return `{ notes, total, limit, offset }` sorted `pinned DESC, updated_at DESC, id ASC`,
+  excluding archived notes; search is case-insensitive substring over `title`/`body`
+  (Unicode/Cyrillic-safe). Single/created responses use `{ note }`, link endpoints
+  `{ links }`, delete returns `{ ok: true }`. `archived_at` is synced from Yjs but not
+  exposed as a REST archive endpoint. Literal invalid input -> `400 invalid_input`;
+  missing/foreign note or project -> `404 note_not_found`/`project_not_found`/
+  `task_not_found`; personal workspaces -> `400 workspace_not_team`; workspace endpoints
+  follow existing route conventions (missing/foreign workspace `404`, non-member `403`).
+- **Permissions**: personal workspaces reject notes (`workspace_not_team`). Project note
+  read follows project visibility (`view_project`), including `own_only` roles for read;
+  write/delete requires `!ownOnly` plus project `edit_tasks` or `manage_board` (notes are
+  shared project content, not task-owned, so `own_only` members are read-only on project
+  notes). Standalone workspace note read is allowed for every team workspace member;
+  write/delete requires the creator or a workspace `owner`/`admin`. Moving a note to a
+  project requires destination write permission; moving a project note to standalone
+  requires only source write permission in the same workspace (cross-workspace moves are
+  rejected with `project_not_found`). Archived projects hide their notes (`404` REST,
+  `document_not_found` sync). Outgoing links, backlinks and lists only return rows whose
+  source/target notes, tasks or projects the caller can read.
+- **`note:<id>` Yjs form**: canonical document is `Y.Map("meta")` with camelCase keys
+  `workspaceId`, `projectId` (nullable), `title`, `pinned` (boolean), `createdBy`,
+  `createdAt`, `updatedAt`, `archivedAt` (nullable) plus `Y.Text("body")` for the body
+  (chosen over a meta scalar so the 2.7 editor gets CRDT merging). `workspaceId`,
+  `createdBy`, `createdAt` and `id` (when present) are immutable: the gateway rejects
+  transitions that change them before applying updates (`isNoteImmutableFieldsTransitionAllowed`)
+  and normalization restores canonical values on persistence; `applyNote` never
+  overwrites workspace/creator/created-at on update. `hydrateDocument` fills meta/body
+  from the read model (including REST snapshots), `syncDocumentFromReadModel` supports
+  notes (`createIfMissing: true` on REST create/update, deletion removes the snapshot),
+  `mergeRestChangesIntoDoc` merges REST meta scalars and body (if the WS baseline body
+  matches the current WS body, REST body replaces it; concurrent WS body edits win).
+  Materialization upserts `notes` and recalculates `note_links` in the same transaction;
+  changing `projectId` returns `noteProjectChanged` so the gateway calls `revokeNote` and
+  connected clients re-authorize. `rebuildDocument`/`rebuildAll` replay stored note
+  documents; `rebuildAll` orders notes after workspaces/projects/tasks, skips link
+  recalculation during the first pass and recalculates all links in a second pass before
+  commit. ACL: missing note/foreign non-member/project-invisible/archived project ->
+  `document_not_found`; personal workspace -> `workspace_not_team`; viewers and `own_only`
+  project members connect read-only; standalone note writers are creator/workspace admin.
+- **Shared exports**: `packages/shared/src/notes.ts` adds `NoteDto`, `NoteListResponse`,
+  `NoteResponse`, `NoteLinkDto`, `NoteLinksResponse`, `CreateNoteRequest`,
+  `UpdateNoteRequest`, `ParsedNoteWikiLink`, `validateNoteTitle`, `validateNoteBody`,
+  `validateNotePinned`, `validateNoteSearch`, `validateNoteId`,
+  `validateNoteLinkTargetKind`, `parseNoteWikiLinks`, `noteTitleMatchKey`, limit
+  constants and `NOTE_LINK_TARGET_KINDS`.
+
+## D39: Phase 2.8 — Places, task locations and geocoder/map proxy
+
+- **Storage (schema v12, forward-only)**: `places` table is team-workspace scoped:
+  `id`, `workspace_id` (FK workspaces ON DELETE CASCADE), `name` (trimmed, 1..200),
+  `address` (nullable, <=500), `lat`/`lon` (nullable REAL, CHECK ranges [-90, 90] /
+  [-180, 180], pair CHECK both-or-neither), `created_by` (FK users RESTRICT),
+  `created_at`, `updated_at`, UNIQUE `(workspace_id, id)`. Indexes on `workspace_id`,
+  `(workspace_id, created_at, id)` and `created_by`. `tasks` gains nullable `place_id`
+  (FK `places(id) ON DELETE SET NULL`), `address` (nullable, <=500), `latitude` (REAL,
+  [-90, 90]) and `longitude` (REAL, [-180, 180]) with SQLite column CHECKs plus
+  triggers enforcing same-workspace place references and the latitude/longitude
+  pair on INSERT/UPDATE (ALTER TABLE cannot add a composite FK, matching the notes
+  approach). Places live in SQLite/REST, not in `workspace:<id>` Yjs docs; new team
+  members immediately see the same places and referenced tasks.
+- **Validation (shared)**: `packages/shared/src/places.ts` adds `PlaceDto` (`lat`/`lon`),
+  `CreatePlaceRequest`, `UpdatePlaceRequest`, `PlaceListResponse`, `PlaceResponse`,
+  `PlaceTasksResponse`, `MapsConfigDto`, `GeocodeResultDto` (`name`, `address`, `lat`,
+  `lon`), `GeocodeSearchResponse`, `GeocodeReverseResponse`, and validators
+  `validatePlaceName`, `validatePlaceAddress`, `validateLatitude`,
+  `validateLongitude`, `validatePlaceId`, `validateCoordinatePair`,
+  `validatePlaceCoordinates`, `validateGeocodeQuery`, `validateGeocodeLimit`,
+  `validateGeocodeLatitude`, `validateGeocodeLongitude`. `Task`/`CreateTaskRequest`/
+  `UpdateTaskRequest` gain optional `placeId`, `address`, `latitude`, `longitude`
+  (optional so existing web literals stay valid); task validators
+  `validateTaskPlaceId`, `validateTaskAddress`, `validateTaskCoordinates` treat
+  empty/null as cleared and require latitude+longitude together. Latitudes must be
+  finite in [-90, 90], longitudes finite in [-180, 180], address <=500 chars.
+- **REST contract**: `GET/POST /api/workspaces/:workspaceId/places` (team-only list
+  `{ places, total, limit, offset }` sorted `name COLLATE NOCASE, created_at, id`
+  with `limit` default 50 max 100 and `offset`; POST returns `{ place }` 201),
+  `GET/PATCH/DELETE /api/places/:id` (`{ place }`, delete `{ ok: true }`),
+  `GET /api/places/:id/tasks` returns `{ tasks, total, limit, offset }` of visible,
+  non-archived tasks in non-archived projects (`place_id` match) using the same
+  project visibility and `own_only` assignment rules as task lists; absent/foreign
+  place -> `404 place_not_found`, missing workspace -> `404 workspace_not_found`,
+  non-member on an existing team workspace -> `403 forbidden`, personal workspace ->
+  `400 workspace_not_team`. Any team member may list/read/create places; update and
+  delete require the place creator or a workspace `owner`/`admin` (`403 forbidden`
+  otherwise). Tasks accept `placeId` (must exist in the same workspace; otherwise
+  `404 place_not_found`), ad-hoc `address`, `latitude`/`longitude` in create/patch
+  and task DTOs; invalid input -> `400 invalid_input`; changes are recorded in task
+  activity (`placeId`, `address`, `latitude`, `longitude`). Task lists and saved
+  view filters accept optional `placeId`/`place`. Deleting a place relies on
+  `ON DELETE SET NULL`, bumps linked tasks' `updated_at`, and re-syncs each affected
+  `task:<id>` snapshot so connected clients observe the cleared reference.
+- **Map/geocoder proxy contract**: `GET /api/maps/config` (authenticated) returns
+  `{ enabled, geocoderEnabled, tilesUrl }` (`tilesUrl` is `null` while maps are
+  disabled; no URLs with secrets are exposed); unauthenticated requests -> `401`.
+  `GET /api/geocode/search?q=&limit=` returns `{ results: GeocodeResultDto[] }`;
+  `GET /api/geocode/reverse?lat=&lon=` returns `{ result: GeocodeResultDto | null }`.
+  All require authentication. Validation: trimmed non-empty `q` <=200, `limit`
+  integer 1..20 (default 5), `lat`/`lon` numeric in range; invalid input ->
+  `400 invalid_input`. Provider disabled -> `503 maps_disabled`. Upstream
+  errors (non-2xx, timeout, oversized body >1 MB, malformed JSON/shape) ->
+  `502 geocoder_unavailable` with only `{ error }`, never internal URLs or provider
+  details. Browser clients never call the geocoder directly.
+- **Geocoder config (env, opt-in)**: `KANSET_GEOCODER_URL` (http/https base URL),
+  `KANSET_MAP_TILES_URL` (http/https, may contain `{z}/{x}/{y}` placeholders),
+  `KANSET_GEOCODER_PROVIDER` (`photon` default or `nominatim`),
+  `KANSET_MAPS_ENABLED` (explicit boolean override; default is enabled only when
+  either URL is set, so maps/geocoder are off by default for privacy),
+  `KANSET_GEOCODER_TIMEOUT_MS` (default 4000, range 100..30000),
+  `KANSET_GEOCODER_CACHE_TTL_MS` (default 300000; 0 disables cache),
+  `KANSET_GEOCODER_CACHE_MAX_ENTRIES` (default 200). `geocoderEnabled` is true
+  only when maps are enabled and `KANSET_GEOCODER_URL` is set. Invalid values throw
+  at startup. The proxy sends `Accept: application/json` and a `KanSet/<version>`
+  User-Agent, uses `globalThis.fetch` with `AbortController`, bounds response size,
+  normalizes Photon GeoJSON features (lon/lat order) and Nominatim JSON
+  (`jsonv2` search/reverse) into `GeocodeResultDto`, and keeps an in-memory TTL
+  cache keyed by provider+query+limit (or lat/lon) with simple LRU eviction.
+  Photon URLs are built as `<base>/api/?q=...` (search) and `<base>/reverse?...`
+  (reverse), accepting a base ending in `/api`; Nominatim uses `<base>/search` and
+  `<base>/reverse`.
+- **`task:<id>` Yjs form and sync**: canonical camelCase `fields` keys gain
+  `placeId` (nullable; alias `place_id`), `address` (nullable), `latitude`
+  (nullable number; alias `lat`), `longitude` (nullable number; alias `lon`).
+  `hydrateTask` writes all four keys from the read model even when null (including
+  REST-created/updated snapshots); `mergeRestChangesIntoDoc` merges them as REST
+  scalars; `applyTask` accepts them on insert/update and rebuild, normalizing an
+  unknown/foreign `placeId` to `null`, invalid address/coordinates to safe values,
+  and incomplete coordinate pairs to ignored/null so FK/CHECK constraints never
+  fail a rebuild. Deleting `placeId`/`address`/`latitude`/`longitude` via Yjs
+  `fields.delete()` restores the saved SQLite value in `normalizeTaskLocationFields`
+  (explicit clearing uses `null`), keeping the live doc, persisted snapshot and
+  `rebuildAll` consistent. `deletePlace` triggers FK `SET NULL` and snapshot sync as
+  above. Shared `packages/shared` exports all new place/geocoder types and validators.
+
+## D40: Phase 2.10 — Calendar and ICS (server side)
+
+- **Storage (schema v13, forward-only)**: `calendar_feed_tokens` stores `id`,
+  `user_id` (FK users ON DELETE CASCADE), `label` (nullable, trimmed 1..200 in app),
+  `token_hash` (UNIQUE SHA-256 hex; plaintext is never stored), `created_at`,
+  `revoked_at` (nullable) and `last_used_at` (nullable). Indexes on `user_id` and
+  `(user_id, created_at, id)`. `calendar_subscriptions` stores `id`, `user_id` (FK
+  users ON DELETE CASCADE), `name` (1..200), `url` (1..2000), `color` (nullable
+  <=32), `enabled` (0/1, default 1), `created_at`, `updated_at`, with UNIQUE
+  `(user_id, url)` and indexes on `user_id` and `(user_id, created_at, id)`.
+  Subscriptions are per-user (not workspace-scoped): external calendars belong to
+  the personal account and are never shared with workspace members. Active feed
+  tokens and subscriptions are limited to 20 per user (`409
+feed_token_limit_reached` / `409 subscription_limit_reached`); duplicate feed URLs
+  per user return `409 subscription_url_taken`.
+- **Feed tokens REST**: `GET /api/calendar/feed-tokens` (auth) returns
+  `{ tokens: CalendarFeedTokenDto[] }` newest first; `POST /api/calendar/feed-tokens`
+  (auth, `{ label? }`) returns `201 { token, plaintext, feedUrl }` where `plaintext`
+  is the only time the opaque token is exposed and `feedUrl` is
+  `/api/calendar/feed/<token>.ics`; `DELETE /api/calendar/feed-tokens/:id` (auth,
+  own only) sets `revoked_at` idempotently and returns `{ token }`; foreign or
+  missing ids return `404 feed_token_not_found`. Tokens are generated with
+  `randomBytes(32).toString("base64url")`, stored as SHA-256 hex, and DTOs never
+  include plaintext or the hash. `last_used_at` is updated on each successful public
+  fetch.
+- **Public ICS feed**: `GET /api/calendar/feed/:fileName` (alias
+  `GET /api/calendar/feeds/:fileName`) requires no session. `fileName` must be
+  `<token>.ics` with a token of 16..200 base64url characters; the token hash is
+  looked up with `revoked_at IS NULL`. Unknown, malformed or revoked tokens return
+  `404 { error: "feed_not_found" }`; valid tokens return `200` with
+  `Content-Type: text/calendar; charset=utf-8`, `Cache-Control: no-store`,
+  `X-Content-Type-Options: nosniff`. No CORS headers are added. `?includeArchived=1`
+  (or `true`) includes archived tasks/projects; other values return `400
+invalid_input`. **Task inclusion rule**: all team-workspace tasks with a non-null
+  `due_date` that the token owner may view under `resolveProjectPermissions`
+  (`view_project`, respecting `own_only`: assigned via responsible user or
+  `task_assignees`); archived tasks and tasks in archived projects are excluded by
+  default; completed tasks are included; personal workspaces are never indexed
+  (their content is client-encrypted and absent from the server read model), so a
+  personal-only user receives a valid empty `VCALENDAR`.
+- **ICS semantics**: `UID` is `task:<id>@kanset`; `DTSTAMP` is the service clock;
+  `SUMMARY` is `<humanId> <title>`; `DESCRIPTION` joins the task description and a
+  `Project: <name>` line; `LOCATION` is the task address; `URL` is omitted. Time
+  interpretation: a date-only `dueDate` without `dueTime` becomes an all-day event
+  (`DTSTART;VALUE=DATE:<date>`, `DTEND;VALUE=DATE:<date+1day>`); a date-only
+  `dueDate` with `dueTime` or a full ISO `dueDate` becomes a timed UTC event
+  (`DTSTART`/`DTEND` in `YYYYMMDDTHHmmssZ`) with a 1-hour duration. The server does
+  not store per-user time zones, so all timed task events are emitted in UTC.
+  Text is escaped (`\\`, `\;`, `\,`, newlines to `\n`), physical lines are folded
+  at 75 octets without splitting UTF-8 code points (continuation starts with a
+  single space), and every line ends with CRLF.
+- **Subscriptions REST**: authenticated, own rows only (foreign/missing ids return
+  `404 subscription_not_found`). `GET /api/calendar/subscriptions` returns
+  `{ subscriptions }`; `POST` (`{ name, url, color?, enabled? }`) returns `201
+{ subscription }`; `PATCH /api/calendar/subscriptions/:id` updates provided
+  fields (changing `url` invalidates the in-memory cache entry) and returns
+  `{ subscription }`; `DELETE` returns `{ ok: true }`. Validation: trimmed name
+  1..200; URL http/https only, <=2000, valid, no embedded credentials; color
+  nullable <=32; enabled boolean. `enabled: false` keeps a subscription but skips
+  it in `/api/calendar/events`.
+- **External fetch safety (SSRF)**: subscriptions are fetched only server-side via
+  `safeFetchCalendar` (`apps/server/src/calendar/fetcher.ts`). Hostnames must be
+  multi-label public names: `localhost`, `*.localhost`, `*.local`, `*.internal`,
+  `metadata`, `metadata.google.internal` and single-label names are rejected.
+  Every hop resolves DNS with `lookup(all: true)` and rejects if any address is
+  non-public: loopback, RFC1918 private, CGNAT `100.64/10`, link-local
+  `169.254/16` (including cloud metadata `169.254.169.254`), `0/8`, documentation,
+  multicast/reserved IPv4, IPv6 `::`, `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`,
+  `2001:db8::/32`, IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96` and 6to4
+  `2002::/16` embedded IPv4. Redirects use `redirect: "manual"` and are
+  re-validated per hop (including protocol, DNS resolution and IP checks, max 5
+  hops). Each request has a 5 s overall timeout via `AbortController`, an
+  `Accept: text/calendar` and `KanSet/<version>` User-Agent, and a 2 MB response
+  cap enforced on `Content-Length` and while streaming the body. All failures are
+  reduced to `CalendarFetchError` codes without upstream URLs or bodies; the manual
+  refresh endpoint maps them to `502 { error: "calendar_fetch_failed" }`. Fetch and
+  DNS lookup implementations are injectable (`CalendarFetchOptions`: `fetchImpl`,
+  `lookupImpl`, `timeoutMs`, `maxBytes`, `maxRedirects`) via `createApp` options
+  `calendarFetch`, so tests never touch the network.
+- **Parsing and caching**: `parseICS` unfolds lines, splits content lines
+  (ignoring malformed ones), unescapes text, skips `VALARM` properties, and reads
+  `UID`, `SUMMARY`, `DESCRIPTION`, `LOCATION`, `URL`, `DTSTART`, `DTEND`,
+  `DURATION`, handling multiple `VEVENT`s, all-day (`VALUE=DATE`, exclusive
+  `DTEND`), timed UTC/floating values and `DURATION`; `TZID` parameters are not
+  converted (treated as UTC, matching the rest of the server). Missing `DTEND`
+  defaults to +1 day (all-day) or +1 hour (timed); missing `SUMMARY` becomes
+  `Untitled`; events without a valid `DTSTART` are skipped. Parsed external events
+  are cached in memory per subscription id with the stored URL and a 10-minute TTL
+  (`CALENDAR_CACHE_TTL_MS`); `refresh=1` on `/api/calendar/events` or `POST
+/api/calendar/subscriptions/:id/refresh` forces a refetch.
+- **Events REST**: `GET /api/calendar/events?from=&to=&workspaceId=&projectIds=&includeArchived=&refresh=`
+  (auth) returns `{ events, from, to, warnings }`. `from`/`to` accept `YYYY-MM-DD`
+  or ISO datetime with `Z`/offset; omitted values default to 30 days before and
+  60 days after the service clock (date-only); date-only `to` is inclusive (range
+  end is the next UTC midnight); invalid formats or an empty/reversed range return
+  `400 invalid_input`. `workspaceId` must be a team workspace the caller belongs
+  to, otherwise `404 workspace_not_found` (no existence leak); `projectIds` is a
+  comma-separated list (max 50). Task events use the same visibility and archive
+  rules as the feed: `id: task:<id>`, `kind: "task"`, title `<humanId> <title>`,
+  `taskId`/`projectId`/`workspaceId`, project color, task description and address,
+  all-day/timed UTC with a 1-hour timed end. External events use `id:
+external:<subscriptionId>:<uid|index>`, `kind: "external"`, subscription id and
+  color, and event URL; they are filtered by range overlap. A failing or invalid
+  external subscription never fails the response: the affected subscription
+  contributes no events and a warning `{ subscriptionId, code: "fetch_failed" |
+"invalid_feed" }`, while tasks and other subscriptions are still returned.
+  Events are sorted by `start` then `id`. `POST
+/api/calendar/subscriptions/:id/refresh` returns `{ subscriptionId, events }` for
+  the subscription's full parsed feed or `502 calendar_fetch_failed`.
+- **Shared exports and DI**: `packages/shared/src/calendar.ts` adds
+  `CalendarFeedTokenDto`, `CreateCalendarFeedTokenRequest`,
+  `CreateCalendarFeedTokenResponse`, `CalendarFeedTokenListResponse`,
+  `CalendarSubscriptionDto`, `CalendarSubscriptionListResponse`,
+  `CalendarSubscriptionResponse`, `CalendarSubscriptionRefreshResponse`,
+  `CalendarEventDto`, `CalendarSubscriptionWarningDto`, `CalendarEventsResponse`,
+  limit constants (`CALENDAR_FEED_TOKENS_MAX_PER_USER`,
+  `CALENDAR_SUBSCRIPTIONS_MAX_PER_USER`, length limits, default range days) and
+  validators (`validateCalendarFeedTokenLabel`, `validateCalendarSubscriptionName`,
+  `validateCalendarSubscriptionUrl`, `validateCalendarSubscriptionColor`,
+  `validateCalendarSubscriptionEnabled`, `validateCalendarWorkspaceId`,
+  `validateCalendarProjectIds`, `validateCalendarFrom`, `validateCalendarTo`).
+  `createApp` wires `CalendarService`/`registerCalendarRoutes` with the injected
+  clock and fetch/DNS options. No web UI is added in this phase (2.11).
+
+## D41: Phase 2.12 — Notifications, reminders and opt-in email (server side)
+
+- **Storage (schema v14, forward-only)**: `notification_preferences` is keyed by
+  `user_id` (PK, FK users `ON DELETE CASCADE`) with eight 0/1 flags defaulting to `0`
+  (`in_app_assignment`, `email_assignment`, `in_app_mention`, `email_mention`,
+  `in_app_comment`, `email_comment`, `in_app_due_reminder`, `email_due_reminder`),
+  `due_reminder_before_minutes` default `60` with CHECK `0..43200`, and `updated_at`.
+  `notifications` stores `id`, `user_id` (FK cascade), nullable `workspace_id`
+  (FK workspaces cascade), `project_id` (FK projects `SET NULL`), `task_id` /
+  `comment_id` (FK `SET NULL`), `actor_id` (FK users `SET NULL`), `kind` CHECK
+  `assignment|mention|comment|due_reminder`, `title` (1..500), `body` (<=5000),
+  `data` JSON text default `{}`, `in_app` 0/1 default `1`, `dedupe_key` UNIQUE,
+  `read_at`, `email_status` (`pending|sending|sent|failed|skipped`), `email_sent_at`,
+  `email_error`, `created_at`, with indexes on `(user_id, created_at DESC, id DESC)`,
+  `(user_id, in_app, read_at)` and pending email rows. `task_due_reminders` stores
+  `(id, task_id FK cascade, user_id FK cascade, reminder_kind before|at,
+due_occurrence, sent_at)` with UNIQUE
+  `(user_id, task_id, reminder_kind, due_occurrence)`, giving a durable
+  reminder idempotency record beside `notifications.dedupe_key`. Personal workspaces
+  are never notified (events are generated only for team-workspace projects/tasks
+  whose read model is server-visible).
+- **Opt-in by default**: every per-user and per-event channel flag is off until the
+  user enables it; a missing `notification_preferences` row behaves as all-off with
+  60-minute lead time. `GET /api/me/notifications/preferences` returns defaults
+  without writing a row; `PUT` replaces with defaults plus provided fields and
+  `PATCH` merges into the existing preferences (lazy insert/upsert on first write).
+  Flags require strict JSON booleans and `dueReminderBeforeMinutes` a strict
+  integer `0..43200`; other shapes return `400 invalid_input`. All `/api/me/notifications*`
+  routes require auth and touch only the caller's rows.
+- **Event/channel matrix**: `assignment` -> `in_app_assignment`/`email_assignment`;
+  `mention` -> `in_app_mention`/`email_mention`; `comment` ->
+  `in_app_comment`/`email_comment`; `due_reminder` (both `before` and `at`) ->
+  `in_app_due_reminder`/`email_due_reminder`. A notification row is created when at
+  least one enabled channel can deliver it; `in_app=1` makes it visible in the
+  in-app feed, while `in_app=0` (email-only) rows are hidden from the feed and
+  unread counts but still queued for SMTP. If the email flag is on while SMTP is not
+  configured, delivery is skipped (`email_status='skipped'` for in-app rows; an
+  email-only row is not created).
+- **Recipients**: assignment notifies newly added assignees/responsible users except
+  the actor (REST create/update including board moves and automation-added assignees
+  on-create/on-drop/transfer, plus live Yjs `applyTask` diffs). Comments notify
+  valid mentioned workspace members (existing active users, not the author, invalid
+  or non-member mentions ignored) for `mention`, and then notify task assignees,
+  responsible and `created_by` except the author and anyone already notified via
+  `mention` for that comment; both are generated for REST comments and new Yjs
+  comment inserts. Due reminders notify assignees and responsible users only, with
+  a preferences row enabling at least one due channel.
+- **Dedupe/idempotency**: `dedupe_key` is unique and inserted with `INSERT OR IGNORE`:
+  assignment uses `assignment:<taskId>:<userId>:<occurrence>` (create / REST
+  activity id / Yjs transition checksum), mention uses
+  `mention:<commentId>:<userId>`, comment uses `comment:<commentId>:<userId>`, and
+  due reminders use `due_reminder:<taskId>:<userId>:<kind>:<dueOccurrence>`. Yjs
+  `applyTask` diffs current against persisted assignees/responsibility, so replaying
+  the same state does not re-notify; comment inserts only notify on the insert
+  branch. `rebuildAll`/`rebuildDocument` pass `skipNotifications: true` (besides
+  `skipAutomations`) so replaying stored Yjs documents never creates notifications.
+- **Due reminder semantics (UTC, matching D40)**: the due instant for a full ISO
+  `dueDate` is the parsed UTC instant; for date-only `dueDate` + `dueTime` it is
+  `Date.UTC(date, time)`; an all-day task (date-only, no `dueTime`) is due at
+  `00:00:00Z` of the due date (the D40 all-day start). `runScheduledNotifications(now)`
+  scans non-archived, non-completed tasks in non-archived team projects with a due
+  date. For each recipient with lead `N`, the `before` reminder is due when
+  `N > 0` and `now >= due - N minutes`; the `at` reminder is due when `now >= due`
+  (exact boundaries inclusive; overdue sweeps catch up both). Changing the due
+  time/date changes `dueOccurrence`, creating a new reminder series while old rows
+  remain; repeated sweeps are no-ops. Completed/archived tasks and archived projects
+  are ignored. Only `apps/server/src/index.ts` starts a 60s unref timer calling the
+  sweep; `createApp` creates no timer.
+- **SMTP/email outbox**: `mailer.ts` defines `Mailer` (`enabled`, `send`) with
+  `SmtpMailer` lazily loading `nodemailer` (`createTransport`) and
+  `DisabledMailer`. Config comes from `SMTP_HOST`, `SMTP_PORT` (default 587,
+  `1..65535`), `SMTP_SECURE` (boolean default false), `SMTP_USER` + `SMTP_PASS`
+  (both or neither), `SMTP_FROM`; SMTP is disabled when host or from is absent, and
+  invalid values throw at startup. Notification writes enqueue `email_status='pending'`
+  inside the same synchronous SQLite transaction/outbox; after commit a queued
+  microtask flush claims rows atomically (`pending -> sending`), sends plain-text
+  mail with a sanitized subject (no CR/LF), records `sent`/`email_sent_at` or
+  `failed`/`email_error` (credentials stripped, truncated), and never throws into or
+  rolls back the main action. No secrets are logged or returned; `createApp` accepts
+  an injected `mailer`/`notifications` service for tests, and the gateway accepts the
+  shared notification service for Yjs materialization.
+- **REST contract**: `GET/PUT/PATCH /api/me/notifications/preferences`;
+  `GET /api/me/notifications?unreadOnly=&limit=&offset=` (defaults 50/max 100,
+  unreadOnly boolean/`true|false|1|0`, returns `{ notifications, total, unreadCount }`
+  ordered `created_at DESC, id DESC` over `in_app=1`); `PATCH
+/api/me/notifications/:id` with `{ read: boolean }` (foreign/missing or hidden
+  rows -> `404 notification_not_found`); `POST /api/me/notifications/read-all`
+  returns `{ ok: true, unreadCount: 0 }`. `NotificationDto` exposes `id`, `kind`,
+  `title`, `body`, `data`, `readAt`, `createdAt`, `emailStatus`. Shared
+  `packages/shared/src/notifications.ts` adds the DTOs, constants and strict
+  validators (`validateNotificationPreferencesUpdate`, `validateNotificationListQuery`,
+  `validateNotificationEditRequest`, flag/kind/minutes validators). No web UI is
+  added in this phase (2.13).
+
+## D42: Phase 2.14 — Custom project wallpapers (upload, storage and delivery)
+
+- **Upload contract (raw binary)**: `POST /api/projects/:projectId/wallpaper` accepts a raw
+  image body with `Content-Type: image/png | image/jpeg | image/webp` (no multipart
+  dependency; the web client sends the `File`/`Blob` directly). Allowed MIME types, the
+  5 MiB limit, preset IDs, the `upload:<projectId>` marker and DTO/URL helpers live in
+  `packages/shared/src/projects.ts`. The server checks `Content-Length` before reading and
+  the actual byte length after reading (`413 wallpaper_too_large`), validates the MIME
+  against the PNG/JPEG/WebP magic bytes (`400 wallpaper_type_invalid`), and rejects SVG,
+  HTML and empty bodies. The response is `{ project, wallpaper: { url, mime, size,
+checksum, updatedAt } }` where `url` is `/api/projects/:id/wallpaper?v=<sha256>`.
+- **Storage (schema v15, forward-only)**: `project_wallpapers` is keyed by `project_id`
+  (PK, FK projects `ON DELETE CASCADE`) with `storage_key` (UNIQUE), sanitized `filename`,
+  `mime` CHECK (`image/png|image/jpeg|image/webp`), `size_bytes > 0`, SHA-256 `checksum`,
+  `uploaded_by` (FK users `ON DELETE SET NULL`), `created_at`, `updated_at`. Files live on
+  disk under `KANSET_WALLPAPERS_DIR` (default `wallpapers/` next to the database path);
+  `createApp` accepts `wallpapersDir` for test injection. File names are random UUIDs with
+  a MIME-derived extension (never user filenames), writes are temp-file + atomic rename,
+  and reads resolve only safe keys inside the directory (no path traversal).
+- **Background field and marker**: `projects.background` remains the string source of
+  truth: built-in preset ID (`aurora`, `sunset`, `ocean`, `forest`, `dusk`, `graphite`),
+  `upload:<projectId>` marker set only by wallpaper upload, or `null`. Shared
+  `validateProjectBackground` accepts presets and valid upload markers, while project
+  create/`PATCH` pass `{ allowUploadMarker: false }` so clients cannot forge
+  `upload:*`; invalid backgrounds return `400 invalid_input`.
+- **Permissions and visibility**: upload/delete require `manage_board`; GET requires
+  `view_project`. Hidden or foreign projects return `404 project_not_found` (GET/DELETE
+  without wallpaper → `404 wallpaper_not_found`). Visible projects in personal workspaces
+  return `400 workspace_not_team`. Upload/delete update `projects.background`/`updated_at`
+  and call `syncSnapshot("project:<id>", { createIfMissing: true })` on upload (and
+  `syncSnapshot("project:<id>")` on delete) so the Yjs project document carries the marker.
+- **Delivery and caching**: `GET /api/projects/:projectId/wallpaper` returns the stored
+  bytes with the stored `Content-Type`, `Content-Length`, `X-Content-Type-Options: nosniff`,
+  strong `ETag` (`"<checksum>"`), and `Cache-Control: private, no-cache`; only
+  `If-None-Match` returns `304` (`Last-Modified`/`If-Modified-Since` are omitted to avoid
+  1-second collisions on same-second replacement). The web adds `?v=<checksum>` for cache
+  busting (without a checksum the URL has no version) and renders uploaded wallpapers as a
+  CSS `background-image` with a theme-aware contrast overlay, falling back to the default
+  background on load error and respecting the local hide-wallpaper toggle.
+- **Cleanup**: replacing a wallpaper removes the previous file after commit; DELETE removes
+  the row/file and resets `projects.background` to `null`; `PATCH` changing background to a
+  preset/`null` deletes the stored wallpaper row and file after commit; project deletion
+  and workspace deletion remove stored files (missing files are ignored). The web
+  `WallpaperPanel` shows the upload section (client-side MIME/extension/size validation,
+  preview, confirm-before-delete), gated by `manage_board`.
+
+## D43: Phase 2.15 — PWA installability, update UX and UI polish
+
+- **Service worker lifecycle**: `buildServiceWorkerSource` in `apps/web/vite.config.ts` no
+  longer calls `self.skipWaiting()` unconditionally during `install`. It precaches the app
+  shell and keeps `clients.claim()` in `activate`, `/api` and `/sync` bypasses, offline
+  fallback and versioned cache cleanup, and only skips waiting when it receives a `message`
+  of `"SKIP_WAITING"` (string or `{ type: "SKIP_WAITING" }`).
+- **PWA logic (`apps/web/src/lib/pwa.ts`)**: `InstallPromptController` manages the deferred
+  `beforeinstallprompt` state machine (`unavailable` → `available` → `installed`), calls
+  `preventDefault()`, handles `prompt()`/`userChoice` outcomes and `appinstalled`, and stays
+  safe when the event is absent. `isStandalone` checks `standalone`, `fullscreen` and
+  `minimal-ui` display modes plus `navigator.standalone`; `isIosDevice` covers iPhone/iPad
+  and iPadOS desktop UA; `resolveInstallAffordance` picks the native prompt, an iOS hint or
+  nothing. `UpdateController` detects waiting/installing workers via `updatefound` and
+  `statechange`, activates updates by posting `SKIP_WAITING` and waiting for
+  `controllerchange` (then reloading), runs periodic/visibility-triggered
+  `registration.update()` checks, and tolerates missing service worker support and update
+  errors. `parseStartupView` validates `?view=my-tasks|calendar|notes|places|project`;
+  `MANIFEST_SHORTCUTS`/`validateManifestShortcuts` keep manifest shortcuts in sync.
+- **Runtime and UI**: `apps/web/src/lib/pwa-runtime.ts` is a small subscribe/snapshot store
+  initialized from `main.tsx`; service worker registration runs only in production via
+  `registerAppServiceWorker` and ignores unavailable `serviceWorker` or registration errors.
+  `manifest.webmanifest` adds shortcuts (Мои задачи, Календарь, Заметки) with existing
+  192/512 icons, `display_override: ["standalone", "minimal-ui"]` and
+  `prefer_related_applications: false`; `index.html` adds `viewport-fit=cover` and
+  `apple-mobile-web-app-status-bar-style`. The app applies the startup view, shows a single
+  update banner with «Обновить»/«Позже» and an offline banner (`aria-live`), and the sidebar
+  exposes «Установить приложение» only while an install affordance exists (with an
+  expandable hint on iOS replaced by native prompt when available). `styles.css` adds
+  safe-area insets, `:focus-visible` outlines and a `prefers-reduced-motion` override.
+- **Limitations**: no web push notifications, no native/App Store install flow, no runtime
+  dependencies (no `vite-plugin-pwa`); installability relies on the browser's
+  `beforeinstallprompt` event where supported and on manual Safari instructions on iOS.

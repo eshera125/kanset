@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   TASK_TITLE_MAX_LENGTH,
+  validateDueDate,
   validateParent,
   validateTaskTitle,
   type Checklist,
@@ -70,6 +71,46 @@ describe("validateTaskTitle", () => {
   it("rejects a title over the maximum length", () => {
     const title = "a".repeat(TASK_TITLE_MAX_LENGTH + 1);
     expect(validateTaskTitle(title)).toEqual({ ok: false, error: "title_too_long" });
+  });
+});
+
+describe("validateDueDate", () => {
+  it("accepts empty values, valid calendar dates, and valid ISO datetimes", () => {
+    expect(validateDueDate(undefined)).toEqual({ ok: true, value: null });
+    expect(validateDueDate(null)).toEqual({ ok: true, value: null });
+    expect(validateDueDate("   ")).toEqual({ ok: true, value: null });
+    expect(validateDueDate("2026-05-02")).toEqual({ ok: true, value: "2026-05-02" });
+    expect(validateDueDate("2024-02-29")).toEqual({ ok: true, value: "2024-02-29" });
+    expect(validateDueDate("2026-05-02T10:00:00Z")).toEqual({
+      ok: true,
+      value: "2026-05-02T10:00:00Z",
+    });
+    expect(validateDueDate("2024-02-29T23:59:59.123+02:00")).toEqual({
+      ok: true,
+      value: "2024-02-29T23:59:59.123+02:00",
+    });
+    expect(validateDueDate("2026-05-02T10:00Z")).toEqual({
+      ok: true,
+      value: "2026-05-02T10:00Z",
+    });
+  });
+
+  it("rejects nonexistent calendar dates and out-of-range times or offsets", () => {
+    for (const invalid of [
+      "2026-02-30",
+      "2025-02-29",
+      "2026-04-31",
+      "2026-02-30T10:00:00Z",
+      "2025-02-29T10:00:00Z",
+      "2026-04-31T10:00:00+02:00",
+      "2026-05-02T24:00:00Z",
+      "2026-05-02T10:60:00Z",
+      "2026-05-02T10:00:60Z",
+      "2026-05-02T10:00:00+24:00",
+      "2026-05-02T10:00:00+02:60",
+    ]) {
+      expect(validateDueDate(invalid)).toEqual({ ok: false, error: "due_date_invalid" });
+    }
   });
 });
 

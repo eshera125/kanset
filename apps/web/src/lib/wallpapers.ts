@@ -1,4 +1,13 @@
+import {
+  parseProjectWallpaperUploadMarker,
+  PROJECT_WALLPAPER_MAX_SIZE_BYTES,
+  PROJECT_WALLPAPER_MIME_TYPES,
+  projectWallpaperUrl,
+  type ProjectWallpaperMimeType,
+} from "@kanset/shared";
 import type { ResolvedTheme } from "./theme";
+
+export { projectWallpaperUrl };
 
 export interface WallpaperPreset {
   readonly id: string;
@@ -73,6 +82,126 @@ export const wallpaperBackground = (
     return undefined;
   }
   return theme === "light" ? preset.light : preset.dark;
+};
+
+export type WallpaperSelection =
+  | { readonly kind: "none" }
+  | { readonly kind: "preset"; readonly preset: WallpaperPreset }
+  | { readonly kind: "upload"; readonly projectId: string };
+
+export const resolveWallpaperSelection = (value: string | null | undefined): WallpaperSelection => {
+  const preset = findWallpaper(value);
+  if (preset) {
+    return { kind: "preset", preset };
+  }
+  const projectId = parseProjectWallpaperUploadMarker(value);
+  if (projectId) {
+    return { kind: "upload", projectId };
+  }
+  return { kind: "none" };
+};
+
+export const wallpaperUploadProjectId = (value: string | null | undefined): string | null =>
+  parseProjectWallpaperUploadMarker(value);
+
+export interface ResolveActiveUploadWallpaperUrlInput {
+  readonly projectId: string | null | undefined;
+  readonly background: string | null | undefined;
+  readonly checksum?: string | null;
+  readonly hideWallpaper?: boolean;
+}
+
+export const resolveActiveUploadWallpaperUrl = ({
+  projectId,
+  background,
+  checksum,
+  hideWallpaper = false,
+}: ResolveActiveUploadWallpaperUrlInput): string | null => {
+  if (hideWallpaper || !projectId) {
+    return null;
+  }
+  const selection = resolveWallpaperSelection(background);
+  if (selection.kind !== "upload" || selection.projectId !== projectId) {
+    return null;
+  }
+  return projectWallpaperUrl(selection.projectId, checksum ?? null);
+};
+
+export const wallpaperUploadBackground = (url: string, theme: ResolvedTheme = "dark"): string => {
+  const overlay = theme === "light" ? "rgba(248, 250, 252, 0.38)" : "rgba(15, 23, 42, 0.46)";
+  const safeUrl = url.replace(/"/g, "%22");
+  return `linear-gradient(${overlay}, ${overlay}), url("${safeUrl}")`;
+};
+
+const WALLPAPER_EXTENSION_MIMES: Record<string, ProjectWallpaperMimeType> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+};
+
+export type WallpaperFileValidationError =
+  "wallpaper_type_invalid" | "wallpaper_too_large" | "wallpaper_empty";
+
+export type WallpaperFileValidationResult =
+  | { readonly ok: true; readonly mime: ProjectWallpaperMimeType }
+  | { readonly ok: false; readonly error: WallpaperFileValidationError };
+
+export interface WallpaperFileLike {
+  readonly name?: string;
+  readonly type?: string;
+  readonly size: number;
+}
+
+const isAllowedMime = (value: string): value is ProjectWallpaperMimeType =>
+  (PROJECT_WALLPAPER_MIME_TYPES as readonly string[]).includes(value);
+
+export const validateWallpaperFile = (file: WallpaperFileLike): WallpaperFileValidationResult => {
+  const declared = (file.type ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  const extensionMatch = /\.([A-Za-z0-9]+)$/.exec(file.name ?? "");
+  const extension = extensionMatch?.[1]?.toLowerCase() ?? null;
+  const declaredMime =
+    declared.length > 0 && declared !== "application/octet-stream" ? declared : null;
+  if (declaredMime !== null && !isAllowedMime(declaredMime)) {
+    return { ok: false, error: "wallpaper_type_invalid" };
+  }
+  let mime: ProjectWallpaperMimeType | null = declaredMime;
+  if (extension !== null) {
+    const extensionMime = WALLPAPER_EXTENSION_MIMES[extension] ?? null;
+    if (!extensionMime) {
+      return { ok: false, error: "wallpaper_type_invalid" };
+    }
+    if (mime !== null && mime !== extensionMime) {
+      return { ok: false, error: "wallpaper_type_invalid" };
+    }
+    mime = extensionMime;
+  }
+  if (!mime) {
+    return { ok: false, error: "wallpaper_type_invalid" };
+  }
+  if (file.size <= 0) {
+    return { ok: false, error: "wallpaper_empty" };
+  }
+  if (file.size > PROJECT_WALLPAPER_MAX_SIZE_BYTES) {
+    return { ok: false, error: "wallpaper_too_large" };
+  }
+  return { ok: true, mime };
+};
+
+export const formatWallpaperSize = (bytes: number): string => {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 Б";
+  }
+  if (bytes < 1024) {
+    return `${Math.round(bytes)} Б`;
+  }
+  const kilobytes = bytes / 1024;
+  if (kilobytes < 1024) {
+    const rounded =
+      kilobytes < 10 ? kilobytes.toFixed(1).replace(".", ",") : String(Math.round(kilobytes));
+    return `${rounded} КБ`;
+  }
+  return `${(kilobytes / 1024).toFixed(1).replace(".", ",")} МБ`;
 };
 
 export interface WallpaperStorage {

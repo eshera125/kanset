@@ -1,13 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_PROJECT_BOARD_SETTINGS,
+  isProjectWallpaperMime,
   makeProjectPermissionFlags,
+  makeProjectWallpaperMarker,
+  parseProjectWallpaperUploadMarker,
+  PROJECT_BACKGROUND_MAX_LENGTH,
   PROJECT_DESCRIPTION_MAX_LENGTH,
   PROJECT_NAME_MAX_LENGTH,
   PROJECT_PERMISSION_FLAGS,
   PROJECT_PREFIX_MAX_LENGTH,
   PROJECT_PRESET_FLAGS,
   PROJECT_ROLE_NAME_MAX_LENGTH,
+  PROJECT_WALLPAPER_MAX_SIZE_BYTES,
+  PROJECT_WALLPAPER_MIME_TYPES,
+  PROJECT_WALLPAPER_PRESET_IDS,
+  projectWallpaperUrl,
   validateGroupId,
   validateProjectBackground,
   validateProjectBoardSettings,
@@ -112,11 +120,53 @@ describe("project validators", () => {
       ok: false,
       error: "project_description_too_long",
     });
-    expect(validateProjectBackground(" wall-1 ")).toEqual({ ok: true, value: "wall-1" });
+    expect(validateProjectBackground(" aurora ")).toEqual({ ok: true, value: "aurora" });
+    expect(validateProjectBackground("   ")).toEqual({ ok: true, value: null });
+    expect(validateProjectBackground(null)).toEqual({ ok: true, value: null });
+    expect(validateProjectBackground("wall-1")).toEqual({
+      ok: false,
+      error: "project_background_invalid",
+    });
+    expect(validateProjectBackground("upload:project-123")).toEqual({
+      ok: true,
+      value: "upload:project-123",
+    });
+    expect(validateProjectBackground("upload:project-123", { allowUploadMarker: false })).toEqual({
+      ok: false,
+      error: "project_background_invalid",
+    });
+    expect(validateProjectBackground("upload:")).toEqual({
+      ok: false,
+      error: "project_background_invalid",
+    });
+    expect(validateProjectBackground("upload:../evil")).toEqual({
+      ok: false,
+      error: "project_background_invalid",
+    });
+    expect(validateProjectBackground("a".repeat(PROJECT_BACKGROUND_MAX_LENGTH + 1))).toEqual({
+      ok: false,
+      error: "project_background_too_long",
+    });
     expect(validateProjectBackground(3)).toEqual({
       ok: false,
       error: "project_background_invalid",
     });
+  });
+
+  it("exposes wallpaper constants, marker helpers and URLs", () => {
+    expect(PROJECT_WALLPAPER_PRESET_IDS).toContain("aurora");
+    expect(PROJECT_WALLPAPER_MIME_TYPES).toEqual(["image/png", "image/jpeg", "image/webp"]);
+    expect(PROJECT_WALLPAPER_MAX_SIZE_BYTES).toBe(5 * 1024 * 1024);
+    expect(isProjectWallpaperMime("image/png")).toBe(true);
+    expect(isProjectWallpaperMime("IMAGE/JPEG")).toBe(true);
+    expect(isProjectWallpaperMime("image/svg+xml")).toBe(false);
+    expect(isProjectWallpaperMime(3)).toBe(false);
+    expect(makeProjectWallpaperMarker("p-1")).toBe("upload:p-1");
+    expect(parseProjectWallpaperUploadMarker(" upload:p-1 ")).toBe("p-1");
+    expect(parseProjectWallpaperUploadMarker("upload:../x")).toBeNull();
+    expect(parseProjectWallpaperUploadMarker("aurora")).toBeNull();
+    expect(projectWallpaperUrl("p 1")).toBe("/api/projects/p%201/wallpaper");
+    expect(projectWallpaperUrl("p1", "abc")).toBe("/api/projects/p1/wallpaper?v=abc");
   });
 
   it("merges partial board settings and validates fields", () => {

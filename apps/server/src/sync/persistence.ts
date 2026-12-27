@@ -87,14 +87,21 @@ export class SqliteSyncPersistence implements SyncPersistence {
     this.saveWithCallback(documentName, update);
   }
 
-  saveWithCallback(documentName: string, update: Uint8Array, onSaved?: () => void): void {
-    const state = new Uint8Array(update);
-    const checksum = syncStateChecksum(state);
+  saveWithCallback(
+    documentName: string,
+    update: Uint8Array,
+    onSaved?: () => void | Uint8Array,
+  ): void {
     const updatedAt = this.now().toISOString();
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const returned = onSaved?.();
+      const state =
+        returned instanceof Uint8Array && returned.length > 0
+          ? new Uint8Array(returned)
+          : new Uint8Array(update);
+      const checksum = syncStateChecksum(state);
       this.db.prepare(UPSERT_DOCUMENT_SQL).run(documentName, state, checksum, updatedAt);
-      onSaved?.();
       this.db.exec("COMMIT");
     } catch (error) {
       try {

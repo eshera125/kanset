@@ -58,7 +58,7 @@ const jsonRequest = (body: unknown, token?: string): RequestInit => ({
 });
 
 const methodRequest = (
-  method: "POST" | "PATCH" | "DELETE",
+  method: "POST" | "PATCH" | "PUT" | "DELETE",
   token?: string,
   body?: unknown,
 ): RequestInit => ({
@@ -370,6 +370,65 @@ describe("board grouping and move", () => {
     expect(fallbackBoard.groupBy).toBe("status");
     expect(fallbackBoard.boardSettings.defaultGroupField).toBe("custom");
     expect(fallbackBoard.columns.map((col) => col.id)).toEqual([todo.id, inProgress.id, done.id]);
+  });
+
+  it("moves person custom field tasks to none after a workspace member is removed", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const alice = await register(app, "alice@example.com", "Alice");
+    const bob = await register(app, "bob@example.com", "Bob");
+    const team = await createTeam(app, owner.token);
+    await addWorkspaceMember(app, owner.token, team.id, alice.id);
+    await addWorkspaceMember(app, owner.token, team.id, bob.id);
+    const project = await createProject(app, owner.token, team.id, {
+      name: "Person grouping",
+      prefix: "PSN",
+    });
+    const fieldRes = await app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest({ name: "Reviewer", type: "person" }, owner.token),
+    );
+    expect(fieldRes.status).toBe(201);
+    const field = ((await fieldRes.json()) as { field: { id: string } }).field;
+    const enableRes = await app.request(
+      `/api/projects/${project.id}/fields`,
+      methodRequest("PUT", owner.token, { fields: [{ fieldId: field.id }] }),
+    );
+    expect(enableRes.status).toBe(200);
+    const aliceTask = await createTask(app, owner.token, project.id, { title: "Alice task" });
+    const bobTask = await createTask(app, owner.token, project.id, { title: "Bob task" });
+    const setReviewer = async (taskId: string, userId: string) => {
+      const response = await app.request(
+        `/api/tasks/${taskId}/fields`,
+        methodRequest("PUT", owner.token, { values: { [field.id]: userId } }),
+      );
+      expect(response.status).toBe(200);
+    };
+    await setReviewer(aliceTask.id, alice.id);
+    await setReviewer(bobTask.id, bob.id);
+
+    const before = await getBoard(app, owner.token, project.id, `?groupBy=field:${field.id}`);
+    expect(before.columns.find((group) => group.key === alice.id)?.tasks.map((t) => t.id)).toEqual([
+      aliceTask.id,
+    ]);
+    expect(before.columns.find((group) => group.key === bob.id)?.tasks.map((t) => t.id)).toEqual([
+      bobTask.id,
+    ]);
+
+    const removeAlice = await app.request(`/api/workspaces/${team.id}/members/${alice.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(removeAlice.status).toBe(200);
+
+    const after = await getBoard(app, owner.token, project.id, `?groupBy=field:${field.id}`);
+    expect(after.columns.find((group) => group.key === alice.id)).toBeUndefined();
+    expect(after.columns.find((group) => group.key === bob.id)?.tasks.map((t) => t.id)).toEqual([
+      bobTask.id,
+    ]);
+    expect(after.columns.find((group) => group.key === "none")?.tasks.map((t) => t.id)).toEqual([
+      aliceTask.id,
+    ]);
   });
 
   it("moves tasks across groups via updateTask, logs activity and enforces own_only", async () => {

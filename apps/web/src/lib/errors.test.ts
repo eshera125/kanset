@@ -7,6 +7,16 @@ describe("api error helpers", () => {
     expect(describeApiError(401, "invalid_credentials")).toBe("Неверный email или пароль.");
     expect(describeApiError(403, "forbidden")).toBe("Недостаточно прав для этого действия.");
     expect(describeApiError(404, "task_not_found")).toBe("Задача не найдена или недоступна.");
+    expect(describeApiError(400, "automation_delay_invalid")).toContain("3650");
+    expect(describeApiError(400, "automation_action_required")).toContain("действие");
+    expect(describeApiError(409, "rule_conflict")).toContain("колонки");
+    expect(describeApiError(409, "feed_token_limit_reached")).toContain("лимит");
+    expect(describeApiError(409, "subscription_url_taken")).toContain("уже добавлена");
+    expect(describeApiError(502, "calendar_fetch_failed")).toContain("внешний календарь");
+    expect(describeApiError(400, "calendar_subscription_url_protocol")).toContain("http(s)");
+    expect(describeApiError(400, "wallpaper_type_invalid")).toContain("PNG");
+    expect(describeApiError(413, "wallpaper_too_large")).toContain("5 МБ");
+    expect(describeApiError(404, "wallpaper_not_found")).toContain("обои");
     expect(describeApiError(0, "network_error")).toBe("Сервер недоступен. Проверьте подключение.");
   });
 

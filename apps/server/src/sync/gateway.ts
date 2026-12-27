@@ -6,17 +6,28 @@ import { Hocuspocus } from "@hocuspocus/server";
 import { WebSocketServer } from "ws";
 import * as Y from "yjs";
 import { AuthService, SESSION_COOKIE_NAME } from "../auth";
+import type { NotificationService } from "../notifications/service";
 import {
+  canWriteNoteProject,
   parseDocumentName,
   resolveSyncDocumentAccess,
   type SyncDocumentAccessAllowed,
 } from "./acl";
 import {
+  diffTaskAssignedUsers,
   diffTaskComments,
+  getChangedNoteProjectTargets,
+  isNoteContentTransitionAllowed,
+  isNoteContentValid,
+  isNoteImmutableFieldsTransitionAllowed,
   isTaskCommentTransitionAllowed,
   isTaskImmutableFieldsTransitionAllowed,
+  readNoteProjectId,
   readProjectBoardSnapshot,
+  readProjectFieldsSnapshot,
+  readProjectMetaSnapshot,
   readProjectRolesSnapshot,
+  readTaskAutomationTriggerFields,
   readTaskCommentsSnapshot,
   SyncMaterializer,
   type ApplyDocumentOptions,
@@ -26,7 +37,7 @@ import {
   type RebuildResult,
   type TaskCommentActor,
 } from "./materializer";
-import { SqliteSyncPersistence, type SyncPersistence } from "./persistence";
+import { SqliteSyncPersistence, syncStateChecksum, type SyncPersistence } from "./persistence";
 import { ConnectionRegistry } from "./registry";
 
 export interface SyncGatewayOptions {
@@ -35,6 +46,7 @@ export interface SyncGatewayOptions {
   readonly registry?: ConnectionRegistry;
   readonly persistence?: SyncPersistence;
   readonly materializer?: SyncMaterializer;
+  readonly notifications?: NotificationService;
   readonly debounce?: number;
   readonly maxDebounce?: number;
   readonly path?: string;
@@ -281,10 +293,13 @@ const HOCUSPOCUS_MESSAGE_SYNC_REPLY = 4;
 const YJS_SYNC_STEP_2 = 1;
 const YJS_UPDATE = 2;
 const EMPTY_PROJECT_BOARD_SNAPSHOT = JSON.stringify({ columns: null, board: null, meta: {} });
+const EMPTY_PROJECT_META_SNAPSHOT = JSON.stringify({ meta: null, extras: {} });
 
 interface ProjectSnapshots {
+  readonly meta: string;
   readonly roles: string | null;
   readonly board: string;
+  readonly fields: string | null;
 }
 
 const readVarUint = (data: Uint8Array, state: { pos: number }): number => {
@@ -352,8 +367,10 @@ const snapshotProjectDoc = (doc: Y.Doc): ProjectSnapshots => {
       Y.applyUpdate(copy, state);
     }
     return {
+      meta: readProjectMetaSnapshot(copy),
       roles: readProjectRolesSnapshot(copy),
       board: readProjectBoardSnapshot(copy),
+      fields: readProjectFieldsSnapshot(copy),
     };
   } finally {
     copy.destroy();
@@ -362,8 +379,17 @@ const snapshotProjectDoc = (doc: Y.Doc): ProjectSnapshots => {
 
 interface PendingWrite {
   readonly context: SyncConnectionContext;
+  readonly metaWriter?: SyncConnectionContext;
   readonly roleWriter?: SyncConnectionContext;
   readonly boardWriter?: SyncConnectionContext;
+  readonly fieldWriter?: SyncConnectionContext;
+  readonly noteProjectId?: string | null;
+  readonly noteProjectWriter?: SyncConnectionContext;
+}
+
+interface TaskAutomationWriters {
+  columnWriter?: SyncConnectionContext;
+  completedWriter?: SyncConnectionContext;
 }
 
 export class SyncGateway {
@@ -379,20 +405,26 @@ export class SyncGateway {
   private readonly hocuspocus: Hocuspocus;
   private readonly expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingWrites = new Map<string, PendingWrite>();
+  private readonly pendingNoteValidationDocs = new Map<string, Y.Doc>();
   private readonly pendingCommentWriters = new Map<string, Map<string, SyncConnectionContext>>();
+  private readonly pendingAssignmentWriters = new Map<string, Map<string, SyncConnectionContext>>();
+  private readonly pendingTaskAutomationWriters = new Map<string, TaskAutomationWriters>();
   private readonly acceptedDocumentStates = new Map<string, Uint8Array>();
+  private readonly acceptedProjectMeta = new Map<string, string>();
   private readonly acceptedProjectRoles = new Map<string, string | null>();
   private readonly acceptedProjectBoard = new Map<string, string>();
+  private readonly acceptedProjectFields = new Map<string, string | null>();
   private destroyed = false;
 
   constructor(options: SyncGatewayOptions) {
-    const { db, now, registry, persistence, materializer, path, allowedOrigins } = options;
+    const { db, now, registry, persistence, materializer, notifications, path, allowedOrigins } =
+      options;
     this.db = db;
     this.now = now ?? (() => new Date());
     this.authService = new AuthService({ db, now: this.now });
     this.registry = registry ?? new ConnectionRegistry();
     this.persistence = persistence ?? new SqliteSyncPersistence({ db, now: this.now });
-    this.materializer = materializer ?? new SyncMaterializer({ db, now: this.now });
+    this.materializer = materializer ?? new SyncMaterializer({ db, now: this.now, notifications });
     this.path = path ?? "/sync";
     const configuredOrigins =
       allowedOrigins ?? parseAllowedOrigins(process.env.SYNC_ALLOWED_ORIGINS);
@@ -444,9 +476,13 @@ export class SyncGateway {
     await this.flushPendingWrites();
     this.pendingWrites.clear();
     this.pendingCommentWriters.clear();
+    this.pendingAssignmentWriters.clear();
+    this.pendingTaskAutomationWriters.clear();
     this.acceptedDocumentStates.clear();
+    this.acceptedProjectMeta.clear();
     this.acceptedProjectRoles.clear();
     this.acceptedProjectBoard.clear();
+    this.acceptedProjectFields.clear();
     this.registry.revokeAll();
     this.hocuspocus.closeConnections();
     for (const client of this.wss.clients) {
@@ -482,6 +518,43 @@ export class SyncGateway {
       this.applyRevocations(result.revocations);
     }
     return result;
+  }
+
+  refreshTaskPlace(documentName: string): boolean {
+    if (this.destroyed) {
+      return false;
+    }
+    const parsed = parseDocumentName(documentName);
+    if (!parsed || parsed.kind !== "task") {
+      return false;
+    }
+    const document = this.hocuspocus.documents.get(documentName);
+    if (!document) {
+      return false;
+    }
+    const changed = this.materializer.normalizeTaskPlaceId(parsed.id, document).changed;
+    if (!changed) {
+      return false;
+    }
+    if (!this.pendingWrites.has(documentName)) {
+      this.acceptedDocumentStates.set(documentName, Y.encodeStateAsUpdate(document));
+      return true;
+    }
+    const accepted = this.acceptedDocumentStates.get(documentName);
+    if (accepted && accepted.length > 0) {
+      const baseline = new Y.Doc();
+      try {
+        Y.applyUpdate(baseline, accepted);
+        if (this.materializer.normalizeTaskPlaceId(parsed.id, baseline).changed) {
+          this.acceptedDocumentStates.set(documentName, Y.encodeStateAsUpdate(baseline));
+        }
+      } catch {
+        // ignore corrupted cached baseline
+      } finally {
+        baseline.destroy();
+      }
+    }
+    return true;
   }
 
   private async authenticate(payload: AuthenticatePayload): Promise<SyncConnectionContext> {
@@ -632,8 +705,10 @@ export class SyncGateway {
     this.acceptedDocumentStates.set(payload.documentName, Y.encodeStateAsUpdate(payload.document));
     if (parseDocumentName(payload.documentName)?.kind === "project") {
       const snapshots = snapshotProjectDoc(payload.document);
+      this.acceptedProjectMeta.set(payload.documentName, snapshots.meta);
       this.acceptedProjectRoles.set(payload.documentName, snapshots.roles);
       this.acceptedProjectBoard.set(payload.documentName, snapshots.board);
+      this.acceptedProjectFields.set(payload.documentName, snapshots.fields);
     }
   }
 
@@ -642,20 +717,37 @@ export class SyncGateway {
     try {
       state = await this.persistence.load(documentName);
     } catch {
-      return { roles: null, board: EMPTY_PROJECT_BOARD_SNAPSHOT };
+      return {
+        meta: EMPTY_PROJECT_META_SNAPSHOT,
+        roles: null,
+        board: EMPTY_PROJECT_BOARD_SNAPSHOT,
+        fields: null,
+      };
     }
     if (!state || state.length === 0) {
-      return { roles: null, board: EMPTY_PROJECT_BOARD_SNAPSHOT };
+      return {
+        meta: EMPTY_PROJECT_META_SNAPSHOT,
+        roles: null,
+        board: EMPTY_PROJECT_BOARD_SNAPSHOT,
+        fields: null,
+      };
     }
     const temp = new Y.Doc();
     try {
       Y.applyUpdate(temp, state);
       return {
+        meta: readProjectMetaSnapshot(temp),
         roles: readProjectRolesSnapshot(temp),
         board: readProjectBoardSnapshot(temp),
+        fields: readProjectFieldsSnapshot(temp),
       };
     } catch {
-      return { roles: null, board: EMPTY_PROJECT_BOARD_SNAPSHOT };
+      return {
+        meta: EMPTY_PROJECT_META_SNAPSHOT,
+        roles: null,
+        board: EMPTY_PROJECT_BOARD_SNAPSHOT,
+        fields: null,
+      };
     } finally {
       temp.destroy();
     }
@@ -663,12 +755,16 @@ export class SyncGateway {
 
   private async getAcceptedProjectSnapshots(documentName: string): Promise<ProjectSnapshots> {
     if (
+      this.acceptedProjectMeta.has(documentName) &&
       this.acceptedProjectRoles.has(documentName) &&
-      this.acceptedProjectBoard.has(documentName)
+      this.acceptedProjectBoard.has(documentName) &&
+      this.acceptedProjectFields.has(documentName)
     ) {
       return {
+        meta: this.acceptedProjectMeta.get(documentName) ?? EMPTY_PROJECT_META_SNAPSHOT,
         roles: this.acceptedProjectRoles.get(documentName) ?? null,
         board: this.acceptedProjectBoard.get(documentName) ?? EMPTY_PROJECT_BOARD_SNAPSHOT,
+        fields: this.acceptedProjectFields.get(documentName) ?? null,
       };
     }
     return this.loadProjectSnapshots(documentName);
@@ -692,11 +788,21 @@ export class SyncGateway {
         return;
       }
       const current = snapshotProjectDoc(payload.document);
+      const metaChanged = current.meta !== prev.meta;
       const rolesChanged = current.roles !== prev.roles;
       const boardChanged = current.board !== prev.board;
+      const fieldsChanged = current.fields !== prev.fields;
       const existing = this.pendingWrites.get(payload.documentName);
+      const metaWriter = metaChanged && access.canEditProject ? context : existing?.metaWriter;
       const roleWriter = rolesChanged && access.canManageRoles ? context : existing?.roleWriter;
       const boardWriter = boardChanged && access.canManageBoard ? context : existing?.boardWriter;
+      const fieldWriter = fieldsChanged && access.canManageFields ? context : existing?.fieldWriter;
+      const canKeepMeta =
+        !metaChanged ||
+        access.canEditProject ||
+        (metaWriter !== undefined &&
+          this.getAuthorizedWriterAccess(payload.documentName, metaWriter)?.canEditProject ===
+            true);
       const canKeepRoles =
         !rolesChanged ||
         access.canManageRoles ||
@@ -709,14 +815,54 @@ export class SyncGateway {
         (boardWriter !== undefined &&
           this.getAuthorizedWriterAccess(payload.documentName, boardWriter)?.canManageBoard ===
             true);
-      if (!canKeepRoles || !canKeepBoard) {
+      const canKeepFields =
+        !fieldsChanged ||
+        access.canManageFields ||
+        (fieldWriter !== undefined &&
+          this.getAuthorizedWriterAccess(payload.documentName, fieldWriter)?.canManageFields ===
+            true);
+      if (!canKeepMeta || !canKeepRoles || !canKeepBoard || !canKeepFields) {
         return;
       }
       this.pendingWrites.set(payload.documentName, {
         context,
+        metaWriter,
         roleWriter,
         boardWriter,
+        fieldWriter,
       });
+      return;
+    }
+    if (access.kind === "note") {
+      const existing = this.pendingWrites.get(payload.documentName);
+      const docProjectId = readNoteProjectId(payload.document);
+      let prevProjectId: string | null | undefined = existing?.noteProjectId;
+      if (!existing) {
+        const row = this.db
+          .prepare("SELECT project_id FROM notes WHERE id = ?")
+          .get(access.documentId) as { project_id: string | null } | undefined;
+        prevProjectId = row?.project_id;
+      }
+      const projectChangedInDoc = docProjectId !== undefined && docProjectId !== prevProjectId;
+      if (projectChangedInDoc) {
+        if (
+          docProjectId !== null &&
+          !canWriteNoteProject(this.db, access.userId, access.workspaceId, docProjectId)
+        ) {
+          return;
+        }
+        this.pendingWrites.set(payload.documentName, {
+          context,
+          noteProjectId: docProjectId,
+          noteProjectWriter: context,
+        });
+      } else {
+        this.pendingWrites.set(payload.documentName, {
+          context,
+          noteProjectId: existing?.noteProjectId ?? prevProjectId,
+          noteProjectWriter: existing?.noteProjectWriter,
+        });
+      }
       return;
     }
     this.pendingWrites.set(payload.documentName, { context });
@@ -746,6 +892,20 @@ export class SyncGateway {
       return;
     }
     await this.persistDocument(payload.documentName, payload.document, pending);
+    if (this.pendingWrites.get(payload.documentName) === pending) {
+      this.clearPendingWrite(payload.documentName, pending);
+    } else if (!this.destroyed) {
+      await this.storeDocument(payload);
+    }
+  }
+
+  private clearPendingWrite(documentName: string, pending: PendingWrite): void {
+    if (this.pendingWrites.get(documentName) === pending) {
+      this.pendingWrites.delete(documentName);
+      this.pendingCommentWriters.delete(documentName);
+      this.pendingAssignmentWriters.delete(documentName);
+      this.pendingTaskAutomationWriters.delete(documentName);
+    }
   }
 
   private toCommentActor(access: SyncDocumentAccessAllowed): TaskCommentActor {
@@ -768,6 +928,15 @@ export class SyncGateway {
     }
     for (const entry of revocations.taskUnassignedUsers ?? []) {
       this.registry.revokeUserOnTask(entry.taskId, entry.userId);
+    }
+    for (const taskId of revocations.taskTransferred ?? []) {
+      this.registry.revokeTask(taskId);
+    }
+    if (revocations.noteProjectChanged) {
+      this.registry.revokeNote(revocations.noteProjectChanged);
+    }
+    if (revocations.noteArchived) {
+      this.registry.revokeNote(revocations.noteArchived);
     }
   }
 
@@ -800,17 +969,25 @@ export class SyncGateway {
   ): Promise<void> {
     const access = this.getAuthorizedWriterAccess(documentName, pending.context);
     if (!access) {
-      this.pendingWrites.delete(documentName);
-      this.pendingCommentWriters.delete(documentName);
+      this.clearPendingWrite(documentName, pending);
       return;
     }
+    let allowMetaChanges: boolean | undefined;
     let allowRoleChanges: boolean | undefined;
     let allowBoardChanges: boolean | undefined;
+    let allowFieldChanges: boolean | undefined;
     if (access.kind === "project") {
       const prev = await this.getAcceptedProjectSnapshots(documentName);
       const currentProjectSnapshots = snapshotProjectDoc(document);
+      const metaChanged = currentProjectSnapshots.meta !== prev.meta;
       const rolesChanged = currentProjectSnapshots.roles !== prev.roles;
       const boardChanged = currentProjectSnapshots.board !== prev.board;
+      const fieldsChanged = currentProjectSnapshots.fields !== prev.fields;
+      const canEditProject =
+        pending.metaWriter !== undefined
+          ? this.getAuthorizedWriterAccess(documentName, pending.metaWriter)?.canEditProject ===
+            true
+          : access.canEditProject;
       const canManageRoles =
         pending.roleWriter !== undefined
           ? this.getAuthorizedWriterAccess(documentName, pending.roleWriter)?.canManageRoles ===
@@ -821,12 +998,24 @@ export class SyncGateway {
           ? this.getAuthorizedWriterAccess(documentName, pending.boardWriter)?.canManageBoard ===
             true
           : access.canManageBoard;
-      if ((rolesChanged && !canManageRoles) || (boardChanged && !canManageBoard)) {
+      const canManageFields =
+        pending.fieldWriter !== undefined
+          ? this.getAuthorizedWriterAccess(documentName, pending.fieldWriter)?.canManageFields ===
+            true
+          : access.canManageFields;
+      if (
+        (metaChanged && !canEditProject) ||
+        (rolesChanged && !canManageRoles) ||
+        (boardChanged && !canManageBoard) ||
+        (fieldsChanged && !canManageFields)
+      ) {
         this.pendingWrites.delete(documentName);
         return;
       }
+      allowMetaChanges = canEditProject;
       allowRoleChanges = canManageRoles;
       allowBoardChanges = canManageBoard;
+      allowFieldChanges = canManageFields;
     }
 
     const baselineDoc = await this.getBaselineDoc(documentName);
@@ -846,8 +1035,7 @@ export class SyncGateway {
           deletableCommentIds = baseSnap.valid ? new Set(baseSnap.byId.keys()) : new Set();
           const diff = diffTaskComments(baselineDoc ?? (emptyBase as Y.Doc), mergedDoc);
           if (!diff.ok) {
-            this.pendingWrites.delete(documentName);
-            this.pendingCommentWriters.delete(documentName);
+            this.clearPendingWrite(documentName, pending);
             return;
           }
           if (diff.transitions.length > 0) {
@@ -857,15 +1045,13 @@ export class SyncGateway {
               const writerCtx = recorded?.get(transition.id) ?? pending.context;
               const writerAccess = this.getAuthorizedWriterAccess(documentName, writerCtx);
               if (!writerAccess) {
-                this.pendingWrites.delete(documentName);
-                this.pendingCommentWriters.delete(documentName);
+                this.clearPendingWrite(documentName, pending);
                 return;
               }
               const actor = this.toCommentActor(writerAccess);
               if (transition.kind === "insert") {
                 if (!actor.canComment || transition.after.authorId !== actor.userId) {
-                  this.pendingWrites.delete(documentName);
-                  this.pendingCommentWriters.delete(documentName);
+                  this.clearPendingWrite(documentName, pending);
                   return;
                 }
               } else if (transition.kind === "update") {
@@ -874,16 +1060,14 @@ export class SyncGateway {
                   !actor.canComment ||
                   transition.before.authorId !== actor.userId
                 ) {
-                  this.pendingWrites.delete(documentName);
-                  this.pendingCommentWriters.delete(documentName);
+                  this.clearPendingWrite(documentName, pending);
                   return;
                 }
               } else if (
                 !actor.canComment ||
                 (transition.before.authorId !== actor.userId && !actor.canModerateComments)
               ) {
-                this.pendingWrites.delete(documentName);
-                this.pendingCommentWriters.delete(documentName);
+                this.clearPendingWrite(documentName, pending);
                 return;
               }
               commentWriters.set(transition.id, actor);
@@ -908,17 +1092,131 @@ export class SyncGateway {
           : { restApplied: false };
 
       let taskFieldsNormalized = false;
+      let taskFieldValuesNormalized = false;
+      let noteFieldsNormalized = false;
+      let projectFieldSettingsNormalized = false;
+      let projectBackgroundNormalized = false;
       if (access.kind === "task") {
         const normalized = this.materializer.normalizeTaskImmutableFields(
           access.documentId,
           mergedDoc,
         );
         if (!normalized.valid) {
-          this.pendingWrites.delete(documentName);
-          this.pendingCommentWriters.delete(documentName);
+          this.clearPendingWrite(documentName, pending);
           return;
         }
-        taskFieldsNormalized = normalized.changed;
+        const locationNormalized = this.materializer.normalizeTaskLocationFields(
+          access.documentId,
+          mergedDoc,
+        ).changed;
+        taskFieldsNormalized = normalized.changed || locationNormalized;
+        taskFieldValuesNormalized = this.materializer.normalizeTaskFieldValues(
+          access.documentId,
+          mergedDoc,
+        ).changed;
+      } else if (access.kind === "note") {
+        const normalized = this.materializer.normalizeNoteImmutableFields(
+          access.documentId,
+          mergedDoc,
+        );
+        if (!normalized.valid) {
+          this.clearPendingWrite(documentName, pending);
+          return;
+        }
+        if (!isNoteContentValid(mergedDoc)) {
+          this.clearPendingWrite(documentName, pending);
+          return;
+        }
+        noteFieldsNormalized = normalized.changed;
+      } else if (access.kind === "project") {
+        projectFieldSettingsNormalized = this.materializer.normalizeProjectFieldSettings(
+          access.documentId,
+          mergedDoc,
+        ).changed;
+        projectBackgroundNormalized = this.materializer.normalizeProjectBackground(
+          access.documentId,
+          mergedDoc,
+        ).changed;
+      }
+
+      let noteActorId: string | undefined;
+      if (access.kind === "note") {
+        if (pending.noteProjectWriter !== undefined) {
+          const projectWriterAccess = this.getAuthorizedWriterAccess(
+            documentName,
+            pending.noteProjectWriter,
+          );
+          if (!projectWriterAccess) {
+            this.clearPendingWrite(documentName, pending);
+            return;
+          }
+          const targetProjectId = readNoteProjectId(mergedDoc);
+          const dbRow = this.db
+            .prepare("SELECT project_id FROM notes WHERE id = ?")
+            .get(access.documentId) as { project_id: string | null } | undefined;
+          if (
+            targetProjectId !== undefined &&
+            targetProjectId !== null &&
+            targetProjectId !== dbRow?.project_id &&
+            !canWriteNoteProject(
+              this.db,
+              projectWriterAccess.userId,
+              projectWriterAccess.workspaceId,
+              targetProjectId,
+            )
+          ) {
+            this.clearPendingWrite(documentName, pending);
+            return;
+          }
+          noteActorId = projectWriterAccess.userId;
+        } else {
+          noteActorId = access.userId;
+        }
+      }
+
+      let assignmentWriters: Map<string, string | null> | undefined;
+      let automationActorId = access.userId;
+      if (access.kind === "task") {
+        const recordedAssignments = this.pendingAssignmentWriters.get(documentName);
+        if (recordedAssignments && recordedAssignments.size > 0) {
+          assignmentWriters = new Map<string, string | null>();
+          for (const [assignedUserId, writerCtx] of recordedAssignments) {
+            if (writerCtx.userId) {
+              assignmentWriters.set(assignedUserId, writerCtx.userId);
+            }
+          }
+        }
+        const automationWriters = this.pendingTaskAutomationWriters.get(documentName);
+        if (automationWriters?.columnWriter || automationWriters?.completedWriter) {
+          const mergedTrigger = readTaskAutomationTriggerFields(mergedDoc);
+          let prevColumnId: string | null;
+          let prevCompletedAt: string | null;
+          if (baselineDoc) {
+            const baselineTrigger = readTaskAutomationTriggerFields(baselineDoc);
+            prevColumnId = baselineTrigger.columnId;
+            prevCompletedAt = baselineTrigger.completedAt;
+          } else {
+            const taskRow = this.db
+              .prepare("SELECT column_id, completed_at FROM tasks WHERE id = ?")
+              .get(access.documentId) as
+              { column_id: string | null; completed_at: string | null } | undefined;
+            prevColumnId = taskRow?.column_id ?? null;
+            prevCompletedAt = taskRow?.completed_at ?? null;
+          }
+          const columnChanged = mergedTrigger.columnId !== prevColumnId;
+          const completedChanged = mergedTrigger.completedAt !== prevCompletedAt;
+          const triggerWriter = columnChanged
+            ? automationWriters.columnWriter
+            : completedChanged
+              ? automationWriters.completedWriter
+              : undefined;
+          if (triggerWriter) {
+            const triggerAccess = this.getAuthorizedWriterAccess(documentName, triggerWriter);
+            if (triggerAccess) {
+              automationActorId = triggerAccess.userId;
+            }
+          }
+        }
       }
 
       const update = Y.encodeStateAsUpdate(mergedDoc);
@@ -926,20 +1224,30 @@ export class SyncGateway {
       const applyOptions: ApplyDocumentOptions | undefined =
         access.kind === "project"
           ? {
+              allowMetaChanges,
               allowRoleChanges,
               allowBoardChanges,
+              allowFieldChanges,
               syncProjectColumns: restMerge.skipProjectColumns !== true,
               syncProjectRoles: restMerge.skipProjectRoles !== true,
+              syncProjectFieldSettings: restMerge.skipProjectFieldSettings !== true,
             }
           : access.kind === "task"
             ? {
                 commentActor: this.toCommentActor(access),
                 commentWriters,
+                assignmentWriters,
                 deletableCommentIds,
+                automationActorId,
+                automationTransitionId: `yjs:${syncStateChecksum(update)}`,
               }
-            : undefined;
+            : access.kind === "note"
+              ? { noteActorId }
+              : undefined;
 
       const materialized: { result?: MaterializeDocumentResult } = {};
+      let automationChanged = false;
+      let noteSynced = false;
       if (this.persistence instanceof SqliteSyncPersistence) {
         try {
           this.persistence.saveWithCallback(documentName, update, () => {
@@ -953,11 +1261,25 @@ export class SyncGateway {
               throw new SyncMaterializationError(result.reason ?? "materialization_failed");
             }
             materialized.result = result;
+            if (result.automationsApplied) {
+              this.materializer.hydrateDocument(documentName, mergedDoc, {
+                syncFromReadModel: true,
+              });
+              automationChanged = true;
+              return Y.encodeStateAsUpdate(mergedDoc);
+            }
+            if (access.kind === "note") {
+              this.materializer.hydrateDocument(documentName, mergedDoc, {
+                syncFromReadModel: true,
+              });
+              noteSynced = true;
+              return Y.encodeStateAsUpdate(mergedDoc);
+            }
+            return undefined;
           });
         } catch (error) {
           if (error instanceof SyncMaterializationError) {
-            this.pendingWrites.delete(documentName);
-            this.pendingCommentWriters.delete(documentName);
+            this.clearPendingWrite(documentName, pending);
             return;
           }
           throw error;
@@ -970,29 +1292,48 @@ export class SyncGateway {
           applyOptions,
         );
         if (!result.applied) {
-          this.pendingWrites.delete(documentName);
-          this.pendingCommentWriters.delete(documentName);
+          this.clearPendingWrite(documentName, pending);
           return;
         }
-        await this.persistence.save(documentName, update);
+        if (result.automationsApplied) {
+          automationChanged = true;
+        }
+        if (access.kind === "note") {
+          this.materializer.hydrateDocument(documentName, mergedDoc, {
+            syncFromReadModel: true,
+          });
+          noteSynced = true;
+        }
+        const savedUpdate = Y.encodeStateAsUpdate(mergedDoc);
+        await this.persistence.save(documentName, savedUpdate);
         materialized.result = result;
       }
 
-      if (restMerge.restApplied || taskFieldsNormalized) {
+      this.applyRevocations(materialized.result?.revocations);
+
+      if (
+        restMerge.restApplied ||
+        taskFieldsNormalized ||
+        taskFieldValuesNormalized ||
+        noteFieldsNormalized ||
+        noteSynced ||
+        projectFieldSettingsNormalized ||
+        projectBackgroundNormalized ||
+        automationChanged
+      ) {
         const diffUpdate = Y.encodeStateAsUpdate(mergedDoc, Y.encodeStateVector(document));
         if (diffUpdate.byteLength > 0) {
           Y.applyUpdate(document, diffUpdate, "hydrate");
         }
       }
-      this.acceptedDocumentStates.set(documentName, update);
+      this.acceptedDocumentStates.set(documentName, Y.encodeStateAsUpdate(mergedDoc));
       if (access.kind === "project") {
         const mergedSnapshots = snapshotProjectDoc(mergedDoc);
+        this.acceptedProjectMeta.set(documentName, mergedSnapshots.meta);
         this.acceptedProjectRoles.set(documentName, mergedSnapshots.roles);
         this.acceptedProjectBoard.set(documentName, mergedSnapshots.board);
+        this.acceptedProjectFields.set(documentName, mergedSnapshots.fields);
       }
-      this.pendingWrites.delete(documentName);
-      this.pendingCommentWriters.delete(documentName);
-      this.applyRevocations(materialized.result?.revocations);
     } finally {
       baselineDoc?.destroy();
       mergedDoc.destroy();
@@ -1019,7 +1360,12 @@ export class SyncGateway {
     if (access.kind !== "project" || access.readOnly) {
       return;
     }
-    if (access.canManageRoles && access.canManageBoard) {
+    if (
+      access.canEditProject &&
+      access.canManageRoles &&
+      access.canManageBoard &&
+      access.canManageFields
+    ) {
       return;
     }
     if (!(payload.update instanceof Uint8Array) || !payload.document) {
@@ -1065,6 +1411,24 @@ export class SyncGateway {
       if (
         !access.canManageBoard &&
         readProjectBoardSnapshot(beforeDoc) !== readProjectBoardSnapshot(afterDoc)
+      ) {
+        if (payload.connection) {
+          this.closeConnection(payload.connection);
+        }
+        throw new SyncAuthError("forbidden");
+      }
+      if (
+        !access.canManageFields &&
+        readProjectFieldsSnapshot(beforeDoc) !== readProjectFieldsSnapshot(afterDoc)
+      ) {
+        if (payload.connection) {
+          this.closeConnection(payload.connection);
+        }
+        throw new SyncAuthError("forbidden");
+      }
+      if (
+        !access.canEditProject &&
+        readProjectMetaSnapshot(beforeDoc) !== readProjectMetaSnapshot(afterDoc)
       ) {
         if (payload.connection) {
           this.closeConnection(payload.connection);
@@ -1196,6 +1560,164 @@ export class SyncGateway {
     }
   }
 
+  private recordTaskAssignmentWriters(
+    payload: BeforeHandleMessagePayload,
+    access: SyncDocumentAccessAllowed,
+  ): void {
+    if (access.kind !== "task" || access.readOnly || !payload.context) {
+      return;
+    }
+    if (!(payload.update instanceof Uint8Array) || !payload.document) {
+      return;
+    }
+    let incomingUpdate: Uint8Array | null;
+    try {
+      incomingUpdate = extractIncomingYjsUpdate(payload.update, payload.documentName);
+    } catch {
+      return;
+    }
+    if (incomingUpdate === null) {
+      return;
+    }
+    const currentState = Y.encodeStateAsUpdate(payload.document);
+    const beforeDoc = new Y.Doc();
+    const afterDoc = new Y.Doc();
+    try {
+      if (currentState.length > 0) {
+        Y.applyUpdate(beforeDoc, currentState);
+        Y.applyUpdate(afterDoc, currentState);
+      }
+      try {
+        Y.applyUpdate(afterDoc, incomingUpdate);
+      } catch {
+        return;
+      }
+      const assignmentDiff = diffTaskAssignedUsers(beforeDoc, afterDoc);
+      if (assignmentDiff.added.length > 0 || assignmentDiff.removed.length > 0) {
+        let map = this.pendingAssignmentWriters.get(payload.documentName);
+        if (!map && assignmentDiff.added.length > 0) {
+          map = new Map<string, SyncConnectionContext>();
+          this.pendingAssignmentWriters.set(payload.documentName, map);
+        }
+        if (map) {
+          for (const userId of assignmentDiff.removed) {
+            map.delete(userId);
+          }
+          for (const userId of assignmentDiff.added) {
+            if (!map.has(userId)) {
+              map.set(userId, payload.context);
+            }
+          }
+          if (map.size === 0) {
+            this.pendingAssignmentWriters.delete(payload.documentName);
+          }
+        }
+      }
+      const beforeTrigger = readTaskAutomationTriggerFields(beforeDoc);
+      const afterTrigger = readTaskAutomationTriggerFields(afterDoc);
+      const columnChanged = beforeTrigger.columnId !== afterTrigger.columnId;
+      const completedChanged = beforeTrigger.completedAt !== afterTrigger.completedAt;
+      if (columnChanged || completedChanged) {
+        let writers = this.pendingTaskAutomationWriters.get(payload.documentName);
+        if (!writers) {
+          writers = {};
+          this.pendingTaskAutomationWriters.set(payload.documentName, writers);
+        }
+        if (columnChanged) {
+          writers.columnWriter = payload.context;
+        }
+        if (completedChanged) {
+          writers.completedWriter = payload.context;
+        }
+      }
+    } finally {
+      beforeDoc.destroy();
+      afterDoc.destroy();
+    }
+  }
+
+  private enforceNoteImmutableFields(
+    payload: BeforeHandleMessagePayload,
+    access: SyncDocumentAccessAllowed,
+  ): void {
+    if (access.kind !== "note" || access.readOnly) {
+      return;
+    }
+    if (!(payload.update instanceof Uint8Array) || !payload.document) {
+      return;
+    }
+    let incomingUpdate: Uint8Array | null;
+    try {
+      incomingUpdate = extractIncomingYjsUpdate(payload.update, payload.documentName);
+    } catch {
+      if (payload.connection) {
+        this.closeConnection(payload.connection);
+      }
+      throw new SyncAuthError("forbidden");
+    }
+    if (incomingUpdate === null) {
+      return;
+    }
+    const expected = this.materializer.readNoteImmutableFields(access.documentId);
+    if (!expected) {
+      if (payload.connection) {
+        this.closeConnection(payload.connection);
+      }
+      throw new SyncAuthError("document_not_found");
+    }
+    let pendingDoc = this.pendingNoteValidationDocs.get(payload.documentName);
+    if (!pendingDoc) {
+      pendingDoc = new Y.Doc();
+      const state = Y.encodeStateAsUpdate(payload.document);
+      if (state.length > 0) {
+        Y.applyUpdate(pendingDoc, state);
+      }
+      this.pendingNoteValidationDocs.set(payload.documentName, pendingDoc);
+    }
+    const currentState = Y.encodeStateAsUpdate(pendingDoc);
+    const beforeDoc = new Y.Doc();
+    const afterDoc = new Y.Doc();
+    try {
+      if (currentState.length > 0) {
+        Y.applyUpdate(beforeDoc, currentState);
+        Y.applyUpdate(afterDoc, currentState);
+      }
+      try {
+        Y.applyUpdate(afterDoc, incomingUpdate);
+      } catch {
+        if (payload.connection) {
+          this.closeConnection(payload.connection);
+        }
+        throw new SyncAuthError("forbidden");
+      }
+      if (!isNoteImmutableFieldsTransitionAllowed(beforeDoc, afterDoc, expected)) {
+        if (payload.connection) {
+          this.closeConnection(payload.connection);
+        }
+        throw new SyncAuthError("forbidden");
+      }
+      if (!isNoteContentTransitionAllowed(beforeDoc, afterDoc)) {
+        if (payload.connection) {
+          this.closeConnection(payload.connection);
+        }
+        throw new SyncAuthError("forbidden");
+      }
+      const targetProjectIds = getChangedNoteProjectTargets(beforeDoc, afterDoc);
+      for (const targetProjectId of targetProjectIds) {
+        if (!canWriteNoteProject(this.db, access.userId, access.workspaceId, targetProjectId)) {
+          if (payload.connection) {
+            this.closeConnection(payload.connection);
+          }
+          throw new SyncAuthError("forbidden");
+        }
+      }
+      Y.applyUpdate(pendingDoc, incomingUpdate);
+    } finally {
+      beforeDoc.destroy();
+      afterDoc.destroy();
+    }
+  }
+
   private async beforeHandleMessage(payload: BeforeHandleMessagePayload): Promise<void> {
     const context = payload.context;
     const existingId = context?.syncConnectionId;
@@ -1258,6 +1780,8 @@ export class SyncGateway {
       this.enforceProjectWritePermissions(payload, access);
       this.enforceTaskImmutableFields(payload, access);
       this.enforceTaskCommentPermissions(payload, access);
+      this.recordTaskAssignmentWriters(payload, access);
+      this.enforceNoteImmutableFields(payload, access);
       return;
     }
     if (
@@ -1297,14 +1821,22 @@ export class SyncGateway {
     this.enforceProjectWritePermissions(payload, access);
     this.enforceTaskImmutableFields(payload, access);
     this.enforceTaskCommentPermissions(payload, access);
+    this.recordTaskAssignmentWriters(payload, access);
+    this.enforceNoteImmutableFields(payload, access);
   }
 
   private clearDocumentCaches(documentName: string): void {
+    this.pendingNoteValidationDocs.get(documentName)?.destroy();
+    this.pendingNoteValidationDocs.delete(documentName);
     this.pendingWrites.delete(documentName);
     this.pendingCommentWriters.delete(documentName);
+    this.pendingAssignmentWriters.delete(documentName);
+    this.pendingTaskAutomationWriters.delete(documentName);
     this.acceptedDocumentStates.delete(documentName);
+    this.acceptedProjectMeta.delete(documentName);
     this.acceptedProjectRoles.delete(documentName);
     this.acceptedProjectBoard.delete(documentName);
+    this.acceptedProjectFields.delete(documentName);
   }
 
   private async afterUnloadDocument(payload: AfterUnloadDocumentPayload): Promise<void> {

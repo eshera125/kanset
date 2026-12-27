@@ -15,8 +15,10 @@ import {
   type WorkspaceMemberDto,
   type WorkspaceRole,
 } from "@kanset/shared";
+import { loadWallpapersDir } from "../config";
 import { HttpError } from "../errors";
 import { countProjectManagers } from "../projects/service";
+import { ProjectWallpaperStore } from "../projects/wallpaper-store";
 import { SyncMaterializer } from "../sync/materializer";
 import type { SyncAccessRevoker } from "../sync/registry";
 
@@ -49,6 +51,7 @@ export interface WorkspaceServiceOptions {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
   readonly revoker?: SyncAccessRevoker;
+  readonly wallpapersDir?: string;
 }
 
 interface WorkspaceRow {
@@ -150,12 +153,14 @@ export class WorkspaceService {
   private readonly now: () => Date;
   private readonly revoker?: SyncAccessRevoker;
   private readonly syncMaterializer: SyncMaterializer;
+  private readonly wallpaperStore: ProjectWallpaperStore;
 
-  constructor({ db, now, revoker }: WorkspaceServiceOptions) {
+  constructor({ db, now, revoker, wallpapersDir }: WorkspaceServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
     this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
+    this.wallpaperStore = new ProjectWallpaperStore(wallpapersDir ?? loadWallpapersDir());
   }
 
   private syncSnapshot(documentName: string): void {
@@ -417,6 +422,14 @@ export class WorkspaceService {
         .prepare("SELECT id FROM projects WHERE workspace_id = ?")
         .all(workspaceId) as unknown as { id: string }[]
     ).map((item) => item.id);
+    const wallpaperKeys = (
+      this.db
+        .prepare(
+          "SELECT pw.storage_key FROM project_wallpapers pw " +
+            "JOIN projects p ON p.id = pw.project_id WHERE p.workspace_id = ?",
+        )
+        .all(workspaceId) as unknown as { storage_key: string }[]
+    ).map((item) => item.storage_key);
     const taskIds = (
       this.db
         .prepare("SELECT id FROM tasks WHERE workspace_id = ?")
@@ -428,6 +441,9 @@ export class WorkspaceService {
         .all(workspaceId) as unknown as { id: string }[]
     ).map((item) => item.id);
     this.db.prepare("DELETE FROM workspaces WHERE id = ?").run(workspaceId);
+    for (const storageKey of wallpaperKeys) {
+      this.wallpaperStore.remove(storageKey);
+    }
     this.syncSnapshot(`workspace:${workspaceId}`);
     for (const projectId of projectIds) {
       this.syncSnapshot(`project:${projectId}`);

@@ -100,6 +100,27 @@ describe("precache version hashing", () => {
     expect(() => readPublicAssetEntries("", PUBLIC_ASSETS)).toThrow(/publicDir/);
   });
 
+  it("waits for SKIP_WAITING message instead of skipping waiting during install", () => {
+    const source = buildServiceWorkerSource(["/", "/index.html"], "abc123def456");
+    const installStart = source.indexOf('self.addEventListener("install"');
+    const messageStart = source.indexOf('self.addEventListener("message"');
+    const activateStart = source.indexOf('self.addEventListener("activate"');
+    expect(installStart).toBeGreaterThan(-1);
+    expect(messageStart).toBeGreaterThan(installStart);
+    expect(activateStart).toBeGreaterThan(messageStart);
+    const installBlock = source.slice(installStart, messageStart);
+    expect(installBlock).not.toContain("skipWaiting");
+    expect(installBlock).toContain("cache.addAll(PRECACHE_URLS)");
+    const messageBlock = source.slice(messageStart, activateStart);
+    expect(messageBlock).toContain("SKIP_WAITING");
+    expect(messageBlock).toContain("self.skipWaiting()");
+    expect(source.split("self.skipWaiting()")).toHaveLength(2);
+    expect(source).toContain("self.clients.claim()");
+    expect(source).toContain('url.pathname.startsWith("/api/")');
+    expect(source).toContain('url.pathname.startsWith("/sync/")');
+    expect(source).toContain("cache.match(OFFLINE_FALLBACK)");
+  });
+
   it("scopes SW cache cleanup to PRECACHE_PREFIX and lookups to current CACHE_NAME", () => {
     const source = buildServiceWorkerSource(["/", "/index.html"], "abc123def456");
     expect(source).toContain(`const CACHE_PREFIX = "${PRECACHE_PREFIX}";`);

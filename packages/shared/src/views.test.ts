@@ -14,6 +14,8 @@ import {
   validateViewKind,
   validateViewScopeKind,
   validateViewSort,
+  type BoardDto,
+  type BoardGroupingField,
 } from "./views";
 
 describe("view validators", () => {
@@ -36,6 +38,11 @@ describe("view validators", () => {
       value: "responsible",
     });
     expect(validateBoardGroupField("priority")).toEqual({ ok: true, value: "priority" });
+    expect(validateBoardGroupField("field:custom-1")).toEqual({
+      ok: true,
+      value: "field:custom-1",
+    });
+    expect(validateBoardGroupField("field:").ok).toBe(false);
     expect(validateBoardGroupField("custom").ok).toBe(false);
     for (const key of ["constructor", "toString", "__proto__", "hasOwnProperty", "valueOf"]) {
       expect(validateBoardGroupField(key).ok).toBe(false);
@@ -181,5 +188,14 @@ describe("view validators", () => {
     expect(isBoardNoneKey(null)).toBe(true);
     expect(isBoardNoneKey("none")).toBe(true);
     expect(isBoardNoneKey("user-1")).toBe(false);
+
+    const customGroup: BoardGroupingField = "field:custom-1";
+    const board: BoardDto = {
+      projectId: "proj-1",
+      groupBy: customGroup,
+      boardSettings: { defaultGroupField: customGroup, doneColumnId: null },
+      columns: [],
+    };
+    expect(board.groupBy).toBe("field:custom-1");
   });
 });

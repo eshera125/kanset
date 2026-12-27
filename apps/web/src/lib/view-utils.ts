@@ -1,13 +1,16 @@
 import {
+  customFieldIdFromGroupField,
+  isCustomFieldGroupField,
   makeProjectPermissionFlags,
   TASK_PRIORITIES,
   type BoardDto,
   type BoardGroupDto,
-  type BoardGroupField,
+  type BoardGroupingField,
   type BoardMoveRequest,
   type ColumnDto,
   type CreateSavedViewRequest,
   type ProjectDto,
+  type ProjectFieldSettingDto,
   type ProjectPermissionFlags,
   type ProjectPermissionsDto,
   type SavedViewDto,
@@ -323,15 +326,20 @@ const PRIORITY_BOARD_GROUPS: readonly {
 
 export interface BuildBoardFromTasksInput {
   projectId: string;
-  groupBy: BoardGroupField;
+  groupBy: BoardGroupingField;
   boardSettings: BoardDto["boardSettings"];
   columns: readonly ColumnDto[];
   columnsByProject?: Readonly<Record<string, readonly ColumnDto[] | undefined>>;
   members: readonly WorkspaceMemberDto[];
   tags: readonly TagDto[];
   projects?: readonly ProjectDto[];
+  fieldSettings?: readonly ProjectFieldSettingDto[];
+  fieldValuesByTask?: Readonly<Record<string, Record<string, unknown> | undefined>>;
   tasks: readonly TaskDto[];
 }
+
+const customFieldValueGroupKey = (rawKey: string): string =>
+  rawKey === "none" || rawKey.startsWith("value:") ? `value:${rawKey}` : rawKey;
 
 export const buildBoardFromTasks = (input: BuildBoardFromTasksInput): BoardDto => {
   const {
@@ -343,6 +351,8 @@ export const buildBoardFromTasks = (input: BuildBoardFromTasksInput): BoardDto =
     members,
     tags,
     projects,
+    fieldSettings,
+    fieldValuesByTask,
     tasks,
   } = input;
   const projectMap = new Map((projects ?? []).map((item) => [item.id, item]));
@@ -365,7 +375,106 @@ export const buildBoardFromTasks = (input: BuildBoardFromTasksInput): BoardDto =
   });
 
   let groups: BoardGroupDto[];
-  if (groupBy === "status") {
+  if (isCustomFieldGroupField(groupBy)) {
+    const fieldId = customFieldIdFromGroupField(groupBy) ?? "";
+    const setting = fieldSettings?.find(
+      (item) => item.fieldId === fieldId && item.field.archivedAt === null,
+    );
+    const field = setting?.field;
+    const fieldType = field?.type ?? "text";
+    const options = field?.options ?? [];
+    const valuesByTask = fieldValuesByTask ?? {};
+    const valueOf = (task: TaskDto): unknown => valuesByTask[task.id]?.[fieldId];
+    const noneTasks: TaskDto[] = [];
+    if (fieldType === "select" || fieldType === "multi_select") {
+      const byOption = new Map<string, TaskDto[]>();
+      for (const option of options) {
+        byOption.set(option.id, []);
+      }
+      for (const task of tasks) {
+        const value = valueOf(task);
+        if (fieldType === "select") {
+          if (typeof value === "string" && byOption.has(value)) {
+            byOption.get(value)?.push(task);
+          } else {
+            noneTasks.push(task);
+          }
+          continue;
+        }
+        const selected = Array.isArray(value)
+          ? value.filter((item): item is string => typeof item === "string")
+          : [];
+        if (selected.length === 0) {
+          noneTasks.push(task);
+          continue;
+        }
+        let matched = false;
+        for (const optionId of selected) {
+          const bucket = byOption.get(optionId);
+          if (bucket) {
+            bucket.push(task);
+            matched = true;
+          }
+        }
+        if (!matched) {
+          noneTasks.push(task);
+        }
+      }
+      groups = options.map((option, index) =>
+        makeValueGroup(
+          customFieldValueGroupKey(option.id),
+          option.label,
+          option.color,
+          index,
+          byOption.get(option.id) ?? [],
+        ),
+      );
+      groups.push(makeValueGroup("none", "No value", null, groups.length, noneTasks));
+    } else {
+      const distinct = new Map<string, TaskDto[]>();
+      for (const task of tasks) {
+        const value = valueOf(task);
+        if (value === null || value === undefined) {
+          noneTasks.push(task);
+          continue;
+        }
+        const key = String(value);
+        if (key.length === 0) {
+          noneTasks.push(task);
+          continue;
+        }
+        const bucket = distinct.get(key);
+        if (bucket) {
+          bucket.push(task);
+        } else {
+          distinct.set(key, [task]);
+        }
+      }
+      let keys = [...distinct.keys()];
+      if (fieldType === "person") {
+        const memberIds = new Set(members.map((member) => member.userId));
+        for (const key of keys) {
+          if (!memberIds.has(key)) {
+            noneTasks.push(...(distinct.get(key) ?? []));
+            distinct.delete(key);
+          }
+        }
+        keys = [...distinct.keys()];
+      }
+      keys.sort(compareText);
+      const names = new Map(members.map((member) => [member.userId, member.displayName]));
+      groups = keys.map((key, index) =>
+        makeValueGroup(
+          customFieldValueGroupKey(key),
+          fieldType === "person" ? (names.get(key) ?? key) : key,
+          null,
+          index,
+          distinct.get(key) ?? [],
+        ),
+      );
+      groups.push(makeValueGroup("none", "No value", null, groups.length, noneTasks));
+    }
+  } else if (groupBy === "status") {
     const columnProjectById = new Map<string, string>();
     const addColumnGroup = (column: ColumnDto, includePrefix: boolean, position: number) => {
       if (columnProjectById.has(column.id)) {
@@ -579,24 +688,37 @@ export const sanitizeViewFilters = (filters: ViewFiltersDto): ViewFiltersDto => 
 
 export interface SavedViewPayloadInput {
   name: string;
-  kind: "board" | "table";
-  groupingField: BoardGroupField;
+  kind: ViewKind;
+  groupingField: BoardGroupingField | null;
   filters: ViewFiltersDto;
   sort: ViewSortDto[];
   hiddenColumns: string[];
   columnOrder: string[];
   pinned: boolean;
   previousKind?: ViewKind | null;
-  previousGroupingField?: BoardGroupField | null;
+  previousGroupingField?: BoardGroupingField | null;
 }
 
 export const buildSavedViewPayload = (
   input: SavedViewPayloadInput,
 ): Omit<CreateSavedViewRequest, "scopeKind"> => {
+  if (input.kind === "calendar") {
+    return {
+      name: input.name,
+      kind: "calendar",
+      groupingField: null,
+      ...(input.previousKind !== "calendar" ? { filters: {}, sort: [] } : {}),
+      hiddenColumns: [],
+      columnOrder: [],
+      pinned: input.pinned,
+    };
+  }
   const hasPrevious = input.previousKind !== undefined && input.previousKind !== null;
   const kindChanged = hasPrevious && input.previousKind !== input.kind;
   const groupingChanged =
-    hasPrevious && input.kind === "board" && input.previousGroupingField !== input.groupingField;
+    hasPrevious &&
+    input.kind === "board" &&
+    input.previousGroupingField !== (input.groupingField ?? null);
   const contextChanged = kindChanged || groupingChanged;
   return {
     name: input.name,
@@ -619,7 +741,7 @@ export interface HiddenColumnOption {
 }
 
 export interface BoardHiddenColumnOptionsInput {
-  groupBy: BoardGroupField;
+  groupBy: BoardGroupingField;
   activeBoard: BoardDto | null;
   columns: readonly ColumnDto[];
   members: readonly WorkspaceMemberDto[];
@@ -642,6 +764,9 @@ export const buildBoardHiddenColumnOptions = (
     for (const group of activeBoard.columns) {
       add(group.key, group.title);
     }
+  }
+  if (isCustomFieldGroupField(groupBy)) {
+    return options;
   }
   if (groupBy === "status") {
     for (const column of columns) {
@@ -690,8 +815,8 @@ export const pruneHiddenColumns = (
 
 export interface ResolveDialogHiddenColumnsInput {
   kind: "board" | "table";
-  groupingField: BoardGroupField;
-  previousGroupingField: BoardGroupField | null;
+  groupingField: BoardGroupingField;
+  previousGroupingField: BoardGroupingField | null;
   hiddenColumns: readonly string[];
   options: readonly HiddenColumnOption[];
 }
@@ -730,11 +855,14 @@ export const resolveTaskFlagsByProject = (
 
 export const buildBoardMoveRequest = (
   task: TaskDto,
-  groupBy: BoardGroupField,
+  groupBy: BoardGroupingField,
   sourceKey: string,
   target: BoardGroupDto,
   columnsByProject?: Readonly<Record<string, readonly Pick<ColumnDto, "id">[] | undefined>>,
 ): BoardMoveRequest | null => {
+  if (isCustomFieldGroupField(groupBy)) {
+    return null;
+  }
   if (groupBy === "status") {
     if (target.kind !== "column") {
       return null;

@@ -391,4 +391,879 @@ export const migrations: readonly Migration[] = [
       CREATE INDEX idx_yjs_documents_updated_at ON yjs_documents (updated_at);
     `,
   },
+  {
+    version: 8,
+    name: "custom_fields_and_task_values",
+    sql: `
+      CREATE TABLE sticker_definitions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        name TEXT NOT NULL COLLATE NOCASE,
+        type TEXT NOT NULL CHECK (
+          type IN ('text', 'number', 'date', 'select', 'multi_select', 'checkbox', 'link', 'person')
+        ),
+        options TEXT NOT NULL DEFAULT '[]',
+        created_by TEXT NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        archived_at TEXT,
+        UNIQUE (workspace_id, name),
+        UNIQUE (workspace_id, id)
+      );
+
+      CREATE INDEX idx_sticker_definitions_workspace_id ON sticker_definitions (workspace_id);
+
+      CREATE TABLE project_field_settings (
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        visible INTEGER NOT NULL DEFAULT 1 CHECK (visible IN (0, 1)),
+        label TEXT,
+        color TEXT,
+        icon TEXT,
+        required INTEGER NOT NULL DEFAULT 0 CHECK (required IN (0, 1)),
+        show_on_card INTEGER NOT NULL DEFAULT 1 CHECK (show_on_card IN (0, 1)),
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (project_id, field_id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_project_field_settings_project_position
+        ON project_field_settings (project_id, position);
+      CREATE INDEX idx_project_field_settings_field_id ON project_field_settings (field_id);
+
+      CREATE UNIQUE INDEX idx_tasks_workspace_id_id ON tasks (workspace_id, id);
+
+      CREATE TABLE task_field_values (
+        workspace_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT 'null',
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (task_id, field_id),
+        FOREIGN KEY (workspace_id, task_id)
+          REFERENCES tasks (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_task_field_values_field_id ON task_field_values (field_id);
+      CREATE INDEX idx_task_field_values_workspace_task
+        ON task_field_values (workspace_id, task_id);
+    `,
+  },
+  {
+    version: 9,
+    name: "automations_and_handoffs",
+    sql: `
+      CREATE UNIQUE INDEX idx_columns_workspace_project_id
+        ON columns (workspace_id, project_id, id);
+
+      CREATE TABLE board_automation_settings (
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        auto_move_on_complete INTEGER NOT NULL DEFAULT 1
+          CHECK (auto_move_on_complete IN (0, 1)),
+        auto_complete_on_drop_to_done INTEGER NOT NULL DEFAULT 0
+          CHECK (auto_complete_on_drop_to_done IN (0, 1)),
+        auto_archive_completed INTEGER NOT NULL DEFAULT 0
+          CHECK (auto_archive_completed IN (0, 1)),
+        auto_archive_delay_days INTEGER NOT NULL DEFAULT 0
+          CHECK (auto_archive_delay_days BETWEEN 0 AND 3650),
+        on_create_assignee_mode TEXT NOT NULL DEFAULT 'none'
+          CHECK (on_create_assignee_mode IN ('none', 'author', 'specific')),
+        on_create_assignee_user_id TEXT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (project_id),
+        CHECK (
+          (on_create_assignee_mode = 'specific' AND on_create_assignee_user_id IS NOT NULL)
+          OR (on_create_assignee_mode IN ('none', 'author') AND on_create_assignee_user_id IS NULL)
+        ),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, on_create_assignee_user_id)
+          REFERENCES workspace_members (workspace_id, user_id)
+      );
+
+      CREATE INDEX idx_board_automation_settings_workspace_id
+        ON board_automation_settings (workspace_id);
+
+      CREATE TABLE board_automation_default_fields (
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project_id, field_id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (project_id, field_id)
+          REFERENCES project_field_settings (project_id, field_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE board_automation_required_fields (
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project_id, field_id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (project_id, field_id)
+          REFERENCES project_field_settings (project_id, field_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE transfer_rules (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        target_project_id TEXT NOT NULL,
+        target_column_id TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (workspace_id, project_id, id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, target_project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, target_project_id, target_column_id)
+          REFERENCES columns (workspace_id, project_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_transfer_rules_project_id ON transfer_rules (project_id);
+      CREATE INDEX idx_transfer_rules_target_project_id
+        ON transfer_rules (target_project_id);
+
+      CREATE TABLE transfer_rule_source_columns (
+        rule_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        column_id TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (rule_id, column_id),
+        FOREIGN KEY (workspace_id, project_id, rule_id)
+          REFERENCES transfer_rules (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, project_id, column_id)
+          REFERENCES columns (workspace_id, project_id, id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE transfer_rule_add_assignees (
+        rule_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        PRIMARY KEY (rule_id, user_id),
+        FOREIGN KEY (workspace_id, project_id, rule_id)
+          REFERENCES transfer_rules (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, user_id)
+          REFERENCES workspace_members (workspace_id, user_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE transfer_rule_remove_assignees (
+        rule_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        PRIMARY KEY (rule_id, user_id),
+        FOREIGN KEY (workspace_id, project_id, rule_id)
+          REFERENCES transfer_rules (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, user_id)
+          REFERENCES workspace_members (workspace_id, user_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE transfer_rule_field_values (
+        rule_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT 'null',
+        PRIMARY KEY (rule_id, field_id),
+        FOREIGN KEY (workspace_id, project_id, rule_id)
+          REFERENCES transfer_rules (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE on_drop_rules (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        column_id TEXT NOT NULL,
+        set_column_id TEXT REFERENCES columns (id) ON DELETE SET NULL,
+        due_date TEXT,
+        due_time TEXT,
+        assignee_user_id TEXT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (workspace_id, project_id, id),
+        UNIQUE (project_id, column_id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, project_id, column_id)
+          REFERENCES columns (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, assignee_user_id)
+          REFERENCES workspace_members (workspace_id, user_id)
+      );
+
+      CREATE INDEX idx_on_drop_rules_project_id ON on_drop_rules (project_id);
+
+      CREATE TRIGGER trg_on_drop_rules_check_set_column_insert
+      BEFORE INSERT ON on_drop_rules
+      WHEN NEW.set_column_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM columns
+        WHERE id = NEW.set_column_id
+          AND workspace_id = NEW.workspace_id
+          AND project_id = NEW.project_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_on_drop_rules_check_set_column_update
+      BEFORE UPDATE OF workspace_id, project_id, set_column_id ON on_drop_rules
+      WHEN NEW.set_column_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM columns
+        WHERE id = NEW.set_column_id
+          AND workspace_id = NEW.workspace_id
+          AND project_id = NEW.project_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TABLE on_drop_rule_field_values (
+        rule_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT 'null',
+        PRIMARY KEY (rule_id, field_id),
+        FOREIGN KEY (workspace_id, project_id, rule_id)
+          REFERENCES on_drop_rules (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE automation_runs (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        rule_kind TEXT NOT NULL CHECK (
+          rule_kind IN ('board_settings', 'transfer_rule', 'on_drop_rule')
+        ),
+        rule_id TEXT,
+        task_id TEXT REFERENCES tasks (id) ON DELETE SET NULL,
+        actor_id TEXT REFERENCES users (id) ON DELETE SET NULL,
+        status TEXT NOT NULL CHECK (status IN ('applied', 'skipped', 'failed')),
+        result TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_automation_runs_project_created
+        ON automation_runs (project_id, created_at);
+      CREATE INDEX idx_automation_runs_task_id ON automation_runs (task_id);
+
+      CREATE TRIGGER trg_automation_runs_check_task_insert
+      BEFORE INSERT ON automation_runs
+      WHEN NEW.task_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM tasks
+        WHERE id = NEW.task_id
+          AND workspace_id = NEW.workspace_id
+          AND project_id = NEW.project_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_automation_runs_check_task_update
+      BEFORE UPDATE OF workspace_id, project_id, task_id ON automation_runs
+      WHEN NEW.task_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM tasks
+        WHERE id = NEW.task_id
+          AND workspace_id = NEW.workspace_id
+          AND project_id = NEW.project_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_columns_cleanup_automations
+      BEFORE DELETE ON columns
+      BEGIN
+        DELETE FROM transfer_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND project_id = OLD.project_id
+          AND id IN (
+            SELECT rule_id FROM transfer_rule_source_columns
+            WHERE column_id = OLD.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM transfer_rule_source_columns s
+            WHERE s.rule_id = transfer_rules.id
+              AND s.column_id != OLD.id
+          );
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND project_id = OLD.project_id
+          AND set_column_id = OLD.id
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND assignee_user_id IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+          );
+      END;
+
+      CREATE TRIGGER trg_sticker_definitions_cleanup_automations
+      BEFORE DELETE ON sticker_definitions
+      BEGIN
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND assignee_user_id IS NULL
+          AND id IN (
+            SELECT rule_id FROM on_drop_rule_field_values
+            WHERE field_id = OLD.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+              AND fv.field_id != OLD.id
+          );
+      END;
+
+      CREATE TRIGGER trg_project_field_settings_cleanup_automations
+      BEFORE DELETE ON project_field_settings
+      BEGIN
+        DELETE FROM transfer_rule_field_values
+        WHERE workspace_id = OLD.workspace_id
+          AND field_id = OLD.field_id
+          AND rule_id IN (
+            SELECT id FROM transfer_rules
+            WHERE workspace_id = OLD.workspace_id
+              AND target_project_id = OLD.project_id
+          );
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND project_id = OLD.project_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND assignee_user_id IS NULL
+          AND id IN (
+            SELECT rule_id FROM on_drop_rule_field_values
+            WHERE workspace_id = OLD.workspace_id
+              AND project_id = OLD.project_id
+              AND field_id = OLD.field_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+              AND fv.field_id != OLD.field_id
+          );
+
+        DELETE FROM on_drop_rule_field_values
+        WHERE workspace_id = OLD.workspace_id
+          AND project_id = OLD.project_id
+          AND field_id = OLD.field_id;
+      END;
+
+      CREATE TRIGGER trg_sticker_definitions_archive_cleanup_automations
+      AFTER UPDATE OF archived_at ON sticker_definitions
+      WHEN NEW.archived_at IS NOT NULL
+      BEGIN
+        DELETE FROM board_automation_default_fields
+        WHERE workspace_id = NEW.workspace_id
+          AND field_id = NEW.id;
+
+        DELETE FROM board_automation_required_fields
+        WHERE workspace_id = NEW.workspace_id
+          AND field_id = NEW.id;
+
+        DELETE FROM transfer_rule_field_values
+        WHERE workspace_id = NEW.workspace_id
+          AND field_id = NEW.id;
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = NEW.workspace_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND assignee_user_id IS NULL
+          AND id IN (
+            SELECT rule_id FROM on_drop_rule_field_values
+            WHERE workspace_id = NEW.workspace_id
+              AND field_id = NEW.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+              AND fv.field_id != NEW.id
+          );
+
+        DELETE FROM on_drop_rule_field_values
+        WHERE workspace_id = NEW.workspace_id
+          AND field_id = NEW.id;
+      END;
+
+      CREATE TRIGGER trg_workspace_members_cleanup_automations
+      BEFORE DELETE ON workspace_members
+      BEGIN
+        UPDATE board_automation_settings
+        SET on_create_assignee_mode = 'none',
+            on_create_assignee_user_id = NULL
+        WHERE workspace_id = OLD.workspace_id
+          AND on_create_assignee_user_id = OLD.user_id;
+
+        DELETE FROM transfer_rule_field_values
+        WHERE workspace_id = OLD.workspace_id
+          AND value = json_quote(OLD.user_id)
+          AND field_id IN (
+            SELECT id FROM sticker_definitions
+            WHERE workspace_id = OLD.workspace_id
+              AND type = 'person'
+          );
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND assignee_user_id = OLD.user_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+          );
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND (assignee_user_id IS NULL OR assignee_user_id = OLD.user_id)
+          AND id IN (
+            SELECT fv.rule_id FROM on_drop_rule_field_values fv
+            JOIN sticker_definitions f
+              ON f.id = fv.field_id
+              AND f.workspace_id = fv.workspace_id
+            WHERE fv.workspace_id = OLD.workspace_id
+              AND f.type = 'person'
+              AND fv.value = json_quote(OLD.user_id)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv2
+            WHERE fv2.rule_id = on_drop_rules.id
+              AND NOT (
+                fv2.value = json_quote(OLD.user_id)
+                AND fv2.field_id IN (
+                  SELECT f2.id FROM sticker_definitions f2
+                  WHERE f2.workspace_id = OLD.workspace_id
+                    AND f2.type = 'person'
+                )
+              )
+          );
+
+        DELETE FROM on_drop_rule_field_values
+        WHERE workspace_id = OLD.workspace_id
+          AND value = json_quote(OLD.user_id)
+          AND field_id IN (
+            SELECT id FROM sticker_definitions
+            WHERE workspace_id = OLD.workspace_id
+              AND type = 'person'
+          );
+
+        UPDATE on_drop_rules
+        SET assignee_user_id = NULL
+        WHERE workspace_id = OLD.workspace_id
+          AND assignee_user_id = OLD.user_id;
+      END;
+
+      CREATE TRIGGER trg_users_cleanup_automations
+      BEFORE DELETE ON users
+      BEGIN
+        UPDATE board_automation_settings
+        SET on_create_assignee_mode = 'none',
+            on_create_assignee_user_id = NULL
+        WHERE on_create_assignee_user_id = OLD.id;
+
+        DELETE FROM on_drop_rules
+        WHERE assignee_user_id = OLD.id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+          );
+
+        UPDATE on_drop_rules
+        SET assignee_user_id = NULL
+        WHERE assignee_user_id = OLD.id;
+      END;
+    `,
+  },
+  {
+    version: 10,
+    name: "automation_runs_task_ref_id",
+    sql: `
+      ALTER TABLE automation_runs ADD COLUMN task_ref_id TEXT;
+
+      UPDATE automation_runs
+      SET task_ref_id = task_id
+      WHERE task_ref_id IS NULL AND task_id IS NOT NULL;
+
+      CREATE INDEX idx_automation_runs_task_ref_id
+        ON automation_runs (task_ref_id);
+
+      CREATE TRIGGER trg_automation_runs_set_task_ref_insert
+      AFTER INSERT ON automation_runs
+      WHEN NEW.task_ref_id IS NULL AND NEW.task_id IS NOT NULL
+      BEGIN
+        UPDATE automation_runs
+        SET task_ref_id = NEW.task_id
+        WHERE id = NEW.id;
+      END;
+
+      CREATE TRIGGER trg_automation_runs_immutable_task_ref_update
+      BEFORE UPDATE OF task_ref_id ON automation_runs
+      WHEN OLD.task_ref_id IS NOT NULL AND NEW.task_ref_id IS NOT OLD.task_ref_id
+      BEGIN
+        SELECT RAISE(ABORT, 'automation_runs.task_ref_id is immutable');
+      END;
+
+      ALTER TABLE activity_events ADD COLUMN task_ref_id TEXT;
+
+      UPDATE activity_events
+      SET task_ref_id = task_id
+      WHERE task_ref_id IS NULL AND task_id IS NOT NULL;
+
+      CREATE INDEX idx_activity_events_task_ref_created
+        ON activity_events (task_ref_id, created_at);
+
+      CREATE TRIGGER trg_activity_events_set_task_ref_insert
+      AFTER INSERT ON activity_events
+      WHEN NEW.task_ref_id IS NULL AND NEW.task_id IS NOT NULL
+      BEGIN
+        UPDATE activity_events
+        SET task_ref_id = NEW.task_id
+        WHERE id = NEW.id;
+      END;
+
+      CREATE TRIGGER trg_activity_events_immutable_task_ref_update
+      BEFORE UPDATE OF task_ref_id ON activity_events
+      WHEN OLD.task_ref_id IS NOT NULL AND NEW.task_ref_id IS NOT OLD.task_ref_id
+      BEGIN
+        SELECT RAISE(ABORT, 'activity_events.task_ref_id is immutable');
+      END;
+
+      CREATE TABLE task_idempotency_keys (
+        workspace_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('update', 'complete', 'uncomplete')),
+        idempotency_key TEXT NOT NULL,
+        actor_id TEXT REFERENCES users (id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (workspace_id, task_id, action, idempotency_key),
+        FOREIGN KEY (workspace_id)
+          REFERENCES workspaces (id) ON DELETE CASCADE
+      );
+    `,
+  },
+  {
+    version: 11,
+    name: "notes_and_note_links",
+    sql: `
+      CREATE TABLE notes (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        project_id TEXT REFERENCES projects (id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+        created_by TEXT NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        archived_at TEXT,
+        UNIQUE (workspace_id, id)
+      );
+
+      CREATE INDEX idx_notes_workspace_project ON notes (workspace_id, project_id);
+      CREATE INDEX idx_notes_workspace_pinned ON notes (workspace_id, pinned DESC, updated_at DESC);
+      CREATE INDEX idx_notes_workspace_archived ON notes (workspace_id, archived_at);
+      CREATE INDEX idx_notes_project_id ON notes (project_id);
+      CREATE INDEX idx_notes_created_by ON notes (created_by);
+
+      CREATE TRIGGER trg_notes_check_project_insert
+      BEFORE INSERT ON notes
+      WHEN NEW.project_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM projects
+        WHERE id = NEW.project_id AND workspace_id = NEW.workspace_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_notes_check_project_update
+      BEFORE UPDATE OF workspace_id, project_id ON notes
+      WHEN NEW.project_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM projects
+        WHERE id = NEW.project_id AND workspace_id = NEW.workspace_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TABLE note_links (
+        source_note_id TEXT NOT NULL REFERENCES notes (id) ON DELETE CASCADE,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        target_kind TEXT NOT NULL CHECK (target_kind IN ('note', 'task', 'project')),
+        target_id TEXT NOT NULL,
+        raw TEXT NOT NULL,
+        label TEXT,
+        position INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (source_note_id, target_kind, target_id)
+      );
+
+      CREATE INDEX idx_note_links_target
+        ON note_links (workspace_id, target_kind, target_id);
+      CREATE INDEX idx_note_links_source_position ON note_links (source_note_id, position);
+
+      CREATE TRIGGER trg_notes_cleanup_incoming_links
+      AFTER DELETE ON notes
+      BEGIN
+        DELETE FROM note_links
+        WHERE workspace_id = OLD.workspace_id
+          AND target_kind = 'note'
+          AND target_id = OLD.id;
+      END;
+
+      CREATE TRIGGER trg_tasks_cleanup_note_links
+      AFTER DELETE ON tasks
+      BEGIN
+        DELETE FROM note_links
+        WHERE workspace_id = OLD.workspace_id
+          AND target_kind = 'task'
+          AND target_id = OLD.id;
+      END;
+
+      CREATE TRIGGER trg_projects_cleanup_note_links
+      AFTER DELETE ON projects
+      BEGIN
+        DELETE FROM note_links
+        WHERE workspace_id = OLD.workspace_id
+          AND target_kind = 'project'
+          AND target_id = OLD.id;
+      END;
+    `,
+  },
+  {
+    version: 12,
+    name: "places_and_task_locations",
+    sql: `
+      CREATE TABLE places (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 200),
+        address TEXT CHECK (address IS NULL OR length(address) <= 500),
+        lat REAL CHECK (lat IS NULL OR (lat >= -90 AND lat <= 90)),
+        lon REAL CHECK (lon IS NULL OR (lon >= -180 AND lon <= 180)),
+        created_by TEXT NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        CHECK ((lat IS NULL AND lon IS NULL) OR (lat IS NOT NULL AND lon IS NOT NULL)),
+        UNIQUE (workspace_id, id)
+      );
+
+      CREATE INDEX idx_places_workspace_id ON places (workspace_id);
+      CREATE INDEX idx_places_workspace_created ON places (workspace_id, created_at, id);
+      CREATE INDEX idx_places_created_by ON places (created_by);
+
+      ALTER TABLE tasks ADD COLUMN place_id TEXT REFERENCES places (id) ON DELETE SET NULL;
+      ALTER TABLE tasks ADD COLUMN address TEXT
+        CHECK (address IS NULL OR length(address) <= 500);
+      ALTER TABLE tasks ADD COLUMN latitude REAL
+        CHECK (latitude IS NULL OR (latitude >= -90 AND latitude <= 90));
+      ALTER TABLE tasks ADD COLUMN longitude REAL
+        CHECK (longitude IS NULL OR (longitude >= -180 AND longitude <= 180));
+
+      CREATE INDEX idx_tasks_place_id ON tasks (place_id);
+
+      CREATE TRIGGER trg_tasks_check_place_insert
+      BEFORE INSERT ON tasks
+      WHEN NEW.place_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM places WHERE id = NEW.place_id AND workspace_id = NEW.workspace_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_tasks_check_place_update
+      BEFORE UPDATE OF workspace_id, place_id ON tasks
+      WHEN NEW.place_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM places WHERE id = NEW.place_id AND workspace_id = NEW.workspace_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_places_check_workspace_update
+      BEFORE UPDATE OF workspace_id ON places
+      WHEN NEW.workspace_id <> OLD.workspace_id AND EXISTS (
+        SELECT 1 FROM tasks WHERE place_id = OLD.id AND workspace_id <> NEW.workspace_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_tasks_check_coordinates_insert
+      BEFORE INSERT ON tasks
+      WHEN (NEW.latitude IS NULL) <> (NEW.longitude IS NULL)
+      BEGIN
+        SELECT RAISE(ABORT, 'tasks latitude and longitude must be set together');
+      END;
+
+      CREATE TRIGGER trg_tasks_check_coordinates_update
+      BEFORE UPDATE OF latitude, longitude ON tasks
+      WHEN (NEW.latitude IS NULL) <> (NEW.longitude IS NULL)
+      BEGIN
+        SELECT RAISE(ABORT, 'tasks latitude and longitude must be set together');
+      END;
+    `,
+  },
+  {
+    version: 13,
+    name: "calendar_feed_tokens_and_subscriptions",
+    sql: `
+      CREATE TABLE calendar_feed_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        label TEXT CHECK (label IS NULL OR length(label) BETWEEN 1 AND 200),
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        revoked_at TEXT,
+        last_used_at TEXT
+      );
+
+      CREATE INDEX idx_calendar_feed_tokens_user_id
+        ON calendar_feed_tokens (user_id);
+      CREATE INDEX idx_calendar_feed_tokens_user_created
+        ON calendar_feed_tokens (user_id, created_at, id);
+
+      CREATE TABLE calendar_subscriptions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 200),
+        url TEXT NOT NULL CHECK (length(url) BETWEEN 1 AND 2000),
+        color TEXT CHECK (color IS NULL OR length(color) <= 32),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (user_id, url)
+      );
+
+      CREATE INDEX idx_calendar_subscriptions_user_id
+        ON calendar_subscriptions (user_id);
+      CREATE INDEX idx_calendar_subscriptions_user_created
+        ON calendar_subscriptions (user_id, created_at, id);
+    `,
+  },
+  {
+    version: 14,
+    name: "notifications_and_reminders",
+    sql: `
+      CREATE TABLE notification_preferences (
+        user_id TEXT PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+        in_app_assignment INTEGER NOT NULL DEFAULT 0 CHECK (in_app_assignment IN (0, 1)),
+        email_assignment INTEGER NOT NULL DEFAULT 0 CHECK (email_assignment IN (0, 1)),
+        in_app_mention INTEGER NOT NULL DEFAULT 0 CHECK (in_app_mention IN (0, 1)),
+        email_mention INTEGER NOT NULL DEFAULT 0 CHECK (email_mention IN (0, 1)),
+        in_app_comment INTEGER NOT NULL DEFAULT 0 CHECK (in_app_comment IN (0, 1)),
+        email_comment INTEGER NOT NULL DEFAULT 0 CHECK (email_comment IN (0, 1)),
+        in_app_due_reminder INTEGER NOT NULL DEFAULT 0 CHECK (in_app_due_reminder IN (0, 1)),
+        email_due_reminder INTEGER NOT NULL DEFAULT 0 CHECK (email_due_reminder IN (0, 1)),
+        due_reminder_before_minutes INTEGER NOT NULL DEFAULT 60
+          CHECK (due_reminder_before_minutes BETWEEN 0 AND 43200),
+        updated_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+
+      CREATE TABLE notifications (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        workspace_id TEXT REFERENCES workspaces (id) ON DELETE CASCADE,
+        project_id TEXT REFERENCES projects (id) ON DELETE SET NULL,
+        task_id TEXT REFERENCES tasks (id) ON DELETE SET NULL,
+        comment_id TEXT REFERENCES comments (id) ON DELETE SET NULL,
+        actor_id TEXT REFERENCES users (id) ON DELETE SET NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('assignment', 'mention', 'comment', 'due_reminder')),
+        title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 500),
+        body TEXT NOT NULL CHECK (length(body) <= 5000),
+        data TEXT NOT NULL DEFAULT '{}',
+        in_app INTEGER NOT NULL DEFAULT 1 CHECK (in_app IN (0, 1)),
+        dedupe_key TEXT NOT NULL UNIQUE,
+        read_at TEXT,
+        email_status TEXT CHECK (
+          email_status IS NULL OR email_status IN ('pending', 'sending', 'sent', 'failed', 'skipped')
+        ),
+        email_sent_at TEXT,
+        email_error TEXT,
+        created_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+
+      CREATE INDEX idx_notifications_user_created
+        ON notifications (user_id, created_at DESC, id DESC);
+      CREATE INDEX idx_notifications_user_in_app_read
+        ON notifications (user_id, in_app, read_at);
+      CREATE INDEX idx_notifications_pending_email
+        ON notifications (email_status)
+        WHERE email_status = 'pending';
+
+      CREATE TABLE task_due_reminders (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        reminder_kind TEXT NOT NULL CHECK (reminder_kind IN ('before', 'at')),
+        due_occurrence TEXT NOT NULL,
+        sent_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (user_id, task_id, reminder_kind, due_occurrence)
+      );
+
+      CREATE INDEX idx_task_due_reminders_task_id ON task_due_reminders (task_id);
+      CREATE INDEX idx_task_due_reminders_user_id ON task_due_reminders (user_id);
+    `,
+  },
+  {
+    version: 15,
+    name: "project_wallpapers",
+    sql: `
+      CREATE TABLE project_wallpapers (
+        project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+        storage_key TEXT NOT NULL UNIQUE,
+        filename TEXT NOT NULL CHECK (length(filename) BETWEEN 1 AND 200),
+        mime TEXT NOT NULL CHECK (mime IN ('image/png', 'image/jpeg', 'image/webp')),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+        checksum TEXT NOT NULL CHECK (length(checksum) BETWEEN 1 AND 128),
+        uploaded_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+    `,
+  },
 ];

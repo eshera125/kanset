@@ -1418,4 +1418,90 @@ describe("task parent cycles and createdAt protection", () => {
     after.destroy();
     doc.destroy();
   });
+
+  it("keeps project background REST-only while exporting it in snapshots", () => {
+    const db = createDb();
+    seedTeam(db);
+    const persistence = new SqliteSyncPersistence({ db, now: () => FIXED_TIME });
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+
+    db.exec("UPDATE projects SET background = 'sunset' WHERE id = 'p1'");
+    const initial = buildProjectDoc({ name: "Initial" });
+    persistence.save("project:p1", Y.encodeStateAsUpdate(initial));
+    expect(materializer.syncDocumentFromReadModel("project:p1")).toBe(true);
+
+    const exported = new Y.Doc();
+    Y.applyUpdate(exported, persistence.load("project:p1")!);
+    expect(exported.getMap("meta").get("background")).toBe("sunset");
+
+    const tamperedUpdate = buildProjectDoc({ name: "Renamed" });
+    tamperedUpdate.getMap("meta").set("background", "upload:evil");
+    expect(
+      materializer.applyDocument("project:p1", tamperedUpdate, FIXED_TIME.toISOString()).applied,
+    ).toBe(true);
+    expect(
+      getRow<{ name: string; background: string | null }>(
+        db,
+        "SELECT name, background FROM projects WHERE id = 'p1'",
+      ),
+    ).toEqual({ name: "Renamed", background: "sunset" });
+
+    const createdFromYjs = new Y.Doc();
+    const createdMeta = createdFromYjs.getMap("meta");
+    createdMeta.set("workspaceId", "w1");
+    createdMeta.set("name", "Created");
+    createdMeta.set("prefix", "NEW");
+    createdMeta.set("background", "upload:p2");
+    expect(
+      materializer.applyDocument("project:p2", createdFromYjs, FIXED_TIME.toISOString()).applied,
+    ).toBe(true);
+    expect(
+      getRow<{ background: string | null }>(db, "SELECT background FROM projects WHERE id = 'p2'"),
+    ).toEqual({ background: null });
+
+    const absentDoc = new Y.Doc();
+    absentDoc.getMap("meta").set("name", "Created");
+    expect(materializer.normalizeProjectBackground("p2", absentDoc)).toEqual({ changed: false });
+    expect(absentDoc.getMap("meta").has("background")).toBe(false);
+
+    const forgedDoc = new Y.Doc();
+    Y.applyUpdate(forgedDoc, Y.encodeStateAsUpdate(exported));
+    forgedDoc.getMap("meta").set("background", "upload:evil");
+    expect(materializer.normalizeProjectBackground("p1", forgedDoc)).toEqual({ changed: true });
+    expect(forgedDoc.getMap("meta").get("background")).toBe("sunset");
+
+    forgedDoc.getMap("meta").delete("background");
+    expect(materializer.normalizeProjectBackground("p1", forgedDoc)).toEqual({ changed: true });
+    expect(forgedDoc.getMap("meta").get("background")).toBe("sunset");
+
+    const wsForged = new Y.Doc();
+    Y.applyUpdate(wsForged, Y.encodeStateAsUpdate(exported));
+    wsForged.getMap("meta").set("background", "upload:evil");
+    const merged = new Y.Doc();
+    Y.applyUpdate(merged, Y.encodeStateAsUpdate(wsForged));
+    const mergeResult = materializer.mergeRestChangesIntoDoc(
+      "project:p1",
+      exported,
+      wsForged,
+      merged,
+    );
+    expect(mergeResult.restApplied).toBe(true);
+    expect(merged.getMap("meta").get("background")).toBe("sunset");
+
+    persistence.save("project:p1", Y.encodeStateAsUpdate(wsForged));
+    const rebuilt = materializer.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(
+      getRow<{ background: string | null }>(db, "SELECT background FROM projects WHERE id = 'p1'"),
+    ).toEqual({ background: "sunset" });
+
+    initial.destroy();
+    exported.destroy();
+    tamperedUpdate.destroy();
+    createdFromYjs.destroy();
+    absentDoc.destroy();
+    forgedDoc.destroy();
+    wsForged.destroy();
+    merged.destroy();
+  });
 });
