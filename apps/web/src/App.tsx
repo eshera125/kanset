@@ -10,6 +10,7 @@ import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { Sidebar } from "./components/Sidebar";
 import { TaskPanel } from "./components/TaskPanel";
 import { ThemeSwitcher } from "./components/ThemeSwitcher";
+import { WorkspaceCalendar } from "./components/WorkspaceCalendar";
 import { errorMessage } from "./lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "./lib/escape-stack";
 import { attachFocusTrap } from "./lib/focus-trap";
@@ -61,7 +62,7 @@ const removeStored = (key: string): void => {
   }
 };
 
-type NavMode = "project" | "my-tasks" | "notes" | "places";
+type NavMode = "project" | "my-tasks" | "notes" | "places" | "calendar";
 
 export function App() {
   const [booting, setBooting] = useState(true);
@@ -527,6 +528,20 @@ export function App() {
     setSidebarOpen(false);
   };
 
+  const handleSelectCalendar = () => {
+    const switchesHost = navMode !== "calendar";
+    if (
+      switchesHost &&
+      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к календарю?")
+    ) {
+      return;
+    }
+    setNavMode("calendar");
+    setSelectedTaskId(null);
+    setNotesFocus(null);
+    setSidebarOpen(false);
+  };
+
   const handleOpenTask = (taskId: string) => {
     setSelectedTaskId(taskId);
   };
@@ -636,6 +651,41 @@ export function App() {
   }
 
   const renderMain = () => {
+    if (navMode === "calendar") {
+      if (!selectedWorkspace) {
+        return (
+          <div className="state-wrap">
+            <div className="state-card">Выберите пространство.</div>
+          </div>
+        );
+      }
+      if (selectedWorkspace.kind === "personal") {
+        return (
+          <PersonalNotice
+            workspace={selectedWorkspace}
+            teamWorkspaces={teamWorkspaces}
+            onSelectWorkspace={handleSelectWorkspace}
+            heading="Календарь"
+          />
+        );
+      }
+      return (
+        <section className="project-workspace notes-workspace calendar-workspace">
+          <header className="topbar">
+            <div>
+              <p className="breadcrumb">{selectedWorkspace.name}</p>
+              <h1 className="project-title">Календарь</h1>
+            </div>
+          </header>
+          <WorkspaceCalendar
+            key={selectedWorkspace.id}
+            workspace={selectedWorkspace}
+            refreshToken={refreshToken}
+            onOpenTask={handleOpenTask}
+          />
+        </section>
+      );
+    }
     if (navMode === "notes") {
       if (!selectedWorkspace) {
         return (
@@ -837,6 +887,7 @@ export function App() {
         onSelectMyTasks={handleSelectMyTasks}
         onSelectNotes={handleSelectNotes}
         onSelectPlaces={handleSelectPlaces}
+        onSelectCalendar={handleSelectCalendar}
         onLogout={() => {
           void handleLogout();
         }}

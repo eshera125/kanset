@@ -688,8 +688,8 @@ export const sanitizeViewFilters = (filters: ViewFiltersDto): ViewFiltersDto => 
 
 export interface SavedViewPayloadInput {
   name: string;
-  kind: "board" | "table";
-  groupingField: BoardGroupingField;
+  kind: ViewKind;
+  groupingField: BoardGroupingField | null;
   filters: ViewFiltersDto;
   sort: ViewSortDto[];
   hiddenColumns: string[];
@@ -702,10 +702,23 @@ export interface SavedViewPayloadInput {
 export const buildSavedViewPayload = (
   input: SavedViewPayloadInput,
 ): Omit<CreateSavedViewRequest, "scopeKind"> => {
+  if (input.kind === "calendar") {
+    return {
+      name: input.name,
+      kind: "calendar",
+      groupingField: null,
+      ...(input.previousKind !== "calendar" ? { filters: {}, sort: [] } : {}),
+      hiddenColumns: [],
+      columnOrder: [],
+      pinned: input.pinned,
+    };
+  }
   const hasPrevious = input.previousKind !== undefined && input.previousKind !== null;
   const kindChanged = hasPrevious && input.previousKind !== input.kind;
   const groupingChanged =
-    hasPrevious && input.kind === "board" && input.previousGroupingField !== input.groupingField;
+    hasPrevious &&
+    input.kind === "board" &&
+    input.previousGroupingField !== (input.groupingField ?? null);
   const contextChanged = kindChanged || groupingChanged;
   return {
     name: input.name,

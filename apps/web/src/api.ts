@@ -7,6 +7,13 @@ import type {
   BoardAutomationSettingsResponse,
   BoardDto,
   BoardMoveRequest,
+  CalendarEventsResponse,
+  CalendarFeedTokenDto,
+  CalendarFeedTokenListResponse,
+  CalendarSubscriptionDto,
+  CalendarSubscriptionListResponse,
+  CalendarSubscriptionRefreshResponse,
+  CalendarSubscriptionResponse,
   ChecklistDto,
   ChecklistItem,
   ColumnDto,
@@ -17,6 +24,9 @@ import type {
   CreateChecklistRequest,
   CreateCommentRequest,
   CreateFieldRequest,
+  CreateCalendarFeedTokenRequest,
+  CreateCalendarFeedTokenResponse,
+  CreateCalendarSubscriptionRequest,
   CreateNoteRequest,
   CreatePlaceRequest,
   CreateProjectRequest,
@@ -56,6 +66,7 @@ import type {
   ProjectPermissionsResponse,
   ProjectResponse,
   RegisterRequest,
+  RevokeCalendarFeedTokenResponse,
   SavedViewDto,
   SavedViewListResponse,
   SavedViewResponse,
@@ -73,6 +84,7 @@ import type {
   TransferRuleListResponse,
   TransferRulePatch,
   TransferRuleResponse,
+  UpdateCalendarSubscriptionRequest,
   UpdateChecklistItemRequest,
   UpdateFieldRequest,
   UpdateNoteRequest,
@@ -506,4 +518,44 @@ export const api = {
 
   myTasks: (query: URLSearchParams): Promise<TaskListResponse> =>
     request<TaskListResponse>("/api/me/tasks", { query }),
+
+  listFeedTokens: (): Promise<CalendarFeedTokenDto[]> =>
+    request<CalendarFeedTokenListResponse>("/api/calendar/feed-tokens").then((res) => res.tokens),
+  createFeedToken: (
+    input: CreateCalendarFeedTokenRequest = {},
+  ): Promise<CreateCalendarFeedTokenResponse> =>
+    ok<CreateCalendarFeedTokenResponse>("/api/calendar/feed-tokens", input),
+  revokeFeedToken: (tokenId: string): Promise<CalendarFeedTokenDto> =>
+    remove<RevokeCalendarFeedTokenResponse>(`/api/calendar/feed-tokens/${segment(tokenId)}`).then(
+      (res) => res.token,
+    ),
+  listSubscriptions: (): Promise<CalendarSubscriptionDto[]> =>
+    request<CalendarSubscriptionListResponse>("/api/calendar/subscriptions").then(
+      (res) => res.subscriptions,
+    ),
+  createSubscription: (
+    input: CreateCalendarSubscriptionRequest,
+  ): Promise<CalendarSubscriptionDto> =>
+    ok<CalendarSubscriptionResponse>("/api/calendar/subscriptions", input).then(
+      (res) => res.subscription,
+    ),
+  updateSubscription: (
+    subscriptionId: string,
+    input: UpdateCalendarSubscriptionRequest,
+  ): Promise<CalendarSubscriptionDto> =>
+    patch<CalendarSubscriptionResponse>(
+      `/api/calendar/subscriptions/${segment(subscriptionId)}`,
+      input,
+    ).then((res) => res.subscription),
+  deleteSubscription: (subscriptionId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/calendar/subscriptions/${segment(subscriptionId)}`).then(
+      () => undefined,
+    ),
+  refreshSubscription: (subscriptionId: string): Promise<CalendarSubscriptionRefreshResponse> =>
+    ok<CalendarSubscriptionRefreshResponse>(
+      `/api/calendar/subscriptions/${segment(subscriptionId)}/refresh`,
+      {},
+    ),
+  getCalendarEvents: (query: URLSearchParams): Promise<CalendarEventsResponse> =>
+    request<CalendarEventsResponse>("/api/calendar/events", { query }),
 };

@@ -1073,6 +1073,56 @@ describe("view utils", () => {
     expect(created.hiddenColumns).toEqual(["none"]);
   });
 
+  it("builds minimal calendar saved view payloads without grouping or hidden columns", () => {
+    const payload = buildSavedViewPayload({
+      name: "Month",
+      kind: "calendar",
+      groupingField: "priority",
+      filters: { search: "urgent", archived: "active" },
+      sort: [{ field: "dueDate", direction: "asc" }],
+      hiddenColumns: ["none"],
+      columnOrder: ["none"],
+      pinned: true,
+      previousKind: "board",
+      previousGroupingField: "priority",
+    });
+    expect(payload).toEqual({
+      name: "Month",
+      kind: "calendar",
+      groupingField: null,
+      filters: {},
+      sort: [],
+      hiddenColumns: [],
+      columnOrder: [],
+      pinned: true,
+    });
+  });
+
+  it("omits filters and sort when updating an existing calendar saved view", () => {
+    const payload = buildSavedViewPayload({
+      name: "Renamed Month",
+      kind: "calendar",
+      groupingField: null,
+      filters: { projectIds: ["p-2"], archived: "active" },
+      sort: [{ field: "dueDate", direction: "asc" }],
+      hiddenColumns: [],
+      columnOrder: [],
+      pinned: true,
+      previousKind: "calendar",
+      previousGroupingField: null,
+    });
+    expect(payload).toEqual({
+      name: "Renamed Month",
+      kind: "calendar",
+      groupingField: null,
+      hiddenColumns: [],
+      columnOrder: [],
+      pinned: true,
+    });
+    expect("filters" in payload).toBe(false);
+    expect("sort" in payload).toBe(false);
+  });
+
   it("groups multi-project boards by a custom field", () => {
     const makeField = (
       id: string,

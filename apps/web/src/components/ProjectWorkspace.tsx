@@ -948,19 +948,21 @@ export function ProjectWorkspace({
   };
   const dialogInitialHidden: string[] =
     dialogMode === "edit" && activeView
-      ? resolveDialogHiddenColumns({
-          kind: dialogInitialKind === "table" ? "table" : "board",
-          groupingField: dialogInitialGrouping,
-          previousGroupingField: resolveViewGrouping(activeView.groupingField),
-          hiddenColumns: activeView.hiddenColumns,
-          options: buildBoardHiddenColumnOptions({
-            groupBy: dialogInitialGrouping,
-            activeBoard,
-            columns,
-            members,
-            tags,
-          }),
-        })
+      ? dialogInitialKind === "calendar"
+        ? []
+        : resolveDialogHiddenColumns({
+            kind: dialogInitialKind === "table" ? "table" : "board",
+            groupingField: dialogInitialGrouping,
+            previousGroupingField: resolveViewGrouping(activeView.groupingField),
+            hiddenColumns: activeView.hiddenColumns,
+            options: buildBoardHiddenColumnOptions({
+              groupBy: dialogInitialGrouping,
+              activeBoard,
+              columns,
+              members,
+              tags,
+            }),
+          })
       : tab === "table"
         ? tableHiddenColumns
         : [];
@@ -1119,15 +1121,13 @@ export function ProjectWorkspace({
         <button
           type="button"
           className="ghost small"
-          disabled={tab === "calendar" || tab === "notes"}
-          title={
-            tab === "calendar" ? "Сохранение календарных представлений пока недоступно." : undefined
-          }
+          disabled={tab === "notes"}
+          title={tab === "notes" ? "Сохранение представлений недоступно для заметок." : undefined}
           onClick={() => setDialogMode("create")}
         >
           Сохранить представление
         </button>
-        {activeView && activeView.kind !== "calendar" && canManageActiveView ? (
+        {activeView && canManageActiveView ? (
           <button type="button" className="ghost small" onClick={() => setDialogMode("edit")}>
             Обновить
           </button>
@@ -1476,6 +1476,7 @@ export function ProjectWorkspace({
         error={calendarMatchesScope ? calendarError : null}
         projects={projectList}
         multiProject={multiProject}
+        savedViewName={activeView?.kind === "calendar" ? activeView.name : null}
         onOpenTask={onOpenTask}
         onRetry={() => setLocalRefresh((value) => value + 1)}
       />

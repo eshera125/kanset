@@ -641,7 +641,7 @@ export type OpenNoteFromTaskAction =
 
 export interface OpenNoteFromTaskInput {
   readonly workspaceKind: "team" | "personal" | null;
-  readonly navMode: "project" | "my-tasks" | "notes" | "places";
+  readonly navMode: "project" | "my-tasks" | "notes" | "places" | "calendar";
   readonly noteId: string;
   readonly lastNonce: number;
   readonly isDirty: boolean;
