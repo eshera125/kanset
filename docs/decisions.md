@@ -40,6 +40,7 @@ spec is normative; this log explains the reasoning.
 | D33 | Phase 1.6c: client sync (`apps/web/src/sync`): Yjs/Hocuspocus provider, IndexedDB offline store, revocation/logout cleanup, status indicator and `/sync` WS proxy.                       |
 | D34 | Phase 1.7: PWA shell (zero-dependency Vite SW plugin, hashed precache, `/api`/`/sync` bypass), `[data-theme]` themes, built-in wallpaper presets, basic calendar tab.                    |
 | D35 | Phase 2.1: migration v8 custom fields (workspace definitions, per-project enablement/order/overrides, typed task values), Yjs `fieldSettings`/`fieldValues`, `field:<id>` grouping.      |
+| D36 | Phase 2.3: migration v9 automation/transfer/on-drop/run storage, shared DTO/validators, REST CRUD, team-only ACL, idempotent run table for engine 2.4; watchers deferred.                |
 
 `node:sqlite` `DatabaseSync` requires Node 22+ (CI uses Node 22; unflagged since 22.13), ships
 zero native dependencies, needs no `node-gyp`/prebuild or lockfile changes for `npm ci`, and
@@ -475,3 +476,126 @@ in future Node versions) and no `.transaction()` helper, so migrations use expli
   rejects column/role changes without `manage_board`/`manage_members`). `fieldValues` are
   gated by existing task-document `edit_tasks`/`own_only` ACL. Personal workspaces are not
   materialized.
+
+## D36: Phase 2.3 — Automation settings, transfer/on-drop rules and run storage
+
+- **Scope**: storage, validation and CRUD only. Engine execution is Phase 2.4 and web UI is
+  Phase 2.5; no Yjs materializer changes. Automations remain server-executed, deterministic
+  and idempotent, with no general visual rule builder: only the fixed settings/rules below.
+- **Schema (migration v9)**:
+  - Adds `idx_columns_workspace_project_id` (`UNIQUE` on
+    `columns(workspace_id, project_id, id)`) so workspace-scoped column references work.
+  - `board_automation_settings` (`workspace_id`, `project_id` PK, flags
+    `auto_move_on_complete`, `auto_complete_on_drop_to_done`, `auto_archive_completed`,
+    `auto_archive_delay_days` 0..3650, `on_create_assignee_mode` `none|author|specific`,
+    `on_create_assignee_user_id`, timestamps; project FK cascade). Child tables
+    `board_automation_default_fields` and `board_automation_required_fields` (`workspace_id`,
+    `project_id`, `field_id`, `position`) reference both workspace-scoped
+    `sticker_definitions` and `project_field_settings(project_id, field_id)` with
+    `ON DELETE CASCADE`, so fields must be enabled on the board and non-archived.
+  - `transfer_rules` (`id`, source `workspace_id`/`project_id`, `target_project_id`,
+    `target_column_id`, timestamps; `UNIQUE(workspace_id, project_id, id)`). Source columns
+    live in `transfer_rule_source_columns` (`rule_id`, `workspace_id`, `project_id`,
+    `column_id`, `position`); target project/column use workspace-scoped FKs (deleting the
+    target column deletes the rule). `transfer_rule_add_assignees` and
+    `transfer_rule_remove_assignees` reference `workspace_members` with cascade;
+    `transfer_rule_field_values` stores `field_id` + JSON `value` (a `null` value clears the
+    sticker) with `project_id` referencing the source rule's `project_id` and
+    workspace-scoped field cascade (field enablement is validated against
+    `target_project_id`).
+  - `on_drop_rules` (`id`, `workspace_id`, `project_id`, drop `column_id`, nullable
+    `set_column_id`, `due_date`, `due_time`, `assignee_user_id`, timestamps;
+    `UNIQUE(project_id, column_id)` allows one rule per column; `UNIQUE(workspace_id,
+project_id, id)`). `set_column_id` is `ON DELETE SET NULL` and `BEFORE INSERT`/`BEFORE UPDATE`
+    triggers constrain non-null values to the rule's `(workspace_id, project_id)`; drop-column
+    deletion deletes the rule. `on_drop_rule_field_values` stores field values with workspace-scoped
+    field cascade.
+  - `automation_runs` (`id`, `workspace_id`, `project_id`, `idempotency_key` UNIQUE,
+    `rule_kind` `board_settings|transfer_rule|on_drop_rule`, `rule_id`, `task_id`,
+    `actor_id`, `status` `applied|skipped|failed`, `result` JSON, `created_at`) is prepared
+    for the 2.4 engine. `task_id` and `actor_id` are `ON DELETE SET NULL`, and
+    `BEFORE INSERT`/`BEFORE UPDATE` triggers constrain non-null `task_id` values to the
+    run's `(workspace_id, project_id)`; project deletion cascades. No phase 2.3 endpoint
+    writes runs.
+- **Defaults**: `DEFAULT_BOARD_AUTOMATION_SETTINGS` keeps existing D29 behavior:
+  `autoMoveOnComplete=true` (complete moves to the project's done column),
+  `autoCompleteOnDropToDone=false`, `autoArchiveCompleted=false`,
+  `autoArchiveDelayDays=0`, empty default/required field lists, `onCreateAssigneeMode="none"`,
+  `onCreateAssigneeUserId=null`. Done-column resolution reuses
+  `projects.board_done_column_id` / `is_done_column`, not a separate automation column. GET
+  lazily creates the settings row with these defaults; PUT replaces omitted fields with
+  defaults; PATCH merges current values. Switching `onCreateAssigneeMode` away from
+  `specific` clears `onCreateAssigneeUserId`; `specific` requires a current workspace
+  member and other modes require `null`. PATCH replaces provided lists/maps wholesale.
+- **REST contract** (all under team project path; JSON request bodies are the DTO input
+  objects; responses wrap as shown):
+  - `GET/PUT/PATCH /api/projects/:projectId/automations/settings` →
+    `{ settings: BoardAutomationSettingsDto }`.
+  - `GET /api/projects/:projectId/automations/transfer-rules` → `{ rules: TransferRuleDto[] }`;
+    `POST` → 201 `{ rule }`; `PATCH/DELETE /:ruleId` → 200 `{ rule }` / `{ ok: true }`.
+    Body: `sourceColumnIds`, `targetProjectId`, `targetColumnId`, optional
+    `addAssigneeIds`, `removeAssigneeIds`, `fieldValues`.
+  - `GET /api/projects/:projectId/automations/on-drop-rules` → `{ rules: OnDropRuleDto[] }`;
+    `POST` → 201 `{ rule }`; `PATCH/DELETE /:ruleId` → 200 `{ rule }` / `{ ok: true }`.
+    Body: `columnId`, optional nullable `setColumnId`, `dueDate`, `dueTime`,
+    `assigneeUserId`, `fieldValues`. On-drop requires at least one action.
+  - Rules are returned ordered by `created_at ASC, id ASC`; source columns preserve input
+    order; assignee lists are ordered by user id; field value maps are keyed by field id.
+  - Separate transfer/on-drop routes were chosen over a single `/rules?kind=` endpoint for
+    stronger DTO types.
+- **Permissions and errors**: reading settings and rule lists requires `view_project`;
+  every mutation requires `canProject("manage_automations")` (so `own_only` does not block
+  project-level automation management, while a role without `view_project` is hidden).
+  Workspace `owner`/`admin` resolve as all flags; built-in `manager` has
+  `manage_automations`; `member`/`viewer` do not. Invisible or foreign projects/rules
+  return `project_not_found` (404) / `rule_not_found` (404); personal workspaces return
+  `workspace_not_team` (400) for members and 404 for non-members; missing permission returns
+  `forbidden` (403); duplicate on-drop column returns `rule_conflict` (409); validation
+  failures return `invalid_input` (400).
+- **Validation and limits**: shared `packages/shared/src/automations.ts` exposes DTOs,
+  enum constants, `DEFAULT_BOARD_AUTOMATION_SETTINGS`, and validators for settings, rules
+  and patches (unknown keys rejected, ids trimmed/validated, lists unique and capped at 100
+  entries, field value maps capped at 100 entries, delay 0..3650, combined rule cap 100 per
+  project across transfer and on-drop rules, 100-char ids). Server service checks same-workspace
+  references: source/transfer target
+  columns belong to their project, target project is in the same workspace and visible to
+  the caller via `view_project`; assignees are workspace members; settings/on-drop fields
+  are enabled on the project board and transfer fields on the target board, all
+  non-archived; typed values use `validateFieldValue`/`validateFieldOptions` (select option
+  membership, multi-select uniqueness, number/date/checkbox/link/text rules) and `person`
+  values must be workspace members; due date/time use shared `validateDueDate`/
+  `validateDueTime` and a time requires a date; transfer add/remove assignee sets cannot
+  overlap; on-drop duplicate columns conflict. Referenced ids from another workspace,
+  archived/disabled fields, invalid options/values, non-member assignees and cross-project
+  columns fail with 400. PATCH validates the merged result before writing.
+- **Cascades**: project deletion removes settings, child lists, transfer/on-drop rules,
+  child rows and runs; field deletion removes field references/values/settings lists and
+  deletes an on-drop rule if that field was its last action; deleting a source column removes
+  its source-row reference and deletes a transfer rule if that column was its last source,
+  deleting a transfer target column deletes the rule, deleting an on-drop drop column deletes
+  the rule, and deleting `set_column_id` clears it to NULL or deletes the rule if it was the
+  last action; settings and on-drop assignees reference `workspace_members` and enforce the
+  `on_create_assignee_mode` invariant (`specific` requires non-null user, `none`/`author`
+  require null). Removing a workspace member or deleting a user removes transfer assignee
+  rows, resets `board_automation_settings` from `specific` to `none`/NULL, and clears
+  `on_drop_rules.assignee_user_id` or deletes the rule if it was the last action.
+  `BEFORE DELETE` triggers run on parent tables (`columns`, `sticker_definitions`,
+  `project_field_settings`, `workspace_members`, `users`) so `PATCH` replacements of child
+  rows are unaffected. Disabling a field on a board (`DELETE` from `project_field_settings`
+  via `PUT /api/projects/:projectId/fields`) removes target-scoped transfer field values and
+  source-board on-drop field values (deleting an on-drop rule if that field was its last
+  action) while cascading board default/required settings; archiving a field
+  (`AFTER UPDATE OF archived_at` on `sticker_definitions`) cleans default/required lists,
+  transfer field values, and on-drop field values (deleting empty on-drop rules).
+  `PUT /api/projects/:projectId/fields` upserts retained `project_field_settings` rows and
+  deletes only removed ones, so replacing board fields preserves default/required automation
+  references for kept fields and cascades away only removed fields.
+- **Watchers deferred**: the product has no watchers model yet, so v9 adds no watchers
+  table or column and the shared/service layer rejects `watchers` as an unknown input key.
+  If watchers arrive with notifications, they can be added as a workspace-scoped child
+  table without changing rule storage; 2.4 ignores watchers.
+- **Execution boundary**: user references store workspace user ids; the 2.4 engine decides
+  whether each action maps to `responsible_user_id`, `task_assignees` or field values
+  consistently with D29/task services, and writes one `automation_runs` row per accepted
+  automated effect keyed by `idempotency_key`. This phase intentionally does not execute
+  settings/rules on task completion, drop, create, transfer, archive or any other operation.

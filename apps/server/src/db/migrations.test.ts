@@ -98,6 +98,17 @@ describe("migration runner", () => {
         "sticker_definitions",
         "project_field_settings",
         "task_field_values",
+        "board_automation_settings",
+        "board_automation_default_fields",
+        "board_automation_required_fields",
+        "transfer_rules",
+        "transfer_rule_source_columns",
+        "transfer_rule_add_assignees",
+        "transfer_rule_remove_assignees",
+        "transfer_rule_field_values",
+        "on_drop_rules",
+        "on_drop_rule_field_values",
+        "automation_runs",
       ]) {
         expect(tables).toContain(table);
       }
@@ -254,7 +265,82 @@ describe("migration runner", () => {
       expect(columnNames(db, "task_field_values")).toEqual(
         expect.arrayContaining(["workspace_id", "task_id", "field_id", "value", "updated_at"]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(8);
+      expect(columnNames(db, "board_automation_settings")).toEqual(
+        expect.arrayContaining([
+          "workspace_id",
+          "project_id",
+          "auto_move_on_complete",
+          "auto_complete_on_drop_to_done",
+          "auto_archive_completed",
+          "auto_archive_delay_days",
+          "on_create_assignee_mode",
+          "on_create_assignee_user_id",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(columnNames(db, "board_automation_default_fields")).toEqual(
+        expect.arrayContaining(["workspace_id", "project_id", "field_id", "position"]),
+      );
+      expect(columnNames(db, "board_automation_required_fields")).toEqual(
+        expect.arrayContaining(["workspace_id", "project_id", "field_id", "position"]),
+      );
+      expect(columnNames(db, "transfer_rules")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "workspace_id",
+          "project_id",
+          "target_project_id",
+          "target_column_id",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(columnNames(db, "transfer_rule_source_columns")).toEqual(
+        expect.arrayContaining(["rule_id", "workspace_id", "project_id", "column_id", "position"]),
+      );
+      expect(columnNames(db, "transfer_rule_add_assignees")).toEqual(
+        expect.arrayContaining(["rule_id", "workspace_id", "project_id", "user_id"]),
+      );
+      expect(columnNames(db, "transfer_rule_remove_assignees")).toEqual(
+        expect.arrayContaining(["rule_id", "workspace_id", "project_id", "user_id"]),
+      );
+      expect(columnNames(db, "transfer_rule_field_values")).toEqual(
+        expect.arrayContaining(["rule_id", "workspace_id", "project_id", "field_id", "value"]),
+      );
+      expect(columnNames(db, "on_drop_rules")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "workspace_id",
+          "project_id",
+          "column_id",
+          "set_column_id",
+          "due_date",
+          "due_time",
+          "assignee_user_id",
+          "created_at",
+          "updated_at",
+        ]),
+      );
+      expect(columnNames(db, "on_drop_rule_field_values")).toEqual(
+        expect.arrayContaining(["rule_id", "workspace_id", "project_id", "field_id", "value"]),
+      );
+      expect(columnNames(db, "automation_runs")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "workspace_id",
+          "project_id",
+          "idempotency_key",
+          "rule_kind",
+          "rule_id",
+          "task_id",
+          "actor_id",
+          "status",
+          "result",
+          "created_at",
+        ]),
+      );
+      expect(migrations[migrations.length - 1]?.version).toBe(9);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -776,6 +862,581 @@ describe("migration runner", () => {
       run(db, "DELETE FROM sticker_definitions WHERE id = 'f1'");
       expect(count(db, "SELECT COUNT(*) AS count FROM task_field_values")).toBe(0);
       expect(count(db, "SELECT COUNT(*) AS count FROM project_field_settings")).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v9 automation constraints and cascades", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u2', 'b@example.com', 'B', 'ph')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w2', 'W2', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ('w1', 'u1', 'owner')",
+      );
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ('w1', 'u2', 'member')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p2', 'w1', 'Two', 'DEV')",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c1', 'w1', 'p1', 'To do', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c2', 'w1', 'p1', 'Done', 1)",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c3', 'w1', 'p2', 'Inbox', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO sticker_definitions (id, workspace_id, name, type, created_by) " +
+          "VALUES ('f1', 'w1', 'Stage', 'select', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO project_field_settings (workspace_id, project_id, field_id, position) " +
+          "VALUES ('w1', 'p1', 'f1', 0)",
+      );
+
+      run(
+        db,
+        "INSERT INTO board_automation_settings " +
+          "(workspace_id, project_id, auto_archive_delay_days) VALUES ('w1', 'p1', 3)",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO board_automation_settings " +
+            "(workspace_id, project_id, auto_archive_delay_days) VALUES ('w1', 'p2', -1)",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO board_automation_settings " +
+            "(workspace_id, project_id, on_create_assignee_mode) " +
+            "VALUES ('w1', 'p2', 'someone')",
+        ),
+      ).toThrow();
+      run(
+        db,
+        "INSERT INTO board_automation_default_fields " +
+          "(workspace_id, project_id, field_id, position) VALUES ('w1', 'p1', 'f1', 0)",
+      );
+
+      run(
+        db,
+        "INSERT INTO transfer_rules " +
+          "(id, workspace_id, project_id, target_project_id, target_column_id) " +
+          "VALUES ('tr1', 'w1', 'p1', 'p2', 'c3')",
+      );
+      run(
+        db,
+        "INSERT INTO transfer_rule_source_columns " +
+          "(rule_id, workspace_id, project_id, column_id, position) " +
+          "VALUES ('tr1', 'w1', 'p1', 'c1', 0)",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO transfer_rule_source_columns " +
+            "(rule_id, workspace_id, project_id, column_id, position) " +
+            "VALUES ('tr1', 'w1', 'p1', 'c3', 1)",
+        ),
+      ).toThrow();
+      run(
+        db,
+        "INSERT INTO transfer_rule_add_assignees (rule_id, workspace_id, project_id, user_id) " +
+          "VALUES ('tr1', 'w1', 'p1', 'u2')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO transfer_rule_field_values " +
+            "(rule_id, workspace_id, project_id, field_id, value) " +
+            "VALUES ('tr1', 'w1', 'p2', 'f1', '\"todo\"')",
+        ),
+      ).toThrow();
+      run(
+        db,
+        "INSERT INTO transfer_rule_field_values " +
+          "(rule_id, workspace_id, project_id, field_id, value) " +
+          "VALUES ('tr1', 'w1', 'p1', 'f1', '\"todo\"')",
+      );
+
+      run(
+        db,
+        "INSERT INTO on_drop_rules " +
+          "(id, workspace_id, project_id, column_id, set_column_id, assignee_user_id) " +
+          "VALUES ('dr1', 'w1', 'p1', 'c1', 'c2', 'u2')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO on_drop_rules (id, workspace_id, project_id, column_id) " +
+            "VALUES ('dr2', 'w1', 'p1', 'c1')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO on_drop_rules (id, workspace_id, project_id, column_id) " +
+            "VALUES ('dr3', 'w1', 'p1', 'c3')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO on_drop_rules (id, workspace_id, project_id, column_id, set_column_id) " +
+            "VALUES ('dr-bad-set-proj', 'w1', 'p1', 'c2', 'c3')",
+        ),
+      ).toThrow(/FOREIGN KEY constraint failed/);
+      expect(() =>
+        run(db, "UPDATE on_drop_rules SET set_column_id = 'c3' WHERE id = 'dr1'"),
+      ).toThrow(/FOREIGN KEY constraint failed/);
+      run(
+        db,
+        "INSERT INTO on_drop_rule_field_values " +
+          "(rule_id, workspace_id, project_id, field_id, value) " +
+          "VALUES ('dr1', 'w1', 'p1', 'f1', '\"todo\"')",
+      );
+
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t1', 'w1', 'p1', 'KAN-1', 'Task', 'c1', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO automation_runs " +
+          "(id, workspace_id, project_id, idempotency_key, rule_kind, rule_id, task_id, " +
+          "actor_id, status, result) " +
+          "VALUES ('run1', 'w1', 'p1', 'key-1', 'transfer_rule', 'tr1', 't1', 'u1', " +
+          "'applied', '{}')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO automation_runs " +
+            "(id, workspace_id, project_id, idempotency_key, rule_kind, status) " +
+            "VALUES ('run2', 'w1', 'p1', 'key-1', 'transfer_rule', 'applied')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO automation_runs " +
+            "(id, workspace_id, project_id, idempotency_key, rule_kind, status) " +
+            "VALUES ('run3', 'w1', 'p1', 'key-3', 'bogus', 'applied')",
+        ),
+      ).toThrow();
+
+      run(db, "DELETE FROM columns WHERE id = 'c3'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM transfer_rules")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM transfer_rule_source_columns")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM transfer_rule_add_assignees")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM transfer_rule_field_values")).toBe(0);
+
+      run(db, "DELETE FROM columns WHERE id = 'c2'");
+      expect(
+        (
+          db.prepare("SELECT set_column_id FROM on_drop_rules WHERE id = 'dr1'").get() as {
+            set_column_id: null;
+          }
+        ).set_column_id,
+      ).toBeNull();
+
+      run(db, "DELETE FROM columns WHERE id = 'c1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM on_drop_rules")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM on_drop_rule_field_values")).toBe(0);
+
+      run(db, "DELETE FROM tasks WHERE id = 't1'");
+      expect(
+        (
+          db.prepare("SELECT task_id FROM automation_runs WHERE id = 'run1'").get() as {
+            task_id: null;
+          }
+        ).task_id,
+      ).toBeNull();
+
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c4', 'w1', 'p2', 'Done', 1)",
+      );
+      run(
+        db,
+        "INSERT INTO transfer_rules " +
+          "(id, workspace_id, project_id, target_project_id, target_column_id) " +
+          "VALUES ('tr2', 'w1', 'p1', 'p2', 'c4')",
+      );
+      run(
+        db,
+        "INSERT INTO transfer_rule_field_values " +
+          "(rule_id, workspace_id, project_id, field_id, value) " +
+          "VALUES ('tr2', 'w1', 'p1', 'f1', '\"done\"')",
+      );
+      run(db, "DELETE FROM sticker_definitions WHERE id = 'f1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM transfer_rule_field_values")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM board_automation_default_fields")).toBe(0);
+
+      run(
+        db,
+        "INSERT INTO transfer_rules " +
+          "(id, workspace_id, project_id, target_project_id, target_column_id) " +
+          "VALUES ('tr3', 'w1', 'p1', 'p2', 'c4')",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c5', 'w1', 'p1', 'Review', 2)",
+      );
+      run(
+        db,
+        "INSERT INTO on_drop_rules (id, workspace_id, project_id, column_id) " +
+          "VALUES ('dr2', 'w1', 'p1', 'c5')",
+      );
+      run(db, "DELETE FROM projects WHERE id = 'p1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM board_automation_settings")).toBe(0);
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM transfer_rules WHERE project_id = 'p1'"),
+      ).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM on_drop_rules")).toBe(0);
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM automation_runs WHERE project_id = 'p1'"),
+      ).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces workspace member assignees and cleans up empty rules", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u2', 'b@example.com', 'B', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u3', 'c@example.com', 'C', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W1', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w2', 'W2', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ('w1', 'u1', 'owner')",
+      );
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ('w1', 'u2', 'member')",
+      );
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ('w2', 'u1', 'owner')",
+      );
+      run(
+        db,
+        "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ('w2', 'u2', 'member')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'ONE')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p2', 'w2', 'Two', 'TWO')",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c1', 'w1', 'p1', 'Source', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c2', 'w1', 'p1', 'Next', 1)",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c3', 'w1', 'p1', 'Extra', 2)",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c4', 'w2', 'p2', 'Other', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO sticker_definitions (id, workspace_id, name, type, created_by) " +
+          "VALUES ('f1', 'w1', 'Tag', 'text', 'u1')",
+      );
+
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO board_automation_settings " +
+            "(workspace_id, project_id, on_create_assignee_mode, on_create_assignee_user_id) " +
+            "VALUES ('w1', 'p1', 'specific', 'u3')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO board_automation_settings " +
+            "(workspace_id, project_id, on_create_assignee_mode) " +
+            "VALUES ('w1', 'p1', 'specific')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO board_automation_settings " +
+            "(workspace_id, project_id, on_create_assignee_mode, on_create_assignee_user_id) " +
+            "VALUES ('w1', 'p1', 'author', 'u2')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO on_drop_rules (id, workspace_id, project_id, column_id, assignee_user_id) " +
+            "VALUES ('bad-drop', 'w1', 'p1', 'c1', 'u3')",
+        ),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO on_drop_rules (id, workspace_id, project_id, column_id, set_column_id) " +
+            "VALUES ('bad-drop-ws', 'w1', 'p1', 'c3', 'c4')",
+        ),
+      ).toThrow(/FOREIGN KEY constraint failed/);
+
+      run(
+        db,
+        "INSERT INTO board_automation_settings " +
+          "(workspace_id, project_id, on_create_assignee_mode, on_create_assignee_user_id) " +
+          "VALUES ('w1', 'p1', 'specific', 'u2')",
+      );
+      run(
+        db,
+        "INSERT INTO board_automation_settings " +
+          "(workspace_id, project_id, on_create_assignee_mode, on_create_assignee_user_id) " +
+          "VALUES ('w2', 'p2', 'specific', 'u2')",
+      );
+      run(
+        db,
+        "INSERT INTO on_drop_rules (id, workspace_id, project_id, column_id, assignee_user_id) " +
+          "VALUES ('dr-only-user', 'w1', 'p1', 'c1', 'u2')",
+      );
+      run(
+        db,
+        "INSERT INTO on_drop_rules " +
+          "(id, workspace_id, project_id, column_id, due_date, assignee_user_id) " +
+          "VALUES ('dr-keep', 'w1', 'p1', 'c2', '2026-05-01', 'u2')",
+      );
+      run(
+        db,
+        "INSERT INTO on_drop_rules (id, workspace_id, project_id, column_id, assignee_user_id) " +
+          "VALUES ('dr-w2', 'w2', 'p2', 'c4', 'u2')",
+      );
+      expect(() =>
+        run(db, "UPDATE on_drop_rules SET set_column_id = 'c4' WHERE id = 'dr-keep'"),
+      ).toThrow(/FOREIGN KEY constraint failed/);
+
+      run(db, "DELETE FROM workspace_members WHERE workspace_id = 'w1' AND user_id = 'u2'");
+      expect(
+        db
+          .prepare(
+            "SELECT on_create_assignee_mode AS mode, on_create_assignee_user_id AS userId " +
+              "FROM board_automation_settings WHERE project_id = 'p1'",
+          )
+          .get(),
+      ).toEqual({ mode: "none", userId: null });
+      expect(
+        db
+          .prepare(
+            "SELECT on_create_assignee_mode AS mode, on_create_assignee_user_id AS userId " +
+              "FROM board_automation_settings WHERE project_id = 'p2'",
+          )
+          .get(),
+      ).toEqual({ mode: "specific", userId: "u2" });
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM on_drop_rules WHERE id = 'dr-only-user'"),
+      ).toBe(0);
+      expect(
+        (
+          db.prepare("SELECT assignee_user_id FROM on_drop_rules WHERE id = 'dr-keep'").get() as {
+            assignee_user_id: null;
+          }
+        ).assignee_user_id,
+      ).toBeNull();
+      expect(
+        (
+          db.prepare("SELECT assignee_user_id FROM on_drop_rules WHERE id = 'dr-w2'").get() as {
+            assignee_user_id: string;
+          }
+        ).assignee_user_id,
+      ).toBe("u2");
+
+      run(db, "DELETE FROM users WHERE id = 'u2'");
+      expect(
+        db
+          .prepare(
+            "SELECT on_create_assignee_mode AS mode, on_create_assignee_user_id AS userId " +
+              "FROM board_automation_settings WHERE project_id = 'p2'",
+          )
+          .get(),
+      ).toEqual({ mode: "none", userId: null });
+      expect(count(db, "SELECT COUNT(*) AS count FROM on_drop_rules WHERE id = 'dr-w2'")).toBe(0);
+
+      run(
+        db,
+        "INSERT INTO transfer_rules " +
+          "(id, workspace_id, project_id, target_project_id, target_column_id) " +
+          "VALUES ('tr-last-src', 'w1', 'p1', 'p1', 'c2')",
+      );
+      run(
+        db,
+        "INSERT INTO transfer_rule_source_columns " +
+          "(rule_id, workspace_id, project_id, column_id, position) " +
+          "VALUES ('tr-last-src', 'w1', 'p1', 'c1', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO on_drop_rules (id, workspace_id, project_id, column_id, set_column_id) " +
+          "VALUES ('dr-only-col', 'w1', 'p1', 'c3', 'c1')",
+      );
+      run(db, "DELETE FROM columns WHERE id = 'c1'");
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM transfer_rules WHERE id = 'tr-last-src'"),
+      ).toBe(0);
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM on_drop_rules WHERE id = 'dr-only-col'"),
+      ).toBe(0);
+
+      run(
+        db,
+        "INSERT INTO on_drop_rules (id, workspace_id, project_id, column_id) " +
+          "VALUES ('dr-only-field', 'w1', 'p1', 'c3')",
+      );
+      run(
+        db,
+        "INSERT INTO on_drop_rule_field_values " +
+          "(rule_id, workspace_id, project_id, field_id, value) " +
+          "VALUES ('dr-only-field', 'w1', 'p1', 'f1', '\"v\"')",
+      );
+      run(db, "DELETE FROM sticker_definitions WHERE id = 'f1'");
+      expect(
+        count(db, "SELECT COUNT(*) AS count FROM on_drop_rules WHERE id = 'dr-only-field'"),
+      ).toBe(0);
+
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1b', 'w1', 'OneB', 'ONB')",
+      );
+      run(
+        db,
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) " +
+          "VALUES ('c1b', 'w1', 'p1b', 'Todo', 0)",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t-w1', 'w1', 'p1', 'ONE-1', 'W1 Task', 'c2', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t-p1b', 'w1', 'p1b', 'ONB-1', 'P1B Task', 'c1b', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, " +
+          "created_by) VALUES ('t-w2', 'w2', 'p2', 'TWO-1', 'W2 Task', 'c4', 'u1')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO automation_runs " +
+            "(id, workspace_id, project_id, idempotency_key, rule_kind, task_id, status) " +
+            "VALUES ('run-foreign-ws', 'w1', 'p1', 'key-foreign-ws', 'board_settings', " +
+            "'t-w2', 'applied')",
+        ),
+      ).toThrow(/FOREIGN KEY constraint failed/);
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO automation_runs " +
+            "(id, workspace_id, project_id, idempotency_key, rule_kind, task_id, status) " +
+            "VALUES ('run-other-proj', 'w1', 'p1', 'key-other-proj', 'board_settings', " +
+            "'t-p1b', 'applied')",
+        ),
+      ).toThrow(/FOREIGN KEY constraint failed/);
+      run(
+        db,
+        "INSERT INTO automation_runs " +
+          "(id, workspace_id, project_id, idempotency_key, rule_kind, task_id, status) " +
+          "VALUES ('run-valid-w1', 'w1', 'p1', 'key-valid-w1', 'board_settings', " +
+          "'t-w1', 'applied')",
+      );
+      expect(() =>
+        run(db, "UPDATE automation_runs SET task_id = 't-w2' WHERE id = 'run-valid-w1'"),
+      ).toThrow(/FOREIGN KEY constraint failed/);
+      expect(() =>
+        run(db, "UPDATE automation_runs SET task_id = 't-p1b' WHERE id = 'run-valid-w1'"),
+      ).toThrow(/FOREIGN KEY constraint failed/);
+      expect(() =>
+        run(db, "UPDATE automation_runs SET project_id = 'p1b' WHERE id = 'run-valid-w1'"),
+      ).toThrow(/FOREIGN KEY constraint failed/);
+      run(db, "DELETE FROM tasks WHERE id = 't-w1'");
+      expect(
+        db.prepare("SELECT id, task_id FROM automation_runs WHERE id = 'run-valid-w1'").get(),
+      ).toEqual({ id: "run-valid-w1", task_id: null });
     } finally {
       db.close();
     }

@@ -428,6 +428,7 @@ export class FieldsService {
             }
           }
         }
+        this.cleanupAutomationFieldValues(fieldId, workspaceId, currentType, allowed);
       }
       const updated = this.getFieldRow(fieldId);
       if (!updated) {
@@ -439,6 +440,72 @@ export class FieldsService {
       this.syncSnapshot(`task:${taskId}`);
     }
     return dto;
+  }
+
+  private cleanupAutomationFieldValues(
+    fieldId: string,
+    workspaceId: string,
+    fieldType: "select" | "multi_select",
+    allowed: Set<string>,
+  ): void {
+    const affectedOnDropRuleIds: string[] = [];
+    for (const table of ["transfer_rule_field_values", "on_drop_rule_field_values"]) {
+      const rows = this.db
+        .prepare(`SELECT rule_id, value FROM ${table} WHERE field_id = ? AND workspace_id = ?`)
+        .all(fieldId, workspaceId) as unknown as { rule_id: string; value: string }[];
+      const deleteValue = this.db.prepare(
+        `DELETE FROM ${table} WHERE rule_id = ? AND field_id = ?`,
+      );
+      const updateValue = this.db.prepare(
+        `UPDATE ${table} SET value = ? WHERE rule_id = ? AND field_id = ?`,
+      );
+      for (const row of rows) {
+        const parsed = parseJson(row.value, undefined);
+        if (fieldType === "select") {
+          if (typeof parsed !== "string" || !allowed.has(parsed)) {
+            deleteValue.run(row.rule_id, fieldId);
+            if (table === "on_drop_rule_field_values") {
+              affectedOnDropRuleIds.push(row.rule_id);
+            }
+          }
+          continue;
+        }
+        if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) {
+          deleteValue.run(row.rule_id, fieldId);
+          if (table === "on_drop_rule_field_values") {
+            affectedOnDropRuleIds.push(row.rule_id);
+          }
+          continue;
+        }
+        const seen = new Set<string>();
+        const kept: string[] = [];
+        for (const item of parsed) {
+          if (allowed.has(item) && !seen.has(item)) {
+            seen.add(item);
+            kept.push(item);
+          }
+        }
+        if (kept.length !== parsed.length || kept.some((item, index) => item !== parsed[index])) {
+          if (kept.length === 0) {
+            deleteValue.run(row.rule_id, fieldId);
+            if (table === "on_drop_rule_field_values") {
+              affectedOnDropRuleIds.push(row.rule_id);
+            }
+          } else {
+            updateValue.run(JSON.stringify(kept), row.rule_id, fieldId);
+          }
+        }
+      }
+    }
+    const deleteEmptyRule = this.db.prepare(
+      "DELETE FROM on_drop_rules WHERE workspace_id = ? AND id = ? " +
+        "AND set_column_id IS NULL AND due_date IS NULL AND due_time IS NULL " +
+        "AND assignee_user_id IS NULL AND NOT EXISTS (" +
+        "SELECT 1 FROM on_drop_rule_field_values fv WHERE fv.rule_id = on_drop_rules.id)",
+    );
+    for (const ruleId of new Set(affectedOnDropRuleIds)) {
+      deleteEmptyRule.run(workspaceId, ruleId);
+    }
   }
 
   deleteField(userId: string, fieldId: string): void {
@@ -581,14 +648,29 @@ export class FieldsService {
     }
     this.transaction(() => {
       const now = this.nowIso();
-      this.db.prepare("DELETE FROM project_field_settings WHERE project_id = ?").run(projectId);
-      const insert = this.db.prepare(
+      const nextFieldIds = new Set(settings.map((setting) => setting.fieldId));
+      const existingRows = this.db
+        .prepare("SELECT field_id FROM project_field_settings WHERE project_id = ?")
+        .all(projectId) as unknown as { field_id: string }[];
+      const deleteSetting = this.db.prepare(
+        "DELETE FROM project_field_settings WHERE project_id = ? AND field_id = ?",
+      );
+      for (const existing of existingRows) {
+        if (!nextFieldIds.has(existing.field_id)) {
+          deleteSetting.run(projectId, existing.field_id);
+        }
+      }
+      const upsert = this.db.prepare(
         "INSERT INTO project_field_settings (workspace_id, project_id, field_id, position, " +
           "visible, label, color, icon, required, show_on_card, created_at, updated_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT(project_id, field_id) DO UPDATE SET " +
+          "position = excluded.position, visible = excluded.visible, label = excluded.label, " +
+          "color = excluded.color, icon = excluded.icon, required = excluded.required, " +
+          "show_on_card = excluded.show_on_card, updated_at = excluded.updated_at",
       );
       settings.forEach((setting, index) => {
-        insert.run(
+        upsert.run(
           project.workspace_id,
           projectId,
           setting.fieldId,

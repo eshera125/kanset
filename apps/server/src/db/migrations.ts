@@ -457,4 +457,466 @@ export const migrations: readonly Migration[] = [
         ON task_field_values (workspace_id, task_id);
     `,
   },
+  {
+    version: 9,
+    name: "automations_and_handoffs",
+    sql: `
+      CREATE UNIQUE INDEX idx_columns_workspace_project_id
+        ON columns (workspace_id, project_id, id);
+
+      CREATE TABLE board_automation_settings (
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        auto_move_on_complete INTEGER NOT NULL DEFAULT 1
+          CHECK (auto_move_on_complete IN (0, 1)),
+        auto_complete_on_drop_to_done INTEGER NOT NULL DEFAULT 0
+          CHECK (auto_complete_on_drop_to_done IN (0, 1)),
+        auto_archive_completed INTEGER NOT NULL DEFAULT 0
+          CHECK (auto_archive_completed IN (0, 1)),
+        auto_archive_delay_days INTEGER NOT NULL DEFAULT 0
+          CHECK (auto_archive_delay_days BETWEEN 0 AND 3650),
+        on_create_assignee_mode TEXT NOT NULL DEFAULT 'none'
+          CHECK (on_create_assignee_mode IN ('none', 'author', 'specific')),
+        on_create_assignee_user_id TEXT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (project_id),
+        CHECK (
+          (on_create_assignee_mode = 'specific' AND on_create_assignee_user_id IS NOT NULL)
+          OR (on_create_assignee_mode IN ('none', 'author') AND on_create_assignee_user_id IS NULL)
+        ),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, on_create_assignee_user_id)
+          REFERENCES workspace_members (workspace_id, user_id)
+      );
+
+      CREATE INDEX idx_board_automation_settings_workspace_id
+        ON board_automation_settings (workspace_id);
+
+      CREATE TABLE board_automation_default_fields (
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project_id, field_id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (project_id, field_id)
+          REFERENCES project_field_settings (project_id, field_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE board_automation_required_fields (
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project_id, field_id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (project_id, field_id)
+          REFERENCES project_field_settings (project_id, field_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE transfer_rules (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        target_project_id TEXT NOT NULL,
+        target_column_id TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (workspace_id, project_id, id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, target_project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, target_project_id, target_column_id)
+          REFERENCES columns (workspace_id, project_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_transfer_rules_project_id ON transfer_rules (project_id);
+      CREATE INDEX idx_transfer_rules_target_project_id
+        ON transfer_rules (target_project_id);
+
+      CREATE TABLE transfer_rule_source_columns (
+        rule_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        column_id TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (rule_id, column_id),
+        FOREIGN KEY (workspace_id, project_id, rule_id)
+          REFERENCES transfer_rules (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, project_id, column_id)
+          REFERENCES columns (workspace_id, project_id, id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE transfer_rule_add_assignees (
+        rule_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        PRIMARY KEY (rule_id, user_id),
+        FOREIGN KEY (workspace_id, project_id, rule_id)
+          REFERENCES transfer_rules (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, user_id)
+          REFERENCES workspace_members (workspace_id, user_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE transfer_rule_remove_assignees (
+        rule_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        PRIMARY KEY (rule_id, user_id),
+        FOREIGN KEY (workspace_id, project_id, rule_id)
+          REFERENCES transfer_rules (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, user_id)
+          REFERENCES workspace_members (workspace_id, user_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE transfer_rule_field_values (
+        rule_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT 'null',
+        PRIMARY KEY (rule_id, field_id),
+        FOREIGN KEY (workspace_id, project_id, rule_id)
+          REFERENCES transfer_rules (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE on_drop_rules (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        column_id TEXT NOT NULL,
+        set_column_id TEXT REFERENCES columns (id) ON DELETE SET NULL,
+        due_date TEXT,
+        due_time TEXT,
+        assignee_user_id TEXT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW},
+        UNIQUE (workspace_id, project_id, id),
+        UNIQUE (project_id, column_id),
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, project_id, column_id)
+          REFERENCES columns (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, assignee_user_id)
+          REFERENCES workspace_members (workspace_id, user_id)
+      );
+
+      CREATE INDEX idx_on_drop_rules_project_id ON on_drop_rules (project_id);
+
+      CREATE TRIGGER trg_on_drop_rules_check_set_column_insert
+      BEFORE INSERT ON on_drop_rules
+      WHEN NEW.set_column_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM columns
+        WHERE id = NEW.set_column_id
+          AND workspace_id = NEW.workspace_id
+          AND project_id = NEW.project_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_on_drop_rules_check_set_column_update
+      BEFORE UPDATE OF workspace_id, project_id, set_column_id ON on_drop_rules
+      WHEN NEW.set_column_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM columns
+        WHERE id = NEW.set_column_id
+          AND workspace_id = NEW.workspace_id
+          AND project_id = NEW.project_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TABLE on_drop_rule_field_values (
+        rule_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT 'null',
+        PRIMARY KEY (rule_id, field_id),
+        FOREIGN KEY (workspace_id, project_id, rule_id)
+          REFERENCES on_drop_rules (workspace_id, project_id, id) ON DELETE CASCADE,
+        FOREIGN KEY (workspace_id, field_id)
+          REFERENCES sticker_definitions (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE automation_runs (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        rule_kind TEXT NOT NULL CHECK (
+          rule_kind IN ('board_settings', 'transfer_rule', 'on_drop_rule')
+        ),
+        rule_id TEXT,
+        task_id TEXT REFERENCES tasks (id) ON DELETE SET NULL,
+        actor_id TEXT REFERENCES users (id) ON DELETE SET NULL,
+        status TEXT NOT NULL CHECK (status IN ('applied', 'skipped', 'failed')),
+        result TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        FOREIGN KEY (workspace_id, project_id)
+          REFERENCES projects (workspace_id, id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX idx_automation_runs_project_created
+        ON automation_runs (project_id, created_at);
+      CREATE INDEX idx_automation_runs_task_id ON automation_runs (task_id);
+
+      CREATE TRIGGER trg_automation_runs_check_task_insert
+      BEFORE INSERT ON automation_runs
+      WHEN NEW.task_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM tasks
+        WHERE id = NEW.task_id
+          AND workspace_id = NEW.workspace_id
+          AND project_id = NEW.project_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_automation_runs_check_task_update
+      BEFORE UPDATE OF workspace_id, project_id, task_id ON automation_runs
+      WHEN NEW.task_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM tasks
+        WHERE id = NEW.task_id
+          AND workspace_id = NEW.workspace_id
+          AND project_id = NEW.project_id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed');
+      END;
+
+      CREATE TRIGGER trg_columns_cleanup_automations
+      BEFORE DELETE ON columns
+      BEGIN
+        DELETE FROM transfer_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND project_id = OLD.project_id
+          AND id IN (
+            SELECT rule_id FROM transfer_rule_source_columns
+            WHERE column_id = OLD.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM transfer_rule_source_columns s
+            WHERE s.rule_id = transfer_rules.id
+              AND s.column_id != OLD.id
+          );
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND project_id = OLD.project_id
+          AND set_column_id = OLD.id
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND assignee_user_id IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+          );
+      END;
+
+      CREATE TRIGGER trg_sticker_definitions_cleanup_automations
+      BEFORE DELETE ON sticker_definitions
+      BEGIN
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND assignee_user_id IS NULL
+          AND id IN (
+            SELECT rule_id FROM on_drop_rule_field_values
+            WHERE field_id = OLD.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+              AND fv.field_id != OLD.id
+          );
+      END;
+
+      CREATE TRIGGER trg_project_field_settings_cleanup_automations
+      BEFORE DELETE ON project_field_settings
+      BEGIN
+        DELETE FROM transfer_rule_field_values
+        WHERE workspace_id = OLD.workspace_id
+          AND field_id = OLD.field_id
+          AND rule_id IN (
+            SELECT id FROM transfer_rules
+            WHERE workspace_id = OLD.workspace_id
+              AND target_project_id = OLD.project_id
+          );
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND project_id = OLD.project_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND assignee_user_id IS NULL
+          AND id IN (
+            SELECT rule_id FROM on_drop_rule_field_values
+            WHERE workspace_id = OLD.workspace_id
+              AND project_id = OLD.project_id
+              AND field_id = OLD.field_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+              AND fv.field_id != OLD.field_id
+          );
+
+        DELETE FROM on_drop_rule_field_values
+        WHERE workspace_id = OLD.workspace_id
+          AND project_id = OLD.project_id
+          AND field_id = OLD.field_id;
+      END;
+
+      CREATE TRIGGER trg_sticker_definitions_archive_cleanup_automations
+      AFTER UPDATE OF archived_at ON sticker_definitions
+      WHEN NEW.archived_at IS NOT NULL
+      BEGIN
+        DELETE FROM board_automation_default_fields
+        WHERE workspace_id = NEW.workspace_id
+          AND field_id = NEW.id;
+
+        DELETE FROM board_automation_required_fields
+        WHERE workspace_id = NEW.workspace_id
+          AND field_id = NEW.id;
+
+        DELETE FROM transfer_rule_field_values
+        WHERE workspace_id = NEW.workspace_id
+          AND field_id = NEW.id;
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = NEW.workspace_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND assignee_user_id IS NULL
+          AND id IN (
+            SELECT rule_id FROM on_drop_rule_field_values
+            WHERE workspace_id = NEW.workspace_id
+              AND field_id = NEW.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+              AND fv.field_id != NEW.id
+          );
+
+        DELETE FROM on_drop_rule_field_values
+        WHERE workspace_id = NEW.workspace_id
+          AND field_id = NEW.id;
+      END;
+
+      CREATE TRIGGER trg_workspace_members_cleanup_automations
+      BEFORE DELETE ON workspace_members
+      BEGIN
+        UPDATE board_automation_settings
+        SET on_create_assignee_mode = 'none',
+            on_create_assignee_user_id = NULL
+        WHERE workspace_id = OLD.workspace_id
+          AND on_create_assignee_user_id = OLD.user_id;
+
+        DELETE FROM transfer_rule_field_values
+        WHERE workspace_id = OLD.workspace_id
+          AND value = json_quote(OLD.user_id)
+          AND field_id IN (
+            SELECT id FROM sticker_definitions
+            WHERE workspace_id = OLD.workspace_id
+              AND type = 'person'
+          );
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND assignee_user_id = OLD.user_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+          );
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND (assignee_user_id IS NULL OR assignee_user_id = OLD.user_id)
+          AND id IN (
+            SELECT fv.rule_id FROM on_drop_rule_field_values fv
+            JOIN sticker_definitions f
+              ON f.id = fv.field_id
+              AND f.workspace_id = fv.workspace_id
+            WHERE fv.workspace_id = OLD.workspace_id
+              AND f.type = 'person'
+              AND fv.value = json_quote(OLD.user_id)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv2
+            WHERE fv2.rule_id = on_drop_rules.id
+              AND NOT (
+                fv2.value = json_quote(OLD.user_id)
+                AND fv2.field_id IN (
+                  SELECT f2.id FROM sticker_definitions f2
+                  WHERE f2.workspace_id = OLD.workspace_id
+                    AND f2.type = 'person'
+                )
+              )
+          );
+
+        DELETE FROM on_drop_rule_field_values
+        WHERE workspace_id = OLD.workspace_id
+          AND value = json_quote(OLD.user_id)
+          AND field_id IN (
+            SELECT id FROM sticker_definitions
+            WHERE workspace_id = OLD.workspace_id
+              AND type = 'person'
+          );
+
+        UPDATE on_drop_rules
+        SET assignee_user_id = NULL
+        WHERE workspace_id = OLD.workspace_id
+          AND assignee_user_id = OLD.user_id;
+      END;
+
+      CREATE TRIGGER trg_users_cleanup_automations
+      BEFORE DELETE ON users
+      BEGIN
+        UPDATE board_automation_settings
+        SET on_create_assignee_mode = 'none',
+            on_create_assignee_user_id = NULL
+        WHERE on_create_assignee_user_id = OLD.id;
+
+        DELETE FROM on_drop_rules
+        WHERE assignee_user_id = OLD.id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+          );
+
+        UPDATE on_drop_rules
+        SET assignee_user_id = NULL
+        WHERE assignee_user_id = OLD.id;
+      END;
+    `,
+  },
 ];
