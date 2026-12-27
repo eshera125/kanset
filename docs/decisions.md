@@ -1190,3 +1190,37 @@ checksum, updatedAt } }` where `url` is `/api/projects/:id/wallpaper?v=<sha256>`
   and workspace deletion remove stored files (missing files are ignored). The web
   `WallpaperPanel` shows the upload section (client-side MIME/extension/size validation,
   preview, confirm-before-delete), gated by `manage_board`.
+
+## D43: Phase 2.15 — PWA installability, update UX and UI polish
+
+- **Service worker lifecycle**: `buildServiceWorkerSource` in `apps/web/vite.config.ts` no
+  longer calls `self.skipWaiting()` unconditionally during `install`. It precaches the app
+  shell and keeps `clients.claim()` in `activate`, `/api` and `/sync` bypasses, offline
+  fallback and versioned cache cleanup, and only skips waiting when it receives a `message`
+  of `"SKIP_WAITING"` (string or `{ type: "SKIP_WAITING" }`).
+- **PWA logic (`apps/web/src/lib/pwa.ts`)**: `InstallPromptController` manages the deferred
+  `beforeinstallprompt` state machine (`unavailable` → `available` → `installed`), calls
+  `preventDefault()`, handles `prompt()`/`userChoice` outcomes and `appinstalled`, and stays
+  safe when the event is absent. `isStandalone` checks `standalone`, `fullscreen` and
+  `minimal-ui` display modes plus `navigator.standalone`; `isIosDevice` covers iPhone/iPad
+  and iPadOS desktop UA; `resolveInstallAffordance` picks the native prompt, an iOS hint or
+  nothing. `UpdateController` detects waiting/installing workers via `updatefound` and
+  `statechange`, activates updates by posting `SKIP_WAITING` and waiting for
+  `controllerchange` (then reloading), runs periodic/visibility-triggered
+  `registration.update()` checks, and tolerates missing service worker support and update
+  errors. `parseStartupView` validates `?view=my-tasks|calendar|notes|places|project`;
+  `MANIFEST_SHORTCUTS`/`validateManifestShortcuts` keep manifest shortcuts in sync.
+- **Runtime and UI**: `apps/web/src/lib/pwa-runtime.ts` is a small subscribe/snapshot store
+  initialized from `main.tsx`; service worker registration runs only in production via
+  `registerAppServiceWorker` and ignores unavailable `serviceWorker` or registration errors.
+  `manifest.webmanifest` adds shortcuts (Мои задачи, Календарь, Заметки) with existing
+  192/512 icons, `display_override: ["standalone", "minimal-ui"]` and
+  `prefer_related_applications: false`; `index.html` adds `viewport-fit=cover` and
+  `apple-mobile-web-app-status-bar-style`. The app applies the startup view, shows a single
+  update banner with «Обновить»/«Позже» and an offline banner (`aria-live`), and the sidebar
+  exposes «Установить приложение» only while an install affordance exists (with an
+  expandable hint on iOS replaced by native prompt when available). `styles.css` adds
+  safe-area insets, `:focus-visible` outlines and a `prefers-reduced-motion` override.
+- **Limitations**: no web push notifications, no native/App Store install flow, no runtime
+  dependencies (no `vite-plugin-pwa`); installability relies on the browser's
+  `beforeinstallprompt` event where supported and on manual Safari instructions on iOS.

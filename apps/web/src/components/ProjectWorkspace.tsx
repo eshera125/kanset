@@ -93,7 +93,7 @@ interface ProjectWorkspaceProps {
   wallpaperChecksum?: string | null;
   onOpenTask: (taskId: string) => void;
   onOpenProject?: (projectId: string, options?: { readonly discardConfirmed?: boolean }) => void;
-  onNotesDirtyChange?: (dirty: boolean, noteId?: string | null) => void;
+  onNotesDirtyChange?: (dirty: boolean, noteId?: string | null, draftVersion?: number) => void;
   onProjectUpdated?: (
     project: ProjectDto,
     options?: { readonly wallpaperChecksum?: string | null },
@@ -170,9 +170,9 @@ export function ProjectWorkspace({
   const calendarScopeKeyRef = useRef<string | null>(null);
   const notesDirtyRef = useRef(false);
   const handleNotesDirtyChange = useCallback(
-    (dirty: boolean, noteId: string | null = null) => {
+    (dirty: boolean, noteId: string | null = null, draftVersion: number = 0) => {
       notesDirtyRef.current = dirty;
-      onNotesDirtyChange?.(dirty, noteId);
+      onNotesDirtyChange?.(dirty, noteId, draftVersion);
     },
     [onNotesDirtyChange],
   );

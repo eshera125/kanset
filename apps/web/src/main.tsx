@@ -1,10 +1,12 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { initPwaRuntime, registerAppServiceWorker } from "./lib/pwa-runtime";
 import { initTheme } from "./lib/theme";
 import "./styles.css";
 
 initTheme();
+initPwaRuntime();
 
 const root = document.getElementById("root");
 if (!root) {
@@ -17,10 +19,8 @@ createRoot(root).render(
   </StrictMode>,
 );
 
-if ("serviceWorker" in navigator && import.meta.env.PROD) {
+if (import.meta.env.PROD) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {
-      // offline shell is optional; ignore registration failures
-    });
+    void registerAppServiceWorker();
   });
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { api } from "./api";
 import { AuthScreen } from "./components/AuthScreen";
@@ -27,6 +27,25 @@ import {
   type NotificationNavigation,
 } from "./lib/notifications";
 import { isBrowserOffline, resolveBootFailure } from "./lib/offline";
+import {
+  decideAppUpdateAction,
+  parseStartupView,
+  resolveWorkspaceSelectNav,
+  shouldShowUpdateBanner,
+  type StartupView,
+} from "./lib/pwa";
+import {
+  activateAppUpdate,
+  allowDirtyUpdateReloadOnce,
+  clearDirtyUpdateReloadConfirmation,
+  flushPendingUpdateReload,
+  getPwaSnapshot,
+  notifyNotesDirtyChange,
+  requestAppInstall,
+  setAppUpdateDirtyCheck,
+  setAppUpdateDraftVersionCheck,
+  subscribePwa,
+} from "./lib/pwa-runtime";
 import {
   applyTheme,
   readThemePreference,
@@ -81,6 +100,12 @@ export function App() {
   const [bootAttempt, setBootAttempt] = useState(0);
   const [bootError, setBootError] = useState<string | null>(null);
   const [offline, setOffline] = useState(false);
+  const [online, setOnline] = useState<boolean>(() =>
+    typeof navigator === "undefined" ? true : navigator.onLine !== false,
+  );
+  const [dismissedUpdateId, setDismissedUpdateId] = useState<string | null>(null);
+  const [pendingUpdate, setPendingUpdate] = useState(false);
+  const pwa = useSyncExternalStore(subscribePwa, getPwaSnapshot, getPwaSnapshot);
   const [user, setUser] = useState<UserDto | null>(null);
   const [workspaces, setWorkspaces] = useState<WorkspaceDto[]>([]);
   const [workspacesLoading, setWorkspacesLoading] = useState(false);
@@ -90,7 +115,13 @@ export function App() {
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [projectsError, setProjectsError] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
-  const [navMode, setNavMode] = useState<NavMode>("project");
+  const [initialStartupView] = useState<StartupView | null>(() => {
+    if (typeof window === "undefined") {
+      return null;
+    }
+    return parseStartupView(window.location.search);
+  });
+  const [navMode, setNavMode] = useState<NavMode>(() => initialStartupView ?? "project");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [notesFocus, setNotesFocus] = useState<NoteFocusRequest | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
@@ -112,15 +143,38 @@ export function App() {
   const sidebarToggleRef = useRef<HTMLButtonElement | null>(null);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const pendingProjectRef = useRef<string | null>(null);
+  const pendingStartupViewRef = useRef<StartupView | null>(initialStartupView);
+  const pendingUpdateActivationRef = useRef(false);
+  const pwaUpdateStatusRef = useRef(pwa.updateStatus);
+  pwaUpdateStatusRef.current = pwa.updateStatus;
   const notesFocusNonceRef = useRef(0);
-  const notesDirtyRef = useRef<{ dirty: boolean; noteId: string | null }>({
+  const notesDirtyRef = useRef<{ dirty: boolean; noteId: string | null; draftVersion: number }>({
     dirty: false,
     noteId: null,
+    draftVersion: 0,
   });
 
-  const handleNotesDirtyChange = useCallback((dirty: boolean, noteId: string | null = null) => {
-    notesDirtyRef.current = { dirty, noteId };
-  }, []);
+  const handleNotesDirtyChange = useCallback(
+    (dirty: boolean, noteId: string | null = null, draftVersion: number = 0) => {
+      notesDirtyRef.current = { dirty, noteId, draftVersion };
+      if (dirty) {
+        return;
+      }
+      if (notifyNotesDirtyChange(false) === "reloaded") {
+        pendingUpdateActivationRef.current = false;
+        setPendingUpdate(false);
+        return;
+      }
+      if (pendingUpdateActivationRef.current) {
+        pendingUpdateActivationRef.current = false;
+        setPendingUpdate(false);
+        if (pwaUpdateStatusRef.current === "available") {
+          void activateAppUpdate();
+        }
+      }
+    },
+    [],
+  );
 
   const confirmLeaveNotes = useCallback(
     (
@@ -157,6 +211,78 @@ export function App() {
   }, [resolvedTheme]);
 
   useEffect(() => subscribeSystemTheme((prefersDark) => setSystemDark(prefersDark)), []);
+
+  useEffect(() => {
+    const handleOnline = () => setOnline(true);
+    const handleOffline = () => setOnline(false);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    setOnline(navigator.onLine !== false);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (pwa.updateStatus === "idle") {
+      setDismissedUpdateId(null);
+      pendingUpdateActivationRef.current = false;
+      setPendingUpdate(false);
+    }
+  }, [pwa.updateStatus]);
+
+  useEffect(() => {
+    setAppUpdateDirtyCheck(() => notesDirtyRef.current.dirty);
+    setAppUpdateDraftVersionCheck(() => notesDirtyRef.current.draftVersion);
+    return () => {
+      setAppUpdateDirtyCheck(null);
+      setAppUpdateDraftVersionCheck(null);
+    };
+  }, []);
+
+  const handleInstallApp = useCallback(() => {
+    void requestAppInstall();
+  }, []);
+
+  const handleApplyUpdate = useCallback(() => {
+    if (pwa.pendingReload) {
+      if (!confirmLeaveNotes(true, "Есть несохранённые изменения. Перезагрузить приложение?")) {
+        return;
+      }
+      allowDirtyUpdateReloadOnce();
+      if (flushPendingUpdateReload() === "deferred") {
+        clearDirtyUpdateReloadConfirmation();
+      }
+      return;
+    }
+    const action = decideAppUpdateAction({ isDirty: notesDirtyRef.current.dirty });
+    if (action === "defer") {
+      const confirmed = confirmLeaveNotes(
+        true,
+        "Есть несохранённые изменения. Обновить приложение?",
+      );
+      if (!confirmed) {
+        pendingUpdateActivationRef.current = true;
+        setPendingUpdate(true);
+        return;
+      }
+      allowDirtyUpdateReloadOnce();
+    }
+    pendingUpdateActivationRef.current = false;
+    setPendingUpdate(false);
+    void activateAppUpdate().then((outcome) => {
+      if (outcome === "no-update") {
+        clearDirtyUpdateReloadConfirmation();
+      }
+    });
+  }, [confirmLeaveNotes, pwa.pendingReload]);
+
+  const handleDismissUpdate = useCallback(() => {
+    pendingUpdateActivationRef.current = false;
+    setPendingUpdate(false);
+    setDismissedUpdateId(pwa.updateId);
+  }, [pwa.updateId]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -319,6 +445,12 @@ export function App() {
     workspaces.find((item) => item.id === selectedWorkspaceId)?.kind ?? null;
 
   useEffect(() => {
+    if (selectedWorkspaceKind === "team" && pendingStartupViewRef.current !== null) {
+      pendingStartupViewRef.current = null;
+    }
+  }, [selectedWorkspaceKind]);
+
+  useEffect(() => {
     if (!user || !selectedWorkspaceId) {
       pendingProjectRef.current = null;
       setProjects([]);
@@ -478,8 +610,9 @@ export function App() {
     setWallpaperChecksums({});
     setSelectedTaskId(null);
     setNotesFocus(null);
-    notesDirtyRef.current = { dirty: false, noteId: null };
+    notesDirtyRef.current = { dirty: false, noteId: null, draftVersion: 0 };
     pendingProjectRef.current = null;
+    pendingStartupViewRef.current = null;
     setNavMode("project");
     setSidebarOpen(false);
     setNotificationsOpen(false);
@@ -489,7 +622,14 @@ export function App() {
   };
 
   const handleSelectWorkspace = (workspaceId: string) => {
-    const switchesHost = workspaceId !== selectedWorkspaceId || navMode !== "project";
+    const targetWorkspace = workspaces.find((item) => item.id === workspaceId) ?? null;
+    const navTransition = resolveWorkspaceSelectNav({
+      currentNavMode: navMode,
+      pendingStartupView: pendingStartupViewRef.current,
+      targetWorkspaceKind: targetWorkspace?.kind ?? null,
+    });
+    const switchesHost =
+      workspaceId !== selectedWorkspaceId || navTransition.nextNavMode !== navMode;
     if (
       switchesHost &&
       !confirmLeaveNotes(true, "Есть несохранённые изменения. Сменить пространство?")
@@ -497,10 +637,11 @@ export function App() {
       return;
     }
     pendingProjectRef.current = null;
+    pendingStartupViewRef.current = navTransition.nextPendingStartupView;
     setSelectedWorkspaceId(workspaceId);
     setSelectedTaskId(null);
     setNotesFocus(null);
-    setNavMode("project");
+    setNavMode(navTransition.nextNavMode);
     setSidebarOpen(false);
   };
 
@@ -513,8 +654,14 @@ export function App() {
       return;
     }
     const workspace = await api.createWorkspace({ name });
+    const navTransition = resolveWorkspaceSelectNav({
+      currentNavMode: navMode,
+      pendingStartupView: pendingStartupViewRef.current,
+      targetWorkspaceKind: workspace.kind,
+    });
+    pendingStartupViewRef.current = navTransition.nextPendingStartupView;
     await loadWorkspaces(workspace.id);
-    setNavMode("project");
+    setNavMode(navTransition.nextNavMode);
     setSelectedTaskId(null);
     setNotesFocus(null);
   };
@@ -532,6 +679,7 @@ export function App() {
     ) {
       return;
     }
+    pendingStartupViewRef.current = null;
     setSelectedProjectId(projectId);
     setNavMode("project");
     setSelectedTaskId(null);
@@ -581,6 +729,7 @@ export function App() {
     ) {
       return;
     }
+    pendingStartupViewRef.current = null;
     setNavMode("my-tasks");
     setSelectedTaskId(null);
     setNotesFocus(null);
@@ -595,6 +744,7 @@ export function App() {
     ) {
       return;
     }
+    pendingStartupViewRef.current = null;
     setNavMode("notes");
     setSelectedTaskId(null);
     setNotesFocus(null);
@@ -609,6 +759,7 @@ export function App() {
     ) {
       return;
     }
+    pendingStartupViewRef.current = null;
     setNavMode("places");
     setSelectedTaskId(null);
     setNotesFocus(null);
@@ -623,6 +774,7 @@ export function App() {
     ) {
       return;
     }
+    pendingStartupViewRef.current = null;
     setNavMode("calendar");
     setSelectedTaskId(null);
     setNotesFocus(null);
@@ -654,6 +806,7 @@ export function App() {
       return;
     }
     setNotificationNotice(null);
+    pendingStartupViewRef.current = null;
     if (action.nextWorkspaceId !== null) {
       pendingProjectRef.current = action.pendingProjectId;
       setSelectedWorkspaceId(action.nextWorkspaceId);
@@ -688,6 +841,7 @@ export function App() {
       return;
     }
     notesFocusNonceRef.current = action.focus.nonce;
+    pendingStartupViewRef.current = null;
     setNavMode("notes");
     setSelectedTaskId(null);
     setNotesFocus(action.focus);
@@ -965,6 +1119,9 @@ export function App() {
     );
   };
 
+  const showUpdateBanner =
+    shouldShowUpdateBanner(pwa.updateStatus, pwa.updateId, dismissedUpdateId) || pwa.pendingReload;
+
   return (
     <div
       className={`app-shell ${wallpaperImage ? "has-wallpaper" : ""}`}
@@ -1031,8 +1188,52 @@ export function App() {
         onThemeChange={handleThemeChange}
         hideWallpaper={hideWallpaper}
         onToggleHideWallpaper={handleToggleHideWallpaper}
+        installAffordance={pwa.installAffordance}
+        onInstall={handleInstallApp}
       />
       <main className="app-main">
+        {!online ? (
+          <div className="banner pwa-banner pwa-offline-banner" role="status" aria-live="polite">
+            <span>
+              Нет соединения. Часть действий может быть недоступна до восстановления сети.
+            </span>
+          </div>
+        ) : null}
+        {showUpdateBanner ? (
+          <div className="banner pwa-banner pwa-update-banner" role="status" aria-live="polite">
+            <span>
+              {pwa.pendingReload
+                ? "Обновление готово и применится после сохранения или закрытия заметки."
+                : pendingUpdate
+                  ? "Обновление отложено до сохранения или закрытия заметки."
+                  : "Доступно обновление KanSet."}
+            </span>
+            <div className="banner-actions">
+              <button
+                type="button"
+                className="primary small"
+                disabled={!pwa.pendingReload && pwa.updateStatus === "activating"}
+                onClick={handleApplyUpdate}
+              >
+                {pwa.pendingReload
+                  ? "Перезагрузить"
+                  : pwa.updateStatus === "activating"
+                    ? "Обновление…"
+                    : "Обновить"}
+              </button>
+              {!pwa.pendingReload ? (
+                <button
+                  type="button"
+                  className="ghost small"
+                  disabled={pwa.updateStatus === "activating"}
+                  onClick={handleDismissUpdate}
+                >
+                  Позже
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
         {notificationNotice ? (
           <div className="banner warning" role="status" aria-live="polite">
             <span>{notificationNotice}</span>

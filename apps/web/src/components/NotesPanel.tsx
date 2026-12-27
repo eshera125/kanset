@@ -77,7 +77,7 @@ interface NotesPanelProps {
   onManualNoteSelect?: () => void;
   onOpenTask: (taskId: string) => void;
   onOpenProject?: (projectId: string, options?: { readonly discardConfirmed?: boolean }) => void;
-  onDirtyChange?: (dirty: boolean, noteId?: string | null) => void;
+  onDirtyChange?: (dirty: boolean, noteId?: string | null, draftVersion?: number) => void;
   onNotesChanged?: () => void;
 }
 
@@ -161,6 +161,7 @@ export function NotesPanel({
   const appliedSearchRef = useRef<string>(appliedSearch);
   const listRequestSeqRef = useRef(0);
   const draftVersionRef = useRef(0);
+  const [draftVersion, setDraftVersion] = useState(0);
   const activationSeqRef = useRef(0);
   const openRequestSeqRef = useRef(0);
   const dirtyRef = useRef(false);
@@ -250,6 +251,7 @@ export function NotesPanel({
     activationSeqRef.current += 1;
     openRequestSeqRef.current += 1;
     draftVersionRef.current = 0;
+    setDraftVersion(0);
     inFlightMutationRef.current.clear();
     activeNoteIdRef.current = null;
     setNotes([]);
@@ -603,12 +605,12 @@ export function NotesPanel({
   dirtyRef.current = dirty;
 
   useEffect(() => {
-    onDirtyChangeRef.current?.(dirty, selectedNoteId);
-  }, [dirty, selectedNoteId]);
+    onDirtyChangeRef.current?.(dirty, selectedNoteId, draftVersion);
+  }, [dirty, selectedNoteId, draftVersion]);
 
   useEffect(() => {
     return () => {
-      onDirtyChangeRef.current?.(false, null);
+      onDirtyChangeRef.current?.(false, null, 0);
     };
   }, []);
   const previewHtml = useMemo(() => renderNoteMarkdown(draft?.body ?? ""), [draft?.body]);
@@ -1175,6 +1177,7 @@ export function NotesPanel({
     const end = textarea ? textarea.selectionEnd : draft.body.length;
     const result = applyNoteToolbarAction(draft.body, start, end, action);
     draftVersionRef.current += 1;
+    setDraftVersion(draftVersionRef.current);
     setDraft({ ...draft, body: result.value });
     setPendingSelection({ start: result.selectionStart, end: result.selectionEnd });
     setSaveError(null);
@@ -1342,6 +1345,7 @@ export function NotesPanel({
                   disabled={!canEditSelected || editorLocked}
                   onChange={(event) => {
                     draftVersionRef.current += 1;
+                    setDraftVersion(draftVersionRef.current);
                     setDraft({ ...draft, title: event.target.value });
                     setSaveError(null);
                   }}
@@ -1430,6 +1434,7 @@ export function NotesPanel({
                   placeholder="Пишите заметку в markdown. Wiki-ссылки: [[Название]], [[task:ID]], [[project:ID]]."
                   onChange={(event) => {
                     draftVersionRef.current += 1;
+                    setDraftVersion(draftVersionRef.current);
                     setDraft({ ...draft, body: event.target.value });
                     setSaveError(null);
                   }}
