@@ -112,6 +112,8 @@ export interface ActivityFieldChange {
 
 export type ActivityChanges = Record<string, ActivityFieldChange>;
 
+export type ActivitySource = "user" | "mcp";
+
 export interface ActivityEventDto {
   id: string;
   workspaceId: string;
@@ -120,6 +122,9 @@ export interface ActivityEventDto {
   actorId: string | null;
   type: string;
   changes: ActivityChanges;
+  source?: ActivitySource;
+  operationId?: string | null;
+  mcpTokenId?: string | null;
   createdAt: string;
 }
 

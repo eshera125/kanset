@@ -38,8 +38,11 @@ encrypted on the client.
 
 - `Task`: id, project_id, human_id (`KAN-42`), title, description, status (column id),
   priority, due_date, due_time (optional), completed_at, archived_at, created_by,
-  assignees, responsible, parent_id, place_id (optional), ad-hoc address/latitude/
-  longitude, position, created_at, updated_at.
+  assignees (with `origin`: `user` | `mcp` and `origin_known`: `0 | 1`), responsible (with
+  `responsible_origin` and `responsible_origin_known`), `due_email_origin` (`user` | `mcp`)
+  and `due_email_origin_known` (`0 | 1`, suppresses scheduled due emails for MCP-driven or
+  unknown-origin tasks), parent_id, place_id (optional), ad-hoc address/latitude/longitude,
+  position, created_at, updated_at.
 - `Column`: project_id, name, color, position, is_done_column.
 - `Checklist` / `ChecklistItem`: task_id, title, done, position.
 - `TaskFieldValue`: task_id, field_id, value (typed).
@@ -49,10 +52,18 @@ encrypted on the client.
 - `Tag`: workspace_id, name, color; tasks reference tag ids.
 - `RecurrenceRule`: task_id, rule, next_occurrence; occurrences spawn tasks.
 - `TaskTemplate`: workspace/project scoped defaults.
-- `Comment`: task_id, author_id, body, mentions, created_at, edited_at.
+- `Comment`: task_id, project_id (originating project at creation; `NULL` when unproven on
+  legacy transferred tasks), body_project_id (project of last body edit; `NULL` when
+  unproven), mentions_project_id (project of last mentions edit; `NULL` when unproven),
+  content_project_id (legacy aligned provenance column), author_id, body, mentions,
+  created_at, edited_at.
 - `Attachment`: task/comment id, name, mime, size, sha256, storage key, encrypted flag.
-- `ActivityEvent`: task/project id, actor, field changes, timestamp; powers history and
-  undo.
+- `ActivityEvent`: task/project id, actor, field changes (including prior/deleted custom
+  field values on transfer rules), source (`user` | `mcp`), operation_id, mcp_token_id,
+  body_source_project_id / mentions_source_project_id (independent originating projects of
+  prior comment body and mentions on `comment_updated`/`comment_deleted`, `NULL` when
+  unproven), source_project_id (legacy aligned source column), timestamp; powers history,
+  MCP write correlation, redaction, and undo.
 - `Place`: workspace_id, name, address, lat, lon, created_by.
 - `Reminder`: task_id, user_id, offset/at, dismissed_at (personal per user).
 - `Notification`: user_id, kind, task/comment reference, read_at (personal).
@@ -75,21 +86,28 @@ encrypted on the client.
 ### Calendar, MCP, backups
 
 - `CalendarFeedToken`: user_id, token hash, created_at, revoked_at.
-- `McpToken`: user_id, scope (`read` | `agent`), workspace/project limits, created_at,
-  revoked_at, last_used.
-- `AuditEvent`: actor/token, action, target, outcome, no content for personal data.
+- `McpUserSetting`: user_id (PK), write_enabled (opt-in flag, default false), updated_at.
+- `McpToken`: id, user_id, label, token_hash (64-char lowercase SHA-256 hex, plaintext
+  shown once), scope (`read` | `agent`), optional workspace_ids / project_ids non-empty
+  JSON string arrays (trigger-validated), metadata JSON object, expires_at, created_at,
+  revoked_at, last_used_at.
+- `McpAuditEvent`: id, user_id, token_id, allowlisted action, target_type, target_id,
+  workspace_id, project_id, outcome (`allowed` | `denied` | `rate_limited` | `error`),
+  error_code, operation_id (links to `activity_events`), sanitized metadata JSON,
+  created_at; never stores secrets, task/comment bodies, untrusted method strings, or
+  personal E2EE workspace identifiers/content (see D45).
 - `BackupJob`: target (`google_drive`), schedule, retention, last status, passphrase
   verifier; no backup content stored locally.
 
 ## Mapping to Yjs documents
 
-| Document         | Content                                                             | SQLite read model (team only)                  |
-| ---------------- | ------------------------------------------------------------------- | ---------------------------------------------- |
-| `project:<id>`   | project metadata, board config, field visibility                    | projects, columns, project_roles               |
-| `task:<id>`      | task fields, checklists, sticker values, comments, attachments refs | tasks, checklists, task_field_values, comments |
-| `note:<id>`      | note body and metadata                                              | notes, note_links                              |
-| `view:<id>`      | saved view definition                                               | saved_views                                    |
-| `workspace:<id>` | workspace settings and links                                        | workspaces, members, groups                    |
+| Document         | Content                                                                                                  | SQLite read model (team only)                  |
+| ---------------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `project:<id>`   | project metadata, board config, field visibility                                                         | projects, columns, project_roles               |
+| `task:<id>`      | task fields, checklists, sticker values, comments, attachments refs, client-immutable `serverOrigin` map | tasks, checklists, task_field_values, comments |
+| `note:<id>`      | note body and metadata                                                                                   | notes, note_links                              |
+| `view:<id>`      | saved view definition                                                                                    | saved_views                                    |
+| `workspace:<id>` | workspace settings and links                                                                             | workspaces, members, groups                    |
 
 Team `places` are stored in SQLite and exposed over REST (not inside `workspace:<id>` Yjs
 documents); tasks carry `placeId`, `address`, `latitude` and `longitude` in `task:<id>`.

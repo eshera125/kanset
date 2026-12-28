@@ -70,6 +70,19 @@ export interface HydrateDocumentOptions {
 
 export interface SyncDocumentFromReadModelOptions {
   readonly createIfMissing?: boolean;
+  readonly throwOnError?: boolean;
+}
+
+export class SyncSnapshotError extends Error {
+  readonly documentName: string;
+  readonly reason: string;
+
+  constructor(documentName: string, reason: string) {
+    super(`sync_snapshot_error:${reason}`);
+    this.name = "SyncSnapshotError";
+    this.documentName = documentName;
+    this.reason = reason;
+  }
 }
 
 export interface MergeRestChangesResult {
@@ -434,6 +447,10 @@ interface TaskRow {
   archived_at: string | null;
   created_by: string;
   responsible_user_id: string | null;
+  due_email_origin: string;
+  due_email_origin_known: number;
+  responsible_origin: string;
+  responsible_origin_known: number;
   parent_id: string | null;
   place_id: string | null;
   address: string | null;
@@ -465,12 +482,137 @@ interface ChecklistItemRow {
 interface CommentRow {
   id: string;
   task_id: string;
+  project_id?: string | null;
+  content_project_id?: string | null;
+  body_project_id?: string | null;
+  mentions_project_id?: string | null;
   author_id: string;
   body: string;
   mentions: string;
   created_at: string;
   edited_at: string | null;
 }
+
+type ServerOriginTag = "user" | "mcp" | "unknown";
+
+interface CommentOriginRecord {
+  readonly projectId: string | null;
+  readonly bodyProjectId: string | null;
+  readonly mentionsProjectId: string | null;
+}
+
+interface ParsedCommentOriginRecord extends CommentOriginRecord {
+  readonly hasProjectId: boolean;
+  readonly hasBodyProjectId: boolean;
+  readonly hasMentionsProjectId: boolean;
+}
+
+const COMMENT_ORIGINS_SNAPSHOT_VERSION = 2;
+
+interface TaskServerOriginSnapshot {
+  readonly present: boolean;
+  readonly dueEmailOrigin: ServerOriginTag | null;
+  readonly responsibleOrigin: ServerOriginTag | null;
+  readonly assigneeOrigins: Record<string, ServerOriginTag>;
+  readonly commentOrigins: Record<string, ParsedCommentOriginRecord>;
+  readonly commentOriginsVersion: number | null;
+}
+
+const toOriginTag = (origin: string, known: number): ServerOriginTag => {
+  if (Number(known) !== 1) {
+    return "unknown";
+  }
+  return origin === "mcp" ? "mcp" : "user";
+};
+
+const parseOriginTag = (value: unknown): ServerOriginTag | null => {
+  if (value === "user" || value === "mcp" || value === "unknown") {
+    return value;
+  }
+  return null;
+};
+
+const toDbOrigin = (
+  tag: ServerOriginTag | null | undefined,
+): { readonly origin: "user" | "mcp"; readonly known: number } => {
+  if (tag === "mcp") {
+    return { origin: "mcp", known: 1 };
+  }
+  if (tag === "user") {
+    return { origin: "user", known: 1 };
+  }
+  return { origin: "user", known: 0 };
+};
+
+const readTaskServerOrigin = (doc: Y.Doc): TaskServerOriginSnapshot => {
+  const originMap = sharedMap(doc, "serverOrigin");
+  if (!originMap) {
+    return {
+      present: false,
+      dueEmailOrigin: null,
+      responsibleOrigin: null,
+      assigneeOrigins: {},
+      commentOrigins: {},
+      commentOriginsVersion: null,
+    };
+  }
+  const raw = asRecord(originMap) ?? {};
+  const dueEmailOrigin = parseOriginTag(raw.dueEmailOrigin);
+  const responsibleOrigin = parseOriginTag(raw.responsibleOrigin);
+  const assigneeOrigins: Record<string, ServerOriginTag> = {};
+  const rawAssignees = asRecord(raw.assigneeOrigins);
+  if (rawAssignees) {
+    for (const [userId, value] of Object.entries(rawAssignees)) {
+      const parsed = parseOriginTag(value);
+      if (parsed !== null) {
+        assigneeOrigins[userId] = parsed;
+      }
+    }
+  }
+  const commentOriginsVersion =
+    typeof raw.commentOriginsVersion === "number" && Number.isInteger(raw.commentOriginsVersion)
+      ? raw.commentOriginsVersion
+      : null;
+  const commentOrigins: Record<string, ParsedCommentOriginRecord> = {};
+  const rawComments = asRecord(raw.commentOrigins);
+  if (rawComments) {
+    for (const [commentId, value] of Object.entries(rawComments)) {
+      const rec = asRecord(value);
+      if (rec) {
+        const hasProjectId = has(rec, "projectId") && rec.projectId !== undefined;
+        const projectId =
+          typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : null;
+        const hasBodyProjectId = has(rec, "bodyProjectId") && rec.bodyProjectId !== undefined;
+        const bodyProjectId =
+          typeof rec.bodyProjectId === "string" && rec.bodyProjectId.length > 0
+            ? rec.bodyProjectId
+            : null;
+        const hasMentionsProjectId =
+          has(rec, "mentionsProjectId") && rec.mentionsProjectId !== undefined;
+        const mentionsProjectId =
+          typeof rec.mentionsProjectId === "string" && rec.mentionsProjectId.length > 0
+            ? rec.mentionsProjectId
+            : null;
+        commentOrigins[commentId] = {
+          projectId,
+          bodyProjectId,
+          mentionsProjectId,
+          hasProjectId,
+          hasBodyProjectId,
+          hasMentionsProjectId,
+        };
+      }
+    }
+  }
+  return {
+    present: true,
+    dueEmailOrigin,
+    responsibleOrigin,
+    assigneeOrigins,
+    commentOrigins,
+    commentOriginsVersion,
+  };
+};
 
 interface SavedViewRow {
   id: string;
@@ -1139,6 +1281,20 @@ export const isTaskImmutableFieldsTransitionAllowed = (
       }
     }
   }
+  if (afterDoc.share.has("serverOrigin") && !sharedMap(afterDoc, "serverOrigin")) {
+    return false;
+  }
+  const beforeOrigin = sharedMap(beforeDoc, "serverOrigin");
+  const afterOrigin = sharedMap(afterDoc, "serverOrigin");
+  if (beforeOrigin === null && afterOrigin !== null) {
+    return false;
+  }
+  if (
+    beforeOrigin !== null &&
+    (afterOrigin === null || !valuesEqual(toPlain(beforeOrigin), toPlain(afterOrigin)))
+  ) {
+    return false;
+  }
   return true;
 };
 
@@ -1232,9 +1388,9 @@ export class SyncMaterializer {
       .prepare(
         "SELECT id, project_id, workspace_id, human_id, title, description, column_id, " +
           "priority, due_date, due_time, completed_at, archived_at, created_by, " +
-          "responsible_user_id, parent_id, place_id, address, latitude, longitude, position, " +
-          "created_at, updated_at " +
-          "FROM tasks WHERE id = ?",
+          "responsible_user_id, due_email_origin, due_email_origin_known, responsible_origin, " +
+          "responsible_origin_known, parent_id, place_id, address, latitude, longitude, " +
+          "position, created_at, updated_at FROM tasks WHERE id = ?",
       )
       .get(id) as unknown as TaskRow | undefined;
   }
@@ -2261,13 +2417,18 @@ export class SyncMaterializer {
 
   private readTaskChildren(taskId: string): {
     assignees: string[];
+    assigneeOrigins: Record<string, ServerOriginTag>;
     tagIds: string[];
     checklists: Record<string, unknown>[];
     comments: Record<string, unknown>[];
+    commentOrigins: Record<string, CommentOriginRecord>;
   } {
     const assigneeRows = this.db
-      .prepare("SELECT user_id FROM task_assignees WHERE task_id = ? ORDER BY created_at, user_id")
-      .all(taskId) as unknown as { user_id: string }[];
+      .prepare(
+        "SELECT user_id, origin, origin_known FROM task_assignees " +
+          "WHERE task_id = ? ORDER BY created_at, user_id",
+      )
+      .all(taskId) as unknown as { user_id: string; origin: string; origin_known: number }[];
     const tagRows = this.db
       .prepare("SELECT tag_id FROM task_tags WHERE task_id = ? ORDER BY created_at, tag_id")
       .all(taskId) as unknown as { tag_id: string }[];
@@ -2288,8 +2449,9 @@ export class SyncMaterializer {
         : [];
     const commentRows = this.db
       .prepare(
-        "SELECT id, task_id, author_id, body, mentions, created_at, edited_at " +
-          "FROM comments WHERE task_id = ? ORDER BY created_at, id",
+        "SELECT id, task_id, project_id, content_project_id, body_project_id, mentions_project_id, " +
+          "author_id, body, mentions, created_at, edited_at FROM comments WHERE task_id = ? " +
+          "ORDER BY created_at, id",
       )
       .all(taskId) as unknown as CommentRow[];
 
@@ -2303,8 +2465,22 @@ export class SyncMaterializer {
       }
     }
 
+    const assigneeOrigins: Record<string, ServerOriginTag> = {};
+    for (const row of assigneeRows) {
+      assigneeOrigins[row.user_id] = toOriginTag(row.origin, row.origin_known);
+    }
+    const commentOrigins: Record<string, CommentOriginRecord> = {};
+    for (const row of commentRows) {
+      commentOrigins[row.id] = {
+        projectId: row.project_id ?? null,
+        bodyProjectId: row.body_project_id ?? null,
+        mentionsProjectId: row.mentions_project_id ?? null,
+      };
+    }
+
     return {
       assignees: assigneeRows.map((row) => row.user_id),
+      assigneeOrigins,
       tagIds: tagRows.map((row) => row.tag_id),
       checklists: checklistRows.map((row) => ({
         id: row.id,
@@ -2325,6 +2501,7 @@ export class SyncMaterializer {
         createdAt: row.created_at,
         editedAt: row.edited_at,
       })),
+      commentOrigins,
     };
   }
 
@@ -2672,9 +2849,84 @@ export class SyncMaterializer {
           this.writeTaskFieldValuesMap(doc, fieldValues);
         }
       }
+
+      const nextServerOrigin: Record<string, unknown> = {
+        dueEmailOrigin: toOriginTag(task.due_email_origin, task.due_email_origin_known),
+        responsibleOrigin: toOriginTag(task.responsible_origin, task.responsible_origin_known),
+        assigneeOrigins: children.assigneeOrigins,
+        commentOrigins: children.commentOrigins,
+        commentOriginsVersion: COMMENT_ORIGINS_SNAPSHOT_VERSION,
+      };
+      if (!doc.share.has("serverOrigin")) {
+        const originMap = doc.getMap("serverOrigin");
+        for (const [key, value] of Object.entries(nextServerOrigin)) {
+          originMap.set(key, value);
+        }
+      } else if (syncFromReadModel) {
+        const originMap = sharedMap(doc, "serverOrigin");
+        if (originMap && !valuesEqual(toPlain(originMap), nextServerOrigin)) {
+          for (const [key, value] of Object.entries(nextServerOrigin)) {
+            if (!valuesEqual(toPlain(originMap.get(key)), value)) {
+              originMap.set(key, value);
+            }
+          }
+          for (const existingKey of [...originMap.keys()]) {
+            if (!Object.prototype.hasOwnProperty.call(nextServerOrigin, existingKey)) {
+              originMap.delete(existingKey);
+            }
+          }
+        }
+      }
     }, "hydrate");
 
     return true;
+  }
+
+  syncTaskServerOriginFromReadModel(taskId: string, doc: Y.Doc): boolean {
+    const task = this.getTask(taskId);
+    if (!task) {
+      return false;
+    }
+    const workspace = this.getWorkspace(task.workspace_id);
+    if (!workspace || workspace.kind !== "team") {
+      return false;
+    }
+    const children = this.readTaskChildren(taskId);
+    const nextServerOrigin: Record<string, unknown> = {
+      dueEmailOrigin: toOriginTag(task.due_email_origin, task.due_email_origin_known),
+      responsibleOrigin: toOriginTag(task.responsible_origin, task.responsible_origin_known),
+      assigneeOrigins: children.assigneeOrigins,
+      commentOrigins: children.commentOrigins,
+      commentOriginsVersion: COMMENT_ORIGINS_SNAPSHOT_VERSION,
+    };
+    let changed = false;
+    doc.transact(() => {
+      if (!doc.share.has("serverOrigin")) {
+        const originMap = doc.getMap("serverOrigin");
+        for (const [key, value] of Object.entries(nextServerOrigin)) {
+          originMap.set(key, value);
+        }
+        changed = true;
+        return;
+      }
+      const originMap = sharedMap(doc, "serverOrigin");
+      if (!originMap) {
+        return;
+      }
+      for (const [key, value] of Object.entries(nextServerOrigin)) {
+        if (!valuesEqual(toPlain(originMap.get(key)), value)) {
+          originMap.set(key, value);
+          changed = true;
+        }
+      }
+      for (const existingKey of [...originMap.keys()]) {
+        if (!Object.prototype.hasOwnProperty.call(nextServerOrigin, existingKey)) {
+          originMap.delete(existingKey);
+          changed = true;
+        }
+      }
+    }, "hydrate");
+    return changed;
   }
 
   mergeRestCommentsIntoDoc(
@@ -2790,6 +3042,9 @@ export class SyncMaterializer {
           syncFromReadModel: false,
         });
         if (!hydrated) {
+          if (options?.throwOnError) {
+            throw new SyncSnapshotError(documentName, "hydrate_failed");
+          }
           return false;
         }
         const nextState = Y.encodeStateAsUpdate(freshDoc);
@@ -2812,6 +3067,9 @@ export class SyncMaterializer {
     }
     const decoded = this.decodeStoredState(row);
     if (!decoded.ok) {
+      if (options?.throwOnError) {
+        throw new SyncSnapshotError(documentName, decoded.reason);
+      }
       return false;
     }
     let mutated = false;
@@ -2823,7 +3081,13 @@ export class SyncMaterializer {
       const hydrated = this.hydrateDocument(documentName, decoded.document, {
         syncFromReadModel: true,
       });
-      if (!hydrated || !mutated) {
+      if (!hydrated) {
+        if (options?.throwOnError) {
+          throw new SyncSnapshotError(documentName, "hydrate_failed");
+        }
+        return false;
+      }
+      if (!mutated) {
         return false;
       }
       const nextState = Y.encodeStateAsUpdate(decoded.document);
@@ -2878,6 +3142,15 @@ export class SyncMaterializer {
       const base = readField(baseRec, key, aliases);
       const curr = readField(currRec, key, aliases);
       if (!base.present && !curr.present) {
+        if (
+          baseRec !== null &&
+          currRec !== null &&
+          sqliteValue !== null &&
+          sqliteValue !== undefined
+        ) {
+          targetMap.set(key, sqliteValue);
+          return true;
+        }
         return false;
       }
       if (base.present !== curr.present) {
@@ -4394,13 +4667,22 @@ export class SyncMaterializer {
       const latitude = coordinateResult.ok ? coordinateResult.value.latitude : null;
       const longitude = coordinateResult.ok ? coordinateResult.value.longitude : null;
       const createdAt = timestampValue(pick(fields, "createdAt", "created_at")) ?? timestamp;
+      const isRebuild = options?.skipAutomations === true;
+      const serverOrigin = readTaskServerOrigin(doc);
+      const dueOrigin = isRebuild
+        ? toDbOrigin(serverOrigin.dueEmailOrigin)
+        : { origin: "user" as const, known: 1 };
+      const responsibleOrigin = isRebuild
+        ? toDbOrigin(serverOrigin.responsibleOrigin)
+        : { origin: "user" as const, known: 1 };
       this.db
         .prepare(
           "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
             "column_id, priority, due_date, due_time, completed_at, archived_at, created_by, " +
-            "responsible_user_id, parent_id, place_id, address, latitude, longitude, position, " +
-            "created_at, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "responsible_user_id, due_email_origin, due_email_origin_known, responsible_origin, " +
+            "responsible_origin_known, parent_id, place_id, address, latitude, longitude, " +
+            "position, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .run(
           taskId,
@@ -4417,6 +4699,10 @@ export class SyncMaterializer {
           nullableString(pick(fields, "archivedAt", "archived_at")) ?? null,
           createdBy,
           responsible,
+          dueOrigin.origin,
+          dueOrigin.known,
+          responsibleOrigin.origin,
+          responsibleOrigin.known,
           parentId,
           placeId,
           address,
@@ -4504,9 +4790,15 @@ export class SyncMaterializer {
           values.push(priority);
         }
       }
+      let nextDueDate = task.due_date;
+      let nextDueTime = task.due_time;
+      let nextCompletedAt = task.completed_at;
+      let nextArchivedAt = task.archived_at;
+      let nextResponsible = task.responsible_user_id;
       if (has(fields, "dueDate") || has(fields, "due_date")) {
         const dueDateResult = validateDueDate(pick(fields, "dueDate", "due_date"));
         if (dueDateResult.ok) {
+          nextDueDate = dueDateResult.value;
           sets.push("due_date = ?");
           values.push(dueDateResult.value);
         }
@@ -4514,6 +4806,7 @@ export class SyncMaterializer {
       if (has(fields, "dueTime") || has(fields, "due_time")) {
         const dueTime = nullableString(pick(fields, "dueTime", "due_time"));
         if (dueTime !== undefined) {
+          nextDueTime = dueTime;
           sets.push("due_time = ?");
           values.push(dueTime);
         }
@@ -4521,6 +4814,7 @@ export class SyncMaterializer {
       if (has(fields, "completedAt") || has(fields, "completed_at")) {
         const completedAt = nullableString(pick(fields, "completedAt", "completed_at"));
         if (completedAt !== undefined) {
+          nextCompletedAt = completedAt;
           sets.push("completed_at = ?");
           values.push(completedAt);
         }
@@ -4528,14 +4822,16 @@ export class SyncMaterializer {
       if (has(fields, "archivedAt") || has(fields, "archived_at")) {
         const archivedAt = nullableString(pick(fields, "archivedAt", "archived_at"));
         if (archivedAt !== undefined) {
+          nextArchivedAt = archivedAt;
           sets.push("archived_at = ?");
           values.push(archivedAt);
         }
       } else if (has(fields, "archived")) {
         const archived = boolValue(fields.archived);
         if (archived !== undefined) {
+          nextArchivedAt = archived ? (task.archived_at ?? timestamp) : null;
           sets.push("archived_at = ?");
-          values.push(archived ? (task.archived_at ?? timestamp) : null);
+          values.push(nextArchivedAt);
         }
       }
       if (
@@ -4551,8 +4847,41 @@ export class SyncMaterializer {
             responsible = candidate;
           }
         }
+        nextResponsible = responsible;
         sets.push("responsible_user_id = ?");
         values.push(responsible);
+      }
+      const isRebuild = options?.skipAutomations === true;
+      if (isRebuild) {
+        const serverOrigin = readTaskServerOrigin(doc);
+        if (serverOrigin.present) {
+          const restoredDue = toDbOrigin(serverOrigin.dueEmailOrigin);
+          const restoredResp = toDbOrigin(serverOrigin.responsibleOrigin);
+          sets.push(
+            "due_email_origin = ?",
+            "due_email_origin_known = ?",
+            "responsible_origin = ?",
+            "responsible_origin_known = ?",
+          );
+          values.push(
+            restoredDue.origin,
+            restoredDue.known,
+            restoredResp.origin,
+            restoredResp.known,
+          );
+        }
+      } else {
+        const dueOrLifecycleReopened =
+          nextDueDate !== task.due_date ||
+          nextDueTime !== task.due_time ||
+          (task.completed_at !== null && nextCompletedAt === null) ||
+          (task.archived_at !== null && nextArchivedAt === null);
+        if (dueOrLifecycleReopened) {
+          sets.push("due_email_origin = 'user'", "due_email_origin_known = 1");
+        }
+        if (nextResponsible !== task.responsible_user_id && nextResponsible !== null) {
+          sets.push("responsible_origin = 'user'", "responsible_origin_known = 1");
+        }
       }
       if (has(fields, "parentId") || has(fields, "parent_id")) {
         const raw = pick(fields, "parentId", "parent_id");
@@ -4617,7 +4946,7 @@ export class SyncMaterializer {
       }
     }
 
-    this.syncTaskAssignees(task, doc, timestamp);
+    this.syncTaskAssignees(task, doc, timestamp, options);
     this.syncTaskTags(task, doc, timestamp);
     this.syncTaskChecklists(task, doc, timestamp);
     const pendingCommentNotifications = this.syncTaskComments(task, doc, timestamp, options);
@@ -4801,20 +5130,53 @@ export class SyncMaterializer {
     return null;
   }
 
-  private syncTaskAssignees(task: TaskRow, doc: Y.Doc, timestamp: string): void {
+  private syncTaskAssignees(
+    task: TaskRow,
+    doc: Y.Doc,
+    timestamp: string,
+    options?: ApplyDocumentOptions,
+  ): void {
     const array = sharedArray(doc, "assignees");
     if (!array) {
       return;
     }
     const userIds = parseStringList(array);
+    const existingRows = this.db
+      .prepare("SELECT user_id, origin, origin_known FROM task_assignees WHERE task_id = ?")
+      .all(task.id) as unknown as { user_id: string; origin: string; origin_known: number }[];
+    const existingMap = new Map<string, { origin: "user" | "mcp"; known: number }>(
+      existingRows.map((row) => [
+        row.user_id,
+        {
+          origin: row.origin === "mcp" ? "mcp" : "user",
+          known: Number(row.origin_known) === 1 ? 1 : 0,
+        },
+      ]),
+    );
+    const isRebuild = options?.skipAutomations === true;
+    const serverOrigin = readTaskServerOrigin(doc);
     this.db.prepare("DELETE FROM task_assignees WHERE task_id = ?").run(task.id);
     const insert = this.db.prepare(
-      "INSERT OR IGNORE INTO task_assignees (task_id, user_id, created_at) VALUES (?, ?, ?)",
+      "INSERT OR IGNORE INTO task_assignees (task_id, user_id, origin, origin_known, created_at) " +
+        "VALUES (?, ?, ?, ?, ?)",
     );
     for (const userId of userIds) {
-      if (this.isWorkspaceMember(task.workspace_id, userId)) {
-        insert.run(task.id, userId, timestamp);
+      if (!this.isWorkspaceMember(task.workspace_id, userId)) {
+        continue;
       }
+      let resolved: { origin: "user" | "mcp"; known: number };
+      if (isRebuild) {
+        if (has(serverOrigin.assigneeOrigins, userId)) {
+          resolved = toDbOrigin(serverOrigin.assigneeOrigins[userId]);
+        } else if (existingMap.has(userId)) {
+          resolved = existingMap.get(userId)!;
+        } else {
+          resolved = { origin: "user", known: 0 };
+        }
+      } else {
+        resolved = existingMap.get(userId) ?? { origin: "user", known: 1 };
+      }
+      insert.run(task.id, userId, resolved.origin, resolved.known, timestamp);
     }
   }
 
@@ -4960,6 +5322,8 @@ export class SyncMaterializer {
     if (!array) {
       return [];
     }
+    const isRebuild = options?.skipAutomations === true;
+    const serverOrigin = readTaskServerOrigin(doc);
     const pendingNotifications: NotifyCommentCreatedInput[] = [];
     const actorFor = (commentId: string): TaskCommentActor | undefined =>
       options?.commentWriters?.get(commentId) ?? options?.commentActor;
@@ -4977,7 +5341,8 @@ export class SyncMaterializer {
       }
       const existing = this.db
         .prepare(
-          "SELECT id, task_id, author_id, body, mentions, created_at, edited_at " +
+          "SELECT id, task_id, project_id, content_project_id, body_project_id, " +
+            "mentions_project_id, author_id, body, mentions, created_at, edited_at " +
             "FROM comments WHERE id = ?",
         )
         .get(id) as unknown as CommentRow | undefined;
@@ -4998,14 +5363,51 @@ export class SyncMaterializer {
           ? (nullableString(pick(record, "editedAt", "edited_at")) ?? null)
           : (existing?.edited_at ?? null);
       const actor = actorFor(id);
+      const storedOrigin = has(serverOrigin.commentOrigins, id)
+        ? serverOrigin.commentOrigins[id]
+        : undefined;
+      const trustedStoredOrigin =
+        isRebuild &&
+        storedOrigin &&
+        serverOrigin.commentOriginsVersion === COMMENT_ORIGINS_SNAPSHOT_VERSION
+          ? storedOrigin
+          : undefined;
       if (existing) {
         const existingMentionsNorm = normalizeMentionsText(existing.mentions);
         const nextMentionsNorm = normalizeMentionsText(mentions);
+        const bodyChanged = existing.body !== body;
+        const mentionsChanged = existingMentionsNorm !== nextMentionsNorm;
         const unchanged =
-          existing.body === body &&
-          existingMentionsNorm === nextMentionsNorm &&
-          (existing.edited_at ?? null) === editedAt;
+          !bodyChanged && !mentionsChanged && (existing.edited_at ?? null) === editedAt;
         if (unchanged) {
+          if (trustedStoredOrigin) {
+            const restoredProjectId = trustedStoredOrigin.hasProjectId
+              ? trustedStoredOrigin.projectId
+              : (existing.project_id ?? null);
+            const restoredBodyProjectId = trustedStoredOrigin.hasBodyProjectId
+              ? trustedStoredOrigin.bodyProjectId
+              : (existing.body_project_id ?? null);
+            const restoredMentionsProjectId = trustedStoredOrigin.hasMentionsProjectId
+              ? trustedStoredOrigin.mentionsProjectId
+              : (existing.mentions_project_id ?? null);
+            const restoredContentProjectId =
+              restoredBodyProjectId !== null && restoredBodyProjectId === restoredMentionsProjectId
+                ? restoredBodyProjectId
+                : null;
+            this.db
+              .prepare(
+                "UPDATE comments SET project_id = ?, content_project_id = ?, " +
+                  "body_project_id = ?, mentions_project_id = ? WHERE id = ? AND task_id = ?",
+              )
+              .run(
+                restoredProjectId,
+                restoredContentProjectId,
+                restoredBodyProjectId,
+                restoredMentionsProjectId,
+                id,
+                task.id,
+              );
+          }
           seen.add(id);
           continue;
         }
@@ -5018,22 +5420,80 @@ export class SyncMaterializer {
           seen.add(id);
           continue;
         }
+        const nextProjectId = trustedStoredOrigin?.hasProjectId
+          ? trustedStoredOrigin.projectId
+          : (existing.project_id ?? null);
+        const nextBodyProjectId = trustedStoredOrigin?.hasBodyProjectId
+          ? trustedStoredOrigin.bodyProjectId
+          : isRebuild
+            ? bodyChanged
+              ? null
+              : (existing.body_project_id ?? null)
+            : bodyChanged
+              ? task.project_id
+              : (existing.body_project_id ?? null);
+        const nextMentionsProjectId = trustedStoredOrigin?.hasMentionsProjectId
+          ? trustedStoredOrigin.mentionsProjectId
+          : isRebuild
+            ? mentionsChanged
+              ? null
+              : (existing.mentions_project_id ?? null)
+            : mentionsChanged
+              ? task.project_id
+              : (existing.mentions_project_id ?? null);
+        const nextContentProjectId =
+          nextBodyProjectId !== null && nextBodyProjectId === nextMentionsProjectId
+            ? nextBodyProjectId
+            : null;
         this.db
           .prepare(
-            "UPDATE comments SET body = ?, mentions = ?, edited_at = ? " +
+            "UPDATE comments SET project_id = ?, content_project_id = ?, body_project_id = ?, " +
+              "mentions_project_id = ?, body = ?, mentions = ?, edited_at = ? " +
               "WHERE id = ? AND task_id = ?",
           )
-          .run(body, mentions, editedAt, id, task.id);
+          .run(
+            nextProjectId,
+            nextContentProjectId,
+            nextBodyProjectId,
+            nextMentionsProjectId,
+            body,
+            mentions,
+            editedAt,
+            id,
+            task.id,
+          );
       } else {
         if (actor && (!actor.canComment || authorId !== actor.userId)) {
           continue;
         }
+        const projectId = isRebuild ? (trustedStoredOrigin?.projectId ?? null) : task.project_id;
+        const bodyProjectId = isRebuild
+          ? (trustedStoredOrigin?.bodyProjectId ?? null)
+          : task.project_id;
+        const mentionsProjectId = isRebuild
+          ? (trustedStoredOrigin?.mentionsProjectId ?? null)
+          : task.project_id;
+        const contentProjectId =
+          bodyProjectId !== null && bodyProjectId === mentionsProjectId ? bodyProjectId : null;
         this.db
           .prepare(
-            "INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, " +
-              "edited_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO comments (id, task_id, project_id, content_project_id, " +
+              "body_project_id, mentions_project_id, author_id, body, mentions, created_at, " +
+              "edited_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           )
-          .run(id, task.id, authorId, body, mentions, createdAt, editedAt);
+          .run(
+            id,
+            task.id,
+            projectId,
+            contentProjectId,
+            bodyProjectId,
+            mentionsProjectId,
+            authorId,
+            body,
+            mentions,
+            createdAt,
+            editedAt,
+          );
         if (!options?.skipNotifications) {
           const parsedMentions = parseJsonValue(mentions);
           const mentionIds = Array.isArray(parsedMentions)
