@@ -1,16 +1,12 @@
-import { useEffect, useState } from "react";
+import type { CSSProperties } from "react";
 import {
-  ARCHIVED_FILTERS,
-  TASK_PRIORITIES,
   TASK_SORT_FIELDS,
-  type ArchivedFilter,
   type ColumnDto,
   type ProjectDto,
   type SortDirection,
   type TagDto,
   type TaskDto,
   type TaskListResponse,
-  type TaskPriority,
   type TaskSortField,
   type ViewFiltersDto,
   type ViewSortDto,
@@ -18,11 +14,14 @@ import {
 } from "@kanset/shared";
 import { formatDateTime, formatDueDate, TASK_SORT_LABELS } from "../lib/format";
 import {
-  ARCHIVED_LABELS,
+  mobileTableColumns,
+  mobileTableProjectOrder,
   PRIORITY_LABELS,
   resolveTableColumns,
   type TableColumnKey,
 } from "../lib/view-utils";
+import { DetailsMenu } from "./DetailsMenu";
+import { TaskFilterBar } from "./TaskFilterBar";
 
 interface TableViewProps {
   result: TaskListResponse | null;
@@ -46,11 +45,6 @@ interface TableViewProps {
   onRetry: () => void;
 }
 
-const firstValue = (values: readonly string[] | undefined): string => {
-  const first = values?.[0];
-  return first ?? "";
-};
-
 export function TableView({
   result,
   loading,
@@ -72,24 +66,23 @@ export function TableView({
   onOpenTask,
   onRetry,
 }: TableViewProps) {
-  const [searchDraft, setSearchDraft] = useState(filters.search ?? "");
-  useEffect(() => {
-    setSearchDraft(filters.search ?? "");
-  }, [filters.search]);
-
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
   const columnNames = new Map(columns.map((column) => [column.id, column.name]));
   const projectNames = new Map(projects.map((project) => [project.id, project.name]));
   const visibleColumns = resolveTableColumns(hiddenColumns, columnOrder);
+  const mobileColumns = mobileTableColumns(visibleColumns);
+  const projectOrder = {
+    "--mobile-order": mobileTableProjectOrder(visibleColumns),
+  } as CSSProperties;
+  const mobileOrder = (key: TableColumnKey): CSSProperties =>
+    ({
+      "--mobile-order": mobileColumns.findIndex((column) => column.key === key) * 2,
+    }) as CSSProperties;
   const colSpan = Math.max(visibleColumns.length + (multiProject ? 1 : 0), 1);
   const activeSort: ViewSortDto = sort[0] ?? { field: "position", direction: "asc" };
   const total = result?.total ?? 0;
   const page = Math.floor(offset / limit) + 1;
   const pageCount = Math.max(1, Math.ceil(total / limit));
-
-  const updateFilters = (patch: Partial<ViewFiltersDto>) => {
-    onFiltersChange({ ...filters, ...patch });
-  };
 
   const renderCell = (key: TableColumnKey, task: TaskDto) => {
     switch (key) {
@@ -139,171 +132,50 @@ export function TableView({
   return (
     <div className="table-view">
       <div className="table-toolbar">
-        <form
-          className="search-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            updateFilters({ search: searchDraft.trim() || undefined });
-          }}
-        >
-          <input
-            type="search"
-            value={searchDraft}
-            disabled={multiProject}
-            onChange={(event) => setSearchDraft(event.target.value)}
-            placeholder="Поиск по названию и описанию"
-            aria-label="Поиск задач"
-          />
-          <button type="submit" className="ghost small" disabled={multiProject}>
-            Найти
-          </button>
-        </form>
-        <label className="inline-field">
-          <span>Статус</span>
-          <select
-            value={firstValue(filters.statusIds)}
-            disabled={multiProject}
-            onChange={(event) =>
-              updateFilters({ statusIds: event.target.value ? [event.target.value] : undefined })
-            }
-          >
-            <option value="">Все</option>
-            {columns.map((column) => (
-              <option key={column.id} value={column.id}>
-                {column.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Приоритет</span>
-          <select
-            value={firstValue(filters.priorities)}
-            disabled={multiProject}
-            onChange={(event) =>
-              updateFilters({
-                priorities: event.target.value ? [event.target.value as TaskPriority] : undefined,
-              })
-            }
-          >
-            <option value="">Все</option>
-            {TASK_PRIORITIES.map((priority) => (
-              <option key={priority} value={priority}>
-                {PRIORITY_LABELS[priority]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Назначенный</span>
-          <select
-            value={firstValue(filters.assigneeIds)}
-            disabled={multiProject}
-            onChange={(event) =>
-              updateFilters({ assigneeIds: event.target.value ? [event.target.value] : undefined })
-            }
-          >
-            <option value="">Все</option>
-            {members.map((member) => (
-              <option key={member.userId} value={member.userId}>
-                {member.displayName}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Ответственный</span>
-          <select
-            value={firstValue(filters.responsibleIds)}
-            disabled={multiProject}
-            onChange={(event) =>
-              updateFilters({
-                responsibleIds: event.target.value ? [event.target.value] : undefined,
-              })
-            }
-          >
-            <option value="">Все</option>
-            <option value="none">Не назначен</option>
-            {members.map((member) => (
-              <option key={member.userId} value={member.userId}>
-                {member.displayName}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Тег</span>
-          <select
-            value={firstValue(filters.tagIds)}
-            disabled={multiProject}
-            onChange={(event) =>
-              updateFilters({ tagIds: event.target.value ? [event.target.value] : undefined })
-            }
-          >
-            <option value="">Все</option>
-            {tags.map((tag) => (
-              <option key={tag.id} value={tag.id}>
-                {tag.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Архив</span>
-          <select
-            value={filters.archived ?? "active"}
-            disabled={multiProject}
-            onChange={(event) => updateFilters({ archived: event.target.value as ArchivedFilter })}
-          >
-            {ARCHIVED_FILTERS.map((value) => (
-              <option key={value} value={value}>
-                {ARCHIVED_LABELS[value]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button
-          type="button"
-          className="ghost small"
+        <TaskFilterBar
+          filters={filters}
+          columns={columns}
+          members={members}
+          tags={tags}
           disabled={multiProject}
-          onClick={() => {
-            setSearchDraft("");
-            onFiltersChange({ archived: filters.archived ?? "active" });
-          }}
-        >
-          Сбросить фильтры
-        </button>
-        <label className="inline-field">
-          <span>Сортировка</span>
-          <select
-            value={activeSort.field}
-            disabled={multiProject}
-            onChange={(event) =>
-              onSortChange([
-                { field: event.target.value as TaskSortField, direction: activeSort.direction },
-              ])
-            }
-          >
-            {TASK_SORT_FIELDS.map((field) => (
-              <option key={field} value={field}>
-                {TASK_SORT_LABELS[field]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <select
-          aria-label="Направление сортировки"
-          value={activeSort.direction}
-          disabled={multiProject}
-          onChange={(event) =>
-            onSortChange([
-              { field: activeSort.field, direction: event.target.value as SortDirection },
-            ])
-          }
-        >
-          <option value="asc">По возрастанию</option>
-          <option value="desc">По убыванию</option>
-        </select>
+          onChange={onFiltersChange}
+        />
+        <DetailsMenu className="toolbar-menu">
+          <summary>Сортировка</summary>
+          <div className="toolbar-menu-content">
+            <label className="inline-field">
+              <span>Поле</span>
+              <select
+                value={activeSort.field}
+                disabled={multiProject}
+                onChange={(event) =>
+                  onSortChange([
+                    { field: event.target.value as TaskSortField, direction: activeSort.direction },
+                  ])
+                }
+              >
+                {TASK_SORT_FIELDS.map((field) => (
+                  <option key={field} value={field}>
+                    {TASK_SORT_LABELS[field]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <select
+              aria-label="Направление сортировки"
+              value={activeSort.direction}
+              disabled={multiProject}
+              onChange={(event) =>
+                onSortChange([
+                  { field: activeSort.field, direction: event.target.value as SortDirection },
+                ])
+              }
+            >
+              <option value="asc">По возрастанию</option>
+              <option value="desc">По убыванию</option>
+            </select>
+          </div>
+        </DetailsMenu>
       </div>
 
       {error ? (
@@ -315,13 +187,20 @@ export function TableView({
         </div>
       ) : null}
 
-      <div className="table-wrap">
+      <p className="table-scroll-hint muted small">Прокрутите таблицу по горизонтали →</p>
+      <div className="table-wrap" tabIndex={0} aria-label="Таблица задач: горизонтальная прокрутка">
         <table>
           <thead>
             <tr>
-              {multiProject ? <th>Проект</th> : null}
+              {multiProject ? (
+                <th className="table-project" style={projectOrder}>
+                  Проект
+                </th>
+              ) : null}
               {visibleColumns.map((column) => (
-                <th key={column.key}>{column.label}</th>
+                <th key={column.key} style={mobileOrder(column.key)}>
+                  {column.label}
+                </th>
               ))}
             </tr>
           </thead>
@@ -340,10 +219,14 @@ export function TableView({
                 }}
               >
                 {multiProject ? (
-                  <td>{projectNames.get(task.projectId) ?? task.projectId}</td>
+                  <td className="table-project" style={projectOrder}>
+                    {projectNames.get(task.projectId) ?? task.projectId}
+                  </td>
                 ) : null}
                 {visibleColumns.map((column) => (
-                  <td key={column.key}>{renderCell(column.key, task)}</td>
+                  <td key={column.key} style={mobileOrder(column.key)}>
+                    {renderCell(column.key, task)}
+                  </td>
                 ))}
               </tr>
             ))}

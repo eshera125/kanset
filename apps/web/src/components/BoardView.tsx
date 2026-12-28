@@ -24,6 +24,7 @@ import {
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { buildCardFieldChips } from "../lib/fields";
+import { cardChipLimits } from "../lib/filters";
 import { formatDueDate } from "../lib/format";
 import {
   buildBoardMoveRequest,
@@ -31,6 +32,7 @@ import {
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
 import { DeleteColumnDialog, RenameColumnDialog } from "./ColumnDialog";
+import { DetailsMenu } from "./DetailsMenu";
 import { FieldChips } from "./FieldChips";
 
 interface BoardViewProps {
@@ -604,6 +606,11 @@ export function BoardView({
                       fieldValuesByTask[task.id],
                       { members },
                     );
+                    const chipLimits = cardChipLimits(
+                      Boolean(task.dueDate),
+                      task.assignees.length > 0,
+                      task.tags.length,
+                    );
                     const cardClass = [
                       "task-card",
                       movingTaskId === task.id ? "moving" : "",
@@ -615,8 +622,6 @@ export function BoardView({
                       <article
                         key={task.id}
                         className={cardClass}
-                        role="button"
-                        tabIndex={0}
                         draggable={canEdit}
                         onDragStart={(event) => {
                           if (!canEdit) {
@@ -631,16 +636,6 @@ export function BoardView({
                           setDrag(null);
                           setDropTargetKey(null);
                         }}
-                        onClick={() => onOpenTask(task.id)}
-                        onKeyDown={(event) => {
-                          if (
-                            event.target === event.currentTarget &&
-                            (event.key === "Enter" || event.key === " ")
-                          ) {
-                            event.preventDefault();
-                            onOpenTask(task.id);
-                          }
-                        }}
                       >
                         <div className="card-top">
                           <span className="human-id">{task.humanId}</span>
@@ -651,8 +646,31 @@ export function BoardView({
                           ) : null}
                           {task.completedAt ? <span className="chip done">выполнено</span> : null}
                           {task.archivedAt ? <span className="chip archived">архив</span> : null}
+                          {canEdit && moveOptions.length > 0 ? (
+                            <DetailsMenu className="card-menu">
+                              <summary aria-label={`Действия ${task.humanId}`}>⋯</summary>
+                              <div className="card-menu-options">
+                                <span>Переместить в…</span>
+                                {moveOptions.map((target) => (
+                                  <button
+                                    key={target.key}
+                                    type="button"
+                                    onClick={() => onMove(task, group, target)}
+                                  >
+                                    {target.title}
+                                  </button>
+                                ))}
+                              </div>
+                            </DetailsMenu>
+                          ) : null}
                         </div>
-                        <p className="card-title">{task.title}</p>
+                        <button
+                          type="button"
+                          className="card-title"
+                          onClick={() => onOpenTask(task.id)}
+                        >
+                          {task.title}
+                        </button>
                         {task.dueDate ||
                         task.assignees.length > 0 ||
                         task.tags.length > 0 ||
@@ -668,7 +686,7 @@ export function BoardView({
                                 {task.assignees.map(nameFor).join(", ")}
                               </span>
                             ) : null}
-                            {task.tags.map((tag) => (
+                            {task.tags.slice(0, chipLimits.tags).map((tag) => (
                               <span
                                 key={tag.id}
                                 className="chip tag"
@@ -677,32 +695,8 @@ export function BoardView({
                                 {tag.name}
                               </span>
                             ))}
-                            <FieldChips chips={fieldChips} />
+                            <FieldChips chips={fieldChips.slice(0, chipLimits.fields)} />
                           </div>
-                        ) : null}
-                        {canEdit && moveOptions.length > 0 ? (
-                          <select
-                            className="card-move"
-                            value=""
-                            aria-label={`Переместить ${task.humanId}`}
-                            onClick={(event) => event.stopPropagation()}
-                            onMouseDown={(event) => event.stopPropagation()}
-                            onChange={(event) => {
-                              const target = moveOptions.find(
-                                (item) => item.key === event.target.value,
-                              );
-                              if (target) {
-                                onMove(task, group, target);
-                              }
-                            }}
-                          >
-                            <option value="">Переместить…</option>
-                            {moveOptions.map((target) => (
-                              <option key={target.key} value={target.key}>
-                                {target.title}
-                              </option>
-                            ))}
-                          </select>
                         ) : null}
                       </article>
                     );

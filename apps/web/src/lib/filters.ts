@@ -1,0 +1,13 @@
+import type { ViewFiltersDto } from "@kanset/shared";
+
+export const cardChipLimits = (hasDueDate: boolean, hasAssignees: boolean, tagCount: number) => {
+  const remaining = 4 - Number(hasDueDate) - Number(hasAssignees);
+  return { tags: remaining, fields: Math.max(0, remaining - tagCount) };
+};
+export const activeFilterKeys = (filters: ViewFiltersDto): (keyof ViewFiltersDto)[] =>
+  (Object.keys(filters) as (keyof ViewFiltersDto)[]).filter((key) => {
+    const value = filters[key];
+    if (key === "archived") return value !== undefined && value !== "active";
+    if (typeof value === "string") return value.trim().length > 0;
+    return Array.isArray(value) ? value.length > 0 : Boolean(value);
+  });

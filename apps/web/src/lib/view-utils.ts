@@ -50,6 +50,24 @@ export interface TableColumnDefinition {
 
 export type TableColumnKey = TableColumnDefinition["key"];
 
+const MOBILE_PRIORITY_COLUMNS: readonly TableColumnKey[] = [
+  "title",
+  "status",
+  "priority",
+  "dueDate",
+  "assignees",
+];
+
+export const mobileTableProjectOrder = (columns: readonly TableColumnDefinition[]) =>
+  columns.filter((column) => MOBILE_PRIORITY_COLUMNS.includes(column.key)).length * 2 - 1;
+
+export const mobileTableColumns = (columns: readonly TableColumnDefinition[]) => {
+  return [
+    ...MOBILE_PRIORITY_COLUMNS.flatMap((key) => columns.filter((column) => column.key === key)),
+    ...columns.filter((column) => !MOBILE_PRIORITY_COLUMNS.includes(column.key)),
+  ];
+};
+
 export const TABLE_COLUMNS: readonly TableColumnDefinition[] = [
   { key: "humanId", label: "ID" },
   { key: "title", label: "Задача" },

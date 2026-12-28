@@ -647,6 +647,28 @@ ul {
   gap: 10px;
 }
 
+.project-actions-menu {
+  position: relative;
+}
+
+.project-actions-menu summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 8px 12px;
+}
+
+.project-actions-list {
+  position: absolute;
+  z-index: 20;
+  right: 0;
+  display: grid;
+  gap: 4px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--bg-elevated);
+}
+
 .tabs {
   display: inline-flex;
   padding: 3px;
@@ -674,13 +696,114 @@ ul {
 .views-bar {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 10px;
-  padding: 10px 14px;
+  padding: 6px 12px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   backdrop-filter: blur(14px);
+}
+
+.topbar,
+.views-bar,
+.toolbar,
+.table-toolbar {
+  position: relative;
+}
+
+.topbar:has(details[open]),
+.views-bar:has(details[open]),
+.toolbar:has(details[open]),
+.table-toolbar:has(details[open]) {
+  z-index: 25;
+}
+
+.toolbar-menu {
+  position: relative;
+}
+
+.toolbar-menu summary {
+  cursor: pointer;
+  padding: 4px 8px;
+}
+
+.toolbar-menu-content,
+.toolbar-menu > .checkbox {
+  position: absolute;
+  z-index: 20;
+  left: 0;
+  right: auto;
+  min-width: 220px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--bg-elevated);
+}
+
+.view-actions .toolbar-menu-content {
+  left: auto;
+  right: 0;
+}
+
+.toolbar-menu-content {
+  display: grid;
+  gap: 4px;
+}
+
+.active-filter-chips {
+  display: flex;
+  gap: 4px;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.active-filter-chips .chip {
+  flex: 0 0 auto;
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.active-filter-chips .chip:hover:not(:disabled) {
+  background: rgba(148, 163, 184, 0.22);
+}
+
+.filter-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  background: rgba(0, 0, 0, 0.4);
+}
+
+.filter-dialog {
+  display: grid;
+  gap: 10px;
+  width: min(440px, 100%);
+  max-height: 90dvh;
+  overflow-y: auto;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+}
+
+.filter-dialog label {
+  display: grid;
+  gap: 4px;
+}
+
+.filter-dialog input,
+.filter-dialog select,
+.filter-actions button {
+  min-height: 44px;
+}
+
+.filter-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .views-label {
@@ -692,7 +815,7 @@ ul {
 
 .view-chips {
   display: flex;
-  flex-wrap: wrap;
+  overflow-x: auto;
   gap: 6px;
   flex: 1;
   min-width: 0;
@@ -700,6 +823,7 @@ ul {
 
 .view-chip {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   border-radius: 999px;
   border: 1px solid var(--border);
@@ -747,9 +871,7 @@ ul {
 }
 
 .view-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex: 0 0 auto;
 }
 
 .toolbar,
@@ -758,11 +880,17 @@ ul {
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 10px 14px;
+  padding: 6px 12px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   backdrop-filter: blur(14px);
+}
+
+.toolbar > .ghost,
+.table-toolbar > .ghost {
+  padding: 5px 10px;
+  font-size: 12px;
 }
 
 .table-toolbar {
@@ -1099,6 +1227,11 @@ ul {
 
 .card-title {
   margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
   font-size: 13px;
   font-weight: 600;
   overflow: hidden;
@@ -1228,10 +1361,43 @@ ul {
   cursor: pointer;
 }
 
-.card-move {
-  width: auto;
-  padding: 4px 6px;
-  font-size: 11px;
+.card-menu {
+  margin-left: auto;
+  position: relative;
+}
+
+.card-menu summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.card-menu-options {
+  position: absolute;
+  z-index: 20;
+  right: 0;
+  min-width: 180px;
+  display: grid;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+}
+
+.card-menu-options button {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 12px;
+  text-align: left;
+}
+
+.card-menu-options button:hover:not(:disabled) {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text);
 }
 
 .table-view {
@@ -1258,6 +1424,10 @@ ul {
   border-radius: var(--radius);
   background: var(--bg-elevated);
   backdrop-filter: blur(14px);
+}
+
+.table-scroll-hint {
+  display: none;
 }
 
 table {
@@ -2819,7 +2989,101 @@ tbody tr:last-child td {
   }
 
   .topbar {
-    flex-direction: column;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 6px 10px;
+  }
+
+  .topbar > div:first-child {
+    min-width: 0;
+    flex: 1 1 calc(100% - 48px);
+  }
+
+  .topbar .breadcrumb {
+    display: none;
+  }
+
+  .topbar-actions {
+    display: contents;
+  }
+
+  .topbar .tabs {
+    order: 2;
+    flex: 1 1 0;
+    max-width: none;
+    overflow-x: auto;
+  }
+
+  .topbar .primary {
+    order: 3;
+  }
+
+  .project-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 16px;
+  }
+
+  .table-scroll-hint {
+    display: block;
+    margin: 0;
+  }
+
+  .table-view .table-wrap {
+    box-shadow: inset -12px 0 12px -12px rgba(0, 0, 0, 0.6);
+  }
+
+  .table-view table {
+    width: max-content;
+    min-width: 100%;
+  }
+
+  .table-view tr {
+    display: flex;
+  }
+
+  .table-view th,
+  .table-view td {
+    flex: 0 0 160px;
+    min-width: 0;
+    order: var(--mobile-order, 100);
+    overflow-wrap: anywhere;
+  }
+
+  .table-view .table-empty {
+    flex: 1 0 100%;
+  }
+
+  .toolbar-menu {
+    position: static;
+  }
+
+  .toolbar-menu-content,
+  .view-actions .toolbar-menu-content,
+  .toolbar-menu > .checkbox {
+    top: 100%;
+    right: 8px;
+    left: 8px;
+    min-width: 0;
+  }
+
+  .filter-overlay {
+    align-items: flex-end;
+  }
+
+  .filter-dialog {
+    width: 100%;
+    max-height: 85dvh;
+    border-radius: var(--radius) var(--radius) 0 0;
+    padding-bottom: max(16px, env(safe-area-inset-bottom));
+  }
+
+  .views-label,
+  .view-kind,
+  .pin-mark {
+    display: none;
   }
 
   .field-grid {
