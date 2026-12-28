@@ -342,6 +342,7 @@ export {
   FIELD_TEXT_MAX_LENGTH,
   FIELD_TYPES,
   FIELD_VALUES_MAX_ENTRIES,
+  TASK_FIELDS_BATCH_MAX_IDS,
   validateFieldId,
   validateFieldName,
   validateFieldOptions,

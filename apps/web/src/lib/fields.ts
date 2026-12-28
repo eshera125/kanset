@@ -1,6 +1,7 @@
 import {
   BOARD_GROUP_FIELDS,
   FIELD_TYPES,
+  TASK_FIELDS_BATCH_MAX_IDS,
   customFieldIdFromGroupField,
   isCustomFieldGroupField,
   validateFieldName,
@@ -521,5 +522,55 @@ export const canManageProjectFields = (permissions: ProjectPermissionsDto | null
 
 export const canManageWorkspaceFields = (role: WorkspaceRole | null | undefined): boolean =>
   role === "owner" || role === "admin";
+
+export interface TaskFieldValuesBatchResult {
+  readonly fieldValuesByTask: Record<string, Record<string, unknown>>;
+}
+
+export interface BoardLikeForFieldValues {
+  readonly columns: readonly {
+    readonly tasks: readonly {
+      readonly id: string;
+    }[];
+  }[];
+}
+
+export const collectBoardTaskIds = (board: BoardLikeForFieldValues | null): string[] => {
+  if (!board) {
+    return [];
+  }
+  const ids = new Set<string>();
+  for (const group of board.columns) {
+    for (const task of group.tasks) {
+      ids.add(task.id);
+    }
+  }
+  return [...ids].sort();
+};
+
+export const loadTaskFieldValuesBatch = async (
+  taskIds: readonly string[],
+  fetchBatch: (taskIds: string[]) => Promise<TaskFieldValuesBatchResult>,
+  batchSize = TASK_FIELDS_BATCH_MAX_IDS,
+): Promise<Record<string, Record<string, unknown>>> => {
+  const uniqueIds = [...new Set(taskIds.filter((id) => id.trim().length > 0))];
+  if (uniqueIds.length === 0) {
+    return {};
+  }
+  const safeBatchSize = Math.max(1, Math.floor(batchSize));
+  const chunks: string[][] = [];
+  for (let index = 0; index < uniqueIds.length; index += safeBatchSize) {
+    chunks.push(uniqueIds.slice(index, index + safeBatchSize));
+  }
+  const invoke = async (chunk: string[]): Promise<TaskFieldValuesBatchResult> => fetchBatch(chunk);
+  const results = await Promise.allSettled(chunks.map((chunk) => invoke(chunk)));
+  const merged: Record<string, Record<string, unknown>> = {};
+  for (const result of results) {
+    if (result.status === "fulfilled") {
+      Object.assign(merged, result.value.fieldValuesByTask);
+    }
+  }
+  return merged;
+};
 
 export const FIELD_TYPES_LIST = FIELD_TYPES;

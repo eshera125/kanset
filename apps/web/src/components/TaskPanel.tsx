@@ -76,6 +76,7 @@ import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/
 import { FieldChips } from "./FieldChips";
 import { MultiSelectPicker } from "./MultiSelectPicker";
 import { PlaceLocationPicker } from "./PlaceLocationPicker";
+import { TaskChecklistsSection, TaskSubtasksSection } from "./TaskPanelSections";
 
 export interface TaskPanelGuardHandle {
   readonly requestLeave: (afterLeave: () => void, onCancel?: () => void) => void;
@@ -2487,48 +2488,15 @@ export function TaskPanel({
                           ?.humanId ?? "Родительская задача недоступна")
                       : "нет"}
                   </p>
-                  {subtasks.length > 0 ? (
-                    <ul className="subtask-list">
-                      {subtasks.map((subtask) => (
-                        <li key={subtask.id}>
-                          <button
-                            type="button"
-                            className="link-button"
-                            onClick={() => onOpenTask(subtask.id)}
-                          >
-                            {subtask.humanId} — {subtask.title}
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="muted small">Подзадач пока нет.</p>
-                  )}
-                  {canEdit ? (
-                    <div className="inline-form">
-                      <input
-                        type="text"
-                        value={subtaskTitle}
-                        onChange={(event) => setSubtaskTitle(event.target.value)}
-                        placeholder="Новая подзадача"
-                        aria-label="Название подзадачи"
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault();
-                            void handleAddSubtask();
-                          }
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="ghost small"
-                        disabled={busy || !subtaskTitle.trim()}
-                        onClick={() => void handleAddSubtask()}
-                      >
-                        Добавить
-                      </button>
-                    </div>
-                  ) : null}
+                  <TaskSubtasksSection
+                    subtasks={subtasks}
+                    canEdit={canEdit}
+                    busy={busy}
+                    subtaskTitle={subtaskTitle}
+                    onSubtaskTitleChange={setSubtaskTitle}
+                    onAddSubtask={() => void handleAddSubtask()}
+                    onOpenTask={onOpenTask}
+                  />
                 </div>
               ) : null}
             </section>
@@ -2553,36 +2521,16 @@ export function TaskPanel({
               </button>
               {openSections.checklists ? (
                 <div id="task-section-checklists" className="accordion-content">
-                  {task.checklists.length > 0 ? (
-                    task.checklists.map((checklist) => renderChecklist(checklist))
-                  ) : (
-                    <p className="muted small">Чек-листов пока нет.</p>
-                  )}
-                  {canEdit ? (
-                    <div className="inline-form">
-                      <input
-                        type="text"
-                        value={checklistTitle}
-                        onChange={(event) => setChecklistTitle(event.target.value)}
-                        placeholder="Новый чек-лист"
-                        aria-label="Название чек-листа"
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault();
-                            void handleCreateChecklist();
-                          }
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="ghost small"
-                        disabled={busy || !checklistTitle.trim()}
-                        onClick={() => void handleCreateChecklist()}
-                      >
-                        Создать
-                      </button>
-                    </div>
-                  ) : null}
+                  <TaskChecklistsSection
+                    hasChecklists={task.checklists.length > 0}
+                    canEdit={canEdit}
+                    busy={busy}
+                    checklistTitle={checklistTitle}
+                    onChecklistTitleChange={setChecklistTitle}
+                    onCreateChecklist={() => void handleCreateChecklist()}
+                  >
+                    {task.checklists.map((checklist) => renderChecklist(checklist))}
+                  </TaskChecklistsSection>
                 </div>
               ) : null}
             </section>
