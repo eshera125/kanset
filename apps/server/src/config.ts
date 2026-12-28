@@ -1,4 +1,9 @@
 import { dirname, join, resolve } from "node:path";
+import {
+  validateEntitlementsUpdate,
+  type EntitlementsUpdate,
+  type SubscriptionStatus,
+} from "@kanset/shared";
 import { loadDatabaseConfig } from "./db/config";
 
 export type GeocoderProvider = "photon" | "nominatim";
@@ -278,6 +283,29 @@ export const loadEditionConfig = (env: NodeJS.ProcessEnv = process.env): Edition
     throw new Error("Invalid KANSET_TENANT_ID: required when KANSET_EDITION=cloud");
   }
   return { edition, tenantId };
+};
+
+export const loadCloudEntitlements = (env: NodeJS.ProcessEnv = process.env): EntitlementsUpdate => {
+  const optionalLimit = (raw: string | undefined, name: string, min: number): number | null => {
+    if (raw === undefined || raw.trim() === "") return null;
+    return parseIntegerEnv(raw, name, 0, min, Number.MAX_SAFE_INTEGER);
+  };
+  const snapshot: EntitlementsUpdate = {
+    planId: env.KANSET_CLOUD_PLAN_ID?.trim() || "cloud",
+    billingCycle: "monthly",
+    status: (env.KANSET_CLOUD_SUBSCRIPTION_STATUS?.trim() || "active") as SubscriptionStatus,
+    seatLimit: optionalLimit(env.KANSET_CLOUD_SEAT_LIMIT, "KANSET_CLOUD_SEAT_LIMIT", 1),
+    storageLimitBytes: optionalLimit(
+      env.KANSET_CLOUD_STORAGE_LIMIT_BYTES,
+      "KANSET_CLOUD_STORAGE_LIMIT_BYTES",
+      0,
+    ),
+    currentPeriodEnd: env.KANSET_CLOUD_PERIOD_END?.trim() || null,
+  };
+  if (!validateEntitlementsUpdate(snapshot).ok) {
+    throw new Error("Invalid cloud entitlement configuration");
+  }
+  return snapshot;
 };
 
 export const loadWallpapersDir = (env: NodeJS.ProcessEnv = process.env): string => {

@@ -56,6 +56,7 @@ export interface AuthServiceOptions {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
   readonly revoker?: SyncAccessRevoker;
+  readonly entitlements?: import("../entitlements/service").EntitlementsService;
 }
 
 interface UserRow {
@@ -121,11 +122,13 @@ export class AuthService {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
   private readonly revoker?: SyncAccessRevoker;
+  private readonly entitlements?: import("../entitlements/service").EntitlementsService;
 
-  constructor({ db, now, revoker }: AuthServiceOptions) {
+  constructor({ db, now, revoker, entitlements }: AuthServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
+    this.entitlements = entitlements;
   }
 
   private nowIso(): string {
@@ -166,6 +169,7 @@ export class AuthService {
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.entitlements?.assertCanAddSeat(1);
       this.db
         .prepare(
           "INSERT INTO users (id, email, display_name, password_hash, state, created_at) " +

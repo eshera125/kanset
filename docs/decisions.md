@@ -1611,3 +1611,11 @@ entityKind, externalId)` and reuses existing workspace tags by case-insensitive 
   [deployment.md](deployment.md) documents Compose, static serving, readiness, shutdown
   and the provisioning workflow. No web UI, billing layer or multi-tenant SaaS
   infrastructure is added in this stage.
+
+## D50: Phase 4.2 — Abstract billing and entitlements layer
+
+Cloud uses a provider snapshot with monthly team plan limits. The static provider is
+configured through environment variables; no payment SDK or price is built in. Seat
+and wallpaper storage checks run inside write transactions. Canceled and suspended
+subscriptions block these writes while preserving reads and personal E2EE. Self-hosted
+remains unlimited and has no feature gates. No payment credentials are stored in SQLite.

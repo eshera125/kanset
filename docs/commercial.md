@@ -37,3 +37,8 @@ separate paid feature tier.
   your modifications.
 - **What happens if Cloud subscription ends?** Your data remains exportable; a
   self-hosted instance can be run with the same open-source code.
+
+Cloud entitlements are supplied through an abstract provider. The static provider reads
+optional `KANSET_CLOUD_*` settings; the server stores no payment credentials. Seat and
+wallpaper storage limits apply only to Cloud. Canceled or suspended subscriptions block
+new seats and wallpaper uploads; reads and personal E2EE remain available for export.

@@ -87,6 +87,7 @@ export interface ProjectServiceOptions {
   readonly now?: () => Date;
   readonly revoker?: SyncAccessRevoker;
   readonly wallpapersDir?: string;
+  readonly entitlements?: import("../entitlements/service").EntitlementsService;
 }
 
 export interface UploadProjectWallpaperInput {
@@ -414,11 +415,13 @@ export class ProjectService {
   private readonly revoker?: SyncAccessRevoker;
   private readonly syncMaterializer: SyncMaterializer;
   private readonly wallpaperStore: ProjectWallpaperStore;
+  private readonly entitlements?: import("../entitlements/service").EntitlementsService;
 
-  constructor({ db, now, revoker, wallpapersDir }: ProjectServiceOptions) {
+  constructor({ db, now, revoker, wallpapersDir, entitlements }: ProjectServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
+    this.entitlements = entitlements;
     this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
     this.wallpaperStore = new ProjectWallpaperStore(wallpapersDir ?? loadWallpapersDir());
   }
@@ -572,12 +575,14 @@ export class ProjectService {
       throw new ProjectError("wallpaper_type_invalid", 400);
     }
     const checksum = projectWallpaperChecksum(bytes);
-    const storageKey = this.wallpaperStore.write(bytes, mime);
+    let storageKey: string | null = null;
     let committed: { result: ProjectWallpaperResponse; previousStorageKey: string | null };
     try {
       committed = this.transaction(() => {
         this.requireWallpaperManageAccess(userId, projectId);
         const existing = this.getWallpaperRow(projectId);
+        this.entitlements?.assertCanUseStorage(bytes.length - (existing?.size_bytes ?? 0));
+        storageKey = this.wallpaperStore.write(bytes, mime);
         const now = this.nowIso();
         this.db
           .prepare(
@@ -617,7 +622,7 @@ export class ProjectService {
         };
       });
     } catch (error) {
-      this.wallpaperStore.remove(storageKey);
+      if (storageKey !== null) this.wallpaperStore.remove(storageKey);
       throw error;
     }
     if (committed.previousStorageKey && committed.previousStorageKey !== storageKey) {

@@ -662,3 +662,13 @@ export {
   validateMcpTokenScope,
   validateUpdateMcpSettingsRequest,
 } from "./mcp";
+export type {
+  BillingCycle,
+  DeploymentEdition,
+  EntitlementsDto,
+  EntitlementsResponse,
+  EntitlementsUpdate,
+  SubscriptionStatus,
+  UsageSummaryDto,
+} from "./entitlements";
+export { validateEntitlementsResponse, validateEntitlementsUpdate } from "./entitlements";
