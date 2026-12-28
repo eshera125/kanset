@@ -388,6 +388,10 @@ ul {
   display: none;
 }
 
+.mobile-workspace-tabs {
+  display: none;
+}
+
 .sidebar-backdrop {
   display: none;
 }
@@ -1371,9 +1375,23 @@ ul {
   background: var(--bg-card);
 }
 
-.column-composer input {
+.column-composer input,
+.column-composer select {
   padding: 7px 9px;
   font-size: 13px;
+}
+
+.summary-board-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 14px;
+}
+
+.summary-board-empty p {
+  margin: 0;
 }
 
 .column-composer-actions {
@@ -1466,6 +1484,29 @@ ul {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.project-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.project-chip .project-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+}
+
+.project-chip > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-summary-item {
+  font-weight: 600;
 }
 
 .human-id {
@@ -3245,6 +3286,63 @@ tbody tr:last-child td {
     grid-template-rows: auto minmax(0, 1fr);
     align-content: start;
     min-height: 100dvh;
+  }
+
+  .app-shell.has-mobile-workspace-tabs {
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+
+  .mobile-workspace-tabs {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+    padding-top: 6px;
+    padding-right: calc(12px + env(safe-area-inset-right));
+    padding-bottom: 6px;
+    padding-left: calc(12px + env(safe-area-inset-left));
+    overflow-x: auto;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elevated);
+    backdrop-filter: blur(16px);
+    scrollbar-width: thin;
+    z-index: 34;
+  }
+
+  .mobile-workspace-tab {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    max-width: 220px;
+    padding: 6px 12px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-soft);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .mobile-workspace-tab.active {
+    border-color: rgba(96, 165, 250, 0.4);
+    background: rgba(96, 165, 250, 0.16);
+    color: var(--text);
+  }
+
+  .mobile-workspace-tab .project-dot {
+    width: 7px;
+    height: 7px;
+  }
+
+  .mobile-workspace-tab-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .mobile-topbar {

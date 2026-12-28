@@ -4,6 +4,7 @@ import {
   buildBoardParams,
   buildMyTasksParams,
   buildPaginationParams,
+  buildSummaryBoardParams,
   buildTaskListParams,
   defaultBoardGroupField,
   fetchAllPaginatedTasks,
@@ -93,6 +94,12 @@ describe("query helpers", () => {
 
     const globalParams = buildMyTasksParams(undefined, {}, [], 25, 0);
     expect(globalParams.get("workspaceId")).toBeNull();
+  });
+
+  it("builds summary board params from archived filter", () => {
+    expect(buildSummaryBoardParams().toString()).toBe("");
+    expect(buildSummaryBoardParams("active").toString()).toBe("archived=active");
+    expect(buildSummaryBoardParams("archived").toString()).toBe("archived=archived");
   });
 
   it("builds board params and normalizes default group field", () => {

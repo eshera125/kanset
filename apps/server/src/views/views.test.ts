@@ -15,6 +15,12 @@ import type {
   TaskListResponse,
   WorkspaceDto,
   WorkspaceRole,
+  WorkspaceSummaryBoardDto,
+} from "@kanset/shared";
+import {
+  resolveSummaryCreateColumnId,
+  resolveSummaryMoveColumnId,
+  summaryColumnKeyForName,
 } from "@kanset/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../app";
@@ -228,6 +234,35 @@ const getBoard = async (
     token,
   );
   return body.board;
+};
+
+const getSummaryBoard = async (
+  app: App,
+  token: string,
+  workspaceId: string,
+  query = "",
+): Promise<WorkspaceSummaryBoardDto> => {
+  const body = await getJson<{ board: WorkspaceSummaryBoardDto }>(
+    app,
+    `/api/workspaces/${workspaceId}/summary-board${query}`,
+    token,
+  );
+  return body.board;
+};
+
+const patchColumn = async (
+  app: App,
+  token: string,
+  projectId: string,
+  columnId: string,
+  body: Record<string, unknown>,
+): Promise<ColumnDto> => {
+  const response = await app.request(
+    `/api/projects/${projectId}/columns/${columnId}`,
+    methodRequest("PATCH", token, body),
+  );
+  expect(response.status).toBe(200);
+  return ((await response.json()) as { column: ColumnDto }).column;
 };
 
 const listActivity = async (
@@ -1641,5 +1676,253 @@ describe("My tasks virtual view", () => {
       headers: authHeaders(alice.token),
     });
     expect(missingWs.status).toBe(404);
+  });
+});
+
+describe("workspace summary board", () => {
+  it("aggregates accessible projects, merges columns and enforces ACL", async () => {
+    const { app, db } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const alice = await register(app, "alice@example.com", "Alice");
+    const outsider = await register(app, "outsider@example.com", "Outsider");
+    const team = await createTeam(app, owner.token);
+    await addWorkspaceMember(app, owner.token, team.id, alice.id);
+
+    const p1 = await createProject(app, owner.token, team.id, { name: "Alpha", prefix: "ALP" });
+    const p2 = await createProject(app, owner.token, team.id, { name: "Beta", prefix: "BET" });
+    const secret = await createProject(app, owner.token, team.id, {
+      name: "Secret",
+      prefix: "SEC",
+    });
+    const p1Roles = await listRoles(app, owner.token, p1.id);
+    const p2Roles = await listRoles(app, owner.token, p2.id);
+    await addProjectMember(app, owner.token, p1.id, alice.id, roleByPreset(p1Roles, "member").id);
+    await addProjectMember(app, owner.token, p2.id, alice.id, roleByPreset(p2Roles, "viewer").id);
+
+    const p1Columns = await listColumns(app, owner.token, p1.id);
+    const p2Columns = await listColumns(app, owner.token, p2.id);
+    const c1 = p1Columns[0] as ColumnDto;
+    const c2 = p1Columns[1] as ColumnDto;
+    const c3 = p1Columns[2] as ColumnDto;
+    const d1 = p2Columns[0] as ColumnDto;
+    const d2 = p2Columns[1] as ColumnDto;
+    const d3 = p2Columns[2] as ColumnDto;
+    await patchColumn(app, owner.token, p1.id, c1.id, { name: "В работе", position: 0 });
+    await patchColumn(app, owner.token, p1.id, c2.id, {
+      name: "Готово",
+      position: 1,
+      isDoneColumn: true,
+    });
+    await patchColumn(app, owner.token, p1.id, c3.id, { name: "Только P1", position: 2 });
+    await patchColumn(app, owner.token, p2.id, d1.id, { name: "  в работе  ", position: 0 });
+    await patchColumn(app, owner.token, p2.id, d2.id, {
+      name: "Готово",
+      position: 1,
+      isDoneColumn: true,
+    });
+    await patchColumn(app, owner.token, p2.id, d3.id, { name: "Только P2", position: 2 });
+
+    const tP1 = await createTask(app, owner.token, p1.id, {
+      title: "Alpha work",
+      columnId: c1.id,
+    });
+    const tP2 = await createTask(app, owner.token, p2.id, {
+      title: "Beta work",
+      columnId: d1.id,
+    });
+    const tDone = await createTask(app, owner.token, p1.id, {
+      title: "Alpha done",
+      columnId: c2.id,
+    });
+    const tNone = await createTask(app, owner.token, p1.id, {
+      title: "No column",
+      columnId: c1.id,
+    });
+    db.prepare("UPDATE tasks SET column_id = NULL WHERE id = ?").run(tNone.id);
+    const secretTask = await createTask(app, owner.token, secret.id, {
+      title: "Secret task",
+    });
+
+    const aliceBoard = await getSummaryBoard(app, alice.token, team.id);
+    expect(aliceBoard.workspaceId).toBe(team.id);
+    expect(aliceBoard.projects.map((project) => project.id)).toEqual([p1.id, p2.id]);
+    expect(aliceBoard.projects.map((project) => project.name)).toEqual(["Alpha", "Beta"]);
+    expect(aliceBoard.projects.some((project) => project.id === secret.id)).toBe(false);
+    expect(JSON.stringify(aliceBoard)).not.toContain("Secret task");
+    expect(
+      aliceBoard.projects.find((project) => project.id === p1.id)?.permissions.projectFlags
+        .edit_tasks,
+    ).toBe(true);
+    expect(
+      aliceBoard.projects.find((project) => project.id === p2.id)?.permissions.projectFlags
+        .edit_tasks,
+    ).toBe(false);
+    expect(aliceBoard.columns.map((column) => column.title)).toEqual([
+      "В работе",
+      "Только P1",
+      "Только P2",
+      "Готово",
+      "Без статуса",
+    ]);
+    const workColumn = aliceBoard.columns.find(
+      (column) => column.key === summaryColumnKeyForName("В работе"),
+    );
+    expect(workColumn?.tasks.map((task) => task.id)).toEqual([tP1.id, tP2.id]);
+    expect(
+      aliceBoard.columns
+        .find((column) => column.key === summaryColumnKeyForName("Готово"))
+        ?.tasks.map((task) => task.id),
+    ).toEqual([tDone.id]);
+    expect(aliceBoard.columns.find((column) => column.key === "none")?.tasks).toHaveLength(1);
+    expect(aliceBoard.columns.find((column) => column.key === "none")?.tasks[0]?.id).toBe(tNone.id);
+    expect(
+      aliceBoard.columns.find((column) => column.key === summaryColumnKeyForName("Только P1"))
+        ?.tasks,
+    ).toEqual([]);
+
+    const ownerBoard = await getSummaryBoard(app, owner.token, team.id);
+    expect(ownerBoard.projects.map((project) => project.id)).toEqual([p1.id, p2.id, secret.id]);
+    expect(JSON.stringify(ownerBoard)).toContain(secretTask.id);
+
+    const outsiderRes = await app.request(`/api/workspaces/${team.id}/summary-board`, {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderRes.status).toBe(403);
+    expect(await outsiderRes.json()).toEqual({ error: "forbidden" });
+
+    const p1Summary = aliceBoard.projects.find((project) => project.id === p1.id);
+    const p2Summary = aliceBoard.projects.find((project) => project.id === p2.id);
+    if (!p1Summary || !p2Summary) {
+      throw new Error("missing summary projects");
+    }
+    expect(
+      resolveSummaryMoveColumnId(p2Summary.columns, summaryColumnKeyForName("Только P1")),
+    ).toBeNull();
+    expect(resolveSummaryMoveColumnId(p1Summary.columns, summaryColumnKeyForName("Готово"))).toBe(
+      c2.id,
+    );
+    expect(
+      resolveSummaryCreateColumnId(p1Summary.columns, summaryColumnKeyForName("Нет такой колонки")),
+    ).toBe(c1.id);
+
+    const forbiddenCreate = await app.request(
+      `/api/projects/${p2.id}/tasks`,
+      jsonRequest({ title: "Forbidden" }, alice.token),
+    );
+    expect(forbiddenCreate.status).toBe(403);
+    expect(await forbiddenCreate.json()).toEqual({ error: "forbidden" });
+
+    const fallbackColumnId = resolveSummaryCreateColumnId(
+      p1Summary.columns,
+      summaryColumnKeyForName("Нет такой колонки"),
+    );
+    const fallbackTask = await createTask(app, alice.token, p1.id, {
+      title: "Fallback task",
+      ...(fallbackColumnId ? { columnId: fallbackColumnId } : {}),
+    });
+    expect(fallbackTask.columnId).toBe(c1.id);
+
+    const matchedColumnId = resolveSummaryMoveColumnId(
+      p1Summary.columns,
+      summaryColumnKeyForName("Готово"),
+    );
+    const matchedTask = await createTask(app, alice.token, p1.id, {
+      title: "Matched task",
+      ...(matchedColumnId ? { columnId: matchedColumnId } : {}),
+    });
+    expect(matchedTask.columnId).toBe(c2.id);
+
+    const summaryMove = await app.request(
+      `/api/projects/${p1.id}/board/move`,
+      jsonRequest(
+        {
+          taskId: tP1.id,
+          groupBy: "status",
+          columnId: resolveSummaryMoveColumnId(
+            p1Summary.columns,
+            summaryColumnKeyForName("Готово"),
+          ),
+        },
+        alice.token,
+      ),
+    );
+    expect(summaryMove.status).toBe(200);
+    expect(((await summaryMove.json()) as { task: TaskDto }).task.columnId).toBe(c2.id);
+
+    const missingTargetMove = await app.request(
+      `/api/projects/${p1.id}/board/move`,
+      jsonRequest({ taskId: tP1.id, groupBy: "status", columnId: d3.id }, alice.token),
+    );
+    expect(missingTargetMove.status).toBe(404);
+  });
+
+  it("applies own_only visibility and archived filters on the summary board", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const alice = await register(app, "alice@example.com", "Alice");
+    const bob = await register(app, "bob@example.com", "Bob");
+    const team = await createTeam(app, owner.token);
+    await addWorkspaceMember(app, owner.token, team.id, alice.id);
+    await addWorkspaceMember(app, owner.token, team.id, bob.id);
+    const project = await createProject(app, owner.token, team.id, {
+      name: "Private",
+      prefix: "PRV",
+    });
+    const ownRole = await createRole(app, owner.token, project.id, {
+      name: "Own only",
+      flags: { view_project: true, edit_tasks: true },
+      ownOnly: true,
+    });
+    await addProjectMember(app, owner.token, project.id, alice.id, ownRole.id);
+    const columns = await listColumns(app, owner.token, project.id);
+    const todo = columns[0] as ColumnDto;
+
+    const assigned = await createTask(app, owner.token, project.id, {
+      title: "Assigned to Alice",
+      columnId: todo.id,
+      assignees: [alice.id],
+    });
+    await createTask(app, owner.token, project.id, {
+      title: "Hidden from Alice",
+      columnId: todo.id,
+      assignees: [bob.id],
+      responsible: bob.id,
+    });
+    const archived = await createTask(app, owner.token, project.id, {
+      title: "Archived Alice",
+      columnId: todo.id,
+      assignees: [alice.id],
+    });
+    const archiveRes = await app.request(
+      `/api/tasks/${archived.id}/archive`,
+      methodRequest("POST", owner.token),
+    );
+    expect(archiveRes.status).toBe(200);
+
+    const activeBoard = await getSummaryBoard(app, alice.token, team.id);
+    const activeTasks = activeBoard.columns.flatMap((column) => column.tasks);
+    expect(activeTasks.map((task) => task.id)).toEqual([assigned.id]);
+    expect(JSON.stringify(activeBoard)).not.toContain("Hidden from Alice");
+    expect(activeBoard.projects).toHaveLength(1);
+
+    const archivedBoard = await getSummaryBoard(app, alice.token, team.id, "?archived=archived");
+    expect(archivedBoard.columns.flatMap((column) => column.tasks).map((task) => task.id)).toEqual([
+      archived.id,
+    ]);
+
+    const allBoard = await getSummaryBoard(app, alice.token, team.id, "?includeArchived=true");
+    expect(
+      allBoard.columns
+        .flatMap((column) => column.tasks)
+        .map((task) => task.id)
+        .sort(),
+    ).toEqual([assigned.id, archived.id].sort());
+
+    const personal = await getPersonalWorkspace(app, alice.token);
+    const personalRes = await app.request(`/api/workspaces/${personal.id}/summary-board`, {
+      headers: authHeaders(alice.token),
+    });
+    expect(personalRes.status).toBe(400);
+    expect(await personalRes.json()).toEqual({ error: "workspace_not_team" });
   });
 });

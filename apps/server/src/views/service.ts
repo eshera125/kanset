@@ -19,6 +19,7 @@ import {
   validateViewKind,
   validateViewScopeKind,
   validateViewSort,
+  buildSummaryBoardColumns,
   type BoardDto,
   type BoardGroupDto,
   type BoardGroupField,
@@ -26,6 +27,7 @@ import {
   type FieldType,
   type SavedViewDto,
   type SavedViewTasksResponse,
+  type SummaryBoardProjectDto,
   type TaskDto,
   type TaskListResponse,
   type TaskPriority,
@@ -35,6 +37,7 @@ import {
   type ViewScopeKind,
   type ViewSortDto,
   type WorkspaceRole,
+  type WorkspaceSummaryBoardDto,
 } from "@kanset/shared";
 import { HttpError } from "../errors";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
@@ -121,6 +124,11 @@ export interface MyTasksInput extends TaskListFilterInput {
   readonly workspaceId?: unknown;
 }
 
+export interface SummaryBoardInput {
+  readonly archived?: unknown;
+  readonly includeArchived?: unknown;
+}
+
 interface ViewProjectRow {
   id: string;
   workspace_id: string;
@@ -161,6 +169,15 @@ interface WorkspaceCaller {
   workspaceId: string;
   role: WorkspaceRole;
   admin: boolean;
+}
+
+interface SummaryProjectRow {
+  id: string;
+  name: string;
+  color: string | null;
+  icon: string | null;
+  prefix: string;
+  archived_at: string | null;
 }
 
 interface ViewAccess {
@@ -1367,6 +1384,61 @@ export class ViewsService {
       }),
     );
     return groups;
+  }
+
+  getSummaryBoard(
+    userId: string,
+    workspaceId: string,
+    input: SummaryBoardInput = {},
+  ): WorkspaceSummaryBoardDto {
+    this.requireWorkspaceMembership(userId, workspaceId);
+    const projectRows = this.db
+      .prepare(
+        "SELECT id, name, color, icon, prefix, archived_at FROM projects " +
+          "WHERE workspace_id = ? ORDER BY created_at ASC, rowid ASC",
+      )
+      .all(workspaceId) as unknown as SummaryProjectRow[];
+    const projects: SummaryBoardProjectDto[] = [];
+    const tasks: TaskDto[] = [];
+    for (const row of projectRows) {
+      const permissions = resolveProjectPermissions({
+        db: this.db,
+        projectId: row.id,
+        userId,
+      });
+      if (!permissions || !permissions.canView()) {
+        continue;
+      }
+      const columns = this.taskService.listColumns(userId, row.id).map((column) => ({
+        id: column.id,
+        name: column.name,
+        color: column.color,
+        position: column.position,
+        isDoneColumn: column.isDoneColumn,
+        hidden: column.hidden,
+      }));
+      projects.push({
+        id: row.id,
+        name: row.name,
+        color: row.color,
+        icon: row.icon,
+        prefix: row.prefix,
+        archivedAt: row.archived_at,
+        columns,
+        permissions: permissions.toDto(),
+      });
+      tasks.push(
+        ...this.taskService.listAllTasks(userId, row.id, {
+          archived: input.archived,
+          includeArchived: input.includeArchived,
+        }),
+      );
+    }
+    return {
+      workspaceId,
+      columns: buildSummaryBoardColumns({ projects, tasks }),
+      projects,
+    };
   }
 
   getBoard(userId: string, projectId: string, input: BoardQueryInput = {}): BoardDto {

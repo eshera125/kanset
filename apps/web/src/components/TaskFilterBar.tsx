@@ -28,11 +28,19 @@ export interface TaskGroupOption {
   readonly label: string;
 }
 
+export interface TaskFilterProjectOption {
+  readonly id: string;
+  readonly name: string;
+  readonly color?: string | null;
+}
+
 interface Props {
   filters: ViewFiltersDto;
   columns: ColumnDto[];
   members: WorkspaceMemberDto[];
   tags: TagDto[];
+  projects?: readonly TaskFilterProjectOption[];
+  showStatusFilter?: boolean;
   disabled?: boolean;
   onChange: (filters: ViewFiltersDto) => void;
   sort?: ViewSortDto;
@@ -63,6 +71,8 @@ export function TaskFilterBar({
   columns,
   members,
   tags,
+  projects,
+  showStatusFilter = true,
   disabled,
   onChange,
   sort,
@@ -125,6 +135,7 @@ export function TaskFilterBar({
     ...columns.map((item) => [item.id, item.name] as const),
     ...members.map((item) => [item.userId, item.displayName] as const),
     ...tags.map((item) => [item.id, item.name] as const),
+    ...(projects ?? []).map((item) => [item.id, item.name] as const),
   ]);
   const labels: Record<keyof ViewFiltersDto, string> = {
     search: "Поиск",
@@ -254,22 +265,42 @@ export function TaskFilterBar({
                     onChange={(event) => patch({ search: event.target.value })}
                   />
                 </label>
-                <label>
-                  Статус
-                  <select
-                    value={draft.statusIds?.[0] ?? ""}
-                    onChange={(event) =>
-                      patch({ statusIds: event.target.value ? [event.target.value] : undefined })
-                    }
-                  >
-                    <option value="">Все</option>
-                    {columns.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                {showStatusFilter ? (
+                  <label>
+                    Статус
+                    <select
+                      value={draft.statusIds?.[0] ?? ""}
+                      onChange={(event) =>
+                        patch({ statusIds: event.target.value ? [event.target.value] : undefined })
+                      }
+                    >
+                      <option value="">Все</option>
+                      {columns.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+                {projects && projects.length > 0 ? (
+                  <label>
+                    Проект
+                    <select
+                      value={draft.projectIds?.[0] ?? ""}
+                      onChange={(event) =>
+                        patch({ projectIds: event.target.value ? [event.target.value] : undefined })
+                      }
+                    >
+                      <option value="">Все проекты</option>
+                      {projects.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
                 <label>
                   Приоритет
                   <select

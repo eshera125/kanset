@@ -14,9 +14,16 @@ import {
   validateViewKind,
   validateViewScopeKind,
   validateViewSort,
+  buildSummaryBoardColumns,
+  summaryColumnKeyForName,
+  resolveSummaryCreateColumnId,
+  resolveSummaryMoveColumnId,
   type BoardDto,
   type BoardGroupingField,
+  type SummaryBoardProjectDto,
 } from "./views";
+import type { ProjectPermissionsDto } from "./projects";
+import type { TaskDto } from "./tasks";
 
 describe("view validators", () => {
   it("validates names, kinds, scopes, grouping fields and sort fields", () => {
@@ -197,5 +204,191 @@ describe("view validators", () => {
       columns: [],
     };
     expect(board.groupBy).toBe("field:custom-1");
+  });
+});
+
+const summaryPermissions = (projectId: string): ProjectPermissionsDto => ({
+  projectId,
+  workspaceId: "workspace-1",
+  userId: "user-1",
+  workspaceRole: "member",
+  workspaceAdmin: false,
+  ownOnly: false,
+  projectFlags: {
+    view_project: true,
+    edit_tasks: true,
+    manage_board: false,
+    manage_fields: false,
+    manage_automations: false,
+    manage_members: false,
+    comment: true,
+  },
+  taskFlags: {
+    assigned: {
+      view_project: true,
+      edit_tasks: true,
+      manage_board: false,
+      manage_fields: false,
+      manage_automations: false,
+      manage_members: false,
+      comment: true,
+    },
+    unassigned: {
+      view_project: true,
+      edit_tasks: true,
+      manage_board: false,
+      manage_fields: false,
+      manage_automations: false,
+      manage_members: false,
+      comment: true,
+    },
+  },
+  roles: [],
+});
+
+const summaryTask = (id: string, projectId: string, columnId: string | null): TaskDto => ({
+  id,
+  projectId,
+  humanId: `ID-${id}`,
+  title: `Task ${id}`,
+  description: "",
+  status: columnId ?? "",
+  columnId: columnId ?? "",
+  priority: "none",
+  dueDate: null,
+  dueTime: null,
+  completedAt: null,
+  archivedAt: null,
+  createdBy: "user-1",
+  assignees: [],
+  responsible: null,
+  parentId: null,
+  position: 0,
+  createdAt: "2026-12-01T10:00:00.000Z",
+  updatedAt: "2026-12-01T10:00:00.000Z",
+  tags: [],
+  tagIds: [],
+  checklists: [],
+});
+
+describe("workspace summary board helpers", () => {
+  it("normalizes names and resolves create/move columns inside a project", () => {
+    expect(summaryColumnKeyForName("  В работе  ")).toBe("name:в работе");
+    const columns = [
+      {
+        id: "col-done",
+        name: "Готово",
+        color: null,
+        position: 2,
+        isDoneColumn: true,
+        hidden: false,
+      },
+      {
+        id: "col-todo",
+        name: " В работе ",
+        color: "#3e63dd",
+        position: 0,
+        isDoneColumn: false,
+        hidden: false,
+      },
+    ];
+    const workKey = summaryColumnKeyForName("в работе");
+    expect(resolveSummaryCreateColumnId(columns, workKey)).toBe("col-todo");
+    expect(resolveSummaryCreateColumnId(columns, summaryColumnKeyForName("Нет такой"))).toBe(
+      "col-todo",
+    );
+    expect(resolveSummaryCreateColumnId(columns, "none")).toBe("col-todo");
+    expect(resolveSummaryMoveColumnId(columns, summaryColumnKeyForName("ГОТОВО"))).toBe("col-done");
+    expect(resolveSummaryMoveColumnId(columns, summaryColumnKeyForName("Нет такой"))).toBeNull();
+    expect(resolveSummaryMoveColumnId(columns, "none")).toBeNull();
+    expect(resolveSummaryCreateColumnId([], workKey)).toBeNull();
+  });
+
+  it("merges project columns by normalized name, uses min position and puts done/none last", () => {
+    const projects: SummaryBoardProjectDto[] = [
+      {
+        id: "p1",
+        name: "Alpha",
+        color: "#111111",
+        icon: null,
+        prefix: "ALP",
+        archivedAt: null,
+        permissions: summaryPermissions("p1"),
+        columns: [
+          {
+            id: "p1-todo",
+            name: "To Do",
+            color: null,
+            position: 3,
+            isDoneColumn: false,
+            hidden: false,
+          },
+          {
+            id: "p1-done",
+            name: "Done",
+            color: null,
+            position: 1,
+            isDoneColumn: true,
+            hidden: false,
+          },
+        ],
+      },
+      {
+        id: "p2",
+        name: "Beta",
+        color: "#222222",
+        icon: null,
+        prefix: "BET",
+        archivedAt: null,
+        permissions: summaryPermissions("p2"),
+        columns: [
+          {
+            id: "p2-todo",
+            name: "  to do ",
+            color: "#30a46c",
+            position: 1,
+            isDoneColumn: false,
+            hidden: false,
+          },
+          {
+            id: "p2-done",
+            name: "DONE",
+            color: "#e5484d",
+            position: 2,
+            isDoneColumn: true,
+            hidden: true,
+          },
+        ],
+      },
+    ];
+    const columns = buildSummaryBoardColumns({
+      projects,
+      tasks: [
+        summaryTask("t1", "p1", "p1-todo"),
+        summaryTask("t2", "p2", "p2-todo"),
+        summaryTask("t3", "p1", "p1-done"),
+        summaryTask("t4", "p1", null),
+        summaryTask("t5", "p2", "missing-column"),
+      ],
+    });
+    expect(columns.map((column) => column.key)).toEqual(["name:to do", "name:done", "none"]);
+    expect(columns[0]).toMatchObject({
+      title: "To Do",
+      color: "#30a46c",
+      position: 1,
+      isDone: false,
+      hidden: false,
+    });
+    expect(columns[0]?.tasks.map((task) => task.id)).toEqual(["t1", "t2"]);
+    expect(columns[1]).toMatchObject({
+      title: "Done",
+      color: "#e5484d",
+      position: 1,
+      isDone: true,
+      hidden: false,
+    });
+    expect(columns[1]?.tasks.map((task) => task.id)).toEqual(["t3"]);
+    expect(columns[2]).toMatchObject({ title: "Без статуса", isDone: false });
+    expect(columns[2]?.tasks.map((task) => task.id)).toEqual(["t4", "t5"]);
   });
 });

@@ -117,6 +117,14 @@ export const buildBoardParams = (
   return params;
 };
 
+export const buildSummaryBoardParams = (archived?: ArchivedFilter): URLSearchParams => {
+  const params = new URLSearchParams();
+  if (archived) {
+    params.set("archived", archived);
+  }
+  return params;
+};
+
 export const defaultBoardGroupField = (configured: string): BoardGroupingField => {
   const parsed = validateBoardGroupField(configured);
   return parsed.ok ? parsed.value : "status";

@@ -141,6 +141,8 @@ import type {
   WorkspaceMemberResponse,
   WorkspaceMembersResponse,
   WorkspaceResponse,
+  WorkspaceSummaryBoardDto,
+  WorkspaceSummaryBoardResponse,
   WorkspaceWallpaperResponse,
 } from "@kanset/shared";
 import { projectWallpaperUrl, workspaceWallpaperUrl } from "@kanset/shared";
@@ -440,6 +442,14 @@ export const api = {
     request<{ board: BoardDto }>(`/api/projects/${segment(projectId)}/board`, {
       query: params,
     }).then((res) => res.board),
+  getSummaryBoard: (
+    workspaceId: string,
+    params?: URLSearchParams,
+  ): Promise<WorkspaceSummaryBoardDto> =>
+    request<WorkspaceSummaryBoardResponse>(
+      `/api/workspaces/${segment(workspaceId)}/summary-board`,
+      params && params.toString().length > 0 ? { query: params } : {},
+    ).then((res) => res.board),
   moveBoardTask: (projectId: string, body: BoardMoveRequest): Promise<TaskDto> =>
     ok<TaskResponse>(`/api/projects/${segment(projectId)}/board/move`, body).then(
       (res) => res.task,

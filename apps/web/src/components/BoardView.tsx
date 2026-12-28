@@ -5,6 +5,7 @@ import {
   isCustomFieldGroupField,
   type BoardGroupDto,
   type BoardGroupingField,
+  type BoardMoveRequest,
   type ColumnDto,
   type CreateColumnRequest,
   type ProjectFieldSettingDto,
@@ -37,6 +38,12 @@ import { DeleteColumnDialog, RenameColumnDialog } from "./ColumnDialog";
 import { DetailsMenu } from "./DetailsMenu";
 import { FieldChips } from "./FieldChips";
 
+export interface BoardViewProjectOption {
+  readonly id: string;
+  readonly name: string;
+  readonly color?: string | null;
+}
+
 interface BoardViewProps {
   groups: BoardGroupDto[];
   groupBy: BoardGroupingField;
@@ -51,11 +58,20 @@ interface BoardViewProps {
   canManageColumns?: boolean;
   columnBusy?: boolean;
   canCreateTasks?: boolean;
+  projectOptions?: readonly BoardViewProjectOption[];
+  cardProjects?: readonly BoardViewProjectOption[];
+  resolveMoveRequest?: (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target: BoardGroupDto,
+  ) => BoardMoveRequest | null;
+  onMoveBlocked?: (task: TaskDto, target: BoardGroupDto) => void;
+  openComposerRequest?: { readonly groupKey: string; readonly nonce: number } | null;
   onCreateColumn?: (input: CreateColumnRequest) => Promise<void>;
   onUpdateColumn?: (columnId: string, input: UpdateColumnRequest) => Promise<void>;
   onDeleteColumn?: (columnId: string, moveTo?: string) => Promise<void>;
   onReorderColumns?: (columnIds: string[]) => Promise<void>;
-  onCreateTask?: (group: BoardGroupDto, title: string) => Promise<void>;
+  onCreateTask?: (group: BoardGroupDto, title: string, projectId?: string) => Promise<void>;
   onOpenFullCreate?: (group: BoardGroupDto, draftTitle: string) => void;
   onOpenTask: (taskId: string) => void;
   onMove: (task: TaskDto, source: BoardGroupDto, target: BoardGroupDto) => void;
@@ -82,6 +98,11 @@ export function BoardView({
   canManageColumns = false,
   columnBusy = false,
   canCreateTasks = false,
+  projectOptions,
+  cardProjects,
+  resolveMoveRequest,
+  onMoveBlocked,
+  openComposerRequest = null,
   onCreateColumn,
   onUpdateColumn,
   onDeleteColumn,
@@ -101,6 +122,7 @@ export function BoardView({
   const [newColumnName, setNewColumnName] = useState("");
   const [newColumnError, setNewColumnError] = useState<string | null>(null);
   const [composerGroupKey, setComposerGroupKey] = useState<string | null>(null);
+  const [composerProjectId, setComposerProjectId] = useState<string | null>(null);
   const [composerTitle, setComposerTitle] = useState("");
   const [composerSubmitting, setComposerSubmitting] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
@@ -112,8 +134,10 @@ export function BoardView({
   const openMenuRef = useRef<HTMLDivElement | null>(null);
   const newColumnInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
+  const handledComposerRequestNonceRef = useRef<number | null>(null);
 
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
+  const cardProjectById = new Map((cardProjects ?? []).map((project) => [project.id, project]));
   const nameFor = (id: string): string => memberNames.get(id) ?? "Неизвестный участник";
   const fieldGrouping = isCustomFieldGroupField(groupBy);
   const manageColumnsEnabled =
@@ -169,13 +193,33 @@ export function BoardView({
   }, [composerGroupKey]);
 
   useEffect(() => {
+    if (
+      !openComposerRequest ||
+      handledComposerRequestNonceRef.current === openComposerRequest.nonce ||
+      !canCreateTasks ||
+      !onCreateTask ||
+      !groups.some((group) => group.key === openComposerRequest.groupKey)
+    ) {
+      return;
+    }
+    handledComposerRequestNonceRef.current = openComposerRequest.nonce;
+    closeMenu();
+    setComposerTitle("");
+    setComposerError(null);
+    setComposerProjectId(projectOptions?.[0]?.id ?? null);
+    setComposerGroupKey(openComposerRequest.groupKey);
+  }, [openComposerRequest, groups, canCreateTasks, onCreateTask, projectOptions]);
+
+  useEffect(() => {
     setComposerGroupKey(null);
+    setComposerProjectId(null);
     setComposerTitle("");
     setComposerError(null);
   }, [groupBy]);
 
   const closeComposer = () => {
     setComposerGroupKey(null);
+    setComposerProjectId(null);
     setComposerTitle("");
     setComposerError(null);
   };
@@ -184,6 +228,7 @@ export function BoardView({
     closeMenu();
     setComposerTitle("");
     setComposerError(null);
+    setComposerProjectId(projectOptions?.[0]?.id ?? null);
     setComposerGroupKey(groupKey);
   };
 
@@ -200,7 +245,7 @@ export function BoardView({
     setComposerSubmitting(true);
     setComposerError(null);
     try {
-      await onCreateTask(group, trimmed);
+      await onCreateTask(group, trimmed, composerProjectId ?? undefined);
       closeComposer();
     } catch (caught) {
       setComposerError(errorMessage(caught));
@@ -213,6 +258,15 @@ export function BoardView({
     movingTaskId === null &&
     !fieldGrouping &&
     resolveTaskFlagsByProject(permissionsByProject, task, userId).edit_tasks;
+
+  const resolveMove = (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target: BoardGroupDto,
+  ): BoardMoveRequest | null =>
+    resolveMoveRequest
+      ? resolveMoveRequest(task, source, target)
+      : buildBoardMoveRequest(task, groupBy, source.key, target, columnsByProject);
 
   const closeMenu = () => {
     setOpenMenuColumnId(null);
@@ -349,15 +403,12 @@ export function BoardView({
               manageColumnsEnabled && group.kind === "column"
                 ? columnById.get(group.id)
                 : undefined;
+            const dragSourceGroup = drag
+              ? groups.find((item) => item.key === drag.sourceKey)
+              : undefined;
             const canDropTask =
-              drag && canEditTask(drag.task)
-                ? buildBoardMoveRequest(
-                    drag.task,
-                    groupBy,
-                    drag.sourceKey,
-                    group,
-                    columnsByProject,
-                  ) !== null
+              drag && dragSourceGroup && canEditTask(drag.task)
+                ? resolveMove(drag.task, dragSourceGroup, group) !== null
                 : false;
             const canDropColumn =
               dragColumnId !== null &&
@@ -395,10 +446,12 @@ export function BoardView({
                     setColumnDropTargetId(group.id);
                     return;
                   }
-                  if (canDropTask) {
+                  if (drag && canEditTask(drag.task)) {
                     event.preventDefault();
-                    event.dataTransfer.dropEffect = "move";
-                    setDropTargetKey(group.key);
+                    event.dataTransfer.dropEffect = canDropTask || onMoveBlocked ? "move" : "none";
+                    if (canDropTask) {
+                      setDropTargetKey(group.key);
+                    }
                   }
                 }}
                 onDragLeave={(event) => {
@@ -435,12 +488,13 @@ export function BoardView({
                   }
                   if (drag) {
                     const source = groups.find((item) => item.key === drag.sourceKey);
-                    if (
-                      canEditTask(drag.task) &&
-                      source &&
-                      buildBoardMoveRequest(drag.task, groupBy, source.key, group, columnsByProject)
-                    ) {
-                      onMove(drag.task, source, group);
+                    if (canEditTask(drag.task) && source) {
+                      const request = resolveMove(drag.task, source, group);
+                      if (request) {
+                        onMove(drag.task, source, group);
+                      } else if (source.key !== group.key) {
+                        onMoveBlocked?.(drag.task, group);
+                      }
                     }
                   }
                   setDrag(null);
@@ -658,14 +712,7 @@ export function BoardView({
                     const canEdit = canEditTask(task);
                     const moveOptions = groups.filter(
                       (target) =>
-                        target.key !== group.key &&
-                        buildBoardMoveRequest(
-                          task,
-                          groupBy,
-                          group.key,
-                          target,
-                          columnsByProject,
-                        ) !== null,
+                        target.key !== group.key && resolveMove(task, group, target) !== null,
                     );
                     const fieldChips = buildCardFieldChips(
                       fieldSettings,
@@ -677,6 +724,7 @@ export function BoardView({
                       task.assignees.length > 0,
                       task.tags.length,
                     );
+                    const cardProject = cardProjectById.get(task.projectId);
                     const cardClass = [
                       "task-card",
                       movingTaskId === task.id ? "moving" : "",
@@ -712,6 +760,19 @@ export function BoardView({
                         </button>
                         <div className="card-top">
                           <span className="human-id">{task.humanId}</span>
+                          {cardProject ? (
+                            <span
+                              className="chip project-chip"
+                              title={`Проект: ${cardProject.name}`}
+                            >
+                              <span
+                                className="project-dot"
+                                style={{ background: cardProject.color ?? undefined }}
+                                aria-hidden="true"
+                              />
+                              <span>{cardProject.name}</span>
+                            </span>
+                          ) : null}
                           {task.priority !== "none" ? (
                             <span className={`chip priority-${task.priority}`}>
                               {PRIORITY_LABELS[task.priority]}
@@ -787,6 +848,24 @@ export function BoardView({
                         }
                       }}
                     >
+                      {projectOptions && projectOptions.length > 0 ? (
+                        <select
+                          className="column-composer-project"
+                          value={composerProjectId ?? ""}
+                          disabled={composerSubmitting}
+                          aria-label={`Проект для новой задачи в колонке ${groupTitle}`}
+                          onChange={(event) => {
+                            setComposerProjectId(event.target.value);
+                            setComposerError(null);
+                          }}
+                        >
+                          {projectOptions.map((option) => (
+                            <option key={option.id} value={option.id}>
+                              {option.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : null}
                       <input
                         ref={composerInputRef}
                         type="text"
