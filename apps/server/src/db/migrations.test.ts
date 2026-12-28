@@ -122,6 +122,9 @@ describe("migration runner", () => {
         "encryption_key_records",
         "e2ee_documents",
         "e2ee_document_updates",
+        "mcp_user_settings",
+        "mcp_tokens",
+        "mcp_audit_events",
       ]) {
         expect(tables).toContain(table);
       }
@@ -546,7 +549,43 @@ describe("migration runner", () => {
           "created_at",
         ]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(16);
+      expect(columnNames(db, "mcp_user_settings")).toEqual(
+        expect.arrayContaining(["user_id", "write_enabled", "updated_at"]),
+      );
+      expect(columnNames(db, "mcp_tokens")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "user_id",
+          "label",
+          "token_hash",
+          "scope",
+          "workspace_ids",
+          "project_ids",
+          "metadata",
+          "expires_at",
+          "created_at",
+          "revoked_at",
+          "last_used_at",
+        ]),
+      );
+      expect(columnNames(db, "mcp_audit_events")).toEqual(
+        expect.arrayContaining([
+          "id",
+          "user_id",
+          "token_id",
+          "action",
+          "target_type",
+          "target_id",
+          "workspace_id",
+          "project_id",
+          "outcome",
+          "error_code",
+          "operation_id",
+          "metadata",
+          "created_at",
+        ]),
+      );
+      expect(migrations[migrations.length - 1]?.version).toBe(21);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -1697,7 +1736,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14, 15, 16]);
+      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
       expect(
         db
           .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
@@ -2520,6 +2559,735 @@ describe("migration runner", () => {
       ).toBe(0);
     } finally {
       db.close();
+    }
+  });
+
+  it("enforces v17 MCP settings, token and audit constraints and cascades", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db);
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'Team', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+
+      const validHash = "a".repeat(64);
+      const validHash2 = "b".repeat(64);
+
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u2', 'b@example.com', 'B', 'ph')",
+      );
+      run(db, "INSERT INTO mcp_user_settings (user_id, write_enabled) VALUES ('u1', 1)");
+      expect(() =>
+        run(db, "INSERT INTO mcp_user_settings (user_id, write_enabled) VALUES ('u2', 2)"),
+      ).toThrow(/CHECK/i);
+      expect(() =>
+        run(db, "INSERT INTO mcp_user_settings (user_id, write_enabled) VALUES ('missing', 0)"),
+      ).toThrow();
+
+      run(
+        db,
+        `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, workspace_ids, project_ids, metadata) ` +
+          `VALUES ('tok1', 'u1', 'CLI', '${validHash}', 'read', '["w1"]', '["p1"]', '{"client":"cli"}')`,
+      );
+      // Duplicate token_hash rejected
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope) ` +
+            `VALUES ('tok2', 'u1', 'Dup', '${validHash}', 'read')`,
+        ),
+      ).toThrow();
+      // Non-64-char token_hash rejected
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope) " +
+            "VALUES ('tok-short', 'u1', 'Short', 'abc', 'read')",
+        ),
+      ).toThrow();
+      // Invalid scope rejected
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope) ` +
+            `VALUES ('tok-scope', 'u1', 'Bad', '${validHash2}', 'admin')`,
+        ),
+      ).toThrow();
+
+      run(
+        db,
+        "INSERT INTO mcp_audit_events (id, user_id, token_id, action, target_type, target_id, " +
+          "workspace_id, project_id, outcome, error_code, metadata) " +
+          "VALUES ('ev1', 'u1', 'tok1', 'tool:list_tasks', 'task', 't1', 'w1', 'p1', 'allowed', NULL, '{}')",
+      );
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO mcp_audit_events (id, user_id, token_id, action, outcome) " +
+            "VALUES ('ev-bad', 'u1', 'tok1', 'tool:x', 'bogus')",
+        ),
+      ).toThrow();
+
+      // Deleting project/workspace/token preserves audit row with SET NULL
+      run(db, "DELETE FROM projects WHERE id = 'p1'");
+      run(db, "DELETE FROM workspaces WHERE id = 'w1'");
+      run(db, "DELETE FROM mcp_tokens WHERE id = 'tok1'");
+      const evAfter = db
+        .prepare("SELECT token_id, workspace_id, project_id FROM mcp_audit_events WHERE id = 'ev1'")
+        .get() as { token_id: null; workspace_id: null; project_id: null };
+      expect(evAfter).toEqual({ token_id: null, workspace_id: null, project_id: null });
+
+      // Deleting user cascades settings & tokens, sets audit user_id NULL
+      run(
+        db,
+        `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope) ` +
+          `VALUES ('tok3', 'u1', 'Agent', '${validHash2}', 'agent')`,
+      );
+      run(db, "DELETE FROM users WHERE id = 'u1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM mcp_user_settings")).toBe(0);
+      expect(count(db, "SELECT COUNT(*) AS count FROM mcp_tokens")).toBe(0);
+      const evAfterUser = db
+        .prepare("SELECT user_id FROM mcp_audit_events WHERE id = 'ev1'")
+        .get() as { user_id: null };
+      expect(evAfterUser.user_id).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces v18 MCP JSON/hash triggers, origin checks, and comment project_id backfill", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(db, migrations.slice(0, 17));
+      run(
+        db,
+        "INSERT INTO users (id, email, display_name, password_hash) " +
+          "VALUES ('u1', 'a@example.com', 'A', 'ph')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'Team', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'One', 'KAN')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t1', 'w1', 'p1', 'KAN-1', 'Legacy', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body) VALUES ('c1', 't1', 'u1', 'hello')",
+      );
+
+      const upgraded = runMigrations(db, migrations);
+      expect(upgraded.applied).toEqual([18, 19, 20, 21]);
+
+      const backfilled = db.prepare("SELECT project_id FROM comments WHERE id = 'c1'").get() as {
+        project_id: string | null;
+      };
+      expect(backfilled.project_id).toBe("p1");
+
+      const h1 = "c".repeat(64);
+      const h2 = "d".repeat(64);
+      // Reject non-hex token_hash
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope) ` +
+            `VALUES ('bad-hex', 'u1', 'BadHex', '${"z".repeat(64)}', 'read')`,
+        ),
+      ).toThrow(/invalid_mcp_token_hash/);
+      // Reject non-array JSON workspace_ids / project_ids / empty array / non-string items
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, workspace_ids) ` +
+            `VALUES ('bad-ws-obj', 'u1', 'Bad', '${h1}', 'read', '{}')`,
+        ),
+      ).toThrow(/invalid_mcp_workspace_ids/);
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, workspace_ids) ` +
+            `VALUES ('bad-ws-empty', 'u1', 'Bad', '${h1}', 'read', '[]')`,
+        ),
+      ).toThrow(/invalid_mcp_workspace_ids/);
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, project_ids) ` +
+            `VALUES ('bad-proj-num', 'u1', 'Bad', '${h1}', 'read', '[123]')`,
+        ),
+      ).toThrow(/invalid_mcp_project_ids/);
+      expect(() =>
+        run(
+          db,
+          `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, metadata) ` +
+            `VALUES ('bad-meta', 'u1', 'Bad', '${h1}', 'read', '[]')`,
+        ),
+      ).toThrow(/invalid_mcp_metadata/);
+
+      // Valid insert succeeds, invalid UPDATE rejected by trigger
+      run(
+        db,
+        `INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, workspace_ids, project_ids, metadata) ` +
+          `VALUES ('good-tok', 'u1', 'Good', '${h2}', 'read', '["w1"]', '["p1"]', '{}')`,
+      );
+      expect(() =>
+        run(db, "UPDATE mcp_tokens SET workspace_ids = '{}' WHERE id = 'good-tok'"),
+      ).toThrow(/invalid_mcp_workspace_ids/);
+
+      // Origin CHECK constraints on tasks, task_assignees, activity_events
+      expect(() =>
+        run(db, "UPDATE tasks SET due_email_origin = 'other' WHERE id = 't1'"),
+      ).toThrow();
+      expect(() =>
+        run(
+          db,
+          "INSERT INTO activity_events (id, workspace_id, project_id, task_id, actor_id, type, source) " +
+            "VALUES ('ev-bad-src', 'w1', 'p1', 't1', 'u1', 'task_updated', 'bot')",
+        ),
+      ).toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("repairs transferred-task comment origins across v16->v19, already-upgraded v18->v19, and repeated transfers", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      const upToV16 = migrations.filter((m) => m.version <= 16);
+      runMigrations(db, upToV16);
+
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) " +
+          "VALUES ('u1', 'u1@example.com', 'hash', 'User')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'Team', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'P1', 'ONE')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p2', 'w1', 'P2', 'TWO')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p3', 'w1', 'P3', 'THR')",
+      );
+
+      // Task 1: transferred P1 -> P2 -> P3 with provable comments in P1/P2/P3 and one unproven comment.
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t-moved', 'w1', 'p3', 'THR-1', 'Moved', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body, created_at, edited_at) " +
+          "VALUES ('c-p1-provable', 't-moved', 'u1', 'P1 secret body', '2026-01-01T10:00:00.000Z', NULL)",
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) " +
+          "VALUES ('ev-c-p1', 'w1', 'p1', 't-moved', 't-moved', 'u1', 'comment_created', " +
+          `'{"body":{"from":null,"to":"P1 secret body"},"mentions":{"from":[],"to":[]}}', '2026-01-01T10:00:00.000Z')`,
+      );
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body, created_at, edited_at) " +
+          "VALUES ('c-p1-unproven', 't-moved', 'u1', 'Unproven Yjs comment', '2026-01-01T10:01:00.000Z', NULL)",
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) " +
+          "VALUES ('ev-move-1', 'w1', 'p2', 't-moved', 't-moved', 'u1', 'task_updated', " +
+          `'{"projectId":{"from":"p1","to":"p2"}}', '2026-01-01T10:02:00.000Z')`,
+      );
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body, created_at, edited_at) " +
+          "VALUES ('c-p2-provable', 't-moved', 'u1', 'P2 body', '2026-01-01T10:03:00.000Z', NULL)",
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) " +
+          "VALUES ('ev-c-p2', 'w1', 'p2', 't-moved', 't-moved', 'u1', 'comment_created', " +
+          `'{"body":{"from":null,"to":"P2 body"},"mentions":{"from":[],"to":[]}}', '2026-01-01T10:03:00.000Z')`,
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) " +
+          "VALUES ('ev-move-2', 'w1', 'p3', 't-moved', 't-moved', 'u1', 'task_updated', " +
+          `'{"projectId":{"from":"p2","to":"p3"}}', '2026-01-01T10:04:00.000Z')`,
+      );
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body, created_at, edited_at) " +
+          "VALUES ('c-p3-provable', 't-moved', 'u1', 'P3 body', '2026-01-01T10:05:00.000Z', NULL)",
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) " +
+          "VALUES ('ev-c-p3', 'w1', 'p3', 't-moved', 't-moved', 'u1', 'comment_created', " +
+          `'{"body":{"from":null,"to":"P3 body"},"mentions":{"from":[],"to":[]}}', '2026-01-01T10:05:00.000Z')`,
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) " +
+          "VALUES ('ev-del-moved', 'w1', 'p3', 't-moved', 't-moved', 'u1', 'comment_deleted', " +
+          `'{"body":{"from":"Deleted P1 secret","to":null}}', '2026-01-01T10:06:00.000Z')`,
+      );
+
+      // Task 2: never transferred -> comment origin and edit event source_project_id are provably p1.
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t-static', 'w1', 'p1', 'ONE-2', 'Static', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body, created_at, edited_at) " +
+          "VALUES ('c-static', 't-static', 'u1', 'Static comment', '2026-01-01T10:00:00.000Z', NULL)",
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) " +
+          "VALUES ('ev-upd-static', 'w1', 'p1', 't-static', 't-static', 'u1', 'comment_updated', " +
+          `'{"body":{"from":"old","to":"new"}}', '2026-01-01T10:01:00.000Z')`,
+      );
+
+      // Step 1: Upgrade to v18 first (simulating an already-upgraded v18 DB where v18 misattributed comments to p3).
+      const upToV18 = migrations.filter((m) => m.version <= 18);
+      expect(runMigrations(db, upToV18).applied).toEqual([17, 18]);
+      expect(
+        (
+          db.prepare("SELECT project_id FROM comments WHERE id = 'c-p1-provable'").get() as {
+            project_id: string | null;
+          }
+        ).project_id,
+      ).toBe("p3");
+
+      // Step 2: Upgrade v18 -> v21 repairs all transferred-task comments and sets activity source_project_id.
+      expect(runMigrations(db, migrations).applied).toEqual([19, 20, 21]);
+      const getCommentOrigin = (id: string) =>
+        db.prepare("SELECT project_id, content_project_id FROM comments WHERE id = ?").get(id) as {
+          project_id: string | null;
+          content_project_id: string | null;
+        };
+
+      expect(getCommentOrigin("c-p1-provable")).toEqual({
+        project_id: "p1",
+        content_project_id: "p1",
+      });
+      expect(getCommentOrigin("c-p1-unproven")).toEqual({
+        project_id: null,
+        content_project_id: null,
+      });
+      expect(getCommentOrigin("c-p2-provable")).toEqual({
+        project_id: "p2",
+        content_project_id: "p2",
+      });
+      expect(getCommentOrigin("c-p3-provable")).toEqual({
+        project_id: "p3",
+        content_project_id: "p3",
+      });
+      expect(getCommentOrigin("c-static")).toEqual({
+        project_id: "p1",
+        content_project_id: "p1",
+      });
+
+      const delMovedSource = db
+        .prepare("SELECT source_project_id FROM activity_events WHERE id = 'ev-del-moved'")
+        .get() as { source_project_id: string | null };
+      expect(delMovedSource.source_project_id).toBeNull();
+
+      const updStaticSource = db
+        .prepare("SELECT source_project_id FROM activity_events WHERE id = 'ev-upd-static'")
+        .get() as { source_project_id: string | null };
+      expect(updStaticSource.source_project_id).toBe("p1");
+
+      // Origin-known CHECK constraints reject invalid values
+      expect(() =>
+        run(db, "UPDATE tasks SET due_email_origin_known = 2 WHERE id = 't-static'"),
+      ).toThrow();
+      expect(() =>
+        run(db, "UPDATE tasks SET responsible_origin_known = -1 WHERE id = 't-static'"),
+      ).toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("repairs independent body/mentions provenance and transferred-task activity sources across v16->v19->v20", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      const upToV16 = migrations.filter((m) => m.version <= 16);
+      runMigrations(db, upToV16);
+
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice'), ('u2', 'b@example.com', 'h', 'Bob')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'Team', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) " +
+          "VALUES ('p1', 'w1', 'Proj 1', 'ONE'), ('p2', 'w1', 'Proj 2', 'TWO')",
+      );
+
+      // Task 1: round-trip P2 -> P1 -> P2
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t-rt', 'w1', 'p2', 'TWO-1', 'RoundTrip', 'u1')",
+      );
+
+      // Order 1 (B2a): created in P2 with mention -> moved P2->P1 -> edited ONLY body in P1 -> moved P1->P2 -> removed mention in P2
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, edited_at) " +
+          "VALUES ('c-order1', 't-rt', 'u1', 'P1 secret body', '[]', '2026-01-01T10:00:00.000Z', '2026-01-01T10:04:00.000Z')",
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) VALUES " +
+          "('ev-o1-create', 'w1', 'p2', 't-rt', 't-rt', 'u1', 'comment_created', '{\"body\":{\"from\":null,\"to\":\"P2 initial\"},\"mentions\":{\"from\":[],\"to\":[\"u2\"]}}', '2026-01-01T10:00:00.000Z')," +
+          "('ev-rt-move1', 'w1', 'p1', 't-rt', 't-rt', 'u1', 'task_updated', '{\"projectId\":{\"from\":\"p2\",\"to\":\"p1\"}}', '2026-01-01T10:01:00.000Z')," +
+          "('ev-o1-p1-body', 'w1', 'p1', 't-rt', 't-rt', 'u1', 'comment_updated', '{\"body\":{\"from\":\"P2 initial\",\"to\":\"P1 secret body\"}}', '2026-01-01T10:02:00.000Z')," +
+          "('ev-rt-move2', 'w1', 'p2', 't-rt', 't-rt', 'u1', 'task_updated', '{\"projectId\":{\"from\":\"p1\",\"to\":\"p2\"}}', '2026-01-01T10:03:00.000Z')," +
+          "('ev-o1-p2-ment', 'w1', 'p2', 't-rt', 't-rt', 'u1', 'comment_updated', '{\"mentions\":{\"from\":[\"u2\"],\"to\":[]}}', '2026-01-01T10:04:00.000Z')",
+      );
+
+      // Order 2 (B2a): created in P2 -> edited ONLY mentions in P1 -> edited ONLY body in P2
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, edited_at) " +
+          "VALUES ('c-order2', 't-rt', 'u1', 'P2 updated body', '[\"u2\"]', '2026-01-01T10:00:30.000Z', '2026-01-01T10:05:00.000Z')",
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) VALUES " +
+          "('ev-o2-create', 'w1', 'p2', 't-rt', 't-rt', 'u1', 'comment_created', '{\"body\":{\"from\":null,\"to\":\"P2 orig\"},\"mentions\":{\"from\":[],\"to\":[]}}', '2026-01-01T10:00:30.000Z')," +
+          "('ev-o2-p1-ment', 'w1', 'p1', 't-rt', 't-rt', 'u1', 'comment_updated', '{\"mentions\":{\"from\":[],\"to\":[\"u2\"]}}', '2026-01-01T10:02:30.000Z')," +
+          "('ev-o2-p2-body', 'w1', 'p2', 't-rt', 't-rt', 'u1', 'comment_updated', '{\"body\":{\"from\":\"P2 orig\",\"to\":\"P2 updated body\"}}', '2026-01-01T10:05:00.000Z')",
+      );
+
+      // Ambiguous edited comment: no matching comment_updated event at edited_at -> must stay NULL
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body, created_at, edited_at) " +
+          "VALUES ('c-ambig', 't-rt', 'u1', 'Unproven edit', '2026-01-01T10:00:45.000Z', '2026-01-01T10:06:00.000Z')",
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) VALUES " +
+          "('ev-ambig-create', 'w1', 'p2', 't-rt', 't-rt', 'u1', 'comment_created', '{\"body\":{\"from\":null,\"to\":\"orig\"},\"mentions\":{\"from\":[],\"to\":[]}}', '2026-01-01T10:00:45.000Z')",
+      );
+
+      // Unedited comment created in P2 on transferred task -> inherits project_id='p2' for both fields
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body, created_at, edited_at) " +
+          "VALUES ('c-unedited', 't-rt', 'u1', 'Unedited P2', '2026-01-01T10:07:00.000Z', NULL)",
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) VALUES " +
+          "('ev-uned-create', 'w1', 'p2', 't-rt', 't-rt', 'u1', 'comment_created', '{\"body\":{\"from\":null,\"to\":\"Unedited P2\"},\"mentions\":{\"from\":[],\"to\":[]}}', '2026-01-01T10:07:00.000Z')",
+      );
+
+      // Task 2: never transferred -> all 4 comment columns and all 3 activity source columns = p1
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t-static', 'w1', 'p1', 'ONE-1', 'Static', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO comments (id, task_id, author_id, body, created_at, edited_at) " +
+          "VALUES ('c-static', 't-static', 'u1', 'Static comment', '2026-01-01T10:00:00.000Z', '2026-01-01T10:01:00.000Z')",
+      );
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) VALUES " +
+          "('ev-static-upd', 'w1', 'p1', 't-static', 't-static', 'u1', 'comment_updated', '{\"body\":{\"from\":\"a\",\"to\":\"Static comment\"}}', '2026-01-01T10:01:00.000Z')",
+      );
+
+      // Step 1: Upgrade v16 -> v19 first (reproducing the v19 bug where content_project_id became p2)
+      const upToV19 = migrations.filter((m) => m.version <= 19);
+      expect(runMigrations(db, upToV19).applied).toEqual([17, 18, 19]);
+      expect(
+        (
+          db.prepare("SELECT content_project_id FROM comments WHERE id = 'c-order1'").get() as {
+            content_project_id: string | null;
+          }
+        ).content_project_id,
+      ).toBe("p2");
+
+      // Simulate v19 runtime misattributing source_project_id = 'p2' on a transferred task's comment_updated event
+      run(db, "UPDATE activity_events SET source_project_id = 'p2' WHERE id = 'ev-o1-p2-ment'");
+
+      // Step 2: Upgrade v19 -> v21 repairs both field-level comment provenance and transferred-task activity sources
+      expect(runMigrations(db, migrations).applied).toEqual([20, 21]);
+
+      const getComment = (id: string) =>
+        db
+          .prepare(
+            "SELECT project_id, body_project_id, mentions_project_id FROM comments WHERE id = ?",
+          )
+          .get(id) as {
+          project_id: string | null;
+          body_project_id: string | null;
+          mentions_project_id: string | null;
+        };
+
+      // Order 1: body written in P1, mentions written in P2 -> body_project_id = p1, mentions_project_id = p2
+      expect(getComment("c-order1")).toEqual({
+        project_id: "p2",
+        body_project_id: "p1",
+        mentions_project_id: "p2",
+      });
+      // Order 2: mentions written in P1, body written in P2 -> body_project_id = p2, mentions_project_id = p1
+      expect(getComment("c-order2")).toEqual({
+        project_id: "p2",
+        body_project_id: "p2",
+        mentions_project_id: "p1",
+      });
+      // Ambiguous edit -> fail-closed NULL for edited fields
+      expect(getComment("c-ambig")).toEqual({
+        project_id: "p2",
+        body_project_id: null,
+        mentions_project_id: null,
+      });
+      // Unedited comment -> inherits p2
+      expect(getComment("c-unedited")).toEqual({
+        project_id: "p2",
+        body_project_id: "p2",
+        mentions_project_id: "p2",
+      });
+      // Never-transferred task -> all p1
+      expect(getComment("c-static")).toEqual({
+        project_id: "p1",
+        body_project_id: "p1",
+        mentions_project_id: "p1",
+      });
+
+      const getEventSources = (id: string) =>
+        db
+          .prepare(
+            "SELECT source_project_id, body_source_project_id, mentions_source_project_id FROM activity_events WHERE id = ?",
+          )
+          .get(id) as {
+          source_project_id: string | null;
+          body_source_project_id: string | null;
+          mentions_source_project_id: string | null;
+        };
+
+      // Transferred task activity event cleared to NULL even if v19 wrote p2
+      expect(getEventSources("ev-o1-p2-ment")).toEqual({
+        source_project_id: null,
+        body_source_project_id: null,
+        mentions_source_project_id: null,
+      });
+      // Never-transferred task activity event retains p1 across all 3 columns
+      expect(getEventSources("ev-static-upd")).toEqual({
+        source_project_id: "p1",
+        body_source_project_id: "p1",
+        mentions_source_project_id: "p1",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("verifies body and mentions separately even when edited_at IS NULL across v16->v21, v19->v21, and v20->v21 repair", () => {
+    const seedTransferredWsEditedComments = (
+      db: DatabaseSync,
+      options: { readonly withV19ProjectIds?: boolean; readonly withPollutedV20?: boolean },
+    ) => {
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice'), ('u2', 'b@example.com', 'h', 'Bob')",
+      );
+      run(
+        db,
+        "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'Team', 'team', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) " +
+          "VALUES ('p1', 'w1', 'Secret P1', 'ONE'), ('p2', 'w1', 'Public P2', 'TWO')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t-rt', 'w1', 'p2', 'TWO-1', 'RoundTrip WS', 'u1')",
+      );
+
+      // c-ws-body: created in P2, moved to P1, ONLY body edited via WS (edited_at stays NULL)
+      // c-ws-mentions: created in P2, moved to P1, ONLY mentions edited via WS (edited_at stays NULL)
+      // c-p2-clean: created in P2, never modified (edited_at NULL) -> positive control
+      if (options.withPollutedV20) {
+        run(
+          db,
+          "INSERT INTO comments (id, task_id, project_id, content_project_id, body_project_id, mentions_project_id, author_id, body, mentions, created_at, edited_at) VALUES " +
+            "('c-ws-body', 't-rt', 'p2', 'p2', 'p2', 'p2', 'u1', 'P1 WS SECRET BODY', '[]', '2026-01-01T10:00:00.000Z', NULL)," +
+            "('c-ws-mentions', 't-rt', 'p2', 'p2', 'p2', 'p2', 'u1', 'P2 orig 2', '[\"u2\"]', '2026-01-01T10:00:10.000Z', NULL)," +
+            "('c-p2-clean', 't-rt', 'p2', 'p2', 'p2', 'p2', 'u1', 'P2 clean comment', '[]', '2026-01-01T10:05:00.000Z', NULL)",
+        );
+      } else if (options.withV19ProjectIds) {
+        run(
+          db,
+          "INSERT INTO comments (id, task_id, project_id, content_project_id, author_id, body, mentions, created_at, edited_at) VALUES " +
+            "('c-ws-body', 't-rt', 'p2', 'p1', 'u1', 'P1 WS SECRET BODY', '[]', '2026-01-01T10:00:00.000Z', NULL)," +
+            "('c-ws-mentions', 't-rt', 'p2', 'p1', 'u1', 'P2 orig 2', '[\"u2\"]', '2026-01-01T10:00:10.000Z', NULL)," +
+            "('c-p2-clean', 't-rt', 'p2', 'p2', 'u1', 'P2 clean comment', '[]', '2026-01-01T10:05:00.000Z', NULL)",
+        );
+      } else {
+        run(
+          db,
+          "INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, edited_at) VALUES " +
+            "('c-ws-body', 't-rt', 'u1', 'P1 WS SECRET BODY', '[]', '2026-01-01T10:00:00.000Z', NULL)," +
+            "('c-ws-mentions', 't-rt', 'u1', 'P2 orig 2', '[\"u2\"]', '2026-01-01T10:00:10.000Z', NULL)," +
+            "('c-p2-clean', 't-rt', 'u1', 'P2 clean comment', '[]', '2026-01-01T10:05:00.000Z', NULL)",
+        );
+      }
+
+      run(
+        db,
+        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) VALUES " +
+          "('ev-c1', 'w1', 'p2', 't-rt', 't-rt', 'u1', 'comment_created', '{\"body\":{\"from\":null,\"to\":\"P2 orig 1\"},\"mentions\":{\"from\":[],\"to\":[]}}', '2026-01-01T10:00:00.000Z')," +
+          "('ev-c2', 'w1', 'p2', 't-rt', 't-rt', 'u1', 'comment_created', '{\"body\":{\"from\":null,\"to\":\"P2 orig 2\"},\"mentions\":{\"from\":[],\"to\":[]}}', '2026-01-01T10:00:10.000Z')," +
+          "('ev-m1', 'w1', 'p1', 't-rt', 't-rt', 'u1', 'task_updated', '{\"projectId\":{\"from\":\"p2\",\"to\":\"p1\"}}', '2026-01-01T10:01:00.000Z')," +
+          "('ev-m2', 'w1', 'p2', 't-rt', 't-rt', 'u1', 'task_updated', '{\"projectId\":{\"from\":\"p1\",\"to\":\"p2\"}}', '2026-01-01T10:03:00.000Z')," +
+          "('ev-c3', 'w1', 'p2', 't-rt', 't-rt', 'u1', 'comment_created', '{\"body\":{\"from\":null,\"to\":\"P2 clean comment\"},\"mentions\":{\"from\":[],\"to\":[]}}', '2026-01-01T10:05:00.000Z')",
+      );
+
+      if (options.withPollutedV20) {
+        // Simulate TaskService writing polluted activity_events on buggy v20 before v21 repair
+        run(
+          db,
+          "INSERT INTO activity_events (id, workspace_id, project_id, source_project_id, body_source_project_id, mentions_source_project_id, task_id, task_ref_id, actor_id, type, changes, created_at) VALUES " +
+            "('ev-v20-del', 'w1', 'p2', 'p2', 'p2', 'p2', 't-rt', 't-rt', 'u1', 'comment_deleted', '{\"body\":{\"from\":\"P1 WS SECRET BODY\",\"to\":null}}', '2026-01-01T10:06:00.000Z')," +
+            "('ev-v20-upd', 'w1', 'p2', 'p2', NULL, 'p2', 't-rt', 't-rt', 'u1', 'comment_updated', '{\"mentions\":{\"from\":[\"u2\"],\"to\":[]}}', '2026-01-01T10:06:10.000Z')",
+        );
+      }
+    };
+
+    const assertRepaired = (db: DatabaseSync, expectedUnprovenProjectId: string | null) => {
+      const getComment = (id: string) =>
+        db
+          .prepare(
+            "SELECT project_id, body_project_id, mentions_project_id, content_project_id FROM comments WHERE id = ?",
+          )
+          .get(id) as {
+          project_id: string | null;
+          body_project_id: string | null;
+          mentions_project_id: string | null;
+          content_project_id: string | null;
+        };
+
+      expect(getComment("c-ws-body")).toEqual({
+        project_id: expectedUnprovenProjectId,
+        body_project_id: null,
+        mentions_project_id: "p2",
+        content_project_id: null,
+      });
+      expect(getComment("c-ws-mentions")).toEqual({
+        project_id: expectedUnprovenProjectId,
+        body_project_id: "p2",
+        mentions_project_id: null,
+        content_project_id: null,
+      });
+      expect(getComment("c-p2-clean")).toEqual({
+        project_id: "p2",
+        body_project_id: "p2",
+        mentions_project_id: "p2",
+        content_project_id: "p2",
+      });
+    };
+
+    // 1) v16 -> v21
+    const dbV16 = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(
+        dbV16,
+        migrations.filter((m) => m.version <= 16),
+      );
+      seedTransferredWsEditedComments(dbV16, {});
+      expect(runMigrations(dbV16, migrations).applied).toEqual([17, 18, 19, 20, 21]);
+      assertRepaired(dbV16, null);
+    } finally {
+      dbV16.close();
+    }
+
+    // 2) v19 -> v21
+    const dbV19 = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(
+        dbV19,
+        migrations.filter((m) => m.version <= 19),
+      );
+      seedTransferredWsEditedComments(dbV19, { withV19ProjectIds: true });
+      expect(runMigrations(dbV19, migrations).applied).toEqual([20, 21]);
+      assertRepaired(dbV19, "p2");
+    } finally {
+      dbV19.close();
+    }
+
+    // 3) Already-upgraded polluted v20 -> v21 forward-only repair
+    const dbV20 = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(
+        dbV20,
+        migrations.filter((m) => m.version <= 20),
+      );
+      seedTransferredWsEditedComments(dbV20, { withPollutedV20: true });
+      expect(runMigrations(dbV20, migrations).applied).toEqual([21]);
+      assertRepaired(dbV20, "p2");
+
+      const getEvent = (id: string) =>
+        dbV20
+          .prepare(
+            "SELECT source_project_id, body_source_project_id, mentions_source_project_id FROM activity_events WHERE id = ?",
+          )
+          .get(id);
+      expect(getEvent("ev-v20-del")).toEqual({
+        source_project_id: null,
+        body_source_project_id: null,
+        mentions_source_project_id: null,
+      });
+      expect(getEvent("ev-v20-upd")).toEqual({
+        source_project_id: null,
+        body_source_project_id: null,
+        mentions_source_project_id: null,
+      });
+    } finally {
+      dbV20.close();
     }
   });
 

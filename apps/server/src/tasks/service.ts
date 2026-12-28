@@ -37,7 +37,12 @@ import {
   type ViewSortDto,
 } from "@kanset/shared";
 import { HttpError } from "../errors";
-import { AutomationEngine, type AutomationExecutionResult } from "../automations/engine";
+import {
+  AutomationEngine,
+  type AssertTargetScope,
+  type AutomationExecutionResult,
+  type MutationOrigin,
+} from "../automations/engine";
 import { NotificationService } from "../notifications/service";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
 import { SyncMaterializer, type SyncDocumentFromReadModelOptions } from "../sync/materializer";
@@ -246,8 +251,31 @@ export interface DeleteTaskOptions {
   readonly hard?: unknown;
 }
 
+export interface TaskMutationCommitContext {
+  readonly workspaceId: string;
+  readonly projectId: string;
+  readonly targetId: string;
+  readonly humanId?: string;
+}
+
 export interface TaskMutationOptions {
   readonly idempotencyKey?: unknown;
+  readonly origin?: MutationOrigin;
+  readonly assertBeforeMutation?: () => void;
+  readonly assertTargetScope?: AssertTargetScope;
+  readonly beforeCommit?: (ctx: TaskMutationCommitContext) => void;
+}
+
+export interface CommentWithOriginDto extends CommentDto {
+  readonly projectId: string | null;
+  readonly bodyProjectId: string | null;
+  readonly mentionsProjectId: string | null;
+}
+
+export interface ActivityEventWithOriginDto extends ActivityEventDto {
+  readonly sourceProjectId: string | null;
+  readonly bodySourceProjectId: string | null;
+  readonly mentionsSourceProjectId: string | null;
 }
 
 type TaskIdempotencyAction = "update" | "complete" | "uncomplete";
@@ -330,6 +358,10 @@ interface ChecklistItemRow {
 interface CommentRow {
   id: string;
   task_id: string;
+  project_id: string | null;
+  content_project_id: string | null;
+  body_project_id: string | null;
+  mentions_project_id: string | null;
   author_id: string;
   body: string;
   mentions: string;
@@ -341,11 +373,17 @@ interface ActivityRow {
   id: string;
   workspace_id: string;
   project_id: string;
+  source_project_id: string | null;
+  body_source_project_id: string | null;
+  mentions_source_project_id: string | null;
   task_id: string | null;
   task_ref_id: string | null;
   actor_id: string | null;
   type: string;
   changes: string;
+  source: string;
+  operation_id: string | null;
+  mcp_token_id: string | null;
   created_at: string;
 }
 
@@ -552,7 +590,10 @@ export class TaskService {
   }
 
   private syncSnapshotNow(documentName: string, options?: SyncDocumentFromReadModelOptions): void {
-    this.syncMaterializer.syncDocumentFromReadModel(documentName, options);
+    this.syncMaterializer.syncDocumentFromReadModel(documentName, {
+      ...options,
+      throwOnError: true,
+    });
   }
 
   private syncAutomationSnapshots(result: AutomationExecutionResult | undefined): void {
@@ -583,9 +624,24 @@ export class TaskService {
     return this.now().toISOString();
   }
 
+  private savepointSeq = 0;
+
   private transaction<T>(action: () => T): T {
-    if (this.transactionDepth > 0) {
-      return action();
+    if (this.transactionDepth > 0 || this.db.isTransaction) {
+      const savepoint = `sp_task_${(this.savepointSeq += 1)}`;
+      this.db.exec(`SAVEPOINT ${savepoint}`);
+      this.transactionDepth += 1;
+      try {
+        const result = action();
+        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        return result;
+      } catch (error) {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        throw error;
+      } finally {
+        this.transactionDepth -= 1;
+      }
     }
     this.db.exec("BEGIN IMMEDIATE");
     this.transactionDepth += 1;
@@ -714,8 +770,8 @@ export class TaskService {
   private getCommentRow(taskId: string, commentId: string): CommentRow | undefined {
     return this.db
       .prepare(
-        "SELECT id, task_id, author_id, body, mentions, created_at, edited_at " +
-          "FROM comments WHERE task_id = ? AND id = ?",
+        "SELECT id, task_id, project_id, content_project_id, body_project_id, mentions_project_id, " +
+          "author_id, body, mentions, created_at, edited_at FROM comments WHERE task_id = ? AND id = ?",
       )
       .get(taskId, commentId) as unknown as CommentRow | undefined;
   }
@@ -954,14 +1010,34 @@ export class TaskService {
     return rows.map((row) => row.user_id);
   }
 
-  private syncTaskAssignees(taskId: string, userIds: readonly string[]): void {
+  private syncTaskAssignees(
+    taskId: string,
+    userIds: readonly string[],
+    originSource: "user" | "mcp" = "user",
+  ): void {
+    const existingRows = this.db
+      .prepare("SELECT user_id, origin, origin_known FROM task_assignees WHERE task_id = ?")
+      .all(taskId) as unknown as { user_id: string; origin: string; origin_known: number }[];
+    const existingOrigin = new Map<string, { origin: "user" | "mcp"; known: number }>(
+      existingRows.map((row) => [
+        row.user_id,
+        {
+          origin: row.origin === "mcp" ? "mcp" : "user",
+          known: Number(row.origin_known) === 1 ? 1 : 0,
+        },
+      ]),
+    );
     this.db.prepare("DELETE FROM task_assignees WHERE task_id = ?").run(taskId);
     const insert = this.db.prepare(
-      "INSERT INTO task_assignees (task_id, user_id, created_at) VALUES (?, ?, ?)",
+      "INSERT INTO task_assignees (task_id, user_id, origin, origin_known, created_at) " +
+        "VALUES (?, ?, ?, ?, ?)",
     );
     const createdAt = this.nowIso();
     for (const userId of userIds) {
-      insert.run(taskId, userId, createdAt);
+      const existing = existingOrigin.get(userId);
+      const origin = existing ? existing.origin : originSource;
+      const originKnown = existing ? existing.known : 1;
+      insert.run(taskId, userId, origin === "mcp" ? "mcp" : "user", originKnown, createdAt);
     }
   }
 
@@ -1122,26 +1198,44 @@ export class TaskService {
   private recordActivity(input: {
     workspaceId: string;
     projectId: string;
+    sourceProjectId?: string | null;
+    bodySourceProjectId?: string | null;
+    mentionsSourceProjectId?: string | null;
     taskId: string;
     actorId: string;
     type: string;
     changes?: ActivityChanges;
+    origin?: MutationOrigin;
   }): string {
     const id = randomUUID();
+    const source = input.origin?.source === "mcp" ? "mcp" : "user";
+    const operationId = input.origin?.operationId ?? null;
+    const mcpTokenId = input.origin?.mcpTokenId ?? null;
+    const sourceProjectId = input.sourceProjectId ?? null;
+    const bodySourceProjectId = input.bodySourceProjectId ?? null;
+    const mentionsSourceProjectId = input.mentionsSourceProjectId ?? null;
     this.db
       .prepare(
-        "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, " +
-          "actor_id, type, changes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO activity_events (id, workspace_id, project_id, source_project_id, " +
+          "body_source_project_id, mentions_source_project_id, task_id, task_ref_id, actor_id, " +
+          "type, changes, source, operation_id, mcp_token_id, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
         input.workspaceId,
         input.projectId,
+        sourceProjectId,
+        bodySourceProjectId,
+        mentionsSourceProjectId,
         input.taskId,
         input.taskId,
         input.actorId,
         input.type,
         JSON.stringify(input.changes ?? {}),
+        source,
+        operationId,
+        mcpTokenId,
         this.nowIso(),
       );
     return id;
@@ -1517,6 +1611,13 @@ export class TaskService {
   listColumns(userId: string, projectId: string): ColumnDto[] {
     this.requireProjectAccess(userId, projectId);
     const columns = this.ensureDefaultColumns(projectId);
+    const doneColumnId = this.findDoneColumn(projectId)?.id ?? null;
+    return columns.map((column) => toColumnDto(column, doneColumnId));
+  }
+
+  listColumnsReadOnly(userId: string, projectId: string): ColumnDto[] {
+    this.requireProjectAccess(userId, projectId);
+    const columns = this.loadColumnRows(projectId);
     const doneColumnId = this.findDoneColumn(projectId)?.id ?? null;
     return columns.map((column) => toColumnDto(column, doneColumnId));
   }
@@ -1919,6 +2020,23 @@ export class TaskService {
   ): TaskListResponse {
     this.requireProjectAccess(userId, projectId);
     this.ensureDefaultColumns(projectId);
+    return this.listTasksInternal(userId, projectId, filters);
+  }
+
+  listTasksReadOnly(
+    userId: string,
+    projectId: string,
+    filters: TaskListFilterInput = {},
+  ): TaskListResponse {
+    this.requireProjectAccess(userId, projectId);
+    return this.listTasksInternal(userId, projectId, filters);
+  }
+
+  private listTasksInternal(
+    userId: string,
+    projectId: string,
+    filters: TaskListFilterInput = {},
+  ): TaskListResponse {
     const query = this.parseTaskQuery(filters);
     if (!this.parentFilterIsVisible(userId, query.filters)) {
       return { tasks: [], total: 0, limit: query.limit, offset: query.offset };
@@ -2010,7 +2128,12 @@ export class TaskService {
     };
   }
 
-  createTask(userId: string, projectId: string, input: CreateTaskInput): TaskDto {
+  createTask(
+    userId: string,
+    projectId: string,
+    input: CreateTaskInput,
+    options?: TaskMutationOptions,
+  ): TaskDto {
     const title = unwrap(validateTaskTitle(input.title));
     const description = unwrap(validateTaskDescription(input.description));
     const statusInput = aliasValue(input.status, input.columnId);
@@ -2038,33 +2161,37 @@ export class TaskService {
     const longitude = coordinates.longitude;
     const rawTags = aliasValue(input.tags, input.tagIds);
     const tagIds = rawTags === undefined ? [] : unwrap(validateIdList(rawTags));
-
-    const { permissions } = this.requireProjectAccess(userId, projectId);
-    const fieldValueInput =
-      input.fieldValues === undefined
-        ? {}
-        : this.automations.normalizeFieldValuesForProject(projectId, input.fieldValues);
-    const assignees = explicitAssignees === undefined ? [userId] : [...explicitAssignees];
-    const isOwnOnlyCreator =
-      permissions.can("edit_tasks", true) && !permissions.can("view_project", false);
-    const ownOnlySelfAdded =
-      isOwnOnlyCreator && responsible !== userId && !assignees.includes(userId);
-    if (ownOnlySelfAdded) {
-      assignees.unshift(userId);
-    }
-    const isAssigned = responsible === userId || assignees.includes(userId);
-    if (!permissions.can("edit_tasks", isAssigned)) {
-      throw new TaskError("forbidden", 403);
-    }
-    this.ensureDefaultColumns(projectId);
+    const originSource: "user" | "mcp" = options?.origin?.source === "mcp" ? "mcp" : "user";
 
     let automationResult: AutomationExecutionResult | undefined;
     const result = this.transaction(() => {
-      const reloadedProject = this.getProjectRow(projectId);
-      if (!reloadedProject) {
-        throw new TaskError("project_not_found", 404);
+      options?.assertBeforeMutation?.();
+      const { project: reloadedProject, permissions } = this.requireProjectAccess(
+        userId,
+        projectId,
+      );
+      options?.assertTargetScope?.({
+        workspaceId: reloadedProject.workspace_id,
+        projectId: reloadedProject.id,
+        reason: "task",
+      });
+      const fieldValueInput =
+        input.fieldValues === undefined
+          ? {}
+          : this.automations.normalizeFieldValuesForProject(projectId, input.fieldValues);
+      const assignees = explicitAssignees === undefined ? [userId] : [...explicitAssignees];
+      const isOwnOnlyCreator =
+        permissions.can("edit_tasks", true) && !permissions.can("view_project", false);
+      const ownOnlySelfAdded =
+        isOwnOnlyCreator && responsible !== userId && !assignees.includes(userId);
+      if (ownOnlySelfAdded) {
+        assignees.unshift(userId);
       }
-      const columns = this.loadColumnRows(projectId);
+      const isAssigned = responsible === userId || assignees.includes(userId);
+      if (!permissions.can("edit_tasks", isAssigned)) {
+        throw new TaskError("forbidden", 403);
+      }
+      const columns = this.ensureDefaultColumns(projectId);
       const column = statusId ? this.assertColumn(projectId, statusId) : columns[0];
       if (!column) {
         throw new TaskError("column_not_found", 404);
@@ -2090,8 +2217,8 @@ export class TaskService {
           "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
             "column_id, priority, due_date, due_time, completed_at, archived_at, created_by, " +
             "responsible_user_id, parent_id, place_id, address, latitude, longitude, position, " +
-            "created_at, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "due_email_origin, responsible_origin, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .run(
           taskId,
@@ -2112,10 +2239,12 @@ export class TaskService {
           latitude,
           longitude,
           position,
+          originSource,
+          originSource,
           now,
           now,
         );
-      this.syncTaskAssignees(taskId, assignees);
+      this.syncTaskAssignees(taskId, assignees, originSource);
       this.syncTaskTags(taskId, tagIds);
       const onCreate = this.automations.runOnCreate({
         taskId,
@@ -2124,6 +2253,8 @@ export class TaskService {
         preserveAssigneeIds: isOwnOnlyCreator ? [userId] : [],
         fieldValues: fieldValueInput,
         recordActivity: false,
+        origin: options?.origin,
+        assertTargetScope: options?.assertTargetScope,
       });
       automationResult = onCreate;
       this.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(now, taskId);
@@ -2154,6 +2285,7 @@ export class TaskService {
         actorId: userId,
         type: "task_created",
         changes: createdChanges,
+        origin: options?.origin,
       });
       const assignedUserIds = new Set<string>(onCreate.finalAssigneeIds);
       if (responsible !== null) {
@@ -2167,7 +2299,17 @@ export class TaskService {
       });
       this.syncSnapshotNow(`task:${taskId}`, { createIfMissing: true });
       this.syncAutomationSnapshots(onCreate);
-      return this.getTaskDtoOrThrow(userId, taskId);
+      const finalRow = this.getTaskRow(taskId);
+      if (!finalRow) {
+        throw new TaskError("task_not_found", 404);
+      }
+      options?.beforeCommit?.({
+        workspaceId: finalRow.workspace_id,
+        projectId: finalRow.project_id,
+        targetId: finalRow.id,
+        humanId: finalRow.human_id,
+      });
+      return this.toTaskDto(userId, finalRow);
     });
     this.revokeAutomationAccess(automationResult);
     return result;
@@ -2184,14 +2326,27 @@ export class TaskService {
     options?: TaskMutationOptions,
   ): TaskDto {
     const idempotencyKey = parseIdempotencyKey(options?.idempotencyKey);
+    const originSource: "user" | "mcp" = options?.origin?.source === "mcp" ? "mcp" : "user";
     const removedAssignedUserIds: string[] = [];
     let automationResult: AutomationExecutionResult | undefined;
     const result = this.transaction(() => {
+      options?.assertBeforeMutation?.();
       const { task, project, permissions } = this.requireTaskEdit(userId, taskId);
+      options?.assertTargetScope?.({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        reason: "task",
+      });
       if (
         idempotencyKey !== undefined &&
         this.hasTaskIdempotencyKey(project.workspace_id, taskId, "update", idempotencyKey)
       ) {
+        options?.beforeCommit?.({
+          workspaceId: task.workspace_id,
+          projectId: task.project_id,
+          targetId: task.id,
+          humanId: task.human_id,
+        });
         return this.toTaskDto(userId, task);
       }
       const previousAssignedUsers = this.collectAssignedUsers(taskId, task.responsible_user_id);
@@ -2385,36 +2540,67 @@ export class TaskService {
             userId,
           );
         }
+        options?.beforeCommit?.({
+          workspaceId: task.workspace_id,
+          projectId: task.project_id,
+          targetId: task.id,
+          humanId: task.human_id,
+        });
         return this.toTaskDto(userId, task);
       }
       const now = this.nowIso();
+      const updateDueOrigin =
+        changes.dueDate !== undefined ||
+        changes.dueTime !== undefined ||
+        (changes.archivedAt !== undefined && nextArchivedAt === null);
+      const updateResponsibleOrigin = changes.responsible !== undefined;
+      const updateCols = [
+        "title = ?",
+        "description = ?",
+        "column_id = ?",
+        "priority = ?",
+        "due_date = ?",
+        "due_time = ?",
+        "responsible_user_id = ?",
+        "parent_id = ?",
+        "place_id = ?",
+        "address = ?",
+        "latitude = ?",
+        "longitude = ?",
+        "position = ?",
+        "archived_at = ?",
+      ];
+      const updateParams: (string | number | null)[] = [
+        nextTitle,
+        nextDescription,
+        nextColumnId,
+        nextPriority,
+        nextDueDate,
+        nextDueTime,
+        nextResponsible,
+        nextParentId,
+        nextPlaceId,
+        nextAddress,
+        nextLatitude,
+        nextLongitude,
+        nextPosition,
+        nextArchivedAt,
+      ];
+      if (updateDueOrigin) {
+        updateCols.push("due_email_origin = ?", "due_email_origin_known = 1");
+        updateParams.push(originSource);
+      }
+      if (updateResponsibleOrigin) {
+        updateCols.push("responsible_origin = ?", "responsible_origin_known = 1");
+        updateParams.push(originSource);
+      }
+      updateCols.push("updated_at = ?");
+      updateParams.push(now, taskId);
       this.db
-        .prepare(
-          "UPDATE tasks SET title = ?, description = ?, column_id = ?, priority = ?, " +
-            "due_date = ?, due_time = ?, responsible_user_id = ?, parent_id = ?, place_id = ?, " +
-            "address = ?, latitude = ?, longitude = ?, position = ?, archived_at = ?, " +
-            "updated_at = ? WHERE id = ?",
-        )
-        .run(
-          nextTitle,
-          nextDescription,
-          nextColumnId,
-          nextPriority,
-          nextDueDate,
-          nextDueTime,
-          nextResponsible,
-          nextParentId,
-          nextPlaceId,
-          nextAddress,
-          nextLatitude,
-          nextLongitude,
-          nextPosition,
-          nextArchivedAt,
-          now,
-          taskId,
-        );
+        .prepare(`UPDATE tasks SET ${updateCols.join(", ")} WHERE id = ?`)
+        .run(...updateParams);
       if (nextAssignees !== undefined) {
-        this.syncTaskAssignees(taskId, nextAssignees);
+        this.syncTaskAssignees(taskId, nextAssignees, originSource);
       }
       if (nextTags !== undefined) {
         this.syncTaskTags(taskId, nextTags);
@@ -2441,6 +2627,7 @@ export class TaskService {
         actorId: userId,
         type: "task_updated",
         changes,
+        origin: options?.origin,
       });
       if (nextColumnId !== task.column_id) {
         const transitionId =
@@ -2452,6 +2639,8 @@ export class TaskService {
           toColumnId: nextColumnId,
           trigger: "move",
           transitionId,
+          origin: options?.origin,
+          assertTargetScope: options?.assertTargetScope,
         });
       }
       if (idempotencyKey !== undefined) {
@@ -2466,7 +2655,17 @@ export class TaskService {
       this.notifyAddedAssignments(taskId, userId, previousAssignedUsers, activityId);
       this.syncSnapshotNow(`task:${taskId}`, { createIfMissing: true });
       this.syncAutomationSnapshots(automationResult);
-      return this.getTaskDtoOrThrow(userId, taskId);
+      const finalRow = this.getTaskRow(taskId);
+      if (!finalRow) {
+        throw new TaskError("task_not_found", 404);
+      }
+      options?.beforeCommit?.({
+        workspaceId: finalRow.workspace_id,
+        projectId: finalRow.project_id,
+        targetId: finalRow.id,
+        humanId: finalRow.human_id,
+      });
+      return this.toTaskDto(userId, finalRow);
     });
     for (const removedUserId of removedAssignedUserIds) {
       this.revoker?.revokeUserOnTask(taskId, removedUserId);
@@ -2477,15 +2676,26 @@ export class TaskService {
 
   completeTask(userId: string, taskId: string, options?: TaskMutationOptions): TaskDto {
     const idempotencyKey = parseIdempotencyKey(options?.idempotencyKey);
-    const initial = this.requireTaskEdit(userId, taskId);
-    this.ensureDefaultColumns(initial.project.id);
     let automationResult: AutomationExecutionResult | undefined;
     const result = this.transaction(() => {
+      options?.assertBeforeMutation?.();
       const { task, project } = this.requireTaskEdit(userId, taskId);
+      options?.assertTargetScope?.({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        reason: "task",
+      });
+      this.ensureDefaultColumns(project.id);
       if (
         idempotencyKey !== undefined &&
         this.hasTaskIdempotencyKey(project.workspace_id, taskId, "complete", idempotencyKey)
       ) {
+        options?.beforeCommit?.({
+          workspaceId: task.workspace_id,
+          projectId: task.project_id,
+          targetId: task.id,
+          humanId: task.human_id,
+        });
         return this.toTaskDto(userId, task);
       }
       if (task.completed_at !== null) {
@@ -2498,6 +2708,12 @@ export class TaskService {
             userId,
           );
         }
+        options?.beforeCommit?.({
+          workspaceId: task.workspace_id,
+          projectId: task.project_id,
+          targetId: task.id,
+          humanId: task.human_id,
+        });
         return this.toTaskDto(userId, task);
       }
       const previousAssignedUsers = this.collectAssignedUsers(taskId, task.responsible_user_id);
@@ -2507,6 +2723,8 @@ export class TaskService {
         taskId,
         actorId: userId,
         transitionId,
+        origin: options?.origin,
+        assertTargetScope: options?.assertTargetScope,
       });
       this.notifyAddedAssignments(
         taskId,
@@ -2525,7 +2743,17 @@ export class TaskService {
       }
       this.syncSnapshotNow(`task:${taskId}`, { createIfMissing: true });
       this.syncAutomationSnapshots(automationResult);
-      return this.getTaskDtoOrThrow(userId, taskId);
+      const finalRow = this.getTaskRow(taskId);
+      if (!finalRow) {
+        throw new TaskError("task_not_found", 404);
+      }
+      options?.beforeCommit?.({
+        workspaceId: finalRow.workspace_id,
+        projectId: finalRow.project_id,
+        targetId: finalRow.id,
+        humanId: finalRow.human_id,
+      });
+      return this.toTaskDto(userId, finalRow);
     });
     this.revokeAutomationAccess(automationResult);
     return result;
@@ -2533,15 +2761,26 @@ export class TaskService {
 
   uncompleteTask(userId: string, taskId: string, options?: TaskMutationOptions): TaskDto {
     const idempotencyKey = parseIdempotencyKey(options?.idempotencyKey);
-    const initial = this.requireTaskEdit(userId, taskId);
-    this.ensureDefaultColumns(initial.project.id);
     let automationResult: AutomationExecutionResult | undefined;
     const result = this.transaction(() => {
+      options?.assertBeforeMutation?.();
       const { task, project } = this.requireTaskEdit(userId, taskId);
+      options?.assertTargetScope?.({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        reason: "task",
+      });
+      this.ensureDefaultColumns(project.id);
       if (
         idempotencyKey !== undefined &&
         this.hasTaskIdempotencyKey(project.workspace_id, taskId, "uncomplete", idempotencyKey)
       ) {
+        options?.beforeCommit?.({
+          workspaceId: task.workspace_id,
+          projectId: task.project_id,
+          targetId: task.id,
+          humanId: task.human_id,
+        });
         return this.toTaskDto(userId, task);
       }
       const previousAssignedUsers = this.collectAssignedUsers(taskId, task.responsible_user_id);
@@ -2551,6 +2790,8 @@ export class TaskService {
         taskId,
         actorId: userId,
         transitionId,
+        origin: options?.origin,
+        assertTargetScope: options?.assertTargetScope,
       });
       this.notifyAddedAssignments(
         taskId,
@@ -2569,7 +2810,17 @@ export class TaskService {
       }
       this.syncSnapshotNow(`task:${taskId}`, { createIfMissing: true });
       this.syncAutomationSnapshots(automationResult);
-      return this.getTaskDtoOrThrow(userId, taskId);
+      const finalRow = this.getTaskRow(taskId);
+      if (!finalRow) {
+        throw new TaskError("task_not_found", 404);
+      }
+      options?.beforeCommit?.({
+        workspaceId: finalRow.workspace_id,
+        projectId: finalRow.project_id,
+        targetId: finalRow.id,
+        humanId: finalRow.human_id,
+      });
+      return this.toTaskDto(userId, finalRow);
     });
     this.revokeAutomationAccess(automationResult);
     return result;
@@ -2610,10 +2861,22 @@ export class TaskService {
     }
   }
 
-  archiveTask(userId: string, taskId: string): TaskDto {
+  archiveTask(userId: string, taskId: string, options?: TaskMutationOptions): TaskDto {
     return this.transaction(() => {
+      options?.assertBeforeMutation?.();
       const { task, project } = this.requireTaskEdit(userId, taskId);
+      options?.assertTargetScope?.({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        reason: "task",
+      });
       if (task.archived_at !== null) {
+        options?.beforeCommit?.({
+          workspaceId: task.workspace_id,
+          projectId: task.project_id,
+          targetId: task.id,
+          humanId: task.human_id,
+        });
         return this.toTaskDto(userId, task);
       }
       const now = this.nowIso();
@@ -2627,22 +2890,49 @@ export class TaskService {
         actorId: userId,
         type: "task_archived",
         changes: { archivedAt: { from: null, to: now } },
+        origin: options?.origin,
       });
       this.syncSnapshotNow(`task:${taskId}`, { createIfMissing: true });
-      return this.getTaskDtoOrThrow(userId, taskId);
+      const finalRow = this.getTaskRow(taskId);
+      if (!finalRow) {
+        throw new TaskError("task_not_found", 404);
+      }
+      options?.beforeCommit?.({
+        workspaceId: finalRow.workspace_id,
+        projectId: finalRow.project_id,
+        targetId: finalRow.id,
+        humanId: finalRow.human_id,
+      });
+      return this.toTaskDto(userId, finalRow);
     });
   }
 
-  unarchiveTask(userId: string, taskId: string): TaskDto {
+  unarchiveTask(userId: string, taskId: string, options?: TaskMutationOptions): TaskDto {
+    const originSource: "user" | "mcp" = options?.origin?.source === "mcp" ? "mcp" : "user";
     return this.transaction(() => {
+      options?.assertBeforeMutation?.();
       const { task, project } = this.requireTaskEdit(userId, taskId);
+      options?.assertTargetScope?.({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        reason: "task",
+      });
       if (task.archived_at === null) {
+        options?.beforeCommit?.({
+          workspaceId: task.workspace_id,
+          projectId: task.project_id,
+          targetId: task.id,
+          humanId: task.human_id,
+        });
         return this.toTaskDto(userId, task);
       }
       const now = this.nowIso();
       this.db
-        .prepare("UPDATE tasks SET archived_at = NULL, updated_at = ? WHERE id = ?")
-        .run(now, taskId);
+        .prepare(
+          "UPDATE tasks SET archived_at = NULL, due_email_origin = ?, " +
+            "due_email_origin_known = 1, updated_at = ? WHERE id = ?",
+        )
+        .run(originSource, now, taskId);
       this.recordActivity({
         workspaceId: project.workspace_id,
         projectId: project.id,
@@ -2650,9 +2940,20 @@ export class TaskService {
         actorId: userId,
         type: "task_unarchived",
         changes: { archivedAt: { from: task.archived_at, to: null } },
+        origin: options?.origin,
       });
       this.syncSnapshotNow(`task:${taskId}`, { createIfMissing: true });
-      return this.getTaskDtoOrThrow(userId, taskId);
+      const finalRow = this.getTaskRow(taskId);
+      if (!finalRow) {
+        throw new TaskError("task_not_found", 404);
+      }
+      options?.beforeCommit?.({
+        workspaceId: finalRow.workspace_id,
+        projectId: finalRow.project_id,
+        targetId: finalRow.id,
+        humanId: finalRow.human_id,
+      });
+      return this.toTaskDto(userId, finalRow);
     });
   }
 
@@ -2999,16 +3300,44 @@ export class TaskService {
     this.requireTaskContext(userId, taskId);
     const rows = this.db
       .prepare(
-        "SELECT id, task_id, author_id, body, mentions, created_at, edited_at " +
+        "SELECT id, task_id, project_id, author_id, body, mentions, created_at, edited_at " +
           "FROM comments WHERE task_id = ? ORDER BY created_at ASC, rowid ASC",
       )
       .all(taskId) as unknown as CommentRow[];
     return rows.map((row) => this.toCommentDto(row));
   }
 
-  createComment(userId: string, taskId: string, input: CreateCommentInput): CommentDto {
-    const result = this.transaction(() => {
+  listCommentsWithOrigin(userId: string, taskId: string): CommentWithOriginDto[] {
+    this.requireTaskContext(userId, taskId);
+    const rows = this.db
+      .prepare(
+        "SELECT id, task_id, project_id, content_project_id, body_project_id, mentions_project_id, " +
+          "author_id, body, mentions, created_at, edited_at FROM comments WHERE task_id = ? " +
+          "ORDER BY created_at ASC, rowid ASC",
+      )
+      .all(taskId) as unknown as CommentRow[];
+    return rows.map((row) => ({
+      ...this.toCommentDto(row),
+      projectId: row.project_id,
+      bodyProjectId: row.body_project_id,
+      mentionsProjectId: row.mentions_project_id,
+    }));
+  }
+
+  createComment(
+    userId: string,
+    taskId: string,
+    input: CreateCommentInput,
+    options?: TaskMutationOptions,
+  ): CommentDto {
+    return this.transaction(() => {
+      options?.assertBeforeMutation?.();
       const { project, permissions, isAssigned } = this.requireTaskContext(userId, taskId);
+      options?.assertTargetScope?.({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        reason: "task",
+      });
       if (!permissions.can("comment", isAssigned)) {
         throw new TaskError("forbidden", 403);
       }
@@ -3018,13 +3347,28 @@ export class TaskService {
       const now = this.nowIso();
       this.db
         .prepare(
-          "INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, edited_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, NULL)",
+          "INSERT INTO comments (id, task_id, project_id, content_project_id, body_project_id, " +
+            "mentions_project_id, author_id, body, mentions, created_at, edited_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         )
-        .run(commentId, taskId, userId, body, JSON.stringify(mentions), now);
+        .run(
+          commentId,
+          taskId,
+          project.id,
+          project.id,
+          project.id,
+          project.id,
+          userId,
+          body,
+          JSON.stringify(mentions),
+          now,
+        );
       this.recordActivity({
         workspaceId: project.workspace_id,
         projectId: project.id,
+        sourceProjectId: project.id,
+        bodySourceProjectId: project.id,
+        mentionsSourceProjectId: project.id,
         taskId,
         actorId: userId,
         type: "comment_created",
@@ -3032,6 +3376,7 @@ export class TaskService {
           body: { from: null, to: body },
           mentions: { from: [], to: mentions },
         },
+        origin: options?.origin,
       });
       this.notifications.notifyCommentCreated({
         taskId,
@@ -3040,10 +3385,15 @@ export class TaskService {
         mentions,
         body,
       });
-      return this.toCommentDto(this.getCommentRow(taskId, commentId) as CommentRow);
+      this.syncSnapshotNow(`task:${taskId}`, { createIfMissing: true });
+      const comment = this.toCommentDto(this.getCommentRow(taskId, commentId) as CommentRow);
+      options?.beforeCommit?.({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        targetId: commentId,
+      });
+      return comment;
     });
-    this.syncSnapshot(`task:${taskId}`);
-    return result;
   }
 
   updateComment(
@@ -3066,26 +3416,57 @@ export class TaskService {
       const currentMentions = this.parseMentions(current.mentions);
       const nextMentions =
         input.mentions === undefined ? currentMentions : unwrap(validateMentions(input.mentions));
+      const bodyChanged = nextBody !== current.body;
+      const mentionsChanged = !sameStringArray(currentMentions, nextMentions);
       const changes: ActivityChanges = {};
-      if (nextBody !== current.body) {
+      if (bodyChanged) {
         changes.body = { from: current.body, to: nextBody };
       }
-      if (!sameStringArray(currentMentions, nextMentions)) {
+      if (mentionsChanged) {
         changes.mentions = { from: currentMentions, to: nextMentions };
       }
       if (Object.keys(changes).length === 0) {
         return this.toCommentDto(current);
       }
+      const previousBodySourceProjectId = current.body_project_id ?? null;
+      const previousMentionsSourceProjectId = current.mentions_project_id ?? null;
+      const nextBodyProjectId = bodyChanged ? project.id : previousBodySourceProjectId;
+      const nextMentionsProjectId = mentionsChanged ? project.id : previousMentionsSourceProjectId;
+      const nextContentProjectId =
+        nextBodyProjectId !== null && nextBodyProjectId === nextMentionsProjectId
+          ? nextBodyProjectId
+          : null;
+      const eventSourceProjectId =
+        bodyChanged && mentionsChanged
+          ? previousBodySourceProjectId === previousMentionsSourceProjectId
+            ? previousBodySourceProjectId
+            : null
+          : bodyChanged
+            ? previousBodySourceProjectId
+            : previousMentionsSourceProjectId;
       const now = this.nowIso();
       this.db
         .prepare(
-          "UPDATE comments SET body = ?, mentions = ?, edited_at = ? " +
+          "UPDATE comments SET body = ?, mentions = ?, content_project_id = ?, " +
+            "body_project_id = ?, mentions_project_id = ?, edited_at = ? " +
             "WHERE task_id = ? AND id = ?",
         )
-        .run(nextBody, JSON.stringify(nextMentions), now, taskId, commentId);
+        .run(
+          nextBody,
+          JSON.stringify(nextMentions),
+          nextContentProjectId,
+          nextBodyProjectId,
+          nextMentionsProjectId,
+          now,
+          taskId,
+          commentId,
+        );
       this.recordActivity({
         workspaceId: project.workspace_id,
         projectId: project.id,
+        sourceProjectId: eventSourceProjectId,
+        bodySourceProjectId: bodyChanged ? previousBodySourceProjectId : null,
+        mentionsSourceProjectId: mentionsChanged ? previousMentionsSourceProjectId : null,
         taskId,
         actorId: userId,
         type: "comment_updated",
@@ -3111,9 +3492,14 @@ export class TaskService {
       if (current.author_id !== userId && !canModerate) {
         throw new TaskError("forbidden", 403);
       }
+      const previousBodySourceProjectId = current.body_project_id ?? null;
+      const previousMentionsSourceProjectId = current.mentions_project_id ?? null;
       this.recordActivity({
         workspaceId: project.workspace_id,
         projectId: project.id,
+        sourceProjectId: previousBodySourceProjectId,
+        bodySourceProjectId: previousBodySourceProjectId,
+        mentionsSourceProjectId: previousMentionsSourceProjectId,
         taskId,
         actorId: userId,
         type: "comment_deleted",
@@ -3125,12 +3511,24 @@ export class TaskService {
   }
 
   listTaskActivity(userId: string, taskId: string): ActivityEventDto[] {
+    return this.listTaskActivityWithOrigin(userId, taskId).map(
+      ({
+        sourceProjectId: _sourceProjectId,
+        bodySourceProjectId: _bodySourceProjectId,
+        mentionsSourceProjectId: _mentionsSourceProjectId,
+        ...event
+      }) => event,
+    );
+  }
+
+  listTaskActivityWithOrigin(userId: string, taskId: string): ActivityEventWithOriginDto[] {
     this.requireTaskContext(userId, taskId);
     const rows = this.db
       .prepare(
-        "SELECT id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, " +
-          "created_at FROM activity_events WHERE task_ref_id = ? " +
-          "ORDER BY created_at ASC, rowid ASC",
+        "SELECT id, workspace_id, project_id, source_project_id, body_source_project_id, " +
+          "mentions_source_project_id, task_id, task_ref_id, actor_id, type, changes, source, " +
+          "operation_id, mcp_token_id, created_at " +
+          "FROM activity_events WHERE task_ref_id = ? ORDER BY created_at ASC, rowid ASC",
       )
       .all(taskId) as unknown as ActivityRow[];
     const maskParent = (value: unknown, actorId: string | null): string | null => {
@@ -3156,10 +3554,16 @@ export class TaskService {
         id: row.id,
         workspaceId: row.workspace_id,
         projectId: row.project_id,
+        sourceProjectId: row.source_project_id,
+        bodySourceProjectId: row.body_source_project_id,
+        mentionsSourceProjectId: row.mentions_source_project_id,
         taskId: row.task_id ?? row.task_ref_id,
         actorId: row.actor_id,
         type: row.type,
         changes,
+        source: row.source === "mcp" ? "mcp" : "user",
+        operationId: row.operation_id,
+        mcpTokenId: row.mcp_token_id,
         createdAt: row.created_at,
       };
     });

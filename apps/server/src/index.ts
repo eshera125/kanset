@@ -22,6 +22,7 @@ const app = createApp({
   notifications: notificationsService,
   syncAccessRevoker: registry,
   wallpapersDir: config.wallpapersDir,
+  mcpConfig: config.mcp,
   onTaskPlaceChanged: (documentName) => gateway.refreshTaskPlace(documentName),
 });
 
