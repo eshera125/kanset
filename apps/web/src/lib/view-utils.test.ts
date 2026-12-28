@@ -21,6 +21,8 @@ import {
   isMultiProjectView,
   isTaskAssignedTo,
   isTaskSortField,
+  mobileTableColumns,
+  mobileTableProjectOrder,
   matchesTaskFilters,
   pruneHiddenColumns,
   resolveTableColumns,
@@ -101,6 +103,30 @@ describe("view utils", () => {
       "responsible",
       "dueDate",
     ]);
+  });
+
+  it("prioritizes mobile columns without restoring hidden columns or losing order", () => {
+    const columns = resolveTableColumns(["status"], ["tags", "humanId", "title"]);
+    expect(mobileTableColumns(columns).map((column) => column.key)).toEqual([
+      "title",
+      "priority",
+      "dueDate",
+      "assignees",
+      "tags",
+      "humanId",
+      "responsible",
+      "updatedAt",
+    ]);
+    expect(columns[0]?.key).toBe("tags");
+    const topFive = mobileTableColumns(resolveTableColumns([], [])).slice(0, 5);
+    const topFiveKeys = topFive.map((column) => column.key);
+    expect(topFiveKeys).toEqual(["title", "status", "priority", "dueDate", "assignees"]);
+  });
+
+  it("places the project after visible priority columns on mobile", () => {
+    expect(mobileTableProjectOrder(resolveTableColumns([], []))).toBe(9);
+    expect(mobileTableProjectOrder(resolveTableColumns(["status", "title"], []))).toBe(5);
+    expect(mobileTableProjectOrder([])).toBe(-1);
   });
 
   it("filters tasks consistently with server semantics", () => {
@@ -884,7 +910,7 @@ describe("view utils", () => {
           id: "urgent",
           key: "urgent",
           kind: "value",
-          title: "Urgent",
+          title: "Срочный",
           position: 0,
           tasks: [],
         }),
@@ -892,7 +918,7 @@ describe("view utils", () => {
           id: "none",
           key: "none",
           kind: "value",
-          title: "No priority",
+          title: "Без приоритета",
           position: 1,
           tasks: [],
         }),
@@ -901,6 +927,34 @@ describe("view utils", () => {
     expect(applyViewToBoard(sameGroupBoard, priorityView, false).map((g) => g.key)).toEqual([
       "urgent",
     ]);
+  });
+
+  it("uses Russian priority labels for priority board groups and hidden column options", () => {
+    const board = buildBoardFromTasks({
+      projectId: "p-1",
+      groupBy: "priority",
+      boardSettings: { defaultGroupField: "status", doneColumnId: null },
+      columns: [],
+      members: [],
+      tags: [],
+      tasks: [makeTask({ id: "t-1", priority: "high" })],
+    });
+    expect(board.columns.map((group) => group.title)).toEqual([
+      "Срочный",
+      "Высокий",
+      "Средний",
+      "Низкий",
+      "Без приоритета",
+    ]);
+    expect(
+      buildBoardHiddenColumnOptions({
+        groupBy: "priority",
+        activeBoard: null,
+        columns: [],
+        members: [],
+        tags: [],
+      }).map((option) => option.label),
+    ).toEqual(["Срочный", "Высокий", "Средний", "Низкий", "Без приоритета"]);
   });
 
   it("preserves board filters and sort when building saved view payloads", () => {

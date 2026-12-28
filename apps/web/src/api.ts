@@ -18,10 +18,12 @@ import type {
   ChecklistItem,
   ColumnDto,
   ColumnListResponse,
+  ColumnResponse,
   CommentDto,
   CommentListResponse,
   CreateChecklistItemRequest,
   CreateChecklistRequest,
+  CreateColumnRequest,
   CreateCommentRequest,
   CreateFieldRequest,
   CreateCalendarFeedTokenRequest,
@@ -74,6 +76,7 @@ import type {
   ProjectResponse,
   ProjectWallpaperResponse,
   RegisterRequest,
+  ReorderColumnsRequest,
   RevokeCalendarFeedTokenResponse,
   SavedViewDto,
   SavedViewListResponse,
@@ -94,6 +97,7 @@ import type {
   TransferRuleResponse,
   UpdateCalendarSubscriptionRequest,
   UpdateChecklistItemRequest,
+  UpdateColumnRequest,
   UpdateFieldRequest,
   UpdateNoteRequest,
   UpdateNotificationPreferencesRequest,
@@ -242,6 +246,36 @@ export const api = {
     ),
   listColumns: (projectId: string): Promise<ColumnDto[]> =>
     request<ColumnListResponse>(`/api/projects/${segment(projectId)}/columns`).then(
+      (res) => res.columns,
+    ),
+  createColumn: (projectId: string, input: CreateColumnRequest): Promise<ColumnDto> =>
+    ok<ColumnResponse>(`/api/projects/${segment(projectId)}/columns`, input).then(
+      (res) => res.column,
+    ),
+  updateColumn: (
+    projectId: string,
+    columnId: string,
+    input: UpdateColumnRequest,
+  ): Promise<ColumnDto> =>
+    patch<ColumnResponse>(
+      `/api/projects/${segment(projectId)}/columns/${segment(columnId)}`,
+      input,
+    ).then((res) => res.column),
+  deleteColumn: (projectId: string, columnId: string, moveTo?: string): Promise<void> => {
+    const query = new URLSearchParams();
+    if (moveTo !== undefined && moveTo.length > 0) {
+      query.set("moveTo", moveTo);
+    }
+    return request<{ ok: boolean }>(
+      `/api/projects/${segment(projectId)}/columns/${segment(columnId)}`,
+      {
+        method: "DELETE",
+        query,
+      },
+    ).then(() => undefined);
+  },
+  reorderColumns: (projectId: string, input: ReorderColumnsRequest): Promise<ColumnDto[]> =>
+    ok<ColumnListResponse>(`/api/projects/${segment(projectId)}/columns/reorder`, input).then(
       (res) => res.columns,
     ),
 

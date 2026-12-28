@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  PRIORITY_LABELS,
   customFieldIdFromGroupField,
   isBoardNoneKey,
   isCustomFieldGroupField,
@@ -194,11 +195,11 @@ const PRIORITY_GROUPS: readonly {
   title: string;
   color: string | null;
 }[] = [
-  { key: "urgent", title: "Urgent", color: "#e5484d" },
-  { key: "high", title: "High", color: "#f76b15" },
-  { key: "medium", title: "Medium", color: "#ffb224" },
-  { key: "low", title: "Low", color: "#30a46c" },
-  { key: "none", title: "No priority", color: null },
+  { key: "urgent", title: PRIORITY_LABELS.urgent, color: "#e5484d" },
+  { key: "high", title: PRIORITY_LABELS.high, color: "#f76b15" },
+  { key: "medium", title: PRIORITY_LABELS.medium, color: "#ffb224" },
+  { key: "low", title: PRIORITY_LABELS.low, color: "#30a46c" },
+  { key: "none", title: PRIORITY_LABELS.none, color: null },
 ];
 
 const CUSTOM_FIELD_NONE_GROUP_KEY = "none";

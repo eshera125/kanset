@@ -7,16 +7,14 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import {
-  ARCHIVED_FILTERS,
-  TASK_PRIORITIES,
   TASK_SORT_FIELDS,
   customFieldIdFromGroupField,
   isCustomFieldGroupField,
-  type ArchivedFilter,
   type BoardDto,
   type BoardGroupDto,
   type BoardGroupingField,
   type ColumnDto,
+  type CreateColumnRequest,
   type ProjectDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
@@ -25,8 +23,8 @@ import {
   type TagDto,
   type TaskDto,
   type TaskListResponse,
-  type TaskPriority,
   type TaskSortField,
+  type UpdateColumnRequest,
   type ViewFiltersDto,
   type ViewKind,
   type ViewSortDto,
@@ -35,6 +33,7 @@ import {
 } from "@kanset/shared";
 import { api } from "../api";
 import { calendarScopeKey } from "../lib/calendar";
+import { removeDeletedColumnFromFilters } from "../lib/columns";
 import { describeApiError, errorMessage } from "../lib/errors";
 import { TASK_SORT_LABELS } from "../lib/format";
 import {
@@ -51,7 +50,6 @@ import {
   fetchAllPaginatedTasks,
 } from "../lib/query";
 import {
-  ARCHIVED_LABELS,
   applyViewToBoard,
   buildBoardFromTasks,
   buildBoardHiddenColumnOptions,
@@ -59,7 +57,6 @@ import {
   buildSavedViewPayload,
   canManageSavedView,
   isMultiProjectView,
-  PRIORITY_LABELS,
   resolveDialogHiddenColumns,
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
@@ -68,11 +65,13 @@ import { validateWallpaperFile } from "../lib/wallpapers";
 import { AutomationDialog } from "./AutomationDialog";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
+import { DetailsMenu } from "./DetailsMenu";
 import { FieldSettingsPanel } from "./FieldSettingsPanel";
 import { NewTaskModal } from "./NewTaskModal";
 import { NotesPanel } from "./NotesPanel";
 import { SavedViewDialog, type SavedViewDialogData } from "./SavedViewDialog";
 import { TableView } from "./TableView";
+import { TaskFilterBar } from "./TaskFilterBar";
 import { WallpaperPanel } from "./WallpaperPanel";
 
 type WorkspaceTab = "board" | "table" | "calendar" | "notes";
@@ -94,6 +93,7 @@ interface ProjectWorkspaceProps {
   onOpenTask: (taskId: string) => void;
   onOpenProject?: (projectId: string, options?: { readonly discardConfirmed?: boolean }) => void;
   onNotesDirtyChange?: (dirty: boolean, noteId?: string | null, draftVersion?: number) => void;
+  onColumnsChanged?: () => void;
   onProjectUpdated?: (
     project: ProjectDto,
     options?: { readonly wallpaperChecksum?: string | null },
@@ -102,7 +102,6 @@ interface ProjectWorkspaceProps {
 
 const defaultFilters = (): ViewFiltersDto => ({ archived: "active" });
 const defaultSort = (): ViewSortDto[] => [{ field: "position", direction: "asc" }];
-const firstValue = (values: readonly string[] | undefined): string => values?.[0] ?? "";
 const scopeLabel = (view: SavedViewDto): string =>
   view.scopeKind === "workspace" ? "всё пространство" : "выбранные проекты";
 
@@ -116,6 +115,7 @@ export function ProjectWorkspace({
   onOpenTask,
   onOpenProject,
   onNotesDirtyChange,
+  onColumnsChanged,
   onProjectUpdated,
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
@@ -147,7 +147,6 @@ export function ProjectWorkspace({
   const [boardGroupBy, setBoardGroupBy] = useState<BoardGroupingField>(defaultGroupField);
   const [boardFilters, setBoardFilters] = useState<ViewFiltersDto>(defaultFilters);
   const [boardSort, setBoardSort] = useState<ViewSortDto[]>(defaultSort);
-  const [boardSearchDraft, setBoardSearchDraft] = useState("");
   const [board, setBoard] = useState<BoardDto | null>(null);
   const [multiBoardTasks, setMultiBoardTasks] = useState<TaskDto[] | null>(null);
   const [boardLoading, setBoardLoading] = useState(false);
@@ -179,6 +178,7 @@ export function ProjectWorkspace({
   const [localRefresh, setLocalRefresh] = useState(0);
   const [actionError, setActionError] = useState<string | null>(null);
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
+  const [columnBusy, setColumnBusy] = useState(false);
   const [showNewTask, setShowNewTask] = useState(false);
   const [dialogMode, setDialogMode] = useState<"create" | "edit" | null>(null);
   const [wallpaperOpen, setWallpaperOpen] = useState(false);
@@ -322,10 +322,6 @@ export function ProjectWorkspace({
       setBoardGroupBy(defaultGroupField);
     }
   }, [fieldsLoaded, fieldSettings, boardGroupBy, defaultGroupField]);
-
-  useEffect(() => {
-    setBoardSearchDraft(boardFilters.search ?? "");
-  }, [boardFilters.search]);
 
   const permissionsReady = permissions !== null;
   const multiProject = isMultiProjectView(activeView);
@@ -911,6 +907,88 @@ export function ProjectWorkspace({
     }
   };
 
+  const refreshAfterColumnChange = useCallback(async () => {
+    const freshColumns = await api.listColumns(project.id);
+    setColumns(freshColumns);
+    setLocalRefresh((value) => value + 1);
+    onColumnsChanged?.();
+  }, [project.id, onColumnsChanged]);
+
+  const handleCreateColumn = async (input: CreateColumnRequest): Promise<void> => {
+    if (!canManageProjectBoard) {
+      return;
+    }
+    setActionError(null);
+    setColumnBusy(true);
+    try {
+      await api.createColumn(project.id, input);
+      await refreshAfterColumnChange();
+    } catch (caught) {
+      setActionError(errorMessage(caught));
+      throw caught;
+    } finally {
+      setColumnBusy(false);
+    }
+  };
+
+  const handleUpdateColumn = async (
+    columnId: string,
+    input: UpdateColumnRequest,
+  ): Promise<void> => {
+    if (!canManageProjectBoard) {
+      return;
+    }
+    setActionError(null);
+    setColumnBusy(true);
+    try {
+      await api.updateColumn(project.id, columnId, input);
+      await refreshAfterColumnChange();
+    } catch (caught) {
+      setActionError(errorMessage(caught));
+      throw caught;
+    } finally {
+      setColumnBusy(false);
+    }
+  };
+
+  const handleDeleteColumn = async (columnId: string, moveTo?: string): Promise<void> => {
+    if (!canManageProjectBoard) {
+      return;
+    }
+    setActionError(null);
+    setColumnBusy(true);
+    try {
+      await api.deleteColumn(project.id, columnId, moveTo);
+      setBoardFilters((current) => removeDeletedColumnFromFilters(current, columnId));
+      setTableFilters((current) => removeDeletedColumnFromFilters(current, columnId));
+      await refreshAfterColumnChange();
+    } catch (caught) {
+      setActionError(errorMessage(caught));
+      throw caught;
+    } finally {
+      setColumnBusy(false);
+    }
+  };
+
+  const handleReorderColumns = async (columnIds: string[]): Promise<void> => {
+    if (!canManageProjectBoard) {
+      return;
+    }
+    setActionError(null);
+    setColumnBusy(true);
+    try {
+      const updated = await api.reorderColumns(project.id, { columnIds });
+      setColumns(updated);
+      setLocalRefresh((value) => value + 1);
+      onColumnsChanged?.();
+    } catch (caught) {
+      setActionError(errorMessage(caught));
+      throw caught;
+    } finally {
+      setColumnBusy(false);
+    }
+  };
+
   const handleCreatedTask = (task: TaskDto) => {
     setShowNewTask(false);
     setLocalRefresh((value) => value + 1);
@@ -1090,10 +1168,6 @@ export function ProjectWorkspace({
     target?.focus();
   };
 
-  const updateBoardFilters = (patch: Partial<ViewFiltersDto>) => {
-    setBoardFilters((current) => ({ ...current, ...patch }));
-  };
-
   const updateBoardPrimarySort = (next: ViewSortDto) => {
     setBoardSort((current) => (current.length > 1 ? [next, ...current.slice(1)] : [next]));
   };
@@ -1173,32 +1247,35 @@ export function ProjectWorkspace({
           <span className="muted small">Сохранённых представлений пока нет.</span>
         ) : null}
       </div>
-      <div className="view-actions">
-        <button
-          type="button"
-          className="ghost small"
-          disabled={tab === "notes"}
-          title={tab === "notes" ? "Сохранение представлений недоступно для заметок." : undefined}
-          onClick={() => setDialogMode("create")}
-        >
-          Сохранить представление
-        </button>
-        {activeView && canManageActiveView ? (
-          <button type="button" className="ghost small" onClick={() => setDialogMode("edit")}>
-            Обновить
+      <DetailsMenu className="view-actions toolbar-menu">
+        <summary aria-label="Действия с представлением">⋯</summary>
+        <div className="toolbar-menu-content">
+          <button
+            type="button"
+            className="ghost small"
+            disabled={tab === "notes"}
+            title={tab === "notes" ? "Сохранение представлений недоступно для заметок." : undefined}
+            onClick={() => setDialogMode("create")}
+          >
+            Сохранить представление
           </button>
-        ) : null}
-        {activeView && canManageActiveView ? (
-          <button type="button" className="ghost small" onClick={() => void togglePin()}>
-            {activeView.pinned ? "Открепить" : "Закрепить"}
-          </button>
-        ) : null}
-        {activeView ? (
-          <button type="button" className="ghost small" onClick={clearActiveView}>
-            Сбросить
-          </button>
-        ) : null}
-      </div>
+          {activeView && canManageActiveView ? (
+            <button type="button" className="ghost small" onClick={() => setDialogMode("edit")}>
+              Обновить
+            </button>
+          ) : null}
+          {activeView && canManageActiveView ? (
+            <button type="button" className="ghost small" onClick={() => void togglePin()}>
+              {activeView.pinned ? "Открепить" : "Закрепить"}
+            </button>
+          ) : null}
+          {activeView ? (
+            <button type="button" className="ghost small" onClick={clearActiveView}>
+              Закрыть представление
+            </button>
+          ) : null}
+        </div>
+      </DetailsMenu>
     </section>
   );
 
@@ -1226,193 +1303,63 @@ export function ProjectWorkspace({
             ))}
           </select>
         </label>
-        <label className="checkbox">
-          <input
-            type="checkbox"
-            checked={showHiddenColumns}
-            onChange={(event) => setShowHiddenColumns(event.target.checked)}
-          />
-          <span>Показать скрытые колонки</span>
-        </label>
-        <form
-          className="search-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            updateBoardFilters({ search: boardSearchDraft.trim() || undefined });
-          }}
-        >
-          <input
-            type="search"
-            value={boardSearchDraft}
-            disabled={isMultiBoard}
-            onChange={(event) => setBoardSearchDraft(event.target.value)}
-            placeholder="Поиск по названию и описанию"
-            aria-label="Поиск задач на доске"
-          />
-          <button type="submit" className="ghost small" disabled={isMultiBoard}>
-            Найти
-          </button>
-        </form>
-        <label className="inline-field">
-          <span>Статус</span>
-          <select
-            value={firstValue(boardFilters.statusIds)}
-            disabled={isMultiBoard}
-            onChange={(event) =>
-              updateBoardFilters({
-                statusIds: event.target.value ? [event.target.value] : undefined,
-              })
-            }
-          >
-            <option value="">Все</option>
-            {columns.map((column) => (
-              <option key={column.id} value={column.id}>
-                {column.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Приоритет</span>
-          <select
-            value={firstValue(boardFilters.priorities)}
-            disabled={isMultiBoard}
-            onChange={(event) =>
-              updateBoardFilters({
-                priorities: event.target.value ? [event.target.value as TaskPriority] : undefined,
-              })
-            }
-          >
-            <option value="">Все</option>
-            {TASK_PRIORITIES.map((priority) => (
-              <option key={priority} value={priority}>
-                {PRIORITY_LABELS[priority]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Назначенный</span>
-          <select
-            value={firstValue(boardFilters.assigneeIds)}
-            disabled={isMultiBoard}
-            onChange={(event) =>
-              updateBoardFilters({
-                assigneeIds: event.target.value ? [event.target.value] : undefined,
-              })
-            }
-          >
-            <option value="">Все</option>
-            {members.map((member) => (
-              <option key={member.userId} value={member.userId}>
-                {member.displayName}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Ответственный</span>
-          <select
-            value={firstValue(boardFilters.responsibleIds)}
-            disabled={isMultiBoard}
-            onChange={(event) =>
-              updateBoardFilters({
-                responsibleIds: event.target.value ? [event.target.value] : undefined,
-              })
-            }
-          >
-            <option value="">Все</option>
-            <option value="none">Не назначен</option>
-            {members.map((member) => (
-              <option key={member.userId} value={member.userId}>
-                {member.displayName}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Тег</span>
-          <select
-            value={firstValue(boardFilters.tagIds)}
-            disabled={isMultiBoard}
-            onChange={(event) =>
-              updateBoardFilters({
-                tagIds: event.target.value ? [event.target.value] : undefined,
-              })
-            }
-          >
-            <option value="">Все</option>
-            {tags.map((tag) => (
-              <option key={tag.id} value={tag.id}>
-                {tag.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Архив</span>
-          <select
-            value={boardFilters.archived ?? "active"}
-            disabled={isMultiBoard}
-            onChange={(event) =>
-              updateBoardFilters({ archived: event.target.value as ArchivedFilter })
-            }
-          >
-            {ARCHIVED_FILTERS.map((value) => (
-              <option key={value} value={value}>
-                {ARCHIVED_LABELS[value]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Сортировка</span>
-          <select
-            value={boardPrimarySort.field}
-            disabled={isMultiBoard}
-            onChange={(event) =>
-              updateBoardPrimarySort({
-                field: event.target.value as TaskSortField,
-                direction: boardPrimarySort.direction,
-              })
-            }
-          >
-            {TASK_SORT_FIELDS.map((field) => (
-              <option key={field} value={field}>
-                {TASK_SORT_LABELS[field]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <select
-          aria-label="Направление сортировки на доске"
-          value={boardPrimarySort.direction}
+        <TaskFilterBar
+          filters={boardFilters}
+          columns={columns}
+          members={members}
+          tags={tags}
           disabled={isMultiBoard}
-          onChange={(event) =>
-            updateBoardPrimarySort({
-              field: boardPrimarySort.field,
-              direction: event.target.value as SortDirection,
-            })
-          }
-        >
-          <option value="asc">По возрастанию</option>
-          <option value="desc">По убыванию</option>
-        </select>
-        <button
-          type="button"
-          className="ghost small"
-          disabled={isMultiBoard}
-          onClick={() => {
-            setBoardSearchDraft("");
-            setBoardFilters(defaultFilters());
-            setBoardSort(defaultSort());
-          }}
-        >
-          Сбросить фильтры
-        </button>
-        {activeBoard?.boardSettings.doneColumnId ? (
-          <span className="muted small">Готовая колонка настроена</span>
-        ) : null}
+          onChange={setBoardFilters}
+        />
+        <DetailsMenu className="toolbar-menu">
+          <summary>Ещё</summary>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={showHiddenColumns}
+              onChange={(event) => setShowHiddenColumns(event.target.checked)}
+            />
+            Показать скрытые колонки
+          </label>
+        </DetailsMenu>
+        <DetailsMenu className="toolbar-menu">
+          <summary>Сортировка</summary>
+          <div className="toolbar-menu-content">
+            <label className="inline-field">
+              <span>Поле</span>
+              <select
+                value={boardPrimarySort.field}
+                disabled={isMultiBoard}
+                onChange={(event) =>
+                  updateBoardPrimarySort({
+                    field: event.target.value as TaskSortField,
+                    direction: boardPrimarySort.direction,
+                  })
+                }
+              >
+                {TASK_SORT_FIELDS.map((field) => (
+                  <option key={field} value={field}>
+                    {TASK_SORT_LABELS[field]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <select
+              aria-label="Направление сортировки на доске"
+              value={boardPrimarySort.direction}
+              disabled={isMultiBoard}
+              onChange={(event) =>
+                updateBoardPrimarySort({
+                  field: boardPrimarySort.field,
+                  direction: event.target.value as SortDirection,
+                })
+              }
+            >
+              <option value="asc">По возрастанию</option>
+              <option value="desc">По убыванию</option>
+            </select>
+          </div>
+        </DetailsMenu>
       </div>
       {isCustomFieldGroupField(boardGroupBy) ? (
         <p className="board-hint muted small" role="note">
@@ -1448,6 +1395,13 @@ export function ProjectWorkspace({
           movingTaskId={movingTaskId}
           fieldSettings={fieldSettings}
           fieldValuesByTask={fieldValuesByTask}
+          columns={columns}
+          canManageColumns={canManageProjectBoard && !isMultiBoard && boardGroupBy === "status"}
+          columnBusy={columnBusy}
+          onCreateColumn={handleCreateColumn}
+          onUpdateColumn={handleUpdateColumn}
+          onDeleteColumn={handleDeleteColumn}
+          onReorderColumns={handleReorderColumns}
           onOpenTask={onOpenTask}
           onMove={(task, source, target) => {
             void handleMoveTask(task, source, target);
@@ -1549,43 +1503,50 @@ export function ProjectWorkspace({
           <h1 className="project-title">{project.name}</h1>
         </div>
         <div className="topbar-actions">
-          <button
-            type="button"
-            className="ghost"
-            aria-expanded={fieldsOpen}
-            aria-controls="project-fields-panel"
-            onClick={() => setFieldsOpen(true)}
-          >
-            Поля
-          </button>
-          {permissions === null || permissions.projectFlags.view_project ? (
-            <button
-              type="button"
-              className="ghost"
-              aria-expanded={automationOpen}
-              aria-controls="project-automations-panel"
-              disabled={permissions === null}
-              title={permissions === null ? "Проверка прав…" : "Настройки автоматизаций проекта"}
-              onClick={() => {
-                setActionError(null);
-                setAutomationOpen(true);
-              }}
-            >
-              Автоматизации
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="ghost"
-            aria-expanded={wallpaperOpen}
-            aria-controls="project-wallpaper-panel"
-            onClick={() => {
-              setWallpaperError(null);
-              setWallpaperOpen((open) => !open);
-            }}
-          >
-            Обои
-          </button>
+          <DetailsMenu className="project-actions-menu">
+            <summary aria-label="Настройки проекта">⋯</summary>
+            <div className="project-actions-list">
+              <button
+                type="button"
+                className="ghost"
+                aria-expanded={fieldsOpen}
+                aria-controls="project-fields-panel"
+                onClick={() => setFieldsOpen(true)}
+              >
+                Поля
+              </button>
+              {permissions === null || permissions.projectFlags.view_project ? (
+                <button
+                  type="button"
+                  className="ghost"
+                  aria-expanded={automationOpen}
+                  aria-controls="project-automations-panel"
+                  disabled={permissions === null}
+                  title={
+                    permissions === null ? "Проверка прав…" : "Настройки автоматизаций проекта"
+                  }
+                  onClick={() => {
+                    setActionError(null);
+                    setAutomationOpen(true);
+                  }}
+                >
+                  Автоматизации
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="ghost"
+                aria-expanded={wallpaperOpen}
+                aria-controls="project-wallpaper-panel"
+                onClick={() => {
+                  setWallpaperError(null);
+                  setWallpaperOpen((open) => !open);
+                }}
+              >
+                Обои
+              </button>
+            </div>
+          </DetailsMenu>
           <div className="tabs" role="tablist" aria-label="Вид проекта">
             {WORKSPACE_TABS.map((item) => {
               const active = tab === item.value;

@@ -332,7 +332,7 @@ describe("board columns and default board", () => {
     );
 
     const defaults = await listColumns(app, creator.token, project.id);
-    expect(defaults.map((column) => column.name)).toEqual(["To do", "In progress", "Done"]);
+    expect(defaults.map((column) => column.name)).toEqual(["К выполнению", "В работе", "Готово"]);
     expect(defaults.map((column) => column.position)).toEqual([0, 1, 2]);
     expect(defaults.map((column) => column.isDoneColumn)).toEqual([false, false, true]);
     const todo = defaults[0] as ColumnDto;
