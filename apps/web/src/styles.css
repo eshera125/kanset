@@ -1589,7 +1589,17 @@ ul {
 }
 
 .chip.due {
+  gap: 4px;
   border-color: rgba(147, 197, 253, 0.4);
+}
+
+.chip-icon {
+  flex: none;
+}
+
+.chip.priority-chip,
+.chip.status-chip {
+  padding: 3px 6px;
 }
 
 .chip.due-overdue,
@@ -1662,42 +1672,95 @@ ul {
   cursor: pointer;
 }
 
-.card-menu {
+.quick-move {
   margin-left: auto;
   position: relative;
 }
 
-.card-menu summary {
-  cursor: pointer;
-  list-style: none;
+.quick-move-trigger {
+  color: var(--accent);
+  border-color: rgba(96, 165, 250, 0.35);
+  background: rgba(96, 165, 250, 0.12);
 }
 
-.card-menu-options {
+.quick-move-trigger:hover:not(:disabled),
+.quick-move-trigger.is-open {
+  color: #ffffff;
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+}
+
+.quick-move-menu {
   position: absolute;
-  z-index: 20;
+  z-index: 30;
+  top: calc(100% + 6px);
   right: 0;
-  min-width: 180px;
+  min-width: 190px;
+  max-width: min(260px, calc(100vw - 48px));
+  max-height: 300px;
+  overflow-y: auto;
   display: grid;
   gap: 4px;
   padding: 6px;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-elevated);
+  border-radius: var(--radius-small);
+  background: var(--bg-card-strong);
+  color: var(--text);
+  box-shadow: var(--shadow);
 }
 
-.card-menu-options button {
+.quick-move-heading {
+  padding: 4px 8px 2px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.quick-move-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 0 8px 4px;
+  font-size: 11px;
+  color: var(--text-soft);
+}
+
+.quick-move-project .project-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+}
+
+.quick-move-project > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-move-options {
+  display: grid;
+  gap: 2px;
+}
+
+.quick-move-option {
   width: 100%;
-  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  padding: 7px 9px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
   color: var(--text-soft);
   font-size: 12px;
   text-align: left;
 }
 
-.card-menu-options button:hover:not(:disabled) {
-  background: rgba(148, 163, 184, 0.14);
+.quick-move-option:hover,
+.quick-move-option.active,
+.quick-move-option:focus-visible {
+  background: rgba(96, 165, 250, 0.16);
+  border-color: rgba(96, 165, 250, 0.4);
   color: var(--text);
 }
 
@@ -5103,19 +5166,18 @@ summary:focus-visible,
     padding: 0;
   }
 
-  .card-menu {
+  .quick-move {
     margin: -8px -8px -8px auto;
   }
 
-  .card-menu summary {
-    display: inline-grid;
-    place-items: center;
+  .quick-move-trigger {
     min-width: 44px;
     min-height: 44px;
   }
 
-  .card-menu-options {
+  .quick-move-menu {
     top: 100%;
+    right: -4px;
   }
 
   .card-title {
@@ -5123,7 +5185,7 @@ summary:focus-visible,
     padding: 6px 0;
   }
 
-  .card-menu-options button,
+  .quick-move-option,
   .column-menu-item,
   .task-more-item,
   .accordion-trigger,
