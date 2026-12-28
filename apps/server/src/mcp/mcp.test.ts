@@ -3551,6 +3551,51 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
       await notifSvc.flushPendingEmails();
       expect(sentEmails).toHaveLength(0);
 
+      // v19 could persist a correct value with an incorrect user origin in Yjs.
+      const oldSnapshot = h.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${task.id}`) as { state: Uint8Array };
+      const oldDoc = new Y.Doc();
+      Y.applyUpdate(oldDoc, oldSnapshot.state);
+      const oldOrigin = oldDoc.getMap("serverOrigin");
+      oldOrigin.delete("notificationOriginsVersion");
+      oldOrigin.set("dueEmailOrigin", "user");
+      oldOrigin.set("responsibleOrigin", "user");
+      oldOrigin.set("assigneeOrigins", { [h.bob.id]: "user" });
+      const oldState = Y.encodeStateAsUpdate(oldDoc);
+      oldDoc.destroy();
+      const { syncStateChecksum } = await import("../sync");
+      h.db
+        .prepare("UPDATE yjs_documents SET state = ?, checksum = ? WHERE document_name = ?")
+        .run(oldState, syncStateChecksum(oldState), `task:${task.id}`);
+      h.db.prepare("UPDATE tasks SET due_email_origin = 'mcp' WHERE id = ?").run(task.id);
+      expect(materializer.rebuildDocument(`task:${task.id}`).applied).toBe(true);
+      expect(
+        h.db
+          .prepare("SELECT due_email_origin, responsible_origin FROM tasks WHERE id = ?")
+          .get(task.id),
+      ).toEqual({ due_email_origin: "mcp", responsible_origin: "mcp" });
+      expect(
+        h.db.prepare("SELECT origin FROM task_assignees WHERE task_id = ?").get(task.id),
+      ).toEqual({ origin: "mcp" });
+      h.db.prepare("DELETE FROM tasks WHERE id = ?").run(task.id);
+      expect(materializer.rebuildDocument(`task:${task.id}`).applied).toBe(true);
+      expect(
+        h.db
+          .prepare(
+            "SELECT due_email_origin_known, responsible_origin_known FROM tasks WHERE id = ?",
+          )
+          .get(task.id),
+      ).toEqual({ due_email_origin_known: 0, responsible_origin_known: 0 });
+      expect(
+        h.db.prepare("SELECT origin_known FROM task_assignees WHERE task_id = ?").get(task.id),
+      ).toEqual({ origin_known: 0 });
+      h.db.prepare("DELETE FROM notifications WHERE task_id = ?").run(task.id);
+      h.advanceMs(5 * 60_000);
+      notifSvc.runScheduledNotifications();
+      await notifSvc.flushPendingEmails();
+      expect(sentEmails).toHaveLength(0);
+
       // 3) Legacy Yjs snapshot WITHOUT serverOrigin rebuilt from scratch -> origin_known = 0 -> 0 emails!
       const legacyDoc = new Y.Doc();
       legacyDoc.transact(() => {
@@ -3567,7 +3612,6 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
       const legacyState = Y.encodeStateAsUpdate(legacyDoc);
       legacyDoc.destroy();
       const legacyTaskId = "task-legacy-yjs";
-      const { syncStateChecksum } = await import("../sync");
       h.db
         .prepare(
           "INSERT INTO yjs_documents (document_name, state, version, checksum, updated_at) " +

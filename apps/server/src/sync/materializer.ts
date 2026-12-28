@@ -508,9 +508,11 @@ interface ParsedCommentOriginRecord extends CommentOriginRecord {
 }
 
 const COMMENT_ORIGINS_SNAPSHOT_VERSION = 2;
+const NOTIFICATION_ORIGINS_SNAPSHOT_VERSION = 1;
 
 interface TaskServerOriginSnapshot {
   readonly present: boolean;
+  readonly notificationOriginsVersion: number | null;
   readonly dueEmailOrigin: ServerOriginTag | null;
   readonly responsibleOrigin: ServerOriginTag | null;
   readonly assigneeOrigins: Record<string, ServerOriginTag>;
@@ -549,6 +551,7 @@ const readTaskServerOrigin = (doc: Y.Doc): TaskServerOriginSnapshot => {
   if (!originMap) {
     return {
       present: false,
+      notificationOriginsVersion: null,
       dueEmailOrigin: null,
       responsibleOrigin: null,
       assigneeOrigins: {},
@@ -606,6 +609,11 @@ const readTaskServerOrigin = (doc: Y.Doc): TaskServerOriginSnapshot => {
   }
   return {
     present: true,
+    notificationOriginsVersion:
+      typeof raw.notificationOriginsVersion === "number" &&
+      Number.isInteger(raw.notificationOriginsVersion)
+        ? raw.notificationOriginsVersion
+        : null,
     dueEmailOrigin,
     responsibleOrigin,
     assigneeOrigins,
@@ -2851,6 +2859,7 @@ export class SyncMaterializer {
       }
 
       const nextServerOrigin: Record<string, unknown> = {
+        notificationOriginsVersion: NOTIFICATION_ORIGINS_SNAPSHOT_VERSION,
         dueEmailOrigin: toOriginTag(task.due_email_origin, task.due_email_origin_known),
         responsibleOrigin: toOriginTag(task.responsible_origin, task.responsible_origin_known),
         assigneeOrigins: children.assigneeOrigins,
@@ -2893,6 +2902,7 @@ export class SyncMaterializer {
     }
     const children = this.readTaskChildren(taskId);
     const nextServerOrigin: Record<string, unknown> = {
+      notificationOriginsVersion: NOTIFICATION_ORIGINS_SNAPSHOT_VERSION,
       dueEmailOrigin: toOriginTag(task.due_email_origin, task.due_email_origin_known),
       responsibleOrigin: toOriginTag(task.responsible_origin, task.responsible_origin_known),
       assigneeOrigins: children.assigneeOrigins,
@@ -4669,12 +4679,16 @@ export class SyncMaterializer {
       const createdAt = timestampValue(pick(fields, "createdAt", "created_at")) ?? timestamp;
       const isRebuild = options?.skipAutomations === true;
       const serverOrigin = readTaskServerOrigin(doc);
-      const dueOrigin = isRebuild
-        ? toDbOrigin(serverOrigin.dueEmailOrigin)
-        : { origin: "user" as const, known: 1 };
-      const responsibleOrigin = isRebuild
-        ? toDbOrigin(serverOrigin.responsibleOrigin)
-        : { origin: "user" as const, known: 1 };
+      const trustedOrigin =
+        serverOrigin.notificationOriginsVersion === NOTIFICATION_ORIGINS_SNAPSHOT_VERSION;
+      const dueOrigin =
+        isRebuild && trustedOrigin
+          ? toDbOrigin(serverOrigin.dueEmailOrigin)
+          : { origin: "user" as const, known: isRebuild ? 0 : 1 };
+      const responsibleOrigin =
+        isRebuild && trustedOrigin
+          ? toDbOrigin(serverOrigin.responsibleOrigin)
+          : { origin: "user" as const, known: isRebuild ? 0 : 1 };
       this.db
         .prepare(
           "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
@@ -4854,7 +4868,7 @@ export class SyncMaterializer {
       const isRebuild = options?.skipAutomations === true;
       if (isRebuild) {
         const serverOrigin = readTaskServerOrigin(doc);
-        if (serverOrigin.present) {
+        if (serverOrigin.notificationOriginsVersion === NOTIFICATION_ORIGINS_SNAPSHOT_VERSION) {
           const restoredDue = toDbOrigin(serverOrigin.dueEmailOrigin);
           const restoredResp = toDbOrigin(serverOrigin.responsibleOrigin);
           sets.push(
@@ -4869,6 +4883,13 @@ export class SyncMaterializer {
             restoredResp.origin,
             restoredResp.known,
           );
+        } else {
+          if (nextDueDate !== task.due_date || nextDueTime !== task.due_time) {
+            sets.push("due_email_origin = 'user'", "due_email_origin_known = 0");
+          }
+          if (nextResponsible !== task.responsible_user_id) {
+            sets.push("responsible_origin = 'user'", "responsible_origin_known = 0");
+          }
         }
       } else {
         const dueOrLifecycleReopened =
@@ -5166,7 +5187,10 @@ export class SyncMaterializer {
       }
       let resolved: { origin: "user" | "mcp"; known: number };
       if (isRebuild) {
-        if (has(serverOrigin.assigneeOrigins, userId)) {
+        if (
+          serverOrigin.notificationOriginsVersion === NOTIFICATION_ORIGINS_SNAPSHOT_VERSION &&
+          has(serverOrigin.assigneeOrigins, userId)
+        ) {
           resolved = toDbOrigin(serverOrigin.assigneeOrigins[userId]);
         } else if (existingMap.has(userId)) {
           resolved = existingMap.get(userId)!;
