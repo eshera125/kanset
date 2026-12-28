@@ -1494,3 +1494,17 @@ mentionsProjectId }`, and `commentOriginsVersion: 2`) inside a client-immutable
   architecture; multi-node deployments require sticky routing or a shared store). Agent
   accounts, routines, dev-project claim/lease workflows, and web UI remain out of scope (see
   D19/D24).
+
+## D46: Google Drive backup execution
+
+- Phase 3.3 uses a single-process synchronous SQLite and volume snapshot, encrypted with
+  scrypt-derived AES-256-GCM before resumable Google Drive upload. The admin supplies a
+  Drive OAuth refresh token and a separately held passphrase via a protected file.
+- Migration v22 records job status only. Schedule, retention and credentials are instance
+  configuration. Retention acts after upload confirmation; restore is an OS administrator
+  CLI that authenticates before parsing and writes only to a new directory.
+- Abrupt process termination requires manual cleanup of private temporary spool remnants;
+  external concurrent writers are unsupported.
+- Migration v23 records volume paths so later missing or changed volumes fail closed.
+- Migration v24 adds a renewable owner lease and expiry so the scheduler can recover a
+  stale job. Synchronous capture must finish before the lease expires.

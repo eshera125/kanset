@@ -2302,4 +2302,32 @@ export const migrations: readonly Migration[] = [
         );
     `,
   },
+  {
+    version: 22,
+    name: "backup_job",
+    sql: `
+      CREATE TABLE backup_job (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_status TEXT NOT NULL DEFAULT 'never' CHECK (last_status IN ('never', 'running', 'success', 'failed')),
+        last_started_at TEXT,
+        last_finished_at TEXT,
+        last_backup_id TEXT,
+        last_error TEXT
+      );
+      INSERT INTO backup_job (id) VALUES (1);
+    `,
+  },
+  {
+    version: 23,
+    name: "backup_volume_registry",
+    sql: `CREATE TABLE backup_volumes (kind TEXT PRIMARY KEY, path TEXT NOT NULL);`,
+  },
+  {
+    version: 24,
+    name: "backup_job_lease",
+    sql: `
+      ALTER TABLE backup_job ADD COLUMN lease_owner TEXT;
+      ALTER TABLE backup_job ADD COLUMN lease_expires_at TEXT;
+    `,
+  },
 ];

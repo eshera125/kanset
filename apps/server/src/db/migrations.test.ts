@@ -585,7 +585,7 @@ describe("migration runner", () => {
           "created_at",
         ]),
       );
-      expect(migrations[migrations.length - 1]?.version).toBe(21);
+      expect(migrations[migrations.length - 1]?.version).toBe(24);
 
       const applied = db
         .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
@@ -1736,7 +1736,9 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
+      expect(upgraded.applied).toEqual([
+        10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+      ]);
       expect(
         db
           .prepare("SELECT id, task_id, task_ref_id FROM automation_runs WHERE id = 'run-v9'")
@@ -2695,7 +2697,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([18, 19, 20, 21]);
+      expect(upgraded.applied).toEqual([18, 19, 20, 21, 22, 23, 24]);
 
       const backfilled = db.prepare("SELECT project_id FROM comments WHERE id = 'c1'").get() as {
         project_id: string | null;
@@ -2889,7 +2891,7 @@ describe("migration runner", () => {
       ).toBe("p3");
 
       // Step 2: Upgrade v18 -> v21 repairs all transferred-task comments and sets activity source_project_id.
-      expect(runMigrations(db, migrations).applied).toEqual([19, 20, 21]);
+      expect(runMigrations(db, migrations).applied).toEqual([19, 20, 21, 22, 23, 24]);
       const getCommentOrigin = (id: string) =>
         db.prepare("SELECT project_id, content_project_id FROM comments WHERE id = ?").get(id) as {
           project_id: string | null;
@@ -3052,7 +3054,7 @@ describe("migration runner", () => {
       run(db, "UPDATE activity_events SET source_project_id = 'p2' WHERE id = 'ev-o1-p2-ment'");
 
       // Step 2: Upgrade v19 -> v21 repairs both field-level comment provenance and transferred-task activity sources
-      expect(runMigrations(db, migrations).applied).toEqual([20, 21]);
+      expect(runMigrations(db, migrations).applied).toEqual([20, 21, 22, 23, 24]);
 
       const getComment = (id: string) =>
         db
@@ -3239,7 +3241,7 @@ describe("migration runner", () => {
         migrations.filter((m) => m.version <= 16),
       );
       seedTransferredWsEditedComments(dbV16, {});
-      expect(runMigrations(dbV16, migrations).applied).toEqual([17, 18, 19, 20, 21]);
+      expect(runMigrations(dbV16, migrations).applied).toEqual([17, 18, 19, 20, 21, 22, 23, 24]);
       assertRepaired(dbV16, null);
     } finally {
       dbV16.close();
@@ -3253,7 +3255,7 @@ describe("migration runner", () => {
         migrations.filter((m) => m.version <= 19),
       );
       seedTransferredWsEditedComments(dbV19, { withV19ProjectIds: true });
-      expect(runMigrations(dbV19, migrations).applied).toEqual([20, 21]);
+      expect(runMigrations(dbV19, migrations).applied).toEqual([20, 21, 22, 23, 24]);
       assertRepaired(dbV19, "p2");
     } finally {
       dbV19.close();
@@ -3267,7 +3269,7 @@ describe("migration runner", () => {
         migrations.filter((m) => m.version <= 20),
       );
       seedTransferredWsEditedComments(dbV20, { withPollutedV20: true });
-      expect(runMigrations(dbV20, migrations).applied).toEqual([21]);
+      expect(runMigrations(dbV20, migrations).applied).toEqual([21, 22, 23, 24]);
       assertRepaired(dbV20, "p2");
 
       const getEvent = (id: string) =>
