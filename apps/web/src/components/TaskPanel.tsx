@@ -20,6 +20,7 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { api } from "../api";
+import { resolveColumnForTaskDraft } from "../lib/columns";
 import { describeApiError, errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import {
@@ -71,6 +72,7 @@ export interface TaskPanelGuardHandle {
 interface TaskPanelProps {
   taskId: string;
   userId: string;
+  columnsVersion?: number;
   guardRef?: RefObject<TaskPanelGuardHandle | null>;
   onClose: () => void;
   onChanged: () => void;
@@ -132,6 +134,7 @@ const toDraft = (task: TaskDto): TaskDraft => ({
 export function TaskPanel({
   taskId,
   userId,
+  columnsVersion = 0,
   guardRef,
   onClose,
   onChanged,
@@ -516,18 +519,6 @@ export function TaskPanel({
           setPermissionsError(errorMessage(caught));
         }
       });
-    api
-      .listColumns(projectId)
-      .then((list) => {
-        if (!cancelled) {
-          setColumns(list);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setColumns([]);
-        }
-      });
     fetchAllPaginatedTasks((limit, offset) =>
       api.listTasks(projectId, buildPaginationParams(limit, offset)),
     )
@@ -545,6 +536,98 @@ export function TaskPanel({
       cancelled = true;
     };
   }, [task?.projectId, metaVersion]);
+
+  useEffect(() => {
+    const projectId = task?.projectId;
+    if (!projectId) {
+      return;
+    }
+    let cancelled = false;
+    api
+      .listColumns(projectId)
+      .then((list) => {
+        if (cancelled) {
+          return;
+        }
+        setColumns(list);
+        if (list.length === 0 || columnsVersion === 0) {
+          return;
+        }
+        const currentTask = taskRef.current;
+        const currentDraft = draftRef.current;
+        const taskColumnMissing =
+          currentTask !== null && !list.some((column) => column.id === currentTask.columnId);
+        const draftColumnMissing = !list.some((column) => column.id === currentDraft.columnId);
+        if (!taskColumnMissing && !draftColumnMissing) {
+          return;
+        }
+        if (taskColumnMissing) {
+          api
+            .getTask(taskId)
+            .then((freshTask) => {
+              if (cancelled || !isCurrent(taskId)) {
+                return;
+              }
+              taskRef.current = freshTask;
+              setTask(freshTask);
+              const prevBaselineColumnId = baselineDraftRef.current.columnId;
+              const nextBaseline = {
+                ...baselineDraftRef.current,
+                columnId: freshTask.columnId,
+              };
+              baselineDraftRef.current = nextBaseline;
+              setBaselineDraft(nextBaseline);
+              if (
+                !list.some((column) => column.id === draftRef.current.columnId) ||
+                draftRef.current.columnId === prevBaselineColumnId
+              ) {
+                const resolvedColumnId = resolveColumnForTaskDraft(
+                  freshTask.columnId,
+                  list,
+                  freshTask.columnId,
+                );
+                const nextDraft = { ...draftRef.current, columnId: resolvedColumnId };
+                draftRef.current = nextDraft;
+                setDraft(nextDraft);
+              }
+            })
+            .catch(() => {
+              if (cancelled || !isCurrent(taskId)) {
+                return;
+              }
+              const fallbackColumnId = resolveColumnForTaskDraft(
+                draftRef.current.columnId,
+                list,
+                taskRef.current?.columnId ?? "",
+              );
+              if (fallbackColumnId !== draftRef.current.columnId) {
+                const nextDraft = { ...draftRef.current, columnId: fallbackColumnId };
+                draftRef.current = nextDraft;
+                setDraft(nextDraft);
+              }
+            });
+          return;
+        }
+        const fallbackColumnId = resolveColumnForTaskDraft(
+          currentDraft.columnId,
+          list,
+          currentTask?.columnId ?? "",
+        );
+        if (fallbackColumnId !== currentDraft.columnId) {
+          const nextDraft = { ...currentDraft, columnId: fallbackColumnId };
+          draftRef.current = nextDraft;
+          setDraft(nextDraft);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setColumns([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [task?.projectId, metaVersion, columnsVersion, taskId]);
 
   useEffect(() => {
     const workspaceId = permissions?.workspaceId;

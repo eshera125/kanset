@@ -907,9 +907,9 @@ export class TaskService {
       }
       const createdAt = this.nowIso();
       const definitions = [
-        { name: "To do", isDoneColumn: false },
-        { name: "In progress", isDoneColumn: false },
-        { name: "Done", isDoneColumn: true },
+        { name: "К выполнению", isDoneColumn: false },
+        { name: "В работе", isDoneColumn: false },
+        { name: "Готово", isDoneColumn: true },
       ];
       let doneColumnId: string | null = null;
       for (const [index, definition] of definitions.entries()) {

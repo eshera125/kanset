@@ -1,14 +1,28 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
+  COLUMN_NAME_MAX_LENGTH,
   isCustomFieldGroupField,
   type BoardGroupDto,
   type BoardGroupingField,
   type ColumnDto,
+  type CreateColumnRequest,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
   type TaskDto,
+  type UpdateColumnRequest,
   type WorkspaceMemberDto,
 } from "@kanset/shared";
+import {
+  COLUMN_COLOR_PRESETS,
+  canMoveColumn,
+  reorderColumnIds,
+  reorderColumnIdsByTarget,
+  sortColumnsByPosition,
+  validateColumnNameDraft,
+  type ColumnDirection,
+} from "../lib/columns";
+import { errorMessage } from "../lib/errors";
+import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { buildCardFieldChips } from "../lib/fields";
 import { formatDueDate } from "../lib/format";
 import {
@@ -16,6 +30,7 @@ import {
   PRIORITY_LABELS,
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
+import { DeleteColumnDialog, RenameColumnDialog } from "./ColumnDialog";
 import { FieldChips } from "./FieldChips";
 
 interface BoardViewProps {
@@ -28,6 +43,13 @@ interface BoardViewProps {
   movingTaskId: string | null;
   fieldSettings?: readonly ProjectFieldSettingDto[];
   fieldValuesByTask?: Readonly<Record<string, Record<string, unknown> | undefined>>;
+  columns?: readonly ColumnDto[];
+  canManageColumns?: boolean;
+  columnBusy?: boolean;
+  onCreateColumn?: (input: CreateColumnRequest) => Promise<void>;
+  onUpdateColumn?: (columnId: string, input: UpdateColumnRequest) => Promise<void>;
+  onDeleteColumn?: (columnId: string, moveTo?: string) => Promise<void>;
+  onReorderColumns?: (columnIds: string[]) => Promise<void>;
   onOpenTask: (taskId: string) => void;
   onMove: (task: TaskDto, source: BoardGroupDto, target: BoardGroupDto) => void;
 }
@@ -36,6 +58,8 @@ interface DragState {
   task: TaskDto;
   sourceKey: string;
 }
+
+const COLUMN_DRAG_MIME = "application/x-kanset-column-id";
 
 export function BoardView({
   groups,
@@ -47,218 +71,670 @@ export function BoardView({
   movingTaskId,
   fieldSettings = [],
   fieldValuesByTask = {},
+  columns = [],
+  canManageColumns = false,
+  columnBusy = false,
+  onCreateColumn,
+  onUpdateColumn,
+  onDeleteColumn,
+  onReorderColumns,
   onOpenTask,
   onMove,
 }: BoardViewProps) {
   const [drag, setDrag] = useState<DragState | null>(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
+  const [dragColumnId, setDragColumnId] = useState<string | null>(null);
+  const [columnDropTargetId, setColumnDropTargetId] = useState<string | null>(null);
+  const [openMenuColumnId, setOpenMenuColumnId] = useState<string | null>(null);
+  const [colorPickerColumnId, setColorPickerColumnId] = useState<string | null>(null);
+  const [addingColumn, setAddingColumn] = useState(false);
+  const [newColumnName, setNewColumnName] = useState("");
+  const [newColumnError, setNewColumnError] = useState<string | null>(null);
+  const [renameTarget, setRenameTarget] = useState<ColumnDto | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    column: ColumnDto;
+    visibleTaskCount: number;
+  } | null>(null);
+  const openMenuRef = useRef<HTMLDivElement | null>(null);
+  const newColumnInputRef = useRef<HTMLInputElement | null>(null);
+
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
   const nameFor = (id: string): string => memberNames.get(id) ?? id;
   const fieldGrouping = isCustomFieldGroupField(groupBy);
+  const manageColumnsEnabled =
+    canManageColumns &&
+    groupBy === "status" &&
+    onCreateColumn !== undefined &&
+    onUpdateColumn !== undefined &&
+    onDeleteColumn !== undefined &&
+    onReorderColumns !== undefined;
+
+  const orderedColumns = useMemo(() => sortColumnsByPosition(columns), [columns]);
+  const columnById = useMemo(
+    () => new Map(orderedColumns.map((column) => [column.id, column])),
+    [orderedColumns],
+  );
+
+  useEffect(() => {
+    if (!openMenuColumnId) {
+      return;
+    }
+    if (!manageColumnsEnabled || !columnById.has(openMenuColumnId)) {
+      setOpenMenuColumnId(null);
+      setColorPickerColumnId(null);
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (openMenuRef.current && !openMenuRef.current.contains(event.target as Node | null)) {
+        setOpenMenuColumnId(null);
+        setColorPickerColumnId(null);
+      }
+    };
+    const unregisterEscape = registerEscapeLayer(() => {
+      setOpenMenuColumnId(null);
+      setColorPickerColumnId(null);
+    }, ESCAPE_LAYER_PRIORITY.modal + 5);
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      unregisterEscape();
+    };
+  }, [openMenuColumnId, manageColumnsEnabled, columnById]);
+
+  useEffect(() => {
+    if (addingColumn) {
+      newColumnInputRef.current?.focus();
+    }
+  }, [addingColumn]);
+
   const canEditTask = (task: TaskDto): boolean =>
     movingTaskId === null &&
     !fieldGrouping &&
     resolveTaskFlagsByProject(permissionsByProject, task, userId).edit_tasks;
 
+  const closeMenu = () => {
+    setOpenMenuColumnId(null);
+    setColorPickerColumnId(null);
+  };
+
+  const handleMoveColumnStep = (columnId: string, direction: ColumnDirection) => {
+    if (!onReorderColumns || columnBusy) {
+      return;
+    }
+    const nextIds = reorderColumnIds(orderedColumns, columnId, direction);
+    if (!nextIds) {
+      return;
+    }
+    closeMenu();
+    void onReorderColumns(nextIds).catch(() => {
+      // error is reported by the parent workspace banner
+    });
+  };
+
+  const handleCreateColumnSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!onCreateColumn || columnBusy) {
+      return;
+    }
+    const validation = validateColumnNameDraft(newColumnName);
+    if (!validation.ok) {
+      setNewColumnError(validation.error);
+      return;
+    }
+    setNewColumnError(null);
+    try {
+      await onCreateColumn({ name: validation.value });
+      setNewColumnName("");
+      setAddingColumn(false);
+    } catch (caught) {
+      setNewColumnError(errorMessage(caught));
+    }
+  };
+
+  const renderAddColumn = () => {
+    if (!manageColumnsEnabled) {
+      return null;
+    }
+    return (
+      <div className="board-add-column">
+        {addingColumn ? (
+          <form
+            className="board-add-column-form"
+            onSubmit={(event) => void handleCreateColumnSubmit(event)}
+          >
+            <input
+              ref={newColumnInputRef}
+              type="text"
+              value={newColumnName}
+              maxLength={COLUMN_NAME_MAX_LENGTH}
+              disabled={columnBusy}
+              placeholder="Название колонки"
+              aria-label="Название новой колонки"
+              onChange={(event) => {
+                setNewColumnName(event.target.value);
+                setNewColumnError(null);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && !columnBusy) {
+                  event.stopPropagation();
+                  setAddingColumn(false);
+                  setNewColumnName("");
+                  setNewColumnError(null);
+                }
+              }}
+            />
+            {newColumnError ? (
+              <p className="field-error column-dialog-error" role="alert">
+                {newColumnError}
+              </p>
+            ) : null}
+            <div className="board-add-column-actions">
+              <button type="submit" className="primary small" disabled={columnBusy}>
+                {columnBusy ? "Добавление…" : "Добавить"}
+              </button>
+              <button
+                type="button"
+                className="ghost small"
+                disabled={columnBusy}
+                onClick={() => {
+                  setAddingColumn(false);
+                  setNewColumnName("");
+                  setNewColumnError(null);
+                }}
+              >
+                Отмена
+              </button>
+            </div>
+          </form>
+        ) : (
+          <button
+            type="button"
+            className="ghost board-add-column-trigger"
+            disabled={columnBusy}
+            onClick={() => {
+              closeMenu();
+              setNewColumnError(null);
+              setAddingColumn(true);
+            }}
+          >
+            + Колонка
+          </button>
+        )}
+      </div>
+    );
+  };
+
   if (groups.length === 0) {
     return (
       <div className="board-empty state-card">
         <p>Нет колонок для отображения. Включите скрытые колонки или смените группировку.</p>
+        {renderAddColumn()}
       </div>
     );
   }
 
   return (
-    <div className={`board-scroll ${fieldGrouping ? "field-grouping-board" : ""}`.trim()}>
-      <div className="board">
-        {groups.map((group) => {
-          const canDrop =
-            drag && canEditTask(drag.task)
-              ? buildBoardMoveRequest(
-                  drag.task,
-                  groupBy,
-                  drag.sourceKey,
-                  group,
-                  columnsByProject,
-                ) !== null
+    <>
+      <div className={`board-scroll ${fieldGrouping ? "field-grouping-board" : ""}`.trim()}>
+        <div className="board">
+          {groups.map((group) => {
+            const managedColumn =
+              manageColumnsEnabled && group.kind === "column"
+                ? columnById.get(group.id)
+                : undefined;
+            const canDropTask =
+              drag && canEditTask(drag.task)
+                ? buildBoardMoveRequest(
+                    drag.task,
+                    groupBy,
+                    drag.sourceKey,
+                    group,
+                    columnsByProject,
+                  ) !== null
+                : false;
+            const canDropColumn =
+              dragColumnId !== null &&
+              managedColumn !== undefined &&
+              !columnBusy &&
+              dragColumnId !== managedColumn.id;
+            const isDropTarget = dropTargetKey === group.key && canDropTask;
+            const isColumnDropTarget = columnDropTargetId === group.id && canDropColumn;
+            const columnClass = [
+              "board-column",
+              isDropTarget ? "drop-target" : "",
+              isColumnDropTarget ? "column-drop-target" : "",
+              group.hidden ? "column-hidden" : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+            const menuOpen = managedColumn !== undefined && openMenuColumnId === managedColumn.id;
+            const colorPickerOpen =
+              managedColumn !== undefined && colorPickerColumnId === managedColumn.id;
+            const canMoveLeft = managedColumn
+              ? canMoveColumn(orderedColumns, managedColumn.id, "left")
               : false;
-          const isDropTarget = dropTargetKey === group.key && canDrop;
-          const columnClass = [
-            "board-column",
-            isDropTarget ? "drop-target" : "",
-            group.hidden ? "column-hidden" : "",
-          ]
-            .filter(Boolean)
-            .join(" ");
-          return (
-            <section
-              key={group.key}
-              className={columnClass}
-              onDragOver={(event) => {
-                if (canDrop) {
-                  event.preventDefault();
-                  event.dataTransfer.dropEffect = "move";
-                  setDropTargetKey(group.key);
-                }
-              }}
-              onDragLeave={(event) => {
-                if (
-                  dropTargetKey === group.key &&
-                  !event.currentTarget.contains(event.relatedTarget as Node | null)
-                ) {
-                  setDropTargetKey(null);
-                }
-              }}
-              onDrop={(event) => {
-                event.preventDefault();
-                setDropTargetKey(null);
-                if (drag) {
-                  const source = groups.find((item) => item.key === drag.sourceKey);
-                  if (
-                    canEditTask(drag.task) &&
-                    source &&
-                    buildBoardMoveRequest(drag.task, groupBy, source.key, group, columnsByProject)
-                  ) {
-                    onMove(drag.task, source, group);
+            const canMoveRight = managedColumn
+              ? canMoveColumn(orderedColumns, managedColumn.id, "right")
+              : false;
+            return (
+              <section
+                key={group.key}
+                className={columnClass}
+                onDragOver={(event) => {
+                  if (canDropColumn) {
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                    setColumnDropTargetId(group.id);
+                    return;
                   }
-                }
-                setDrag(null);
-              }}
-            >
-              <header className="column-header">
-                <span
-                  className="column-color"
-                  style={{ background: group.color ?? undefined }}
-                  aria-hidden="true"
-                />
-                <h3>{group.title}</h3>
-                <span className="count">{group.tasks.length}</span>
-                {group.isDone ? <span className="chip done">готовая</span> : null}
-                {group.hidden ? <span className="chip muted-chip">скрыта</span> : null}
-              </header>
-              <div className="column-cards">
-                {group.tasks.map((task) => {
-                  const canEdit = canEditTask(task);
-                  const moveOptions = groups.filter(
-                    (target) =>
-                      target.key !== group.key &&
-                      buildBoardMoveRequest(task, groupBy, group.key, target, columnsByProject) !==
-                        null,
-                  );
-                  const fieldChips = buildCardFieldChips(
-                    fieldSettings,
-                    fieldValuesByTask[task.id],
-                    { members },
-                  );
-                  const cardClass = [
-                    "task-card",
-                    movingTaskId === task.id ? "moving" : "",
-                    fieldGrouping ? "field-grouping" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ");
-                  return (
-                    <article
-                      key={task.id}
-                      className={cardClass}
-                      role="button"
-                      tabIndex={0}
-                      draggable={canEdit}
+                  if (canDropTask) {
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                    setDropTargetKey(group.key);
+                  }
+                }}
+                onDragLeave={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                    if (dropTargetKey === group.key) {
+                      setDropTargetKey(null);
+                    }
+                    if (columnDropTargetId === group.id) {
+                      setColumnDropTargetId(null);
+                    }
+                  }
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  setDropTargetKey(null);
+                  setColumnDropTargetId(null);
+                  const droppedColumnId =
+                    dragColumnId ?? event.dataTransfer.getData(COLUMN_DRAG_MIME);
+                  if (droppedColumnId) {
+                    setDragColumnId(null);
+                    if (managedColumn && onReorderColumns && !columnBusy) {
+                      const nextIds = reorderColumnIdsByTarget(
+                        orderedColumns,
+                        droppedColumnId,
+                        managedColumn.id,
+                      );
+                      if (nextIds) {
+                        void onReorderColumns(nextIds).catch(() => {
+                          // error is reported by the parent workspace banner
+                        });
+                      }
+                    }
+                    return;
+                  }
+                  if (drag) {
+                    const source = groups.find((item) => item.key === drag.sourceKey);
+                    if (
+                      canEditTask(drag.task) &&
+                      source &&
+                      buildBoardMoveRequest(drag.task, groupBy, source.key, group, columnsByProject)
+                    ) {
+                      onMove(drag.task, source, group);
+                    }
+                  }
+                  setDrag(null);
+                }}
+              >
+                <header className="column-header">
+                  {managedColumn ? (
+                    <button
+                      type="button"
+                      className="column-drag-handle"
+                      draggable={!columnBusy}
+                      aria-label={`Перетащить колонку ${managedColumn.name}`}
+                      title="Перетащить колонку"
                       onDragStart={(event) => {
-                        if (!canEdit) {
+                        event.stopPropagation();
+                        if (columnBusy) {
                           event.preventDefault();
                           return;
                         }
+                        closeMenu();
                         event.dataTransfer.effectAllowed = "move";
-                        event.dataTransfer.setData("text/plain", task.id);
-                        setDrag({ task, sourceKey: group.key });
+                        event.dataTransfer.setData(COLUMN_DRAG_MIME, managedColumn.id);
+                        setDragColumnId(managedColumn.id);
                       }}
                       onDragEnd={() => {
-                        setDrag(null);
-                        setDropTargetKey(null);
-                      }}
-                      onClick={() => onOpenTask(task.id)}
-                      onKeyDown={(event) => {
-                        if (
-                          event.target === event.currentTarget &&
-                          (event.key === "Enter" || event.key === " ")
-                        ) {
-                          event.preventDefault();
-                          onOpenTask(task.id);
-                        }
+                        setDragColumnId(null);
+                        setColumnDropTargetId(null);
                       }}
                     >
-                      <div className="card-top">
-                        <span className="human-id">{task.humanId}</span>
-                        {task.priority !== "none" ? (
-                          <span className={`chip priority-${task.priority}`}>
-                            {PRIORITY_LABELS[task.priority]}
-                          </span>
-                        ) : null}
-                        {task.completedAt ? <span className="chip done">выполнено</span> : null}
-                        {task.archivedAt ? <span className="chip archived">архив</span> : null}
-                      </div>
-                      <p className="card-title">{task.title}</p>
-                      {task.dueDate ||
-                      task.assignees.length > 0 ||
-                      task.tags.length > 0 ||
-                      fieldChips.length > 0 ? (
-                        <div className="card-meta">
-                          {task.dueDate ? (
-                            <span className="chip due">
-                              Срок: {formatDueDate(task.dueDate, task.dueTime)}
-                            </span>
-                          ) : null}
-                          {task.assignees.length > 0 ? (
-                            <span className="chip assignee">
-                              {task.assignees.map(nameFor).join(", ")}
-                            </span>
-                          ) : null}
-                          {task.tags.map((tag) => (
-                            <span
-                              key={tag.id}
-                              className="chip tag"
-                              style={{ borderColor: tag.color ?? undefined }}
+                      ⋮⋮
+                    </button>
+                  ) : null}
+                  <span
+                    className="column-color"
+                    style={{ background: group.color ?? undefined }}
+                    aria-hidden="true"
+                  />
+                  <h3>{group.title}</h3>
+                  <span className="count">{group.tasks.length}</span>
+                  {group.isDone ? <span className="chip done">готовая</span> : null}
+                  {group.hidden ? <span className="chip muted-chip">скрыта</span> : null}
+                  {managedColumn ? (
+                    <div className="column-menu-wrap" ref={menuOpen ? openMenuRef : undefined}>
+                      <button
+                        type="button"
+                        className="icon-button column-menu-trigger"
+                        aria-label={`Действия с колонкой ${managedColumn.name}`}
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpen}
+                        aria-controls={menuOpen ? `column-menu-${managedColumn.id}` : undefined}
+                        title="Меню колонки"
+                        disabled={columnBusy}
+                        onClick={() => {
+                          if (menuOpen) {
+                            closeMenu();
+                          } else {
+                            setOpenMenuColumnId(managedColumn.id);
+                            setColorPickerColumnId(null);
+                          }
+                        }}
+                      >
+                        ⋯
+                      </button>
+                      {menuOpen ? (
+                        <div
+                          id={`column-menu-${managedColumn.id}`}
+                          className="column-menu"
+                          role="menu"
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="column-menu-item"
+                            disabled={columnBusy}
+                            onClick={() => {
+                              closeMenu();
+                              setRenameTarget(managedColumn);
+                            }}
+                          >
+                            Переименовать
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="column-menu-item"
+                            disabled={columnBusy}
+                            aria-expanded={colorPickerOpen}
+                            onClick={() =>
+                              setColorPickerColumnId((current) =>
+                                current === managedColumn.id ? null : managedColumn.id,
+                              )
+                            }
+                          >
+                            Цвет
+                          </button>
+                          {colorPickerOpen ? (
+                            <div
+                              className="column-color-row"
+                              role="group"
+                              aria-label="Цвет колонки"
                             >
-                              {tag.name}
-                            </span>
-                          ))}
-                          <FieldChips chips={fieldChips} />
+                              {COLUMN_COLOR_PRESETS.map((preset) => (
+                                <button
+                                  key={preset.value}
+                                  type="button"
+                                  className={`column-color-swatch ${
+                                    managedColumn.color === preset.value ? "active" : ""
+                                  }`.trim()}
+                                  style={{ background: preset.value }}
+                                  aria-label={preset.label}
+                                  title={preset.label}
+                                  disabled={columnBusy}
+                                  onClick={() => {
+                                    closeMenu();
+                                    void onUpdateColumn?.(managedColumn.id, {
+                                      color: preset.value,
+                                    }).catch(() => {
+                                      // error is reported by the parent workspace banner
+                                    });
+                                  }}
+                                />
+                              ))}
+                              <button
+                                type="button"
+                                className="column-color-clear"
+                                disabled={columnBusy}
+                                title="Сбросить цвет"
+                                onClick={() => {
+                                  closeMenu();
+                                  void onUpdateColumn?.(managedColumn.id, { color: null }).catch(
+                                    () => {
+                                      // error is reported by the parent workspace banner
+                                    },
+                                  );
+                                }}
+                              >
+                                Без
+                              </button>
+                            </div>
+                          ) : null}
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="column-menu-item"
+                            disabled={columnBusy}
+                            onClick={() => {
+                              closeMenu();
+                              void onUpdateColumn?.(managedColumn.id, {
+                                hidden: !managedColumn.hidden,
+                              }).catch(() => {
+                                // error is reported by the parent workspace banner
+                              });
+                            }}
+                          >
+                            {managedColumn.hidden ? "Показать" : "Скрыть"}
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="column-menu-item"
+                            disabled={columnBusy}
+                            onClick={() => {
+                              closeMenu();
+                              void onUpdateColumn?.(managedColumn.id, {
+                                isDoneColumn: !managedColumn.isDoneColumn,
+                              }).catch(() => {
+                                // error is reported by the parent workspace banner
+                              });
+                            }}
+                          >
+                            {managedColumn.isDoneColumn ? "Снять «готовая»" : "Сделать готовой"}
+                          </button>
+                          <div className="column-menu-divider" role="separator" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="column-menu-item"
+                            disabled={columnBusy || !canMoveLeft}
+                            onClick={() => handleMoveColumnStep(managedColumn.id, "left")}
+                          >
+                            Переместить влево
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="column-menu-item"
+                            disabled={columnBusy || !canMoveRight}
+                            onClick={() => handleMoveColumnStep(managedColumn.id, "right")}
+                          >
+                            Переместить вправо
+                          </button>
+                          <div className="column-menu-divider" role="separator" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="column-menu-item danger"
+                            disabled={columnBusy}
+                            onClick={() => {
+                              closeMenu();
+                              setDeleteTarget({
+                                column: managedColumn,
+                                visibleTaskCount: group.tasks.length,
+                              });
+                            }}
+                          >
+                            Удалить
+                          </button>
                         </div>
                       ) : null}
-                      {canEdit && moveOptions.length > 0 ? (
-                        <select
-                          className="card-move"
-                          value=""
-                          aria-label={`Переместить ${task.humanId}`}
-                          onClick={(event) => event.stopPropagation()}
-                          onMouseDown={(event) => event.stopPropagation()}
-                          onChange={(event) => {
-                            const target = moveOptions.find(
-                              (item) => item.key === event.target.value,
-                            );
-                            if (target) {
-                              onMove(task, group, target);
-                            }
-                          }}
-                        >
-                          <option value="">Переместить…</option>
-                          {moveOptions.map((target) => (
-                            <option key={target.key} value={target.key}>
-                              {target.title}
-                            </option>
-                          ))}
-                        </select>
-                      ) : null}
-                    </article>
-                  );
-                })}
-                {group.tasks.length === 0 ? <p className="column-empty">Нет задач</p> : null}
-              </div>
-            </section>
-          );
-        })}
+                    </div>
+                  ) : null}
+                </header>
+                <div className="column-cards">
+                  {group.tasks.map((task) => {
+                    const canEdit = canEditTask(task);
+                    const moveOptions = groups.filter(
+                      (target) =>
+                        target.key !== group.key &&
+                        buildBoardMoveRequest(
+                          task,
+                          groupBy,
+                          group.key,
+                          target,
+                          columnsByProject,
+                        ) !== null,
+                    );
+                    const fieldChips = buildCardFieldChips(
+                      fieldSettings,
+                      fieldValuesByTask[task.id],
+                      { members },
+                    );
+                    const cardClass = [
+                      "task-card",
+                      movingTaskId === task.id ? "moving" : "",
+                      fieldGrouping ? "field-grouping" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
+                    return (
+                      <article
+                        key={task.id}
+                        className={cardClass}
+                        role="button"
+                        tabIndex={0}
+                        draggable={canEdit}
+                        onDragStart={(event) => {
+                          if (!canEdit) {
+                            event.preventDefault();
+                            return;
+                          }
+                          event.dataTransfer.effectAllowed = "move";
+                          event.dataTransfer.setData("text/plain", task.id);
+                          setDrag({ task, sourceKey: group.key });
+                        }}
+                        onDragEnd={() => {
+                          setDrag(null);
+                          setDropTargetKey(null);
+                        }}
+                        onClick={() => onOpenTask(task.id)}
+                        onKeyDown={(event) => {
+                          if (
+                            event.target === event.currentTarget &&
+                            (event.key === "Enter" || event.key === " ")
+                          ) {
+                            event.preventDefault();
+                            onOpenTask(task.id);
+                          }
+                        }}
+                      >
+                        <div className="card-top">
+                          <span className="human-id">{task.humanId}</span>
+                          {task.priority !== "none" ? (
+                            <span className={`chip priority-${task.priority}`}>
+                              {PRIORITY_LABELS[task.priority]}
+                            </span>
+                          ) : null}
+                          {task.completedAt ? <span className="chip done">выполнено</span> : null}
+                          {task.archivedAt ? <span className="chip archived">архив</span> : null}
+                        </div>
+                        <p className="card-title">{task.title}</p>
+                        {task.dueDate ||
+                        task.assignees.length > 0 ||
+                        task.tags.length > 0 ||
+                        fieldChips.length > 0 ? (
+                          <div className="card-meta">
+                            {task.dueDate ? (
+                              <span className="chip due">
+                                Срок: {formatDueDate(task.dueDate, task.dueTime)}
+                              </span>
+                            ) : null}
+                            {task.assignees.length > 0 ? (
+                              <span className="chip assignee">
+                                {task.assignees.map(nameFor).join(", ")}
+                              </span>
+                            ) : null}
+                            {task.tags.map((tag) => (
+                              <span
+                                key={tag.id}
+                                className="chip tag"
+                                style={{ borderColor: tag.color ?? undefined }}
+                              >
+                                {tag.name}
+                              </span>
+                            ))}
+                            <FieldChips chips={fieldChips} />
+                          </div>
+                        ) : null}
+                        {canEdit && moveOptions.length > 0 ? (
+                          <select
+                            className="card-move"
+                            value=""
+                            aria-label={`Переместить ${task.humanId}`}
+                            onClick={(event) => event.stopPropagation()}
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onChange={(event) => {
+                              const target = moveOptions.find(
+                                (item) => item.key === event.target.value,
+                              );
+                              if (target) {
+                                onMove(task, group, target);
+                              }
+                            }}
+                          >
+                            <option value="">Переместить…</option>
+                            {moveOptions.map((target) => (
+                              <option key={target.key} value={target.key}>
+                                {target.title}
+                              </option>
+                            ))}
+                          </select>
+                        ) : null}
+                      </article>
+                    );
+                  })}
+                  {group.tasks.length === 0 ? <p className="column-empty">Нет задач</p> : null}
+                </div>
+              </section>
+            );
+          })}
+          {renderAddColumn()}
+        </div>
       </div>
-    </div>
+
+      {renameTarget && onUpdateColumn ? (
+        <RenameColumnDialog
+          column={renameTarget}
+          busy={columnBusy}
+          onSubmit={(name) => onUpdateColumn(renameTarget.id, { name })}
+          onClose={() => setRenameTarget(null)}
+        />
+      ) : null}
+
+      {deleteTarget && onDeleteColumn ? (
+        <DeleteColumnDialog
+          column={deleteTarget.column}
+          allColumns={orderedColumns}
+          visibleTaskCount={deleteTarget.visibleTaskCount}
+          busy={columnBusy}
+          onConfirm={(moveTo) => onDeleteColumn(deleteTarget.column.id, moveTo)}
+          onClose={() => setDeleteTarget(null)}
+        />
+      ) : null}
+    </>
   );
 }

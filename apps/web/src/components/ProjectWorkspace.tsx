@@ -17,6 +17,7 @@ import {
   type BoardGroupDto,
   type BoardGroupingField,
   type ColumnDto,
+  type CreateColumnRequest,
   type ProjectDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
@@ -27,6 +28,7 @@ import {
   type TaskListResponse,
   type TaskPriority,
   type TaskSortField,
+  type UpdateColumnRequest,
   type ViewFiltersDto,
   type ViewKind,
   type ViewSortDto,
@@ -35,6 +37,7 @@ import {
 } from "@kanset/shared";
 import { api } from "../api";
 import { calendarScopeKey } from "../lib/calendar";
+import { removeDeletedColumnFromFilters } from "../lib/columns";
 import { describeApiError, errorMessage } from "../lib/errors";
 import { TASK_SORT_LABELS } from "../lib/format";
 import {
@@ -94,6 +97,7 @@ interface ProjectWorkspaceProps {
   onOpenTask: (taskId: string) => void;
   onOpenProject?: (projectId: string, options?: { readonly discardConfirmed?: boolean }) => void;
   onNotesDirtyChange?: (dirty: boolean, noteId?: string | null, draftVersion?: number) => void;
+  onColumnsChanged?: () => void;
   onProjectUpdated?: (
     project: ProjectDto,
     options?: { readonly wallpaperChecksum?: string | null },
@@ -116,6 +120,7 @@ export function ProjectWorkspace({
   onOpenTask,
   onOpenProject,
   onNotesDirtyChange,
+  onColumnsChanged,
   onProjectUpdated,
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
@@ -179,6 +184,7 @@ export function ProjectWorkspace({
   const [localRefresh, setLocalRefresh] = useState(0);
   const [actionError, setActionError] = useState<string | null>(null);
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
+  const [columnBusy, setColumnBusy] = useState(false);
   const [showNewTask, setShowNewTask] = useState(false);
   const [dialogMode, setDialogMode] = useState<"create" | "edit" | null>(null);
   const [wallpaperOpen, setWallpaperOpen] = useState(false);
@@ -911,6 +917,88 @@ export function ProjectWorkspace({
     }
   };
 
+  const refreshAfterColumnChange = useCallback(async () => {
+    const freshColumns = await api.listColumns(project.id);
+    setColumns(freshColumns);
+    setLocalRefresh((value) => value + 1);
+    onColumnsChanged?.();
+  }, [project.id, onColumnsChanged]);
+
+  const handleCreateColumn = async (input: CreateColumnRequest): Promise<void> => {
+    if (!canManageProjectBoard) {
+      return;
+    }
+    setActionError(null);
+    setColumnBusy(true);
+    try {
+      await api.createColumn(project.id, input);
+      await refreshAfterColumnChange();
+    } catch (caught) {
+      setActionError(errorMessage(caught));
+      throw caught;
+    } finally {
+      setColumnBusy(false);
+    }
+  };
+
+  const handleUpdateColumn = async (
+    columnId: string,
+    input: UpdateColumnRequest,
+  ): Promise<void> => {
+    if (!canManageProjectBoard) {
+      return;
+    }
+    setActionError(null);
+    setColumnBusy(true);
+    try {
+      await api.updateColumn(project.id, columnId, input);
+      await refreshAfterColumnChange();
+    } catch (caught) {
+      setActionError(errorMessage(caught));
+      throw caught;
+    } finally {
+      setColumnBusy(false);
+    }
+  };
+
+  const handleDeleteColumn = async (columnId: string, moveTo?: string): Promise<void> => {
+    if (!canManageProjectBoard) {
+      return;
+    }
+    setActionError(null);
+    setColumnBusy(true);
+    try {
+      await api.deleteColumn(project.id, columnId, moveTo);
+      setBoardFilters((current) => removeDeletedColumnFromFilters(current, columnId));
+      setTableFilters((current) => removeDeletedColumnFromFilters(current, columnId));
+      await refreshAfterColumnChange();
+    } catch (caught) {
+      setActionError(errorMessage(caught));
+      throw caught;
+    } finally {
+      setColumnBusy(false);
+    }
+  };
+
+  const handleReorderColumns = async (columnIds: string[]): Promise<void> => {
+    if (!canManageProjectBoard) {
+      return;
+    }
+    setActionError(null);
+    setColumnBusy(true);
+    try {
+      const updated = await api.reorderColumns(project.id, { columnIds });
+      setColumns(updated);
+      setLocalRefresh((value) => value + 1);
+      onColumnsChanged?.();
+    } catch (caught) {
+      setActionError(errorMessage(caught));
+      throw caught;
+    } finally {
+      setColumnBusy(false);
+    }
+  };
+
   const handleCreatedTask = (task: TaskDto) => {
     setShowNewTask(false);
     setLocalRefresh((value) => value + 1);
@@ -1448,6 +1536,13 @@ export function ProjectWorkspace({
           movingTaskId={movingTaskId}
           fieldSettings={fieldSettings}
           fieldValuesByTask={fieldValuesByTask}
+          columns={columns}
+          canManageColumns={canManageProjectBoard && !isMultiBoard && boardGroupBy === "status"}
+          columnBusy={columnBusy}
+          onCreateColumn={handleCreateColumn}
+          onUpdateColumn={handleUpdateColumn}
+          onDeleteColumn={handleDeleteColumn}
+          onReorderColumns={handleReorderColumns}
           onOpenTask={onOpenTask}
           onMove={(task, source, target) => {
             void handleMoveTask(task, source, target);

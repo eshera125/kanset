@@ -2,6 +2,7 @@ import {
   customFieldIdFromGroupField,
   isCustomFieldGroupField,
   makeProjectPermissionFlags,
+  PRIORITY_LABELS,
   TASK_PRIORITIES,
   type BoardDto,
   type BoardGroupDto,
@@ -25,13 +26,7 @@ import {
   type WorkspaceRole,
 } from "@kanset/shared";
 
-export const PRIORITY_LABELS: Record<TaskPriority, string> = {
-  none: "Без приоритета",
-  low: "Низкий",
-  medium: "Средний",
-  high: "Высокий",
-  urgent: "Срочный",
-};
+export { PRIORITY_LABELS };
 
 export const ARCHIVED_LABELS: Record<"active" | "archived" | "all", string> = {
   active: "Активные",
@@ -317,11 +312,11 @@ const PRIORITY_BOARD_GROUPS: readonly {
   title: string;
   color: string | null;
 }[] = [
-  { key: "urgent", title: "Urgent", color: "#e5484d" },
-  { key: "high", title: "High", color: "#f76b15" },
-  { key: "medium", title: "Medium", color: "#ffb224" },
-  { key: "low", title: "Low", color: "#30a46c" },
-  { key: "none", title: "No priority", color: null },
+  { key: "urgent", title: PRIORITY_LABELS.urgent, color: "#e5484d" },
+  { key: "high", title: PRIORITY_LABELS.high, color: "#f76b15" },
+  { key: "medium", title: PRIORITY_LABELS.medium, color: "#ffb224" },
+  { key: "low", title: PRIORITY_LABELS.low, color: "#30a46c" },
+  { key: "none", title: PRIORITY_LABELS.none, color: null },
 ];
 
 export interface BuildBoardFromTasksInput {

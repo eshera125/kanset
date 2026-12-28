@@ -328,6 +328,13 @@ describe("board grouping and move", () => {
     const defaultPriorityBoard = await getBoard(app, owner.token, project.id);
     expect(defaultPriorityBoard.groupBy).toBe("priority");
     expect(defaultPriorityBoard.boardSettings.defaultGroupField).toBe("priority");
+    expect(defaultPriorityBoard.columns.map((col) => col.title)).toEqual([
+      "Срочный",
+      "Высокий",
+      "Средний",
+      "Низкий",
+      "Без приоритета",
+    ]);
     const urgentGroup = defaultPriorityBoard.columns.find((col) => col.key === "urgent");
     const nonePriorityGroup = defaultPriorityBoard.columns.find((col) => col.key === "none");
     expect(urgentGroup?.tasks.map((task) => task.id)).toEqual([t1.id]);

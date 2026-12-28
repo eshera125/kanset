@@ -125,6 +125,7 @@ export function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [notesFocus, setNotesFocus] = useState<NoteFocusRequest | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [columnsVersion, setColumnsVersion] = useState(0);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -943,6 +944,10 @@ export function App() {
     setRefreshToken((value) => value + 1);
   };
 
+  const handleColumnsChanged = useCallback(() => {
+    setColumnsVersion((value) => value + 1);
+  }, []);
+
   const handleRetryBoot = useCallback(() => {
     setBootError(null);
     setOffline(false);
@@ -1211,6 +1216,7 @@ export function App() {
         onOpenTask={handleOpenTask}
         onOpenProject={handleSelectProject}
         onNotesDirtyChange={handleNotesDirtyChange}
+        onColumnsChanged={handleColumnsChanged}
         onProjectUpdated={handleProjectUpdated}
       />
     );
@@ -1358,6 +1364,7 @@ export function App() {
           key={selectedTaskId}
           taskId={selectedTaskId}
           userId={user.id}
+          columnsVersion={columnsVersion}
           guardRef={taskPanelGuardRef}
           onClose={() => setSelectedTaskId(null)}
           onChanged={handleTaskChanged}

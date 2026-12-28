@@ -306,6 +306,14 @@ export const TASK_LABEL_COLOR_MAX_LENGTH = 32;
 
 export const TASK_PRIORITIES = ["none", "low", "medium", "high", "urgent"] as const;
 
+export const PRIORITY_LABELS: Record<TaskPriority, string> = {
+  none: "Без приоритета",
+  low: "Низкий",
+  medium: "Средний",
+  high: "Высокий",
+  urgent: "Срочный",
+};
+
 export type TaskTitleError = "title_required" | "title_too_long";
 
 export type TaskTitleValidationResult =
