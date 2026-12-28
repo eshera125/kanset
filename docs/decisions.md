@@ -1619,3 +1619,14 @@ configured through environment variables; no payment SDK or price is built in. S
 and wallpaper storage checks run inside write transactions. Canceled and suspended
 subscriptions block these writes while preserving reads and personal E2EE. Self-hosted
 remains unlimited and has no feature gates. No payment credentials are stored in SQLite.
+
+## D52: Phase 4.3c — REST request origin protection
+
+Unsafe REST requests check a supplied Origin against the public Host, including its port,
+before route handling. This supports TLS termination without trusting forwarded headers.
+Requests without Origin remain available to non-browser clients, but Fetch Metadata identifying
+another site or sibling origin is rejected. Bearer-only requests without a session cookie are
+exempt except on login and registration; cookie authentication takes precedence over Bearer.
+The Bearer-only MCP protocol endpoint retains its own Origin policy. The reverse proxy must
+validate and preserve the public Host and prevent direct access to the backend. The check is
+host-based, so HTTPS enforcement and secure cookies remain deployment responsibilities.

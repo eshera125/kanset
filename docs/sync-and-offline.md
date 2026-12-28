@@ -82,3 +82,14 @@ resolution. UI can surface a conflict indicator for scalar conflicts when needed
   explicit admin action and must be audited.
 - Personal workspace data can be restored from encrypted backups or from another
   unlocked device; the server cannot decrypt it.
+
+## Convergence and load tests
+
+The server sync integration suite covers offline Yjs edits from multiple clients,
+REST changes, reconnect, SQLite materialization and `rebuildAll`. Its smoke scenario
+sends 100 edits across ten task documents and checks the SHA-256 of persisted
+snapshots. It is a bounded regression check, not a throughput benchmark. The web
+sync suite checks multiple IndexedDB edits survive a client restart and reconnect.
+
+Run `npx vitest run apps/server/src/sync/sync.test.ts` and
+`npx vitest run apps/web/src/sync/sync.test.ts` in the test environment.

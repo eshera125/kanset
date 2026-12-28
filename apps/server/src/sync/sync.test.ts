@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -448,6 +449,324 @@ const waitFor = async <T>(check: () => T | undefined | false | null): Promise<T>
 };
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe("sync convergence under reconnect and load", () => {
+  it("merges offline clients with REST and rebuilds the same task read model", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "convergence@example.com");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Convergence",
+      prefix: "CONV",
+    });
+    const task = await createTask(context.app, owner.token, project.id, { title: "Initial" });
+    const otherTask = await createTask(context.app, owner.token, project.id, { title: "Other" });
+    const name = `task:${task.id}`;
+    const clients = await Promise.all(
+      Array.from({ length: 3 }, () => connect(context, owner.token, name)),
+    );
+    const [first, second, third] = clients;
+    if (!first || !second || !third) {
+      throw new Error("missing clients");
+    }
+    const otherClients = await Promise.all(
+      Array.from({ length: 3 }, () => connect(context, owner.token, `task:${otherTask.id}`)),
+    );
+    const [otherFirst, otherSecond, otherThird] = otherClients;
+    if (!otherFirst || !otherSecond || !otherThird) {
+      throw new Error("missing clients");
+    }
+    for (const client of [second, third, otherSecond, otherThird]) {
+      const disconnected = waitForDisconnect(client.provider);
+      client.socket.disconnect();
+      await disconnected;
+    }
+
+    const offlineState = Y.encodeStateVector(second.doc);
+    const thirdOfflineState = Y.encodeStateVector(third.doc);
+    second.doc.getMap("fields").set("description", "Offline description");
+    const comment = new Y.Map<unknown>();
+    comment.set("id", "convergence-comment");
+    comment.set("authorId", owner.id);
+    comment.set("body", "Offline comment");
+    comment.set("mentions", []);
+    comment.set("createdAt", context.clock.current.toISOString());
+    comment.set("editedAt", null);
+    second.doc.getArray("comments").push([comment]);
+    const offlineUpdate = Y.encodeStateAsUpdate(second.doc, offlineState);
+    const checklist = new Y.Map<unknown>();
+    checklist.set("id", "convergence-checklist");
+    checklist.set("title", "Offline checklist");
+    checklist.set("position", 0);
+    const items = new Y.Array<Y.Map<unknown>>();
+    const item = new Y.Map<unknown>();
+    item.set("id", "convergence-item");
+    item.set("title", "Offline item");
+    item.set("done", false);
+    item.set("position", 0);
+    items.push([item]);
+    checklist.set("items", items);
+    third.doc.getArray("checklists").push([checklist]);
+    third.doc.getMap("fields").set("priority", "high");
+    const replay = Y.mergeUpdates([
+      offlineUpdate,
+      Y.encodeStateAsUpdate(third.doc, thirdOfflineState),
+    ]);
+    otherSecond.doc.getMap("fields").set("description", "Other offline description");
+    otherThird.doc.getMap("fields").set("priority", "high");
+    otherFirst.doc.getMap("fields").set("title", "Other online title");
+    first.doc.getMap("fields").set("title", "Online title");
+    const response = await context.app.request(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ dueDate: "2026-04-01" }),
+    });
+    expect(response.status).toBe(200);
+    for (const client of [second, third, otherSecond, otherThird]) {
+      await client.socket.connect();
+    }
+    await waitFor(() =>
+      clients.every(
+        ({ doc }) =>
+          doc.getMap("fields").get("title") === "Online title" &&
+          doc.getMap("fields").get("description") === "Offline description" &&
+          doc.getMap("fields").get("priority") === "high" &&
+          doc.getMap("fields").get("dueDate") === "2026-04-01" &&
+          doc.getArray("comments").length === 1 &&
+          doc.getArray("checklists").length === 1,
+      ),
+    );
+    await waitFor(() =>
+      otherClients.every(
+        ({ doc }) =>
+          doc.getMap("fields").get("title") === "Other online title" &&
+          doc.getMap("fields").get("description") === "Other offline description" &&
+          doc.getMap("fields").get("priority") === "high",
+      ),
+    );
+    // Send the same offline update twice over WS after it has already been merged.
+    await waitFor(() => !first.provider.hasUnsyncedChanges);
+    first.provider.documentUpdateHandler(replay, null);
+    first.provider.documentUpdateHandler(replay, null);
+    await waitFor(() => !first.provider.hasUnsyncedChanges);
+    first.doc.getMap("fields").set("title", "Post-replay title");
+    await waitFor(() => {
+      const row = context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+        { title: string } | undefined;
+      return row?.title === "Post-replay title";
+    });
+    await waitFor(() =>
+      clients.every(({ doc }) => doc.getMap("fields").get("title") === "Post-replay title"),
+    );
+    expect(first.doc.getMap("fields").toJSON()).toMatchObject({
+      projectId: project.id,
+      humanId: task.humanId,
+      createdBy: owner.id,
+      title: "Post-replay title",
+      description: "Offline description",
+      priority: "high",
+      dueDate: "2026-04-01",
+    });
+    expect(first.doc.getArray("comments").toJSON()).toMatchObject([
+      {
+        id: "convergence-comment",
+        authorId: owner.id,
+        body: "Offline comment",
+        mentions: [],
+        createdAt: context.clock.current.toISOString(),
+        editedAt: null,
+      },
+    ]);
+    expect(first.doc.getArray("checklists").toJSON()).toMatchObject([
+      {
+        id: "convergence-checklist",
+        title: "Offline checklist",
+        position: 0,
+        items: [
+          {
+            id: "convergence-item",
+            title: "Offline item",
+            done: false,
+            position: 0,
+          },
+        ],
+      },
+    ]);
+    for (const client of clients) {
+      expect(client.doc.getMap("fields").toJSON()).toEqual(first.doc.getMap("fields").toJSON());
+      expect(client.doc.getArray("comments").toJSON()).toEqual(
+        first.doc.getArray("comments").toJSON(),
+      );
+      expect(client.doc.getArray("checklists").toJSON()).toEqual(
+        first.doc.getArray("checklists").toJSON(),
+      );
+    }
+    expect(otherFirst.doc.getMap("fields").toJSON()).toMatchObject({
+      projectId: project.id,
+      humanId: otherTask.humanId,
+      createdBy: owner.id,
+      title: "Other online title",
+      description: "Other offline description",
+      priority: "high",
+    });
+    for (const client of otherClients) {
+      expect(client.doc.getMap("fields").toJSON()).toEqual(
+        otherFirst.doc.getMap("fields").toJSON(),
+      );
+    }
+    const snapshot = (): unknown[] => [
+      context.db
+        .prepare(
+          "SELECT project_id, human_id, created_by, title, description, priority, due_date FROM tasks WHERE id = ?",
+        )
+        .get(task.id),
+      context.db
+        .prepare(
+          "SELECT id, author_id, body, mentions, created_at, edited_at FROM comments WHERE task_id = ?",
+        )
+        .all(task.id),
+      context.db
+        .prepare("SELECT id, title, position FROM checklists WHERE task_id = ?")
+        .all(task.id),
+      context.db
+        .prepare(
+          "SELECT id, checklist_id, title, done, position FROM checklist_items WHERE task_id = ?",
+        )
+        .all(task.id),
+      context.db
+        .prepare(
+          "SELECT project_id, human_id, created_by, title, description, priority FROM tasks WHERE id = ?",
+        )
+        .get(otherTask.id),
+    ];
+    await waitFor(() => {
+      const row = context.db
+        .prepare("SELECT description, priority, due_date FROM tasks WHERE id = ?")
+        .get(task.id) as { description: string; priority: string; due_date: string } | undefined;
+      const otherRow = context.db
+        .prepare("SELECT title, description, priority FROM tasks WHERE id = ?")
+        .get(otherTask.id) as { title: string; description: string; priority: string } | undefined;
+      return (
+        row?.description === "Offline description" &&
+        row.priority === "high" &&
+        row.due_date === "2026-04-01" &&
+        otherRow?.title === "Other online title" &&
+        otherRow.description === "Other offline description" &&
+        otherRow.priority === "high" &&
+        context.db.prepare("SELECT id FROM comments WHERE id = ?").get("convergence-comment") &&
+        context.db.prepare("SELECT id FROM checklists WHERE id = ?").get("convergence-checklist") &&
+        context.db.prepare("SELECT id FROM checklist_items WHERE id = ?").get("convergence-item")
+      );
+    });
+    const before = snapshot();
+    expect(before).toEqual([
+      {
+        project_id: project.id,
+        human_id: task.humanId,
+        created_by: owner.id,
+        title: "Post-replay title",
+        description: "Offline description",
+        priority: "high",
+        due_date: "2026-04-01",
+      },
+      [
+        {
+          id: "convergence-comment",
+          author_id: owner.id,
+          body: "Offline comment",
+          mentions: "[]",
+          created_at: context.clock.current.toISOString(),
+          edited_at: null,
+        },
+      ],
+      [{ id: "convergence-checklist", title: "Offline checklist", position: 0 }],
+      [
+        {
+          id: "convergence-item",
+          checklist_id: "convergence-checklist",
+          title: "Offline item",
+          done: 0,
+          position: 0,
+        },
+      ],
+      {
+        project_id: project.id,
+        human_id: otherTask.humanId,
+        created_by: owner.id,
+        title: "Other online title",
+        description: "Other offline description",
+        priority: "high",
+      },
+    ]);
+    for (const taskId of [task.id, otherTask.id]) {
+      expect(
+        context.db
+          .prepare("SELECT 1 AS ok FROM yjs_documents WHERE document_name = ?")
+          .get(`task:${taskId}`),
+      ).toBeDefined();
+    }
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(rebuilt.applied).toBeGreaterThanOrEqual(2);
+    expect(snapshot()).toEqual(before);
+  }, 20000);
+
+  it("materializes 100 edits across ten connected task documents with valid checksums", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "load@example.com");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Load",
+      prefix: "LOAD",
+    });
+    const tasks: TaskDto[] = [];
+    for (let index = 0; index < 10; index += 1) {
+      tasks.push(
+        await createTask(context.app, owner.token, project.id, { title: `Task ${index}` }),
+      );
+    }
+    const clients = await Promise.all(
+      tasks.map((task) => connect(context, owner.token, `task:${task.id}`)),
+    );
+    for (const [index, client] of clients.entries()) {
+      for (let edit = 0; edit < 10; edit += 1) {
+        client.doc.getMap("fields").set("title", `Task ${index} edit ${edit}`);
+      }
+    }
+    await waitFor(() =>
+      tasks.every((task, index) => {
+        const row = context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as
+          { title: string } | undefined;
+        return row?.title === `Task ${index} edit 9`;
+      }),
+    );
+    for (const [index, task] of tasks.entries()) {
+      const row = context.db
+        .prepare("SELECT state, checksum FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${task.id}`) as { state: Uint8Array; checksum: string } | undefined;
+      expect(row).toBeDefined();
+      if (!row) {
+        throw new Error("missing snapshot");
+      }
+      expect(row.checksum).toBe(createHash("sha256").update(row.state).digest("hex"));
+      const snapshot = new Y.Doc();
+      try {
+        Y.applyUpdate(snapshot, row.state);
+        expect(snapshot.getMap("fields").get("title")).toBe(`Task ${index} edit 9`);
+      } finally {
+        snapshot.destroy();
+      }
+    }
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(rebuilt.applied).toBeGreaterThanOrEqual(tasks.length);
+    for (const [index, task] of tasks.entries()) {
+      expect(context.db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id)).toEqual({
+        title: `Task ${index} edit 9`,
+      });
+    }
+  }, 20000);
+});
 
 describe("sync gateway authentication and ACL", () => {
   it("syncs documents and rejects bad or foreign sessions", async () => {
