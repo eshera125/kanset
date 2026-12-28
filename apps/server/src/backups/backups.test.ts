@@ -58,6 +58,30 @@ class MockDrive implements BackupDrive {
 }
 
 describe("encrypted remote backups", () => {
+  it.each(["canceled", "suspended"])("runs backups when subscription is %s", async (status) => {
+    const dir = temp();
+    const db = openDatabase(join(dir, "live.db"));
+    runMigrations(db);
+    db.prepare(
+      "INSERT INTO instance_entitlements " +
+        "(id, plan_id, billing_cycle, status, provider, updated_at) VALUES (1, ?, ?, ?, ?, ?)",
+    ).run("team", "monthly", status, "static_cloud", "2026-01-01T00:00:00.000Z");
+    mkdirSync(join(dir, "attachments"));
+    mkdirSync(join(dir, "wallpapers"));
+    const drive = new MockDrive();
+    const service = new BackupService({
+      db,
+      drive,
+      attachments: join(dir, "attachments"),
+      wallpapers: join(dir, "wallpapers"),
+      passphrase: "phrase",
+      retention: 1,
+    });
+    await service.run();
+    expect(drive.files).toHaveLength(1);
+    db.close();
+  });
+
   it("marks an expired lease as failed when its owner encounters an error", async () => {
     const dir = temp();
     const db = openDatabase(join(dir, "live.db"));

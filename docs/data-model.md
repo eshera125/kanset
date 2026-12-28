@@ -127,3 +127,7 @@ not stored in SQLite. Retention is applied only after a successful Drive upload.
 Migration v23 records the configured backup volume paths to detect missing or changed
 volumes on subsequent starts. Migration v24 adds the backup lease owner and expiry for
 interrupted-job recovery.
+
+Phase 4.2 migration v26 adds the single-row `instance_entitlements` table. It records
+plan, monthly cycle, subscription status, optional seat and storage limits, period end,
+provider, external subscription ID and update time. Payment credentials are never stored.

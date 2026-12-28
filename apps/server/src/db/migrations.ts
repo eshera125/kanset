@@ -2351,4 +2351,22 @@ export const migrations: readonly Migration[] = [
         ON reseed_operations (workspace_id, created_at DESC, operation_id DESC);
     `,
   },
+  {
+    version: 26,
+    name: "instance_entitlements",
+    sql: `
+      CREATE TABLE instance_entitlements (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        plan_id TEXT NOT NULL,
+        billing_cycle TEXT NOT NULL CHECK (billing_cycle IN ('monthly')),
+        status TEXT NOT NULL CHECK (status IN ('active', 'trialing', 'past_due', 'canceled', 'suspended')),
+        seat_limit INTEGER CHECK (seat_limit IS NULL OR seat_limit >= 1),
+        storage_limit_bytes INTEGER CHECK (storage_limit_bytes IS NULL OR storage_limit_bytes >= 0),
+        current_period_end TEXT,
+        provider TEXT NOT NULL,
+        external_subscription_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];

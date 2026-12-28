@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { createApp } from "./app";
-import { loadEditionConfig, loadMapsConfig, loadMcpConfig, loadServerConfig } from "./config";
+import {
+  loadCloudEntitlements,
+  loadEditionConfig,
+  loadMapsConfig,
+  loadMcpConfig,
+  loadServerConfig,
+} from "./config";
 import { openDatabase, runMigrations } from "./db";
 
 const defaultMaps = {
@@ -24,6 +30,36 @@ const defaultMcp = {
 };
 
 describe("server config", () => {
+  it("validates cloud entitlements and ignores them for self-hosted instances", () => {
+    expect(
+      loadCloudEntitlements({
+        KANSET_CLOUD_PLAN_ID: "team",
+        KANSET_CLOUD_SEAT_LIMIT: "5",
+        KANSET_CLOUD_STORAGE_LIMIT_BYTES: "0",
+        KANSET_CLOUD_SUBSCRIPTION_STATUS: "trialing",
+        KANSET_CLOUD_PERIOD_END: "2027-01-01T00:00:00Z",
+      }),
+    ).toEqual({
+      planId: "team",
+      billingCycle: "monthly",
+      status: "trialing",
+      seatLimit: 5,
+      storageLimitBytes: 0,
+      currentPeriodEnd: "2027-01-01T00:00:00Z",
+    });
+    for (const env of [
+      { KANSET_CLOUD_SEAT_LIMIT: "0" },
+      { KANSET_CLOUD_STORAGE_LIMIT_BYTES: "1.5" },
+      { KANSET_CLOUD_SUBSCRIPTION_STATUS: "expired" },
+      { KANSET_CLOUD_PERIOD_END: "2026-02-30T00:00:00Z" },
+    ]) {
+      expect(() => loadCloudEntitlements(env)).toThrow();
+      expect(() => loadServerConfig(env)).not.toThrow();
+      expect(() =>
+        loadServerConfig({ ...env, KANSET_EDITION: "cloud", KANSET_TENANT_ID: "acme" }),
+      ).not.toThrow();
+    }
+  });
   it("uses defaults when env is empty", () => {
     const config = loadServerConfig({});
     expect(config.port).toBe(3000);

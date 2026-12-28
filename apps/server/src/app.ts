@@ -5,16 +5,23 @@ import { AuthService, registerAuthRoutes } from "./auth";
 import { AutomationsService, registerAutomationRoutes } from "./automations";
 import { CalendarService, registerCalendarRoutes, type CalendarFetchOptions } from "./calendar";
 import {
+  loadCloudEntitlements,
   loadEditionConfig,
   loadMapsConfig,
   loadMcpConfig,
   loadWallpapersDir,
   loadWebDistDir,
+  TENANT_ID_PATTERN,
   type MapsConfig,
   type McpConfig,
   type ServerEdition,
 } from "./config";
 import { E2eeService, registerE2eeRoutes } from "./e2ee";
+import {
+  EntitlementsService,
+  registerEntitlementsRoutes,
+  StaticCloudBillingProvider,
+} from "./entitlements";
 import { FieldsService, registerFieldRoutes } from "./fields";
 import { McpService, registerMcpRoutes } from "./mcp";
 import { NotesService, registerNoteRoutes } from "./notes";
@@ -50,15 +57,58 @@ export interface CreateAppOptions {
   readonly webDistDir?: string | null;
   readonly edition?: ServerEdition;
   readonly tenantId?: string | null;
+  readonly entitlements?: EntitlementsService;
 }
 
 export const createApp = (options: CreateAppOptions = {}): Hono => {
   const app = new Hono();
+  const editionConfig =
+    options.edition === undefined || (options.edition === "cloud" && options.tenantId === undefined)
+      ? loadEditionConfig(process.env)
+      : null;
+  const edition = options.edition ?? editionConfig!.edition;
+  const tenantId =
+    options.tenantId !== undefined ? options.tenantId : (editionConfig?.tenantId ?? null);
+  if (
+    (tenantId !== null && (typeof tenantId !== "string" || !TENANT_ID_PATTERN.test(tenantId))) ||
+    (edition === "cloud" && tenantId === null)
+  ) {
+    throw new Error("Invalid KANSET_TENANT_ID: must be valid and is required for cloud");
+  }
+  if (options.entitlements && !options.entitlements.matchesContext(options.db, edition, tenantId)) {
+    throw new Error("Entitlements service does not match app context");
+  }
+  const entitlements =
+    options.entitlements ??
+    (options.db ? new EntitlementsService(options.db, edition, tenantId, options.now) : null);
+  let initialization: Promise<void> | undefined;
+  const initializeEntitlements = async (): Promise<void> => {
+    if (options.entitlements || !options.db || !entitlements || edition !== "cloud") return;
+    if (!initialization) {
+      initialization = (async () => {
+        const provider = new StaticCloudBillingProvider(loadCloudEntitlements(process.env));
+        await entitlements.syncFromProvider(provider);
+      })().catch((error: unknown) => {
+        initialization = undefined;
+        throw error;
+      });
+    }
+    await initialization;
+  };
+  app.use("/api/auth/register", async (c, next) => {
+    if (c.req.method === "POST") await initializeEntitlements();
+    await next();
+  });
+  app.use("/api/projects/:projectId/wallpaper", async (c, next) => {
+    if (c.req.method === "POST") await initializeEntitlements();
+    await next();
+  });
   const service = options.db
     ? new AuthService({
         db: options.db,
         now: options.now,
         revoker: options.syncAccessRevoker,
+        entitlements: entitlements ?? undefined,
       })
     : null;
   const workspaceService = options.db
@@ -75,6 +125,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         now: options.now,
         revoker: options.syncAccessRevoker,
         wallpapersDir: options.wallpapersDir ?? loadWallpapersDir(process.env),
+        entitlements: entitlements ?? undefined,
       })
     : null;
   const notificationsService = options.db
@@ -185,26 +236,6 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         })
       : null;
 
-  const resolveEdition = (): { edition: ServerEdition; tenantId: string | null } => {
-    if (options.edition === undefined && options.tenantId === undefined) {
-      return loadEditionConfig(process.env);
-    }
-    if (options.edition === undefined) {
-      return {
-        edition: loadEditionConfig(process.env).edition,
-        tenantId: options.tenantId ?? null,
-      };
-    }
-    if (options.tenantId !== undefined) {
-      return { edition: options.edition, tenantId: options.tenantId };
-    }
-    if (options.edition === "self_hosted") {
-      return { edition: "self_hosted", tenantId: null };
-    }
-    return { edition: "cloud", tenantId: loadEditionConfig(process.env).tenantId };
-  };
-  const { edition, tenantId } = resolveEdition();
-
   app.get("/api/health", (c) => {
     const body: HealthResponse = {
       name: APP_NAME,
@@ -230,6 +261,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
     service,
     secureCookies: options.secureCookies ?? process.env.NODE_ENV === "production",
   });
+  registerEntitlementsRoutes(app, service, entitlements, initializeEntitlements);
   registerWorkspaceRoutes(app, { authService: service, workspaceService });
   registerE2eeRoutes(app, { authService: service, e2eeService });
   registerReseedRoutes(app, {
