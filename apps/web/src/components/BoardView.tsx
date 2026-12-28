@@ -637,6 +637,13 @@ export function BoardView({
                           setDropTargetKey(null);
                         }}
                       >
+                        <button
+                          type="button"
+                          className="card-title"
+                          onClick={() => onOpenTask(task.id)}
+                        >
+                          {task.title}
+                        </button>
                         <div className="card-top">
                           <span className="human-id">{task.humanId}</span>
                           {task.priority !== "none" ? (
@@ -664,13 +671,6 @@ export function BoardView({
                             </DetailsMenu>
                           ) : null}
                         </div>
-                        <button
-                          type="button"
-                          className="card-title"
-                          onClick={() => onOpenTask(task.id)}
-                        >
-                          {task.title}
-                        </button>
                         {task.dueDate ||
                         task.assignees.length > 0 ||
                         task.tags.length > 0 ||

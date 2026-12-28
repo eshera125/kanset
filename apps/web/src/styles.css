@@ -571,7 +571,7 @@ ul {
 .badge {
   padding: 2px 6px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 11px;
   border: 1px solid var(--border);
   color: var(--muted);
 }
@@ -849,7 +849,7 @@ ul {
 
 .view-kind,
 .pin-mark {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
 }
 
@@ -1199,7 +1199,6 @@ ul {
   border: 1px solid var(--border);
   background: var(--bg-card);
   box-shadow: 0 4px 14px rgba(2, 6, 23, 0.18);
-  cursor: pointer;
 }
 
 .task-card:hover {
@@ -1212,6 +1211,7 @@ ul {
 }
 
 .card-top {
+  order: -1;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -1252,7 +1252,7 @@ ul {
   padding: 2px 7px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-soft);
   white-space: nowrap;
 }
@@ -2009,7 +2009,7 @@ tbody tr:last-child td {
   padding: 1px 7px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
   white-space: nowrap;
 }
@@ -2566,7 +2566,7 @@ tbody tr:last-child td {
 .calendar-task-project {
   min-width: 0;
   max-width: 100%;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -2737,7 +2737,7 @@ tbody tr:last-child td {
   border-radius: 999px;
   border: 1px solid rgba(251, 191, 36, 0.4);
   color: var(--warning);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .note-card-excerpt {
@@ -3140,7 +3140,7 @@ tbody tr:last-child td {
 
   .calendar-task {
     padding: 3px 4px;
-    font-size: 10px;
+    font-size: 11px;
   }
 
   .calendar-month-label {
@@ -3538,7 +3538,7 @@ button.places-map-tile:not(:disabled):hover {
   border: 1px solid var(--border);
   background: rgba(148, 163, 184, 0.12);
   color: var(--text-soft);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.4;
 }
 
@@ -3876,7 +3876,7 @@ button.places-map-tile:not(:disabled):hover {
   border-radius: 999px;
   background: var(--danger);
   color: #fff;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 18px;
   text-align: center;
@@ -4044,7 +4044,7 @@ button.places-map-tile:not(:disabled):hover {
 
 .notification-kind-chip {
   padding: 1px 6px;
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .notification-time {
@@ -4241,11 +4241,181 @@ button.places-map-tile:not(:disabled):hover {
   padding-left: calc(20px + env(safe-area-inset-left));
 }
 
+.multi-select-field {
+  display: grid;
+  gap: 6px;
+}
+
+.multi-select-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+
+.multi-select-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.multi-select-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding-right: 2px;
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.multi-select-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.multi-select-chip-remove {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+}
+
+.multi-select-chip-remove:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.16);
+  color: var(--danger);
+}
+
+.multi-select-add {
+  white-space: nowrap;
+}
+
+.multi-select-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(2, 6, 23, 0.36);
+}
+
+.multi-select-dialog {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  gap: 10px;
+  width: min(360px, 100%);
+  max-height: min(72dvh, 480px);
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card-strong);
+  box-shadow: var(--shadow);
+}
+
+.multi-select-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.multi-select-header h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.multi-select-search {
+  width: 100%;
+  min-width: 0;
+}
+
+.multi-select-list {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-height: 44px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.multi-select-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.multi-select-option:hover {
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.multi-select-color-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.multi-select-option-text {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+}
+
+.multi-select-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.multi-select-option-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.multi-select-empty {
+  margin: 0;
+  padding: 10px 6px;
+  text-align: center;
+}
+
+.multi-select-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.multi-select-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
+summary:focus-visible,
 .sidebar-item:focus-visible,
 .task-card:focus-visible {
   outline: 2px solid var(--accent);
@@ -4261,10 +4431,152 @@ textarea:focus-visible,
 
 @media (max-width: 900px) {
   .mobile-topbar {
-    padding-top: calc(10px + env(safe-area-inset-top));
+    padding-top: calc(4px + env(safe-area-inset-top));
     padding-right: calc(14px + env(safe-area-inset-right));
-    padding-bottom: 10px;
+    padding-bottom: 4px;
     padding-left: calc(14px + env(safe-area-inset-left));
+  }
+
+  .icon-button,
+  .order-buttons .icon-button,
+  .column-menu-trigger {
+    width: auto;
+    height: auto;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .column-drag-handle {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .column-color-swatch {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+  }
+
+  .column-color-clear {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .primary,
+  .ghost,
+  .danger,
+  .small-button,
+  .primary.small,
+  .ghost.small,
+  .danger.small,
+  .sidebar-create-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .sidebar-item,
+  .theme-option {
+    min-height: 44px;
+  }
+
+  .tab {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 6px 10px;
+  }
+
+  .view-apply {
+    min-height: 44px;
+  }
+
+  .view-delete {
+    display: inline-grid;
+    place-items: center;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+  }
+
+  .toolbar-menu summary,
+  .project-actions-menu summary {
+    display: inline-grid;
+    place-items: center;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 10px;
+  }
+
+  .project-actions-menu summary {
+    padding: 0;
+  }
+
+  .card-menu {
+    margin: -8px -8px -8px auto;
+  }
+
+  .card-menu summary {
+    display: inline-grid;
+    place-items: center;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .card-menu-options {
+    top: 100%;
+  }
+
+  .card-title {
+    min-height: 44px;
+    padding: 6px 0;
+  }
+
+  .card-menu-options button,
+  .column-menu-item,
+  .task-more-item,
+  .accordion-trigger,
+  .active-filter-chips .chip {
+    min-height: 44px;
+  }
+
+  .toolbar select,
+  .table-toolbar select,
+  .task-panel select,
+  .task-panel input:not([type="checkbox"]):not([type="radio"]),
+  .compact-form input,
+  .board-add-column-form input,
+  .multi-select-search {
+    min-height: 44px;
+  }
+
+  .checkbox {
+    min-height: 44px;
+    align-items: center;
+  }
+
+  .multi-select-chip {
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+
+  .multi-select-chip-remove {
+    width: 44px;
+    height: 44px;
+  }
+
+  .multi-select-overlay {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .multi-select-dialog {
+    width: 100%;
+    max-height: 85dvh;
+    border-radius: var(--radius) var(--radius) 0 0;
+    padding-bottom: max(16px, env(safe-area-inset-bottom));
+  }
+
+  .multi-select-option {
+    min-height: 44px;
   }
 
   .sidebar {

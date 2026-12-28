@@ -63,6 +63,7 @@ import {
 import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/view-utils";
 import { FieldChips } from "./FieldChips";
+import { MultiSelectPicker } from "./MultiSelectPicker";
 import { PlaceLocationPicker } from "./PlaceLocationPicker";
 
 export interface TaskPanelGuardHandle {
@@ -777,7 +778,25 @@ export function TaskPanel({
     () => new Map(columns.map((column) => [column.id, column.name])),
     [columns],
   );
-  const nameForUser = (id: string): string => memberNames.get(id) ?? id;
+  const nameForUser = useCallback((id: string): string => memberNames.get(id) ?? id, [memberNames]);
+  const assigneeOptions = useMemo(
+    () =>
+      members.map((member) => ({
+        id: member.userId,
+        label: member.displayName,
+        meta: member.email,
+      })),
+    [members],
+  );
+  const tagOptions = useMemo(
+    () =>
+      tags.map((tag) => ({
+        id: tag.id,
+        label: tag.name,
+        color: tag.color,
+      })),
+    [tags],
+  );
   const descendants = useMemo(
     () => (task ? collectDescendantIds(projectTasks, task.id) : new Set<string>()),
     [projectTasks, task],
@@ -2142,48 +2161,31 @@ export function TaskPanel({
                   </select>
                 </label>
               </div>
-              <label className="field">
-                <span>Назначенные</span>
-                <select
-                  multiple
-                  size={Math.min(Math.max(members.length, 2), 6)}
-                  value={draft.assignees}
-                  onChange={(event) =>
-                    patchDraft({
-                      assignees: Array.from(event.target.selectedOptions).map(
-                        (option) => option.value,
-                      ),
-                    })
-                  }
-                >
-                  {members.map((member) => (
-                    <option key={member.userId} value={member.userId}>
-                      {member.displayName}
-                    </option>
-                  ))}
-                </select>
-                <span className="muted small">Удерживайте Ctrl/Cmd для выбора нескольких.</span>
-              </label>
-              <label className="field">
-                <span>Теги</span>
-                <select
-                  multiple
-                  size={Math.min(Math.max(tags.length, 2), 6)}
-                  value={draft.tagIds}
-                  onChange={(event) => {
-                    const tagIds = Array.from(event.target.selectedOptions).map(
-                      (option) => option.value,
-                    );
-                    patchDraft({ tagIds });
-                  }}
-                >
-                  {tags.map((tag) => (
-                    <option key={tag.id} value={tag.id}>
-                      {tag.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <MultiSelectPicker
+                label="Назначенные"
+                dialogTitle="Назначенные"
+                addAriaLabel="Добавить назначенного"
+                searchPlaceholder="Поиск участника…"
+                searchAriaLabel="Поиск участника"
+                emptyLabel="Участников пока нет."
+                options={assigneeOptions}
+                selected={draft.assignees}
+                disabled={!canEdit || busy}
+                fallbackLabel={nameForUser}
+                onChange={(assignees) => patchDraft({ assignees })}
+              />
+              <MultiSelectPicker
+                label="Теги"
+                dialogTitle="Теги"
+                addAriaLabel="Добавить тег"
+                searchPlaceholder="Поиск тега…"
+                searchAriaLabel="Поиск тега"
+                emptyLabel="Тегов пока нет."
+                options={tagOptions}
+                selected={draft.tagIds}
+                disabled={!canEdit || busy}
+                onChange={(tagIds) => patchDraft({ tagIds })}
+              />
             </fieldset>
             <section className="panel-section accordion-section">
               <button
