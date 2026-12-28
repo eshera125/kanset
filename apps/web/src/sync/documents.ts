@@ -1,4 +1,4 @@
-export type SyncDocumentKind = "workspace" | "project" | "task" | "view";
+export type SyncDocumentKind = "workspace" | "project" | "task" | "note" | "view";
 
 export interface ParsedSyncDocumentName {
   readonly kind: SyncDocumentKind;
@@ -6,7 +6,7 @@ export interface ParsedSyncDocumentName {
   readonly name: string;
 }
 
-const SYNC_DOCUMENT_NAME_PATTERN = /^(workspace|project|task|view):([^\s:]+)$/;
+const SYNC_DOCUMENT_NAME_PATTERN = /^(workspace|project|task|note|view):([^\s:]+)$/;
 
 export const syncDocumentName = (kind: SyncDocumentKind, id: string): string => `${kind}:${id}`;
 
@@ -17,6 +17,8 @@ export const projectDocumentName = (projectId: string): string =>
   syncDocumentName("project", projectId);
 
 export const taskDocumentName = (taskId: string): string => syncDocumentName("task", taskId);
+
+export const noteDocumentName = (noteId: string): string => syncDocumentName("note", noteId);
 
 export const viewDocumentName = (viewId: string): string => syncDocumentName("view", viewId);
 

@@ -1102,3 +1102,70 @@ describe("team workspace client re-seed", () => {
     expect(env.revoker.revokeWorkspace).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("personal E2EE re-seed relay", () => {
+  it("restores ciphertext on a fresh server and rejects team re-seed", async () => {
+    const env = createTestEnv();
+    const owner = await registerUser(env.app, "personal-reseed@example.com", "Owner");
+    const base64 = (length: number, byte: number): string =>
+      Buffer.alloc(length, byte).toString("base64");
+    const iv = base64(12, 1);
+    const key = base64(48, 2);
+    const salt = base64(16, 3);
+    const params = { algorithm: "PBKDF2-SHA256", iterations: 210_000 };
+    const headers = { authorization: `Bearer ${owner.token}`, "content-type": "application/json" };
+    const keyResponse = await env.app.request("/api/me/e2ee/key", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        keyVersion: 1,
+        wrappedAccountKey: key,
+        passphraseSalt: salt,
+        passphraseParams: params,
+        passphraseIv: iv,
+        wrappedRecoveryKey: key,
+        recoverySalt: salt,
+        recoveryParams: params,
+        recoveryIv: iv,
+      }),
+    });
+    expect(keyResponse.status).toBe(201);
+    const path = `/api/workspaces/${owner.personalWorkspaceId}/e2ee/documents/task%3At`;
+    const ciphertext = base64(32, 4);
+    const snapshot = base64(32, 5);
+    const updateResponse = await env.app.request(`${path}/updates`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ deviceId: "device-1", keyVersion: 1, ciphertext, iv }),
+    });
+    expect(updateResponse.status).toBe(201);
+    const update = (await updateResponse.json()) as { update: { seq: number } };
+    expect(update.update.seq).toBeGreaterThan(0);
+    const snapshotResponse = await env.app.request(`${path}/snapshot`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ keyVersion: 1, ciphertext: snapshot, iv, coveredSeq: 0 }),
+    });
+    expect(snapshotResponse.status).toBe(200);
+    const read = await env.app.request(path, { headers });
+    expect(read.status).toBe(200);
+    const state = (await read.json()) as {
+      document: { snapshotCiphertext: string; snapshotSeq: number };
+      updates: Array<{ ciphertext: string }>;
+    };
+    expect(state.document.snapshotCiphertext).toBe(snapshot);
+    expect(state.document.snapshotSeq).toBe(0);
+    expect(state.updates.map((item) => item.ciphertext)).toEqual([ciphertext]);
+    const team = await postReseed(env.app, owner.token, owner.personalWorkspaceId, {
+      workspaceId: owner.personalWorkspaceId,
+      confirm: true,
+      reason: "restore",
+      idempotencyKey: "personal-recovery",
+      documents: [buildWorkspaceDoc(owner.personalWorkspaceId, "Personal")],
+    });
+    expect(team.status).toBe(400);
+    expect(await team.json()).toEqual({ error: "workspace_not_team" });
+    const afterTeamReseed = await env.app.request(path, { headers });
+    expect(await afterTeamReseed.json()).toEqual(state);
+  });
+});

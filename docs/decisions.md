@@ -1508,3 +1508,23 @@ mentionsProjectId }`, and `commentOriginsVersion: 2`) inside a client-immutable
 - Migration v23 records volume paths so later missing or changed volumes fail closed.
 - Migration v24 adds a renewable owner lease and expiry so the scheduler can recover a
   stale job. Synchronous capture must finish before the lease expires.
+
+## D47: Client re-seed recovery
+
+Phase 3.4 provides an explicit owner-only team workspace recovery operation. The client
+collects locally stored documents with workspace and project ownership checks; the server
+validates ownership again before applying them. Submitted document states replace the
+server states rather than merging stale server history into the recovered state. Task
+`serverOrigin` is stripped fail-closed because clients cannot establish server provenance.
+The server reconciles `project_task_counters` with recovered task IDs without decreasing
+existing counters. Migration v25 records audit and idempotency information; a repeated
+identical request is safe, while a different request with the same key is rejected.
+After commit, active workspace sync connections are revoked.
+
+Personal E2EE recovery is a separate ciphertext-only operation through the key and
+relay endpoints, from an unlocked device or encrypted backup. It never uses the team
+re-seed endpoint or sends plaintext. Relay sequence numbers belong to the destination;
+a snapshot is restored with covered sequence zero so uploaded updates are retained.
+This requires an update to create the document and fails if an existing snapshot has
+already advanced. Existing keys require explicit opt-in and should be checked by the
+operator before continuing.

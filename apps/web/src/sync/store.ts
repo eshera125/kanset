@@ -4,6 +4,7 @@ const STORE_NAME = "documents";
 const DB_VERSION = 1;
 
 export interface SyncDocumentStore {
+  list(): Promise<string[]>;
   load(documentName: string): Promise<Uint8Array | null>;
   save(documentName: string, update: Uint8Array): Promise<void>;
   delete(documentName: string): Promise<void>;
@@ -104,6 +105,13 @@ export class IndexedDbDocumentStore implements SyncDocumentStore {
       }
     });
     return promise;
+  }
+
+  async list(): Promise<string[]> {
+    const db = await this.openDb();
+    const transaction = db.transaction(STORE_NAME, "readonly");
+    const keys = await requestToPromise(transaction.objectStore(STORE_NAME).getAllKeys());
+    return keys.filter((key): key is string => typeof key === "string").sort();
   }
 
   async load(documentName: string): Promise<Uint8Array | null> {
