@@ -52,6 +52,7 @@ import type {
   GeocodeSearchResponse,
   GroupDto,
   GroupListResponse,
+  InvitePreviewResponse,
   LoginRequest,
   MapsConfigDto,
   MapsConfigResponse,
@@ -133,6 +134,7 @@ import type {
   UpdateWorkspaceMemberRoleRequest,
   UpdateWorkspaceRequest,
   UserDto,
+  WorkspaceAccessMatrixResponse,
   WorkspaceDto,
   WorkspaceListResponse,
   WorkspaceInviteDto,
@@ -270,6 +272,8 @@ export const api = {
     request<GroupListResponse>(`/api/workspaces/${segment(workspaceId)}/groups`).then(
       (res) => res.groups,
     ),
+  getAccessMatrix: (workspaceId: string): Promise<WorkspaceAccessMatrixResponse> =>
+    request<WorkspaceAccessMatrixResponse>(`/api/workspaces/${segment(workspaceId)}/access-matrix`),
   listWorkspaceMembers: (workspaceId: string): Promise<WorkspaceMemberDto[]> =>
     request<WorkspaceMembersResponse>(`/api/workspaces/${segment(workspaceId)}/members`).then(
       (res) => res.members,
@@ -307,6 +311,8 @@ export const api = {
     remove<WorkspaceInviteResponse>(
       `/api/workspaces/${segment(workspaceId)}/invites/${segment(inviteId)}`,
     ).then((res) => res.invite),
+  previewInvite: (token: string): Promise<InvitePreviewResponse> =>
+    ok<InvitePreviewResponse>("/api/invites/preview", { token }),
   acceptInvite: (token: string): Promise<AcceptInviteResponse> =>
     ok<AcceptInviteResponse>("/api/invites/accept", { token }),
   listTags: (workspaceId: string): Promise<TagDto[]> =>

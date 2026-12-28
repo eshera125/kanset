@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { inviteRoleAllowsProjectBinding, validateInviteProjectBinding } from "./auth";
 import {
   GROUP_NAME_MAX_LENGTH,
+  isWorkspaceMemberStatus,
   makeWorkspaceWallpaperMarker,
   parseWorkspaceWallpaperUploadMarker,
   validateGroupName,
@@ -13,6 +15,7 @@ import {
   validateWorkspaceRole,
   workspaceWallpaperUrl,
   WORKSPACE_BACKGROUND_MAX_LENGTH,
+  WORKSPACE_MEMBER_STATUSES,
   WORKSPACE_NAME_MAX_LENGTH,
 } from "./workspaces";
 
@@ -67,6 +70,14 @@ describe("workspace validators", () => {
     expect(validateRequiredWorkspaceRole("admin")).toEqual({ ok: true, value: "admin" });
   });
 
+  it("recognizes workspace member statuses for the access matrix", () => {
+    expect(WORKSPACE_MEMBER_STATUSES).toEqual(["active", "disabled"]);
+    expect(isWorkspaceMemberStatus("active")).toBe(true);
+    expect(isWorkspaceMemberStatus("disabled")).toBe(true);
+    expect(isWorkspaceMemberStatus("invited")).toBe(false);
+    expect(isWorkspaceMemberStatus(null)).toBe(false);
+  });
+
   it("validates group names and user ids", () => {
     expect(validateGroupName("  Design  ")).toEqual({ ok: true, value: "Design" });
     expect(validateGroupName("   ")).toEqual({ ok: false, error: "group_name_required" });
@@ -77,6 +88,55 @@ describe("workspace validators", () => {
     expect(validateUserId("  user-1  ")).toEqual({ ok: true, value: "user-1" });
     expect(validateUserId("")).toEqual({ ok: false, error: "user_id_required" });
     expect(validateUserId(null)).toEqual({ ok: false, error: "user_id_required" });
+  });
+
+  it("validates optional invite project bindings", () => {
+    expect(validateInviteProjectBinding(undefined, undefined)).toEqual({
+      ok: true,
+      value: { projectId: null, projectRoleId: null },
+    });
+    expect(validateInviteProjectBinding(null, null)).toEqual({
+      ok: true,
+      value: { projectId: null, projectRoleId: null },
+    });
+    expect(validateInviteProjectBinding(" p1 ", " r1 ")).toEqual({
+      ok: true,
+      value: { projectId: "p1", projectRoleId: "r1" },
+    });
+    expect(validateInviteProjectBinding("p1", null)).toEqual({
+      ok: true,
+      value: { projectId: "p1", projectRoleId: null },
+    });
+    expect(validateInviteProjectBinding("   ", null)).toEqual({
+      ok: false,
+      error: "invite_project_invalid",
+    });
+    expect(validateInviteProjectBinding(42, null)).toEqual({
+      ok: false,
+      error: "invite_project_invalid",
+    });
+    expect(validateInviteProjectBinding(null, "r1")).toEqual({
+      ok: false,
+      error: "invite_project_role_invalid",
+    });
+    expect(validateInviteProjectBinding("p1", 42)).toEqual({
+      ok: false,
+      error: "invite_project_role_invalid",
+    });
+    expect(validateInviteProjectBinding("p1", null, "member")).toEqual({
+      ok: true,
+      value: { projectId: "p1", projectRoleId: null },
+    });
+    expect(validateInviteProjectBinding("p1", null, "admin")).toEqual({
+      ok: false,
+      error: "invite_project_invalid",
+    });
+    expect(validateInviteProjectBinding(null, null, "admin")).toEqual({
+      ok: true,
+      value: { projectId: null, projectRoleId: null },
+    });
+    expect(inviteRoleAllowsProjectBinding("member")).toBe(true);
+    expect(inviteRoleAllowsProjectBinding("admin")).toBe(false);
   });
 
   it("validates workspace backgrounds and wallpaper markers", () => {

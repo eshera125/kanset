@@ -30,7 +30,6 @@ interface SidebarProps {
   onSelectWorkspace: (workspaceId: string) => void;
   onCreateWorkspace: (name: string) => Promise<void>;
   onManageMembers: () => void;
-  membersOpen: boolean;
   onOpenWorkspaceSettings?: () => void;
   onOpenWorkspaceDelete?: () => void;
   projects: ProjectDto[];
@@ -40,7 +39,7 @@ interface SidebarProps {
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
   onProjectAction: (projectId: string, action: ProjectMenuAction) => void;
-  navMode: "summary" | "project" | "my-tasks" | "notes" | "places" | "calendar";
+  navMode: "summary" | "project" | "my-tasks" | "notes" | "places" | "calendar" | "members";
   onSelectSummary: () => void;
   onSelectMyTasks: () => void;
   onSelectNotes: () => void;
@@ -74,7 +73,6 @@ export function Sidebar({
   onSelectWorkspace,
   onCreateWorkspace,
   onManageMembers,
-  membersOpen,
   onOpenWorkspaceSettings,
   onOpenWorkspaceDelete,
   projects,
@@ -290,7 +288,7 @@ export function Sidebar({
         {selectedWorkspace ? (
           <button
             type="button"
-            className={`sidebar-item ${membersOpen ? "active" : ""}`}
+            className={`sidebar-item ${navMode === "members" ? "active" : ""}`}
             aria-label="Участники и приглашения"
             title="Участники и приглашения"
             onClick={onManageMembers}

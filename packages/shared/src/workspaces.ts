@@ -5,6 +5,9 @@ import {
   PROJECT_BACKGROUND_NONE,
   PROJECT_WALLPAPER_MIME_TYPES,
   PROJECT_WALLPAPER_PRESET_IDS,
+  type ProjectPermissionFlags,
+  type ProjectRolePreset,
+  type ProjectRoleSource,
   type ProjectWallpaperMimeType,
 } from "./projects";
 
@@ -20,6 +23,14 @@ export const WORKSPACE_WALLPAPER_MAX_SIZE_BYTES = 5 * 1024 * 1024;
 export type WorkspaceWallpaperMimeType = ProjectWallpaperMimeType;
 
 export const WORKSPACE_ROLES = ["owner", "admin", "member"] as const;
+export const WORKSPACE_MEMBER_STATUSES = ["active", "disabled"] as const;
+export type WorkspaceMemberStatus = (typeof WORKSPACE_MEMBER_STATUSES)[number];
+
+export function isWorkspaceMemberStatus(value: unknown): value is WorkspaceMemberStatus {
+  return (
+    typeof value === "string" && (WORKSPACE_MEMBER_STATUSES as readonly string[]).includes(value)
+  );
+}
 
 export interface WorkspaceDto {
   id: string;
@@ -137,10 +148,64 @@ export interface AddGroupMemberRequest {
   userId: string;
 }
 
+export interface AccessMatrixRoleDto {
+  id: string;
+  name: string;
+  preset: ProjectRolePreset | null;
+  builtin: boolean;
+  flags: ProjectPermissionFlags;
+  ownOnly: boolean;
+}
+
+export interface AccessMatrixProjectDto {
+  id: string;
+  name: string;
+  color: string | null;
+  icon: string | null;
+  prefix: string;
+  archivedAt: string | null;
+  roles: AccessMatrixRoleDto[];
+}
+
+export interface AccessMatrixEntryDto {
+  projectId: string;
+  projectMemberId: string | null;
+  roleId: string;
+  roleName: string;
+  rolePreset: ProjectRolePreset | null;
+  flags: ProjectPermissionFlags;
+  ownOnly: boolean;
+  source: ProjectRoleSource;
+  groupId: string | null;
+  groupName: string | null;
+}
+
+export interface AccessMatrixMemberDto {
+  userId: string;
+  email: string;
+  displayName: string;
+  role: WorkspaceRole;
+  status: WorkspaceMemberStatus;
+  createdAt: string;
+  access: AccessMatrixEntryDto[];
+}
+
+export interface WorkspaceAccessMatrixResponse {
+  workspaceId: string;
+  canManage: boolean;
+  projects: AccessMatrixProjectDto[];
+  members: AccessMatrixMemberDto[];
+}
+
 export interface WorkspaceInviteDto {
   id: string;
   workspaceId: string;
   role: WorkspaceRole;
+  projectId?: string | null;
+  projectName?: string | null;
+  projectRoleId?: string | null;
+  projectRoleName?: string | null;
+  projectRolePreset?: ProjectRolePreset | null;
   createdBy: string;
   createdAt: string;
   expiresAt: string;
@@ -160,6 +225,8 @@ export interface WorkspaceInviteResponse {
 export interface CreateWorkspaceInviteRequest {
   role?: InviteRole;
   expiresInHours?: number;
+  projectId?: string | null;
+  projectRoleId?: string | null;
 }
 
 export function validateWorkspaceName(name: unknown): ValidationResult<string> {

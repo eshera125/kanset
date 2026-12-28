@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { UserDto } from "@kanset/shared";
+import type { InvitePreviewResponse, UserDto } from "@kanset/shared";
 import {
   validateDisplayName,
   validateEmail,
@@ -8,10 +8,17 @@ import {
 } from "@kanset/shared";
 import { api } from "../api";
 import { describeApiError, errorMessage } from "../lib/errors";
+import { formatDateTime } from "../lib/format";
+import { invitePreviewProjectLabel, workspaceRoleLabels } from "../lib/invites";
 
 interface AuthScreenProps {
   onAuthenticated: (user: UserDto, token?: string) => Promise<void> | void;
   invitePending?: boolean;
+  invitePreview?: InvitePreviewResponse | null;
+  invitePreviewLoading?: boolean;
+  invitePreviewError?: string | null;
+  onRetryInvite?: () => void;
+  onDismissInvite?: () => void;
 }
 
 const unwrapValidation = <T,>(result: ValidationResult<T>): T => {
@@ -21,7 +28,15 @@ const unwrapValidation = <T,>(result: ValidationResult<T>): T => {
   return result.value;
 };
 
-export function AuthScreen({ onAuthenticated, invitePending = false }: AuthScreenProps) {
+export function AuthScreen({
+  onAuthenticated,
+  invitePending = false,
+  invitePreview = null,
+  invitePreviewLoading = false,
+  invitePreviewError = null,
+  onRetryInvite,
+  onDismissInvite,
+}: AuthScreenProps) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -30,6 +45,9 @@ export function AuthScreen({ onAuthenticated, invitePending = false }: AuthScree
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async () => {
+    if (invitePending && (invitePreviewLoading || Boolean(invitePreviewError))) {
+      return;
+    }
     setError(null);
     setSubmitting(true);
     try {
@@ -59,6 +77,34 @@ export function AuthScreen({ onAuthenticated, invitePending = false }: AuthScree
     setError(null);
   };
 
+  if (invitePending && invitePreviewError) {
+    return (
+      <main className="auth-shell">
+        <section className="auth-card">
+          <p className="eyebrow">KanSet</p>
+          <h1 className="auth-title">Приглашение недоступно</h1>
+          <p className="banner error" role="alert">
+            {invitePreviewError}
+          </p>
+          <div className="form-stack">
+            {onRetryInvite ? (
+              <button type="button" className="primary full-width" onClick={onRetryInvite}>
+                Проверить снова
+              </button>
+            ) : null}
+            {onDismissInvite ? (
+              <button type="button" className="ghost full-width" onClick={onDismissInvite}>
+                Продолжить без приглашения
+              </button>
+            ) : null}
+          </div>
+        </section>
+      </main>
+    );
+  }
+
+  const previewProject = invitePreview ? invitePreviewProjectLabel(invitePreview) : null;
+
   return (
     <main className="auth-shell">
       <section className="auth-card">
@@ -71,6 +117,23 @@ export function AuthScreen({ onAuthenticated, invitePending = false }: AuthScree
               ? "Войдите, чтобы открыть пространства и задачи."
               : "Создайте аккаунт — личное пространство появится автоматически."}
         </p>
+        {invitePending && invitePreviewLoading ? (
+          <p className="invite-preview muted" role="status">
+            Проверяем приглашение…
+          </p>
+        ) : null}
+        {invitePending && invitePreview ? (
+          <div className="invite-preview" aria-label="Данные приглашения">
+            <p className="eyebrow">Вас приглашают</p>
+            <strong>
+              {invitePreview.workspaceName} · {workspaceRoleLabels[invitePreview.role]}
+            </strong>
+            {previewProject ? <span>{previewProject}</span> : <span>Только пространство</span>}
+            <span className="muted small">
+              Действует до {formatDateTime(invitePreview.expiresAt)}
+            </span>
+          </div>
+        ) : null}
         <form
           className="form-stack"
           onSubmit={(event) => {
@@ -115,7 +178,11 @@ export function AuthScreen({ onAuthenticated, invitePending = false }: AuthScree
               {error}
             </p>
           ) : null}
-          <button type="submit" className="primary full-width" disabled={submitting}>
+          <button
+            type="submit"
+            className="primary full-width"
+            disabled={submitting || (invitePending && invitePreviewLoading)}
+          >
             {submitting ? "Подождите…" : mode === "login" ? "Войти" : "Создать аккаунт"}
           </button>
         </form>
