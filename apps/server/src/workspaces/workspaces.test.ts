@@ -6,6 +6,10 @@ import type {
   CreateInviteResponse,
   GroupDto,
   GroupMemberDto,
+  ProjectDto,
+  ProjectMemberDto,
+  ProjectRoleDto,
+  WorkspaceAccessMatrixResponse,
   WorkspaceDto,
   WorkspaceInviteDto,
   WorkspaceListResponse,
@@ -129,6 +133,56 @@ const listMembers = async (
   expect(response.status).toBe(200);
   const body = (await response.json()) as { members: WorkspaceMemberDto[] };
   return body.members;
+};
+
+const createProject = async (
+  app: App,
+  token: string,
+  workspaceId: string,
+  name: string,
+): Promise<ProjectDto> => {
+  const response = await app.request(
+    `/api/workspaces/${workspaceId}/projects`,
+    jsonRequest({ name }, token),
+  );
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { project: ProjectDto }).project;
+};
+
+const listProjectRoles = async (
+  app: App,
+  token: string,
+  projectId: string,
+): Promise<ProjectRoleDto[]> => {
+  const response = await app.request(`/api/projects/${projectId}/roles`, {
+    headers: authHeaders(token),
+  });
+  expect(response.status).toBe(200);
+  return ((await response.json()) as { roles: ProjectRoleDto[] }).roles;
+};
+
+const listProjectMembers = async (
+  app: App,
+  token: string,
+  projectId: string,
+): Promise<ProjectMemberDto[]> => {
+  const response = await app.request(`/api/projects/${projectId}/members`, {
+    headers: authHeaders(token),
+  });
+  expect(response.status).toBe(200);
+  return ((await response.json()) as { members: ProjectMemberDto[] }).members;
+};
+
+const getAccessMatrix = async (
+  app: App,
+  token: string,
+  workspaceId: string,
+): Promise<WorkspaceAccessMatrixResponse> => {
+  const response = await app.request(`/api/workspaces/${workspaceId}/access-matrix`, {
+    headers: authHeaders(token),
+  });
+  expect(response.status).toBe(200);
+  return (await response.json()) as WorkspaceAccessMatrixResponse;
 };
 
 describe("personal workspace and workspace CRUD", () => {
@@ -609,6 +663,241 @@ describe("workspace members and role matrix", () => {
       headers: authHeaders(owner.token),
     });
     expect(formerOwner.status).toBe(403);
+  });
+});
+
+describe("workspace access matrix", () => {
+  it("combines workspace admin, direct and group project access sources", async () => {
+    const { app, db } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const admin = await register(app, "admin@example.com", "Admin");
+    const member = await register(app, "member@example.com", "Member");
+    const grouped = await register(app, "grouped@example.com", "Grouped");
+    const team = await createTeam(app, owner.token);
+    expect((await addWorkspaceMember(app, owner.token, team.id, admin.id, "admin")).status).toBe(
+      201,
+    );
+    expect((await addWorkspaceMember(app, owner.token, team.id, member.id, "member")).status).toBe(
+      201,
+    );
+    expect((await addWorkspaceMember(app, owner.token, team.id, grouped.id, "member")).status).toBe(
+      201,
+    );
+
+    const primary = await createProject(app, owner.token, team.id, "Primary");
+    const secondary = await createProject(app, owner.token, team.id, "Secondary");
+    const primaryRoles = await listProjectRoles(app, owner.token, primary.id);
+    const memberRole = primaryRoles.find((role) => role.preset === "member");
+    const viewerRole = primaryRoles.find((role) => role.preset === "viewer");
+    expect(memberRole).toBeDefined();
+    expect(viewerRole).toBeDefined();
+
+    const directAdd = await app.request(
+      `/api/projects/${primary.id}/members`,
+      jsonRequest({ userId: member.id, roleId: memberRole!.id }, owner.token),
+    );
+    expect(directAdd.status).toBe(201);
+
+    const group = await app.request(
+      `/api/workspaces/${team.id}/groups`,
+      jsonRequest({ name: "Design" }, owner.token),
+    );
+    expect(group.status).toBe(201);
+    const groupId = ((await group.json()) as { group: GroupDto }).group.id;
+    const groupMember = await app.request(
+      `/api/workspaces/${team.id}/groups/${groupId}/members`,
+      jsonRequest({ userId: grouped.id }, owner.token),
+    );
+    expect(groupMember.status).toBe(201);
+    const groupProject = await app.request(
+      `/api/projects/${primary.id}/members`,
+      jsonRequest({ groupId, roleId: viewerRole!.id }, owner.token),
+    );
+    expect(groupProject.status).toBe(201);
+
+    db.prepare("UPDATE users SET state = 'disabled' WHERE id = ?").run(grouped.id);
+
+    const matrix = await getAccessMatrix(app, owner.token, team.id);
+    expect(matrix.workspaceId).toBe(team.id);
+    expect(matrix.canManage).toBe(true);
+    expect(matrix.projects.map((project) => project.id).sort()).toEqual(
+      [primary.id, secondary.id].sort(),
+    );
+    const primaryProject = matrix.projects.find((project) => project.id === primary.id);
+    expect(primaryProject?.roles.map((role) => role.preset)).toEqual([
+      "manager",
+      "member",
+      "viewer",
+    ]);
+
+    const ownerEntry = matrix.members.find((entry) => entry.userId === owner.id);
+    expect(ownerEntry?.access).toHaveLength(2);
+    const ownerPrimaryAccess = ownerEntry?.access.find((entry) => entry.projectId === primary.id);
+    expect(ownerPrimaryAccess).toMatchObject({
+      projectId: primary.id,
+      source: "workspace_admin",
+      roleId: "workspace_admin",
+      roleName: "owner",
+    });
+    expect(ownerPrimaryAccess?.flags).toMatchObject({
+      view_project: true,
+      manage_members: true,
+      comment: true,
+    });
+
+    const adminEntry = matrix.members.find((entry) => entry.userId === admin.id);
+    expect(adminEntry?.access).toHaveLength(2);
+    expect(adminEntry?.access.every((entry) => entry.source === "workspace_admin")).toBe(true);
+
+    const memberEntry = matrix.members.find((entry) => entry.userId === member.id);
+    expect(memberEntry?.status).toBe("active");
+    expect(memberEntry?.access).toHaveLength(1);
+    expect(memberEntry?.access[0]).toMatchObject({
+      projectId: primary.id,
+      roleId: memberRole!.id,
+      rolePreset: "member",
+      source: "direct",
+    });
+    expect(memberEntry?.access[0]?.projectMemberId).toEqual(expect.any(String));
+
+    const groupedEntry = matrix.members.find((entry) => entry.userId === grouped.id);
+    expect(groupedEntry?.status).toBe("disabled");
+    expect(groupedEntry?.access).toHaveLength(1);
+    expect(groupedEntry?.access[0]).toMatchObject({
+      projectId: primary.id,
+      roleId: viewerRole!.id,
+      rolePreset: "viewer",
+      source: "group",
+      groupId,
+      groupName: "Design",
+      projectMemberId: null,
+    });
+    expect(groupedEntry?.access[0]?.flags.view_project).toBe(true);
+  });
+
+  it("isolates the access matrix to projects a member can access", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const member = await register(app, "member@example.com", "Member");
+    const observer = await register(app, "observer@example.com", "Observer");
+    const outsider = await register(app, "outsider@example.com", "Outsider");
+    const team = await createTeam(app, owner.token);
+    expect((await addWorkspaceMember(app, owner.token, team.id, member.id, "member")).status).toBe(
+      201,
+    );
+    expect(
+      (await addWorkspaceMember(app, owner.token, team.id, observer.id, "member")).status,
+    ).toBe(201);
+
+    const visible = await createProject(app, owner.token, team.id, "Visible");
+    const hidden = await createProject(app, owner.token, team.id, "Hidden");
+    const visibleRoles = await listProjectRoles(app, owner.token, visible.id);
+    const viewerRole = visibleRoles.find((role) => role.preset === "viewer");
+    expect(viewerRole).toBeDefined();
+    const grant = await app.request(
+      `/api/projects/${visible.id}/members`,
+      jsonRequest({ userId: member.id, roleId: viewerRole!.id }, owner.token),
+    );
+    expect(grant.status).toBe(201);
+
+    const memberMatrix = await getAccessMatrix(app, member.token, team.id);
+    expect(memberMatrix.canManage).toBe(false);
+    expect(memberMatrix.projects.map((project) => project.id)).toEqual([visible.id]);
+    expect(JSON.stringify(memberMatrix)).not.toContain(hidden.id);
+    expect(JSON.stringify(memberMatrix)).not.toContain("Hidden");
+    const memberRow = memberMatrix.members.find((entry) => entry.userId === member.id);
+    expect(memberRow?.access.map((entry) => entry.projectId)).toEqual([visible.id]);
+    const ownerRow = memberMatrix.members.find((entry) => entry.userId === owner.id);
+    expect(ownerRow?.access.map((entry) => entry.projectId)).toEqual([visible.id]);
+
+    const observerMatrix = await getAccessMatrix(app, observer.token, team.id);
+    expect(observerMatrix.projects).toEqual([]);
+    expect(observerMatrix.members.every((entry) => entry.access.length === 0)).toBe(true);
+
+    const outsiderMatrix = await app.request(`/api/workspaces/${team.id}/access-matrix`, {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderMatrix.status).toBe(403);
+  });
+
+  it("applies project access mutations through existing endpoints with server guards", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const admin = await register(app, "admin@example.com", "Admin");
+    const member = await register(app, "member@example.com", "Member");
+    const other = await register(app, "other@example.com", "Other");
+    const team = await createTeam(app, owner.token);
+    expect((await addWorkspaceMember(app, owner.token, team.id, admin.id, "admin")).status).toBe(
+      201,
+    );
+    expect((await addWorkspaceMember(app, owner.token, team.id, member.id, "member")).status).toBe(
+      201,
+    );
+    expect((await addWorkspaceMember(app, owner.token, team.id, other.id, "member")).status).toBe(
+      201,
+    );
+    const project = await createProject(app, owner.token, team.id, "Managed");
+    const roles = await listProjectRoles(app, owner.token, project.id);
+    const managerRole = roles.find((role) => role.preset === "manager")!;
+    const memberRole = roles.find((role) => role.preset === "member")!;
+    const viewerRole = roles.find((role) => role.preset === "viewer")!;
+
+    const adminGrant = await app.request(
+      `/api/projects/${project.id}/members`,
+      jsonRequest({ userId: member.id, roleId: viewerRole.id }, admin.token),
+    );
+    expect(adminGrant.status).toBe(201);
+    const granted = ((await adminGrant.json()) as { member: ProjectMemberDto }).member;
+
+    const memberGrant = await app.request(
+      `/api/projects/${project.id}/members`,
+      jsonRequest({ userId: other.id, roleId: viewerRole.id }, member.token),
+    );
+    expect(memberGrant.status).toBe(403);
+
+    const adminUpdate = await app.request(
+      `/api/projects/${project.id}/members/${granted.id}`,
+      methodRequest("PATCH", admin.token, { roleId: managerRole.id }),
+    );
+    expect(adminUpdate.status).toBe(200);
+    let matrix = await getAccessMatrix(app, owner.token, team.id);
+    expect(
+      matrix.members
+        .find((entry) => entry.userId === member.id)
+        ?.access.find((entry) => entry.projectId === project.id),
+    ).toMatchObject({ roleId: managerRole.id, rolePreset: "manager", source: "direct" });
+
+    const adminRemove = await app.request(
+      `/api/projects/${project.id}/members/${granted.id}`,
+      methodRequest("DELETE", admin.token),
+    );
+    expect(adminRemove.status).toBe(200);
+    matrix = await getAccessMatrix(app, owner.token, team.id);
+    expect(matrix.members.find((entry) => entry.userId === member.id)?.access ?? []).toHaveLength(
+      0,
+    );
+
+    const ownerMembership = (await listProjectMembers(app, owner.token, project.id)).find(
+      (entry) => entry.userId === owner.id,
+    );
+    expect(ownerMembership).toBeDefined();
+    const removeLastManager = await app.request(
+      `/api/projects/${project.id}/members/${ownerMembership!.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(removeLastManager.status).toBe(409);
+    expect(await removeLastManager.json()).toEqual({ error: "last_manager" });
+
+    const lastOwnerDemote = await app.request(
+      `/api/workspaces/${team.id}/members/${owner.id}`,
+      methodRequest("PATCH", owner.token, { role: "admin" }),
+    );
+    expect(lastOwnerDemote.status).toBe(409);
+    const lastOwnerRemove = await app.request(
+      `/api/workspaces/${team.id}/members/${owner.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(lastOwnerRemove.status).toBe(409);
   });
 });
 

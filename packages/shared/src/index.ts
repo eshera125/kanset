@@ -144,6 +144,10 @@ export {
 } from "./auth";
 
 export type {
+  AccessMatrixEntryDto,
+  AccessMatrixMemberDto,
+  AccessMatrixProjectDto,
+  AccessMatrixRoleDto,
   AddGroupMemberRequest,
   AddWorkspaceMemberRequest,
   CreateGroupRequest,
@@ -169,10 +173,13 @@ export type {
   WorkspaceMemberDto,
   WorkspaceMemberResponse,
   WorkspaceMembersResponse,
+  WorkspaceMemberStatus,
+  WorkspaceAccessMatrixResponse,
   WorkspaceResponse,
 } from "./workspaces";
 export {
   GROUP_NAME_MAX_LENGTH,
+  isWorkspaceMemberStatus,
   makeWorkspaceWallpaperMarker,
   parseWorkspaceWallpaperUploadMarker,
   validateGroupName,
@@ -188,6 +195,7 @@ export {
   WORKSPACE_BACKGROUND_NONE,
   WORKSPACE_COLOR_MAX_LENGTH,
   WORKSPACE_ICON_MAX_LENGTH,
+  WORKSPACE_MEMBER_STATUSES,
   WORKSPACE_NAME_MAX_LENGTH,
   WORKSPACE_ROLES,
   WORKSPACE_WALLPAPER_MAX_SIZE_BYTES,

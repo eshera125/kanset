@@ -133,6 +133,7 @@ import type {
   UpdateWorkspaceMemberRoleRequest,
   UpdateWorkspaceRequest,
   UserDto,
+  WorkspaceAccessMatrixResponse,
   WorkspaceDto,
   WorkspaceListResponse,
   WorkspaceInviteDto,
@@ -270,6 +271,8 @@ export const api = {
     request<GroupListResponse>(`/api/workspaces/${segment(workspaceId)}/groups`).then(
       (res) => res.groups,
     ),
+  getAccessMatrix: (workspaceId: string): Promise<WorkspaceAccessMatrixResponse> =>
+    request<WorkspaceAccessMatrixResponse>(`/api/workspaces/${segment(workspaceId)}/access-matrix`),
   listWorkspaceMembers: (workspaceId: string): Promise<WorkspaceMemberDto[]> =>
     request<WorkspaceMembersResponse>(`/api/workspaces/${segment(workspaceId)}/members`).then(
       (res) => res.members,

@@ -5,10 +5,10 @@ import { AuthScreen } from "./components/AuthScreen";
 import { AccountSettingsDialog } from "./components/AccountSettingsDialog";
 import { GlobalSearchDialog } from "./components/GlobalSearchDialog";
 import { InviteAcceptScreen } from "./components/InviteAcceptScreen";
-import { WorkspaceMembersDialog } from "./components/WorkspaceMembersDialog";
 import { WorkspaceSettingsDialog } from "./components/WorkspaceSettingsDialog";
 import { inviteTokenFromLocation, inviteUrls, locationWithoutInvite } from "./lib/invites";
 import { MyTasksView } from "./components/MyTasksView";
+import { MembersWorkspace } from "./components/MembersWorkspace";
 import { NotesPanel } from "./components/NotesPanel";
 import { NotificationBell, NotificationCenter } from "./components/NotificationCenter";
 import { EmptyProjectNotice, PersonalNotice } from "./components/PersonalNotice";
@@ -108,7 +108,7 @@ const removeStored = (key: string): void => {
   }
 };
 
-type NavMode = "summary" | "project" | "my-tasks" | "notes" | "places" | "calendar";
+type NavMode = "summary" | "project" | "my-tasks" | "notes" | "places" | "calendar" | "members";
 
 export function App() {
   const [inviteToken, setInviteToken] = useState<string | null>(() =>
@@ -118,7 +118,6 @@ export function App() {
   );
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
-  const [membersOpen, setMembersOpen] = useState(false);
   const [workspaceSettingsOpen, setWorkspaceSettingsOpen] = useState(false);
   const [workspaceSettingsFocusDelete, setWorkspaceSettingsFocusDelete] = useState(false);
   const [projectAction, setProjectAction] = useState<PendingProjectAction | null>(null);
@@ -589,6 +588,8 @@ export function App() {
         title = sectionDocumentTitle("Мои задачи");
       } else if (navMode === "places") {
         title = sectionDocumentTitle("Места");
+      } else if (navMode === "members") {
+        title = sectionDocumentTitle("Участники и приглашения");
       } else if (selectedWorkspace?.kind === "team" && selectedProject) {
         title = projectDocumentTitle(selectedProject.name);
       }
@@ -742,7 +743,6 @@ export function App() {
     pendingStartupViewRef.current = null;
     setNavMode("project");
     setSidebarOpen(false);
-    setMembersOpen(false);
     setWorkspaceSettingsOpen(false);
     setWorkspaceSettingsFocusDelete(false);
     setProjectAction(null);
@@ -766,7 +766,7 @@ export function App() {
   const handleSelectWorkspace = (workspaceId: string) => {
     const targetWorkspace = workspaces.find((item) => item.id === workspaceId) ?? null;
     const navTransition = resolveWorkspaceSelectNav({
-      currentNavMode: navMode === "summary" ? "project" : navMode,
+      currentNavMode: navMode === "summary" || navMode === "members" ? "project" : navMode,
       pendingStartupView: pendingStartupViewRef.current,
       targetWorkspaceKind: targetWorkspace?.kind ?? null,
     });
@@ -817,7 +817,9 @@ export function App() {
     const workspace = await api.createWorkspace({ name });
     const navTransition = resolveWorkspaceSelectNav({
       currentNavMode:
-        selectedWorkspace?.kind === "personal" || navMode === "summary" ? "project" : navMode,
+        selectedWorkspace?.kind === "personal" || navMode === "summary" || navMode === "members"
+          ? "project"
+          : navMode,
       pendingStartupView: pendingStartupViewRef.current,
       targetWorkspaceKind: workspace.kind,
     });
@@ -927,7 +929,6 @@ export function App() {
     setWorkspaceSettingsOpen(false);
     setWorkspaceSettingsFocusDelete(false);
     setProjectAction(null);
-    setMembersOpen(false);
     setSelectedTaskId(null);
     setNotesFocus(null);
     notesDirtyRef.current = { dirty: false, noteId: null, draftVersion: 0 };
@@ -1067,6 +1068,29 @@ export function App() {
     applySelect();
   };
 
+  const handleSelectMembers = () => {
+    const switchesHost = navMode !== "members";
+    if (
+      switchesHost &&
+      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к участникам и приглашениям?")
+    ) {
+      return;
+    }
+    const applySelect = () => {
+      pendingStartupViewRef.current = null;
+      setProjectAction(null);
+      setNavMode("members");
+      setSelectedTaskId(null);
+      setNotesFocus(null);
+      setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null) {
+      runWithTaskGuard(applySelect);
+      return;
+    }
+    applySelect();
+  };
+
   const handleOpenTask = (taskId: string) => {
     if (taskId === selectedTaskId) {
       return;
@@ -1085,7 +1109,7 @@ export function App() {
       selectedWorkspaceId,
       projects,
       selectedProjectId,
-      navMode: navMode === "summary" ? "my-tasks" : navMode,
+      navMode: navMode === "summary" || navMode === "members" ? "my-tasks" : navMode,
     });
     if (action.kind === "ignore") {
       return;
@@ -1130,7 +1154,7 @@ export function App() {
       selectedWorkspaceId,
       projects,
       selectedProjectId,
-      navMode: navMode === "summary" ? "my-tasks" : navMode,
+      navMode: navMode === "summary" || navMode === "members" ? "my-tasks" : navMode,
     });
     if (action.kind === "ignore") {
       setSearchOpen(false);
@@ -1188,7 +1212,7 @@ export function App() {
     const applyOpen = () => {
       const action = resolveOpenNoteFromTaskTransition({
         workspaceKind: selectedWorkspace?.kind ?? null,
-        navMode: navMode === "summary" ? "my-tasks" : navMode,
+        navMode: navMode === "summary" || navMode === "members" ? "my-tasks" : navMode,
         noteId,
         lastNonce: notesFocusNonceRef.current,
         isDirty: notesDirtyRef.current.dirty,
@@ -1497,6 +1521,31 @@ export function App() {
         </section>
       );
     }
+    if (navMode === "members") {
+      if (!selectedWorkspace) {
+        return (
+          <div className="state-wrap">
+            <div className="state-card">Выберите пространство.</div>
+          </div>
+        );
+      }
+      return (
+        <section className="project-workspace notes-workspace members-workspace-page">
+          <header className="topbar">
+            <div>
+              <p className="breadcrumb">{selectedWorkspace.name}</p>
+              <h1 className="project-title">Участники и приглашения</h1>
+            </div>
+          </header>
+          <MembersWorkspace
+            key={selectedWorkspace.id}
+            workspace={selectedWorkspace}
+            currentUserId={user.id}
+            onMembershipChange={() => void loadWorkspaces()}
+          />
+        </section>
+      );
+    }
     if (!selectedWorkspace) {
       return (
         <div className="state-wrap">
@@ -1645,12 +1694,7 @@ export function App() {
         selectedWorkspaceId={selectedWorkspaceId}
         onSelectWorkspace={handleSelectWorkspace}
         onCreateWorkspace={handleCreateWorkspace}
-        membersOpen={membersOpen}
-        onManageMembers={() => {
-          setProjectAction(null);
-          setSidebarOpen(false);
-          setMembersOpen(true);
-        }}
+        onManageMembers={handleSelectMembers}
         onOpenWorkspaceSettings={() => {
           setSidebarOpen(false);
           setWorkspaceSettingsFocusDelete(false);
@@ -1708,15 +1752,6 @@ export function App() {
         installAffordance={pwa.installAffordance}
         onInstall={handleInstallApp}
       />
-      {membersOpen && selectedWorkspace ? (
-        <WorkspaceMembersDialog
-          key={selectedWorkspace.id}
-          workspace={selectedWorkspace}
-          userId={user.id}
-          onClose={() => setMembersOpen(false)}
-          onMembershipChange={() => void loadWorkspaces()}
-        />
-      ) : null}
       {workspaceSettingsOpen && selectedWorkspace ? (
         <WorkspaceSettingsDialog
           key={selectedWorkspace.id}
@@ -1727,7 +1762,7 @@ export function App() {
             setWorkspaceSettingsFocusDelete(false);
           }}
           onUpdated={handleWorkspaceUpdated}
-          onOpenMembers={() => setMembersOpen(true)}
+          onOpenMembers={handleSelectMembers}
           onBeforeDelete={handleBeforeDeleteWorkspace}
           onDeleted={handleWorkspaceDeleted}
         />

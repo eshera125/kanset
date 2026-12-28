@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   isProjectWallpaperMime,
+  isWorkspaceMemberStatus,
   makeWorkspaceWallpaperMarker,
   parseWorkspaceWallpaperUploadMarker,
   validateGroupName,
@@ -14,8 +15,15 @@ import {
   validateWorkspaceRole,
   WORKSPACE_WALLPAPER_MAX_SIZE_BYTES,
   workspaceWallpaperUrl,
+  type AccessMatrixEntryDto,
+  type AccessMatrixMemberDto,
+  type AccessMatrixProjectDto,
+  type AccessMatrixRoleDto,
   type GroupDto,
   type GroupMemberDto,
+  type ProjectPermissionFlags,
+  type ProjectRolePreset,
+  type WorkspaceAccessMatrixResponse,
   type WorkspaceDto,
   type WorkspaceKind,
   type WorkspaceMemberDto,
@@ -27,6 +35,7 @@ import {
 import { loadWallpapersDir } from "../config";
 import type { EntitlementsService } from "../entitlements/service";
 import { HttpError } from "../errors";
+import { resolveProjectPermissions } from "../projects/permissions";
 import { countProjectManagers } from "../projects/service";
 import {
   detectProjectWallpaperMime,
@@ -124,6 +133,52 @@ interface MemberRow {
   created_at: string;
   email: string;
   display_name: string;
+}
+
+interface MatrixMemberRow {
+  workspace_id: string;
+  user_id: string;
+  role: WorkspaceRole;
+  created_at: string;
+  email: string;
+  display_name: string;
+  state: string;
+}
+
+interface MatrixProjectRow {
+  id: string;
+  workspace_id: string;
+  name: string;
+  color: string | null;
+  icon: string | null;
+  prefix: string;
+  archived_at: string | null;
+  created_at: string;
+}
+
+interface MatrixRoleRow {
+  id: string;
+  workspace_id: string;
+  project_id: string;
+  name: string;
+  preset: string | null;
+  builtin: number;
+  view_project: number;
+  edit_tasks: number;
+  manage_board: number;
+  manage_fields: number;
+  manage_automations: number;
+  manage_members: number;
+  comment: number;
+  own_only: number;
+  created_at: string;
+}
+
+interface MatrixGrantRow extends MatrixRoleRow {
+  project_member_id: string;
+  user_id: string;
+  group_id: string | null;
+  group_name: string | null;
 }
 
 interface GroupBaseRow {
@@ -287,6 +342,210 @@ export class WorkspaceService {
     this.db
       .prepare("UPDATE workspaces SET owner_id = ? WHERE id = ?")
       .run(replacement.user_id, workspaceId);
+  }
+
+  private getMatrixRowFlags(row: MatrixRoleRow): ProjectPermissionFlags {
+    return {
+      view_project: Number(row.view_project) === 1,
+      edit_tasks: Number(row.edit_tasks) === 1,
+      manage_board: Number(row.manage_board) === 1,
+      manage_fields: Number(row.manage_fields) === 1,
+      manage_automations: Number(row.manage_automations) === 1,
+      manage_members: Number(row.manage_members) === 1,
+      comment: Number(row.comment) === 1,
+    };
+  }
+
+  private toMatrixRole(row: MatrixRoleRow): AccessMatrixRoleDto {
+    return {
+      id: row.id,
+      name: row.name,
+      preset: row.preset as ProjectRolePreset | null,
+      builtin: Number(row.builtin) === 1,
+      flags: this.getMatrixRowFlags(row),
+      ownOnly: Number(row.own_only) === 1,
+    };
+  }
+
+  private toMatrixGrantEntry(
+    row: MatrixGrantRow,
+    source: "direct" | "group",
+  ): AccessMatrixEntryDto {
+    return {
+      projectId: row.project_id,
+      projectMemberId: source === "direct" ? row.project_member_id : null,
+      roleId: row.id,
+      roleName: row.name,
+      rolePreset: row.preset as ProjectRolePreset | null,
+      flags: this.getMatrixRowFlags(row),
+      ownOnly: Number(row.own_only) === 1,
+      source,
+      groupId: source === "group" ? row.group_id : null,
+      groupName: source === "group" ? row.group_name : null,
+    };
+  }
+
+  private getMatrixGrantRows(workspaceId: string, source: "direct" | "group"): MatrixGrantRow[] {
+    if (source === "direct") {
+      return this.db
+        .prepare(
+          "SELECT pm.id AS project_member_id, pm.user_id, pm.project_id, NULL AS group_id, " +
+            "NULL AS group_name, pr.id, pr.workspace_id, pr.name, pr.preset, pr.builtin, " +
+            "pr.view_project, pr.edit_tasks, pr.manage_board, pr.manage_fields, " +
+            "pr.manage_automations, pr.manage_members, pr.comment, pr.own_only, pr.created_at " +
+            "FROM project_members pm " +
+            "JOIN project_roles pr ON pr.id = pm.role_id AND pr.project_id = pm.project_id " +
+            "WHERE pm.workspace_id = ? AND pm.user_id IS NOT NULL",
+        )
+        .all(workspaceId) as unknown as MatrixGrantRow[];
+    }
+    return this.db
+      .prepare(
+        "SELECT pm.id AS project_member_id, gm.user_id, pm.project_id, pm.group_id, " +
+          "g.name AS group_name, pr.id, pr.workspace_id, pr.name, pr.preset, pr.builtin, " +
+          "pr.view_project, pr.edit_tasks, pr.manage_board, pr.manage_fields, " +
+          "pr.manage_automations, pr.manage_members, pr.comment, pr.own_only, pr.created_at " +
+          "FROM project_members pm " +
+          "JOIN project_roles pr ON pr.id = pm.role_id AND pr.project_id = pm.project_id " +
+          "JOIN group_members gm ON gm.group_id = pm.group_id " +
+          "AND gm.workspace_id = pm.workspace_id " +
+          "JOIN groups g ON g.id = pm.group_id AND g.workspace_id = pm.workspace_id " +
+          "WHERE pm.workspace_id = ? AND pm.group_id IS NOT NULL",
+      )
+      .all(workspaceId) as unknown as MatrixGrantRow[];
+  }
+
+  getAccessMatrix(userId: string, workspaceId: string): WorkspaceAccessMatrixResponse {
+    const workspace = this.requireWorkspaceAccess(userId, workspaceId);
+    const canManage = workspace.role === "owner" || workspace.role === "admin";
+    const projectRows = this.db
+      .prepare(
+        "SELECT p.id, p.workspace_id, p.name, p.color, p.icon, p.prefix, p.archived_at, " +
+          "p.created_at FROM projects p WHERE p.workspace_id = ? " +
+          "ORDER BY CASE WHEN p.archived_at IS NULL THEN 0 ELSE 1 END, " +
+          "p.created_at ASC, p.id ASC",
+      )
+      .all(workspaceId) as unknown as MatrixProjectRow[];
+    const visibleProjects = canManage
+      ? projectRows
+      : projectRows.filter((project) => {
+          const permissions = resolveProjectPermissions({
+            db: this.db,
+            projectId: project.id,
+            userId,
+          });
+          return permissions?.canView() ?? false;
+        });
+    const visibleProjectIds = new Set(visibleProjects.map((project) => project.id));
+
+    const roleRows = this.db
+      .prepare(
+        "SELECT pr.id, pr.workspace_id, pr.project_id, pr.name, pr.preset, pr.builtin, " +
+          "pr.view_project, pr.edit_tasks, pr.manage_board, pr.manage_fields, " +
+          "pr.manage_automations, pr.manage_members, pr.comment, pr.own_only, pr.created_at " +
+          "FROM project_roles pr JOIN projects p ON p.id = pr.project_id " +
+          "AND p.workspace_id = pr.workspace_id WHERE pr.workspace_id = ? " +
+          "ORDER BY CASE pr.preset WHEN 'manager' THEN 0 WHEN 'member' THEN 1 " +
+          "WHEN 'viewer' THEN 2 ELSE 3 END, CASE WHEN pr.builtin = 1 THEN 0 ELSE 1 END, " +
+          "pr.created_at ASC, pr.id ASC",
+      )
+      .all(workspaceId) as unknown as MatrixRoleRow[];
+    const rolesByProject = new Map<string, AccessMatrixRoleDto[]>();
+    for (const row of roleRows) {
+      if (!visibleProjectIds.has(row.project_id)) {
+        continue;
+      }
+      const roles = rolesByProject.get(row.project_id) ?? [];
+      roles.push(this.toMatrixRole(row));
+      rolesByProject.set(row.project_id, roles);
+    }
+    const projects: AccessMatrixProjectDto[] = visibleProjects.map((project) => ({
+      id: project.id,
+      name: project.name,
+      color: project.color,
+      icon: project.icon,
+      prefix: project.prefix,
+      archivedAt: project.archived_at,
+      roles: rolesByProject.get(project.id) ?? [],
+    }));
+
+    const memberRows = this.db
+      .prepare(
+        "SELECT wm.workspace_id, wm.user_id, wm.role, wm.created_at, u.email, " +
+          "u.display_name, u.state FROM workspace_members wm " +
+          "JOIN users u ON u.id = wm.user_id WHERE wm.workspace_id = ? " +
+          "ORDER BY CASE wm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, " +
+          "wm.created_at ASC, wm.user_id ASC",
+      )
+      .all(workspaceId) as unknown as MatrixMemberRow[];
+
+    const directRows = this.getMatrixGrantRows(workspaceId, "direct").filter((row) =>
+      visibleProjectIds.has(row.project_id),
+    );
+    const groupRows = this.getMatrixGrantRows(workspaceId, "group").filter((row) =>
+      visibleProjectIds.has(row.project_id),
+    );
+    const grantsByUser = new Map<string, AccessMatrixEntryDto[]>();
+    for (const row of [...directRows, ...groupRows]) {
+      const entry = this.toMatrixGrantEntry(row, row.group_id === null ? "direct" : "group");
+      const entries = grantsByUser.get(row.user_id) ?? [];
+      entries.push(entry);
+      grantsByUser.set(row.user_id, entries);
+    }
+    const projectOrder = new Map(visibleProjects.map((project, index) => [project.id, index]));
+    const sortEntries = (entries: AccessMatrixEntryDto[]): AccessMatrixEntryDto[] =>
+      entries.sort((left, right) => {
+        const byProject =
+          (projectOrder.get(left.projectId) ?? 0) - (projectOrder.get(right.projectId) ?? 0);
+        if (byProject !== 0) {
+          return byProject;
+        }
+        if (left.source !== right.source) {
+          return left.source === "direct" ? -1 : 1;
+        }
+        return (
+          left.roleName.localeCompare(right.roleName, "ru") ||
+          left.roleId.localeCompare(right.roleId)
+        );
+      });
+
+    const members: AccessMatrixMemberDto[] = memberRows.map((row) => {
+      const isWorkspaceAdmin = row.role === "owner" || row.role === "admin";
+      const access: AccessMatrixEntryDto[] = isWorkspaceAdmin
+        ? visibleProjects.map((project) => ({
+            projectId: project.id,
+            projectMemberId: null,
+            roleId: "workspace_admin",
+            roleName: row.role,
+            rolePreset: null,
+            flags: {
+              view_project: true,
+              edit_tasks: true,
+              manage_board: true,
+              manage_fields: true,
+              manage_automations: true,
+              manage_members: true,
+              comment: true,
+            },
+            ownOnly: false,
+            source: "workspace_admin",
+            groupId: null,
+            groupName: null,
+          }))
+        : sortEntries([...(grantsByUser.get(row.user_id) ?? [])]);
+      const status = isWorkspaceMemberStatus(row.state) ? row.state : "active";
+      return {
+        userId: row.user_id,
+        email: row.email,
+        displayName: row.display_name,
+        role: row.role,
+        status,
+        createdAt: row.created_at,
+        access,
+      };
+    });
+
+    return { workspaceId, canManage, projects, members };
   }
 
   private getMemberRow(workspaceId: string, userId: string): MemberRow | undefined {

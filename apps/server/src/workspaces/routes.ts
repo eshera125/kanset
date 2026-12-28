@@ -207,6 +207,16 @@ export const registerWorkspaceRoutes = (app: Hono, options: WorkspaceRoutesOptio
     }
   });
 
+  app.get("/api/workspaces/:id/access-matrix", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const matrix = requireService().getAccessMatrix(user.id, c.req.param("id"));
+      return c.json(matrix, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
   app.get("/api/workspaces/:id/members", (c) => {
     try {
       const { user } = requireUser(c, authService);

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   GROUP_NAME_MAX_LENGTH,
+  isWorkspaceMemberStatus,
   makeWorkspaceWallpaperMarker,
   parseWorkspaceWallpaperUploadMarker,
   validateGroupName,
@@ -13,6 +14,7 @@ import {
   validateWorkspaceRole,
   workspaceWallpaperUrl,
   WORKSPACE_BACKGROUND_MAX_LENGTH,
+  WORKSPACE_MEMBER_STATUSES,
   WORKSPACE_NAME_MAX_LENGTH,
 } from "./workspaces";
 
@@ -65,6 +67,14 @@ describe("workspace validators", () => {
       error: "workspace_role_invalid",
     });
     expect(validateRequiredWorkspaceRole("admin")).toEqual({ ok: true, value: "admin" });
+  });
+
+  it("recognizes workspace member statuses for the access matrix", () => {
+    expect(WORKSPACE_MEMBER_STATUSES).toEqual(["active", "disabled"]);
+    expect(isWorkspaceMemberStatus("active")).toBe(true);
+    expect(isWorkspaceMemberStatus("disabled")).toBe(true);
+    expect(isWorkspaceMemberStatus("invited")).toBe(false);
+    expect(isWorkspaceMemberStatus(null)).toBe(false);
   });
 
   it("validates group names and user ids", () => {
