@@ -139,3 +139,23 @@ fresh instance to use those paths only after inspecting the restore. No existing
 or volume is replaced by the command. Older unversioned notification-origin snapshots
 are treated conservatively by the sync materializer; independently validate historical
 v19 recovery before enabling mail. This flow does not implement client re-seeding.
+
+### Drill checklist
+
+- Record the version, backup ID and drill time. Use an isolated instance and a destination
+  that does not exist; keep the live database and volumes untouched.
+- Confirm that the passphrase is available independently of the server. List the scoped
+  backups and restore one using the commands above. Never put credentials or the
+  passphrase in the drill record.
+- Check that `database.sqlite`, `attachments/`, and `wallpapers/` are present. Verify
+  SQLite integrity, apply migrations with the compatible server version and confirm a
+  second migration run applies nothing. Compare representative attachment and wallpaper
+  bytes against the originals.
+- Start the isolated instance with the restored paths. Sign in and check a representative
+  workspace, project, tasks and wallpaper through the application. The current server
+  has no attachment download API, so inspect attachment files directly.
+- In the isolated drill, verify that a wrong passphrase, a corrupted archive and an
+  existing destination are rejected and leave the live data intact. Record the results,
+  gaps and recovery time; investigate failures before relying on the backup.
+- Before enabling backups on the restored instance, review and update the registered
+  `backup_volumes` paths as described above. Cutover is a separate administrator action.

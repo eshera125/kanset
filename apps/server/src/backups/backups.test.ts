@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCipheriv, randomBytes, scryptSync } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { openDatabase, runMigrations } from "../db";
+import { createApp } from "../app";
+import { migrations, openDatabase, runMigrations } from "../db";
 import { createEncryptedArchive, restoreEncryptedArchive } from "./archive";
 import { GoogleDrive, type BackupDrive, type DriveFile } from "./drive";
 import { backupDue, BackupService } from "./service";
@@ -58,6 +59,187 @@ class MockDrive implements BackupDrive {
 }
 
 describe("encrypted remote backups", () => {
+  it("drills remote recovery of an active workspace without affecting live data on failure", async () => {
+    const dir = temp();
+    const attachments = join(dir, "attachments");
+    const wallpapers = join(dir, "wallpapers");
+    mkdirSync(attachments);
+    mkdirSync(wallpapers);
+    const attachment = "private drill attachment content";
+    writeFileSync(join(attachments, "note.txt"), attachment);
+    const db = openDatabase(join(dir, "live.db"));
+    let restored: ReturnType<typeof openDatabase> | undefined;
+    try {
+      runMigrations(db);
+      const app = createApp({ db, wallpapersDir: wallpapers, edition: "self_hosted" });
+      const post = (body: unknown, token?: string): RequestInit => ({
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+      const registration = await app.request(
+        "/api/auth/register",
+        post({
+          email: "drill@example.test",
+          password: "correct-horse-battery",
+          displayName: "Drill",
+        }),
+      );
+      expect(registration.status).toBe(201);
+      const { token, user } = (await registration.json()) as {
+        token: string;
+        user: { id: string; email: string };
+      };
+      const headers = { authorization: `Bearer ${token}` };
+      const workspaceResponse = await app.request(
+        "/api/workspaces",
+        post({ name: "Drill team" }, token),
+      );
+      expect(workspaceResponse.status).toBe(201);
+      const { workspace } = (await workspaceResponse.json()) as { workspace: { id: string } };
+      const projectResponse = await app.request(
+        `/api/workspaces/${workspace.id}/projects`,
+        post({ name: "Recovery project", prefix: "REC" }, token),
+      );
+      expect(projectResponse.status).toBe(201);
+      const { project } = (await projectResponse.json()) as { project: { id: string } };
+      const taskResponse = await app.request(
+        `/api/projects/${project.id}/tasks`,
+        post({ title: "Recovery task" }, token),
+      );
+      expect(taskResponse.status).toBe(201);
+      const { task } = (await taskResponse.json()) as { task: { id: string; title: string } };
+      const secondTaskResponse = await app.request(
+        `/api/projects/${project.id}/tasks`,
+        post({ title: "Second recovery task" }, token),
+      );
+      expect(secondTaskResponse.status).toBe(201);
+      const { task: secondTask } = (await secondTaskResponse.json()) as {
+        task: { id: string; title: string };
+      };
+      const wallpaper = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      ]);
+      const wallpaperResponse = await app.request(`/api/projects/${project.id}/wallpaper`, {
+        method: "POST",
+        headers: { ...headers, "content-type": "image/png" },
+        body: wallpaper,
+      });
+      expect(wallpaperResponse.status).toBe(200);
+      const wallpaperKey = (
+        db
+          .prepare("SELECT storage_key FROM project_wallpapers WHERE project_id = ?")
+          .get(project.id) as { storage_key: string }
+      ).storage_key;
+      const drive = new MockDrive();
+      await new BackupService({
+        db,
+        drive,
+        attachments,
+        wallpapers,
+        passphrase: "drill phrase",
+        retention: 1,
+      }).run();
+      expect(drive.files).toHaveLength(1);
+      const id = drive.files[0]!.id;
+      const archive = drive.contents.get(id)!;
+      for (const plaintext of ["SQLite format 3", user.email, task.title, attachment]) {
+        expect(archive.includes(Buffer.from(plaintext))).toBe(false);
+      }
+
+      const checkLive = () => {
+        expect(db.prepare("SELECT email FROM users WHERE id = ?").get(user.id)).toEqual({
+          email: user.email,
+        });
+        expect(db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id)).toEqual({
+          title: task.title,
+        });
+        expect(readFileSync(join(attachments, "note.txt"), "utf8")).toBe(attachment);
+        expect(readFileSync(join(wallpapers, wallpaperKey))).toEqual(Buffer.from(wallpaper));
+      };
+      const wrong = join(dir, "wrong");
+      await expect(restoreRemote(drive, id, wrong, "wrong phrase")).rejects.toThrow();
+      expect(existsSync(wrong)).toBe(false);
+      checkLive();
+      const damaged = Buffer.from(archive);
+      damaged[50] = damaged[50]! ^ 1;
+      drive.contents.set(id, damaged);
+      const corrupt = join(dir, "corrupt");
+      await expect(restoreRemote(drive, id, corrupt, "drill phrase")).rejects.toThrow();
+      expect(existsSync(corrupt)).toBe(false);
+      checkLive();
+      drive.contents.set(id, archive);
+      await expect(restoreRemote(drive, id, dir, "drill phrase")).rejects.toThrow();
+      checkLive();
+
+      const destination = join(dir, "restored");
+      await restoreRemote(drive, id, destination, "drill phrase");
+      expect(readdirSync(destination).sort()).toEqual([
+        "attachments",
+        "database.sqlite",
+        "wallpapers",
+      ]);
+      expect(readFileSync(join(destination, "attachments", "note.txt"), "utf8")).toBe(attachment);
+      expect(readFileSync(join(destination, "wallpapers", wallpaperKey))).toEqual(
+        Buffer.from(wallpaper),
+      );
+      restored = openDatabase(join(destination, "database.sqlite"));
+      expect(restored.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+      expect(restored.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(runMigrations(restored)).toEqual({
+        applied: [],
+        skipped: migrations.map((item) => item.version),
+      });
+      expect(runMigrations(restored).applied).toEqual([]);
+      const recoveredApp = createApp({
+        db: restored,
+        wallpapersDir: join(destination, "wallpapers"),
+        edition: "self_hosted",
+      });
+      const me = await recoveredApp.request("/api/auth/me", { headers });
+      expect(me.status).toBe(200);
+      expect(await me.json()).toMatchObject({ user: { id: user.id, email: user.email } });
+      const recoveredWorkspace = await recoveredApp.request(`/api/workspaces/${workspace.id}`, {
+        headers,
+      });
+      expect(recoveredWorkspace.status).toBe(200);
+      expect(await recoveredWorkspace.json()).toMatchObject({
+        workspace: { id: workspace.id, name: "Drill team" },
+      });
+      const recoveredProject = await recoveredApp.request(`/api/projects/${project.id}`, {
+        headers,
+      });
+      expect(recoveredProject.status).toBe(200);
+      expect(await recoveredProject.json()).toMatchObject({
+        project: { id: project.id, name: "Recovery project" },
+      });
+      const recoveredTask = await recoveredApp.request(`/api/tasks/${task.id}`, { headers });
+      expect(recoveredTask.status).toBe(200);
+      expect(await recoveredTask.json()).toMatchObject({
+        task: { id: task.id, title: task.title },
+      });
+      const recoveredSecondTask = await recoveredApp.request(`/api/tasks/${secondTask.id}`, {
+        headers,
+      });
+      expect(recoveredSecondTask.status).toBe(200);
+      expect(await recoveredSecondTask.json()).toMatchObject({
+        task: { id: secondTask.id, title: secondTask.title },
+      });
+      const recoveredWallpaper = await recoveredApp.request(
+        `/api/projects/${project.id}/wallpaper`,
+        { headers },
+      );
+      expect(recoveredWallpaper.status).toBe(200);
+      expect(new Uint8Array(await recoveredWallpaper.arrayBuffer())).toEqual(wallpaper);
+      checkLive();
+    } finally {
+      restored?.close();
+      db.close();
+    }
+  });
   it.each(["canceled", "suspended"])("runs backups when subscription is %s", async (status) => {
     const dir = temp();
     const db = openDatabase(join(dir, "live.db"));
