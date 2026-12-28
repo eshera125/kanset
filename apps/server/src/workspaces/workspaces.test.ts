@@ -132,7 +132,7 @@ describe("personal workspace and workspace CRUD", () => {
     const workspaces = await listWorkspaces(app, owner.token);
     expect(workspaces).toHaveLength(1);
     expect(workspaces[0]).toMatchObject({
-      name: "Personal",
+      name: "Личное",
       kind: "personal",
       ownerId: owner.id,
       role: "owner",

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   PLACE_ADDRESS_MAX_LENGTH,
   TASK_PRIORITIES,
@@ -44,39 +44,59 @@ import {
   parseCoordinatesInput,
   placeSummary,
   taskLocationDraftFromTask,
-  validateTaskLocationDraft,
   type Coordinates,
 } from "../lib/places";
+import {
+  DEFAULT_ACTIVITY_LIMIT,
+  TASK_AUTOSAVE_DEBOUNCE_MS,
+  decideTaskCloseAction,
+  getDirtyCustomFields,
+  getDirtyTaskFields,
+  getTaskSaveStatusLabel,
+  getVisibleActivity,
+  shouldScheduleTaskAutosave,
+  validateTaskDraft,
+  type TaskDraftState,
+  type TaskSaveStatus,
+} from "../lib/task-panel";
 import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/view-utils";
 import { FieldChips } from "./FieldChips";
 import { PlaceLocationPicker } from "./PlaceLocationPicker";
 
+export interface TaskPanelGuardHandle {
+  readonly requestLeave: (afterLeave: () => void, onCancel?: () => void) => void;
+}
+
 interface TaskPanelProps {
   taskId: string;
   userId: string;
+  guardRef?: RefObject<TaskPanelGuardHandle | null>;
   onClose: () => void;
   onChanged: () => void;
   onOpenTask: (taskId: string) => void;
   onOpenNote?: (noteId: string) => void;
 }
 
-interface TaskDraft {
-  title: string;
-  description: string;
-  priority: TaskPriority;
-  dueDate: string;
-  dueTime: string;
-  columnId: string;
-  assignees: string[];
-  responsible: string;
-  tagIds: string[];
-  parentId: string;
-  placeId: string;
-  address: string;
-  latitude: string;
-  longitude: string;
+type TaskDraft = TaskDraftState;
+
+interface TaskPanelSectionsState {
+  location: boolean;
+  fields: boolean;
+  relations: boolean;
+  checklists: boolean;
+  comments: boolean;
+  history: boolean;
 }
+
+const DEFAULT_OPEN_SECTIONS: TaskPanelSectionsState = {
+  location: false,
+  fields: true,
+  relations: false,
+  checklists: false,
+  comments: true,
+  history: false,
+};
 
 const createEmptyDraft = (): TaskDraft => ({
   title: "",
@@ -112,6 +132,7 @@ const toDraft = (task: TaskDto): TaskDraft => ({
 export function TaskPanel({
   taskId,
   userId,
+  guardRef,
   onClose,
   onChanged,
   onOpenTask,
@@ -119,6 +140,13 @@ export function TaskPanel({
 }: TaskPanelProps) {
   const [task, setTask] = useState<TaskDto | null>(null);
   const [draft, setDraft] = useState<TaskDraft>(createEmptyDraft);
+  const [baselineDraft, setBaselineDraft] = useState<TaskDraft>(createEmptyDraft);
+  const [saveStatus, setSaveStatus] = useState<TaskSaveStatus>("idle");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [dirtyGuardOpen, setDirtyGuardOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [activityExpanded, setActivityExpanded] = useState(false);
+  const [openSections, setOpenSections] = useState<TaskPanelSectionsState>(DEFAULT_OPEN_SECTIONS);
   const [loadLoading, setLoadLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -145,6 +173,7 @@ export function TaskPanel({
   const [fieldsError, setFieldsError] = useState<string | null>(null);
   const [fieldSaving, setFieldSaving] = useState<Record<string, boolean>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string | null>>({});
+  const [flushingFields, setFlushingFields] = useState(false);
   const [activity, setActivity] = useState<ActivityEventDto[]>([]);
   const [activityError, setActivityError] = useState<string | null>(null);
   const [noteBacklinks, setNoteBacklinks] = useState<NoteLinkDto[]>([]);
@@ -161,15 +190,48 @@ export function TaskPanel({
   const mountedRef = useRef(true);
   const taskIdRef = useRef(taskId);
   const panelRef = useRef<HTMLElement | null>(null);
-  const fieldSavingRef = useRef<Set<string>>(new Set());
+  const dirtyDialogRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const fieldSavePromisesRef = useRef<Map<string, Promise<boolean>>>(new Map());
+  const fieldSettingsRef = useRef<ProjectFieldSettingDto[]>(fieldSettings);
+  const fieldValuesRef = useRef<Record<string, unknown>>(fieldValues);
+  const fieldDraftsRef = useRef<Record<string, FieldEditorValue>>(fieldDrafts);
+  const fieldErrorsRef = useRef<Record<string, string | null>>(fieldErrors);
+  const draftVersionRef = useRef(0);
+  const draftRef = useRef<TaskDraft>(draft);
+  const baselineDraftRef = useRef<TaskDraft>(baselineDraft);
+  const taskRef = useRef<TaskDto | null>(task);
+  const canEditRef = useRef(false);
+  const saveStatusRef = useRef<TaskSaveStatus>(saveStatus);
+  const autosaveTimerRef = useRef<number | null>(null);
+  const saveInFlightRef = useRef<Promise<boolean> | null>(null);
+  const pendingLeaveRef = useRef<(() => void) | null>(null);
+  const pendingLeaveCancelRef = useRef<(() => void) | null>(null);
+
+  draftRef.current = draft;
+  baselineDraftRef.current = baselineDraft;
+  taskRef.current = task;
+  saveStatusRef.current = saveStatus;
+
+  const clearAutosaveTimer = useCallback(() => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     taskIdRef.current = taskId;
     return () => {
       mountedRef.current = false;
+      clearAutosaveTimer();
+      const cancel = pendingLeaveCancelRef.current;
+      pendingLeaveRef.current = null;
+      pendingLeaveCancelRef.current = null;
+      cancel?.();
     };
-  }, [taskId]);
+  }, [taskId, clearAutosaveTimer]);
 
   const isCurrent = (targetTaskId: string): boolean =>
     mountedRef.current && taskIdRef.current === targetTaskId;
@@ -180,9 +242,65 @@ export function TaskPanel({
     onCloseRef.current = onClose;
   }, [onClose]);
 
+  const requestLeaveRef = useRef<(afterLeave: () => void, onCancel?: () => void) => void>(() => {
+    onCloseRef.current();
+  });
+
   useEffect(() => {
-    return registerEscapeLayer(() => onCloseRef.current(), ESCAPE_LAYER_PRIORITY.modal);
+    return registerEscapeLayer(
+      () => requestLeaveRef.current(() => onCloseRef.current()),
+      ESCAPE_LAYER_PRIORITY.modal,
+    );
   }, []);
+
+  useEffect(() => {
+    if (!moreMenuOpen) {
+      return;
+    }
+    const unregisterEscape = registerEscapeLayer(
+      () => setMoreMenuOpen(false),
+      ESCAPE_LAYER_PRIORITY.modal + 10,
+    );
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target;
+      if (moreMenuRef.current && target instanceof Node && !moreMenuRef.current.contains(target)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => {
+      unregisterEscape();
+      document.removeEventListener("mousedown", handlePointerDown);
+    };
+  }, [moreMenuOpen]);
+
+  const cancelDirtyGuard = useCallback(() => {
+    const cancel = pendingLeaveCancelRef.current;
+    pendingLeaveRef.current = null;
+    pendingLeaveCancelRef.current = null;
+    setDirtyGuardOpen(false);
+    cancel?.();
+  }, []);
+
+  useEffect(() => {
+    const dialog = dirtyDialogRef.current;
+    if (!dirtyGuardOpen || !dialog) {
+      return;
+    }
+    const unregisterEscape = registerEscapeLayer(
+      cancelDirtyGuard,
+      ESCAPE_LAYER_PRIORITY.drawer + 10,
+    );
+    const detachTrap = attachFocusTrap({
+      container: dialog,
+      priority: ESCAPE_LAYER_PRIORITY.drawer + 10,
+      initialFocusSelector: ".dirty-guard-save",
+    });
+    return () => {
+      unregisterEscape();
+      detachTrap();
+    };
+  }, [dirtyGuardOpen, cancelDirtyGuard]);
 
   useEffect(() => {
     const panel = panelRef.current;
@@ -198,10 +316,21 @@ export function TaskPanel({
 
   useEffect(() => {
     let cancelled = false;
+    clearAutosaveTimer();
+    draftVersionRef.current = 0;
+    pendingLeaveRef.current = null;
+    pendingLeaveCancelRef.current = null;
+    setDirtyGuardOpen(false);
+    setMoreMenuOpen(false);
+    setActivityExpanded(false);
+    setOpenSections(DEFAULT_OPEN_SECTIONS);
+    setSaveStatus("idle");
+    setSaveError(null);
     setLoadLoading(true);
     setLoadError(null);
     setTask(null);
     setDraft(createEmptyDraft());
+    setBaselineDraft(createEmptyDraft());
     setPermissions(null);
     setPermissionsError(null);
     setColumns([]);
@@ -218,6 +347,11 @@ export function TaskPanel({
     setActivityError(null);
     setNoteBacklinks([]);
     setBacklinkNotes({});
+    fieldSettingsRef.current = [];
+    fieldValuesRef.current = {};
+    fieldDraftsRef.current = {};
+    fieldErrorsRef.current = {};
+    fieldSavePromisesRef.current.clear();
     setFieldSettings([]);
     setFieldValues({});
     setFieldDrafts({});
@@ -225,7 +359,7 @@ export function TaskPanel({
     setFieldsError(null);
     setFieldSaving({});
     setFieldErrors({});
-    fieldSavingRef.current.clear();
+    setFlushingFields(false);
     setActionError(null);
     setChecklistTitle("");
     setItemDrafts({});
@@ -238,8 +372,16 @@ export function TaskPanel({
         if (cancelled) {
           return;
         }
+        const loadedDraft = toDraft(loaded);
+        taskRef.current = loaded;
+        draftRef.current = loadedDraft;
+        baselineDraftRef.current = loadedDraft;
+        saveStatusRef.current = "idle";
         setTask(loaded);
-        setDraft(toDraft(loaded));
+        setDraft(loadedDraft);
+        setBaselineDraft(loadedDraft);
+        setSaveStatus("idle");
+        setSaveError(null);
       })
       .catch((caught) => {
         if (!cancelled) {
@@ -298,13 +440,21 @@ export function TaskPanel({
           return;
         }
         const visibleSettings = settings.filter((setting) => setting.visible);
+        const initialDrafts = buildFieldEditorDrafts(visibleSettings, values.fieldValues);
+        fieldSettingsRef.current = settings;
+        fieldValuesRef.current = values.fieldValues;
+        fieldDraftsRef.current = initialDrafts;
+        fieldErrorsRef.current = {};
         setFieldSettings(settings);
         setFieldValues(values.fieldValues);
-        setFieldDrafts(buildFieldEditorDrafts(visibleSettings, values.fieldValues));
+        setFieldDrafts(initialDrafts);
         setFieldErrors({});
       })
       .catch((caught) => {
         if (!cancelled) {
+          fieldSettingsRef.current = [];
+          fieldValuesRef.current = {};
+          fieldDraftsRef.current = {};
           setFieldsError(errorMessage(caught));
           setFieldSettings([]);
           setFieldValues({});
@@ -527,9 +677,15 @@ export function TaskPanel({
 
   const flags = task ? resolveTaskFlags(permissions, task, userId) : null;
   const canEdit = flags?.edit_tasks ?? false;
+  canEditRef.current = canEdit;
   const canComment = flags?.comment ?? false;
   const canManageBoard = flags?.manage_board ?? false;
   const readOnly = permissions !== null && !canEdit;
+  const dirtyFields = useMemo(
+    () => getDirtyTaskFields(baselineDraft, draft),
+    [baselineDraft, draft],
+  );
+  const isDirty = dirtyFields.length > 0;
   const memberNames = useMemo(
     () => new Map(members.map((member) => [member.userId, member.displayName])),
     [members],
@@ -548,10 +704,25 @@ export function TaskPanel({
   const selectedPlace = places.find((place) => place.id === draft.placeId) ?? null;
   const parsedLocationCoordinates = parseCoordinatesInput(draft.latitude, draft.longitude);
   const locationCoordinates = parsedLocationCoordinates.ok ? parsedLocationCoordinates.value : null;
+  const visibleActivitySlice = useMemo(
+    () => getVisibleActivity(activity, activityExpanded, DEFAULT_ACTIVITY_LIMIT),
+    [activity, activityExpanded],
+  );
+
+  const toggleSection = (key: keyof TaskPanelSectionsState) => {
+    setOpenSections((current) => ({ ...current, [key]: !current[key] }));
+  };
 
   const patchDraft = (patch: Partial<TaskDraft>) => {
-    setDraft((current) => ({ ...current, ...patch }));
+    draftVersionRef.current += 1;
+    const nextDraft = { ...draftRef.current, ...patch };
+    draftRef.current = nextDraft;
+    saveStatusRef.current = "dirty";
+    setDraft(nextDraft);
     setLocationError(null);
+    setSaveError(null);
+    setActionError(null);
+    setSaveStatus("dirty");
   };
 
   const handlePlaceSelect = (placeId: string) => {
@@ -584,8 +755,15 @@ export function TaskPanel({
   };
 
   const handleTaskGeocodeResult = (result: GeocodeResultDto) => {
-    setDraft((current) => applyGeocodeResultToTaskLocationDraft(current, result));
+    draftVersionRef.current += 1;
+    const nextDraft = applyGeocodeResultToTaskLocationDraft(draftRef.current, result);
+    draftRef.current = nextDraft;
+    saveStatusRef.current = "dirty";
+    setDraft(nextDraft);
     setLocationError(null);
+    setSaveError(null);
+    setActionError(null);
+    setSaveStatus("dirty");
   };
 
   const refreshTask = async (targetTaskId = taskId) => {
@@ -601,67 +779,425 @@ export function TaskPanel({
     }
   };
 
-  const handleSave = async () => {
-    if (!task || !canEdit) {
-      return;
+  const performSave = useCallback(async (): Promise<boolean> => {
+    const currentTask = taskRef.current;
+    if (!currentTask || !canEditRef.current) {
+      return true;
     }
-    if (!draft.title.trim()) {
-      setActionError("Укажите название задачи.");
-      return;
+    const currentDraft = draftRef.current;
+    if (getDirtyTaskFields(baselineDraftRef.current, currentDraft).length === 0) {
+      const nextStatus = saveStatusRef.current === "saved" ? "saved" : "idle";
+      saveStatusRef.current = nextStatus;
+      setSaveStatus(nextStatus);
+      setSaveError(null);
+      return true;
     }
-    if (draft.dueTime && !draft.dueDate) {
-      setActionError("Укажите дату, чтобы задать время срока.");
-      return;
-    }
-    const location = validateTaskLocationDraft({
-      placeId: draft.placeId,
-      address: draft.address,
-      latitude: draft.latitude,
-      longitude: draft.longitude,
-    });
-    if (!location.ok) {
-      setLocationError(describeApiError(400, location.error));
-      return;
+    const validation = validateTaskDraft(currentDraft);
+    if (!validation.ok) {
+      saveStatusRef.current = "invalid";
+      setSaveStatus("invalid");
+      setSaveError(validation.message);
+      if (validation.field === "location") {
+        setLocationError(validation.message);
+        setOpenSections((current) => ({ ...current, location: true }));
+      } else {
+        setActionError(validation.message);
+      }
+      return false;
     }
     setLocationError(null);
-    const currentTaskId = task.id;
-    setBusy(true);
     setActionError(null);
+    setSaveError(null);
+    saveStatusRef.current = "saving";
+    setSaveStatus("saving");
+    const currentTaskId = currentTask.id;
+    const savedVersion = draftVersionRef.current;
     try {
       const payload: UpdateTaskRequest = {
-        title: draft.title,
-        description: draft.description,
-        priority: draft.priority,
-        dueDate: draft.dueDate || null,
-        dueTime: draft.dueTime || null,
-        assignees: draft.assignees,
-        responsible: draft.responsible || null,
-        tagIds: draft.tagIds,
-        ...buildTaskLocationPayload(location.value, task, draft),
+        title: currentDraft.title,
+        description: currentDraft.description,
+        priority: currentDraft.priority,
+        dueDate: currentDraft.dueDate || null,
+        dueTime: currentDraft.dueTime || null,
+        assignees: currentDraft.assignees,
+        responsible: currentDraft.responsible || null,
+        tagIds: currentDraft.tagIds,
+        ...buildTaskLocationPayload(validation.location, currentTask, currentDraft),
       };
-      if (draft.columnId) {
-        payload.columnId = draft.columnId;
+      if (currentDraft.columnId) {
+        payload.columnId = currentDraft.columnId;
       }
-      if (draft.parentId !== (task.parentId ?? "")) {
-        payload.parentId = draft.parentId || null;
+      if (currentDraft.parentId !== (currentTask.parentId ?? "")) {
+        payload.parentId = currentDraft.parentId || null;
       }
       const updated = await api.updateTask(currentTaskId, payload);
+      const updatedDraft = toDraft(updated);
       onChanged();
       if (isCurrent(currentTaskId)) {
+        taskRef.current = updated;
+        baselineDraftRef.current = updatedDraft;
         setTask(updated);
-        setDraft(toDraft(updated));
+        setBaselineDraft(updatedDraft);
+        if (draftVersionRef.current === savedVersion) {
+          draftRef.current = updatedDraft;
+          saveStatusRef.current = "saved";
+          setDraft(updatedDraft);
+          setSaveStatus("saved");
+          setSaveError(null);
+        } else {
+          saveStatusRef.current = "dirty";
+          setSaveStatus("dirty");
+        }
         setMetaVersion((value) => value + 1);
         setActivityVersion((value) => value + 1);
       }
+      return true;
     } catch (caught) {
       if (isCurrent(currentTaskId)) {
-        setActionError(errorMessage(caught));
+        const message = errorMessage(caught);
+        saveStatusRef.current = "error";
+        setSaveStatus("error");
+        setSaveError(message);
+        setActionError(message);
       }
-    } finally {
-      if (isCurrent(currentTaskId)) {
-        setBusy(false);
+      return false;
+    }
+  }, [onChanged]);
+
+  const handleSave = useCallback(async (): Promise<boolean> => {
+    clearAutosaveTimer();
+    if (saveInFlightRef.current) {
+      const previousOk = await saveInFlightRef.current;
+      if (!previousOk) {
+        return false;
+      }
+      if (getDirtyTaskFields(baselineDraftRef.current, draftRef.current).length === 0) {
+        return true;
       }
     }
+    const promise = performSave().finally(() => {
+      if (saveInFlightRef.current === promise) {
+        saveInFlightRef.current = null;
+      }
+    });
+    saveInFlightRef.current = promise;
+    const saved = await promise;
+    if (
+      saved &&
+      mountedRef.current &&
+      getDirtyTaskFields(baselineDraftRef.current, draftRef.current).length > 0
+    ) {
+      const followUp = performSave().finally(() => {
+        if (saveInFlightRef.current === followUp) {
+          saveInFlightRef.current = null;
+        }
+      });
+      saveInFlightRef.current = followUp;
+      return followUp;
+    }
+    return saved;
+  }, [clearAutosaveTimer, performSave]);
+
+  useEffect(() => {
+    clearAutosaveTimer();
+    if (!task || !shouldScheduleTaskAutosave({ canEdit, dirtyFields })) {
+      return;
+    }
+    if (saveStatus === "error" || saveStatus === "invalid" || saveStatus === "saving") {
+      return;
+    }
+    autosaveTimerRef.current = window.setTimeout(() => {
+      autosaveTimerRef.current = null;
+      void handleSave();
+    }, TASK_AUTOSAVE_DEBOUNCE_MS);
+    return clearAutosaveTimer;
+  }, [task, canEdit, dirtyFields, saveStatus, handleSave, clearAutosaveTimer]);
+
+  const commitFieldValue = useCallback(
+    (setting: ProjectFieldSettingDto, rawValue: FieldEditorValue): Promise<boolean> => {
+      const currentTask = taskRef.current;
+      if (!currentTask || !canEditRef.current) {
+        return Promise.resolve(true);
+      }
+      const fieldId = setting.fieldId;
+      const existing = fieldSavePromisesRef.current.get(fieldId);
+      if (existing) {
+        return existing;
+      }
+      const parsed = parseFieldEditorValue(
+        setting.field.type,
+        rawValue,
+        setting.field.options,
+        setting.required,
+      );
+      if (!parsed.ok) {
+        const nextErrors = {
+          ...fieldErrorsRef.current,
+          [fieldId]: describeApiError(400, parsed.error),
+        };
+        fieldErrorsRef.current = nextErrors;
+        setFieldErrors(nextErrors);
+        return Promise.resolve(false);
+      }
+      const currentTaskId = currentTask.id;
+      const previousValue = fieldValuesRef.current[fieldId];
+      const previousDraft = fieldDraftsRef.current[fieldId] ?? rawValue;
+      const nextErrors = { ...fieldErrorsRef.current, [fieldId]: null };
+      fieldErrorsRef.current = nextErrors;
+      setFieldErrors(nextErrors);
+      setFieldSaving((current) => ({ ...current, [fieldId]: true }));
+      setFieldValues((current) => ({ ...current, [fieldId]: parsed.value }));
+
+      const run = async (): Promise<boolean> => {
+        try {
+          const response = await api.updateTaskFieldValues(currentTaskId, {
+            values: { [fieldId]: parsed.value },
+          });
+          if (!isCurrent(currentTaskId)) {
+            return false;
+          }
+          fieldValuesRef.current = response.fieldValues;
+          const nextDrafts = {
+            ...fieldDraftsRef.current,
+            [fieldId]: fieldEditorValue(setting, response.fieldValues[fieldId]),
+          };
+          fieldDraftsRef.current = nextDrafts;
+          setFieldValues(response.fieldValues);
+          setFieldDrafts(nextDrafts);
+          setActivityVersion((value) => value + 1);
+          onChanged();
+          return true;
+        } catch (caught) {
+          if (isCurrent(currentTaskId)) {
+            const revertedValues = { ...fieldValuesRef.current };
+            if (previousValue === undefined) {
+              delete revertedValues[fieldId];
+            } else {
+              revertedValues[fieldId] = previousValue;
+            }
+            fieldValuesRef.current = revertedValues;
+            const nextDrafts = { ...fieldDraftsRef.current, [fieldId]: previousDraft };
+            fieldDraftsRef.current = nextDrafts;
+            const catchErrors = { ...fieldErrorsRef.current, [fieldId]: errorMessage(caught) };
+            fieldErrorsRef.current = catchErrors;
+            setFieldValues(revertedValues);
+            setFieldDrafts(nextDrafts);
+            setFieldErrors(catchErrors);
+          }
+          return false;
+        } finally {
+          if (isCurrent(currentTaskId)) {
+            fieldSavePromisesRef.current.delete(fieldId);
+            setFieldSaving((current) => ({ ...current, [fieldId]: false }));
+          }
+        }
+      };
+
+      const promise = run();
+      fieldSavePromisesRef.current.set(fieldId, promise);
+      return promise;
+    },
+    [onChanged],
+  );
+
+  const flushDirtyCustomFields = useCallback(async (): Promise<boolean> => {
+    const startTaskId = taskIdRef.current;
+    const inFlightEntries = [...fieldSavePromisesRef.current.entries()];
+    const inFlightFieldIds = new Set(inFlightEntries.map(([id]) => id));
+    const hasWork =
+      inFlightEntries.length > 0 ||
+      getDirtyCustomFields(fieldSettingsRef.current, fieldValuesRef.current, fieldDraftsRef.current)
+        .length > 0;
+    if (!hasWork) {
+      return true;
+    }
+    setFlushingFields(true);
+    try {
+      let allSaved = true;
+      if (inFlightEntries.length > 0) {
+        const results = await Promise.all(inFlightEntries.map(([, promise]) => promise));
+        if (results.some((ok) => !ok)) {
+          allSaved = false;
+        }
+      }
+      if (!mountedRef.current || taskIdRef.current !== startTaskId) {
+        return false;
+      }
+      const pendingSettings = getDirtyCustomFields(
+        fieldSettingsRef.current,
+        fieldValuesRef.current,
+        fieldDraftsRef.current,
+      ).filter((setting) => !inFlightFieldIds.has(setting.fieldId));
+      for (const setting of pendingSettings) {
+        if (!mountedRef.current || taskIdRef.current !== startTaskId) {
+          return false;
+        }
+        const draftValue = fieldDraftsRef.current[setting.fieldId];
+        if (draftValue === undefined) {
+          continue;
+        }
+        const saved = await commitFieldValue(setting, draftValue);
+        if (!saved) {
+          allSaved = false;
+        }
+      }
+      return allSaved;
+    } finally {
+      if (mountedRef.current) {
+        setFlushingFields(false);
+      }
+    }
+  }, [commitFieldValue]);
+
+  const requestLeave = useCallback(
+    (afterLeave: () => void, onCancel?: () => void) => {
+      clearAutosaveTimer();
+      const dirtyTask = getDirtyTaskFields(baselineDraftRef.current, draftRef.current).length > 0;
+      const dirtyFieldsNow = getDirtyCustomFields(
+        fieldSettingsRef.current,
+        fieldValuesRef.current,
+        fieldDraftsRef.current,
+      );
+      const hasInFlightFieldSave = fieldSavePromisesRef.current.size > 0;
+      const currentlyDirty = dirtyTask || dirtyFieldsNow.length > 0 || hasInFlightFieldSave;
+      const hasDirtyFieldError = dirtyFieldsNow.some((setting) =>
+        Boolean(fieldErrorsRef.current[setting.fieldId]),
+      );
+      const effectiveSaveStatus: TaskSaveStatus = hasDirtyFieldError
+        ? "error"
+        : dirtyTask
+          ? saveStatusRef.current
+          : "dirty";
+      const action = decideTaskCloseAction({
+        canEdit: canEditRef.current,
+        isDirty: currentlyDirty,
+        saveStatus: effectiveSaveStatus,
+      });
+      if (action === "close") {
+        afterLeave();
+        return;
+      }
+      if (action === "confirm_dialog") {
+        if (hasDirtyFieldError) {
+          setOpenSections((current) => ({ ...current, fields: true }));
+        }
+        pendingLeaveRef.current = afterLeave;
+        pendingLeaveCancelRef.current = onCancel ?? null;
+        setDirtyGuardOpen(true);
+        return;
+      }
+      void (async () => {
+        const taskSaved =
+          getDirtyTaskFields(baselineDraftRef.current, draftRef.current).length > 0
+            ? await handleSave()
+            : true;
+        if (!mountedRef.current) {
+          return;
+        }
+        const fieldsSaved = await flushDirtyCustomFields();
+        if (!mountedRef.current) {
+          return;
+        }
+        if (taskSaved && fieldsSaved) {
+          afterLeave();
+          return;
+        }
+        if (!fieldsSaved) {
+          setOpenSections((current) => ({ ...current, fields: true }));
+        }
+        pendingLeaveRef.current = afterLeave;
+        pendingLeaveCancelRef.current = onCancel ?? null;
+        setDirtyGuardOpen(true);
+      })();
+    },
+    [clearAutosaveTimer, handleSave, flushDirtyCustomFields],
+  );
+
+  useEffect(() => {
+    requestLeaveRef.current = requestLeave;
+    if (guardRef) {
+      guardRef.current = { requestLeave };
+    }
+    return () => {
+      if (guardRef) {
+        guardRef.current = null;
+      }
+    };
+  }, [guardRef, requestLeave]);
+
+  const handleDirtyGuardSave = () => {
+    const leave = pendingLeaveRef.current;
+    void (async () => {
+      const taskSaved =
+        getDirtyTaskFields(baselineDraftRef.current, draftRef.current).length > 0
+          ? await handleSave()
+          : true;
+      if (!mountedRef.current) {
+        return;
+      }
+      const fieldsSaved = await flushDirtyCustomFields();
+      if (!mountedRef.current) {
+        return;
+      }
+      if (!fieldsSaved) {
+        setOpenSections((current) => ({ ...current, fields: true }));
+      }
+      if (!taskSaved || !fieldsSaved) {
+        return;
+      }
+      pendingLeaveRef.current = null;
+      pendingLeaveCancelRef.current = null;
+      setDirtyGuardOpen(false);
+      leave?.();
+    })();
+  };
+
+  const handleDirtyGuardDiscard = () => {
+    clearAutosaveTimer();
+    const leave = pendingLeaveRef.current;
+    pendingLeaveRef.current = null;
+    pendingLeaveCancelRef.current = null;
+    draftVersionRef.current += 1;
+    draftRef.current = baselineDraftRef.current;
+    saveStatusRef.current = "idle";
+    setDraft(baselineDraftRef.current);
+    setSaveStatus("idle");
+    setSaveError(null);
+    setLocationError(null);
+    setActionError(null);
+    const visibleSettings = fieldSettingsRef.current.filter((setting) => setting.visible);
+    const resetDrafts = buildFieldEditorDrafts(visibleSettings, fieldValuesRef.current);
+    fieldDraftsRef.current = resetDrafts;
+    fieldErrorsRef.current = {};
+    setFieldDrafts(resetDrafts);
+    setFieldErrors({});
+    setDirtyGuardOpen(false);
+    leave?.();
+  };
+
+  const handleDirtyGuardCancel = cancelDirtyGuard;
+
+  const flushComplexFieldOnBlur = (force = false) => {
+    if (!canEdit) {
+      return;
+    }
+    if (getDirtyTaskFields(baselineDraftRef.current, draftRef.current).length === 0) {
+      return;
+    }
+    if (!force && draftRef.current.dueTime && !draftRef.current.dueDate) {
+      return;
+    }
+    void handleSave();
+  };
+
+  const flushCoordinatesOnBlur = () => {
+    const current = draftRef.current;
+    const hasLat = current.latitude.trim().length > 0;
+    const hasLon = current.longitude.trim().length > 0;
+    if (hasLat !== hasLon) {
+      return;
+    }
+    flushComplexFieldOnBlur();
   };
 
   const handleStatusAction = async (
@@ -674,6 +1210,10 @@ export function TaskPanel({
     setBusy(true);
     setActionError(null);
     try {
+      const saved = await handleSave();
+      if (!saved || !isCurrent(currentTaskId)) {
+        return;
+      }
       const updated =
         action === "complete"
           ? await api.completeTask(currentTaskId)
@@ -684,8 +1224,18 @@ export function TaskPanel({
               : await api.unarchiveTask(currentTaskId);
       onChanged();
       if (isCurrent(currentTaskId)) {
+        clearAutosaveTimer();
+        const updatedDraft = toDraft(updated);
+        draftVersionRef.current += 1;
+        taskRef.current = updated;
+        draftRef.current = updatedDraft;
+        baselineDraftRef.current = updatedDraft;
+        saveStatusRef.current = "saved";
         setTask(updated);
-        setDraft(toDraft(updated));
+        setDraft(updatedDraft);
+        setBaselineDraft(updatedDraft);
+        setSaveStatus("saved");
+        setSaveError(null);
         setMetaVersion((value) => value + 1);
         setActivityVersion((value) => value + 1);
       }
@@ -1109,72 +1659,6 @@ export function TaskPanel({
     );
   };
 
-  const commitFieldValue = async (setting: ProjectFieldSettingDto, rawValue: FieldEditorValue) => {
-    if (!task || !canEdit) {
-      return;
-    }
-    const fieldId = setting.fieldId;
-    if (fieldSavingRef.current.has(fieldId)) {
-      return;
-    }
-    const parsed = parseFieldEditorValue(
-      setting.field.type,
-      rawValue,
-      setting.field.options,
-      setting.required,
-    );
-    if (!parsed.ok) {
-      setFieldErrors((current) => ({
-        ...current,
-        [fieldId]: describeApiError(400, parsed.error),
-      }));
-      return;
-    }
-    const currentTaskId = task.id;
-    const previousValue = fieldValues[fieldId];
-    const previousDraft = fieldDrafts[fieldId];
-    fieldSavingRef.current.add(fieldId);
-    setFieldErrors((current) => ({ ...current, [fieldId]: null }));
-    setFieldSaving((current) => ({ ...current, [fieldId]: true }));
-    setFieldValues((current) => ({ ...current, [fieldId]: parsed.value }));
-    try {
-      const response = await api.updateTaskFieldValues(currentTaskId, {
-        values: { [fieldId]: parsed.value },
-      });
-      if (isCurrent(currentTaskId)) {
-        setFieldValues(response.fieldValues);
-        setFieldDrafts((current) => ({
-          ...current,
-          [fieldId]: fieldEditorValue(setting, response.fieldValues[fieldId]),
-        }));
-        setActivityVersion((value) => value + 1);
-        onChanged();
-      }
-    } catch (caught) {
-      if (isCurrent(currentTaskId)) {
-        setFieldValues((current) => {
-          const next = { ...current };
-          if (previousValue === undefined) {
-            delete next[fieldId];
-          } else {
-            next[fieldId] = previousValue;
-          }
-          return next;
-        });
-        setFieldDrafts((current) => ({
-          ...current,
-          [fieldId]: previousDraft ?? fieldEditorValue(setting, previousValue),
-        }));
-        setFieldErrors((current) => ({ ...current, [fieldId]: errorMessage(caught) }));
-      }
-    } finally {
-      fieldSavingRef.current.delete(fieldId);
-      if (isCurrent(currentTaskId)) {
-        setFieldSaving((current) => ({ ...current, [fieldId]: false }));
-      }
-    }
-  };
-
   const renderFieldEditor = (setting: ProjectFieldSettingDto) => {
     const fieldId = setting.fieldId;
     const label = resolveFieldLabel(setting);
@@ -1186,11 +1670,15 @@ export function TaskPanel({
     const multiValue = Array.isArray(rawDraft) ? rawDraft : [];
     const boolValue = rawDraft === true;
     const updateDraft = (value: FieldEditorValue) => {
-      setFieldDrafts((current) => ({ ...current, [fieldId]: value }));
-      setFieldErrors((current) => ({ ...current, [fieldId]: null }));
+      const nextDrafts = { ...fieldDraftsRef.current, [fieldId]: value };
+      fieldDraftsRef.current = nextDrafts;
+      const nextErrors = { ...fieldErrorsRef.current, [fieldId]: null };
+      fieldErrorsRef.current = nextErrors;
+      setFieldDrafts(nextDrafts);
+      setFieldErrors(nextErrors);
     };
     const commitString = (value: string) => {
-      if (value === fieldEditorValue(setting, fieldValues[fieldId])) {
+      if (value === fieldEditorValue(setting, fieldValuesRef.current[fieldId])) {
         return;
       }
       void commitFieldValue(setting, value);
@@ -1325,6 +1813,20 @@ export function TaskPanel({
   };
 
   const visibleFieldSettings = fieldSettings.filter((setting) => setting.visible);
+  const dirtyCustomFields = useMemo(
+    () => getDirtyCustomFields(fieldSettings, fieldValues, fieldDrafts),
+    [fieldSettings, fieldValues, fieldDrafts],
+  );
+  const dirtyFieldErrorMessage = useMemo(() => {
+    for (const setting of dirtyCustomFields) {
+      const message = fieldErrors[setting.fieldId];
+      if (message) {
+        return message;
+      }
+    }
+    return null;
+  }, [dirtyCustomFields, fieldErrors]);
+  const dirtyGuardBusy = saveStatus === "saving" || flushingFields;
 
   return (
     <div
@@ -1332,7 +1834,7 @@ export function TaskPanel({
       role="presentation"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
-          onClose();
+          requestLeave(onClose);
         }
       }}
     >
@@ -1349,7 +1851,12 @@ export function TaskPanel({
             <p className="eyebrow">{task ? task.humanId : "Задача"}</p>
             <h2>{task ? task.title : "Задача"}</h2>
           </div>
-          <button type="button" className="icon-button" aria-label="Закрыть" onClick={onClose}>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Закрыть"
+            onClick={() => requestLeave(onClose)}
+          >
             ×
           </button>
         </header>
@@ -1396,14 +1903,37 @@ export function TaskPanel({
                 {task.archivedAt ? "Разархивировать" : "В архив"}
               </button>
               {canManageBoard ? (
-                <button
-                  type="button"
-                  className="danger small"
-                  disabled={busy}
-                  onClick={() => void handleDelete()}
-                >
-                  Удалить навсегда
-                </button>
+                <div className="task-more-wrap" ref={moreMenuRef}>
+                  <button
+                    type="button"
+                    className="icon-button task-more-trigger"
+                    aria-label="Ещё действия"
+                    aria-haspopup="menu"
+                    aria-expanded={moreMenuOpen}
+                    aria-controls="task-more-menu"
+                    title="Ещё"
+                    disabled={busy}
+                    onClick={() => setMoreMenuOpen((open) => !open)}
+                  >
+                    ⋯
+                  </button>
+                  {moreMenuOpen ? (
+                    <div id="task-more-menu" className="task-more-menu" role="menu">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="task-more-item danger"
+                        disabled={busy}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void handleDelete();
+                        }}
+                      >
+                        Удалить навсегда
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
               ) : null}
             </div>
             {task.completedAt ? (
@@ -1471,6 +2001,13 @@ export function TaskPanel({
                     type="date"
                     value={draft.dueDate}
                     onChange={(event) => patchDraft({ dueDate: event.target.value })}
+                    onBlur={() => flushComplexFieldOnBlur()}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        flushComplexFieldOnBlur(true);
+                      }
+                    }}
                   />
                 </label>
                 <label className="field">
@@ -1479,6 +2016,13 @@ export function TaskPanel({
                     type="time"
                     value={draft.dueTime}
                     onChange={(event) => patchDraft({ dueTime: event.target.value })}
+                    onBlur={() => flushComplexFieldOnBlur()}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        flushComplexFieldOnBlur(true);
+                      }
+                    }}
                   />
                 </label>
                 <label className="field">
@@ -1500,6 +2044,7 @@ export function TaskPanel({
                   <select
                     value={draft.parentId}
                     onChange={(event) => patchDraft({ parentId: event.target.value })}
+                    onBlur={() => flushComplexFieldOnBlur()}
                   >
                     <option value="">Без родительской задачи</option>
                     {task.parentId &&
@@ -1557,228 +2102,326 @@ export function TaskPanel({
                 </select>
               </label>
             </fieldset>
-            <fieldset className="task-form task-location-form" disabled={!canEdit || busy}>
-              <legend>Место</legend>
-              <label className="field">
-                <span>Сохранённое место</span>
-                <select
-                  value={draft.placeId}
-                  onChange={(event) => handlePlaceSelect(event.target.value)}
-                >
-                  <option value="">Не выбрано</option>
-                  {draft.placeId && !places.some((place) => place.id === draft.placeId) ? (
-                    <option value={draft.placeId}>
-                      {placesLoading ? "Загрузка места…" : draft.placeId}
-                    </option>
-                  ) : null}
-                  {places.map((place) => (
-                    <option key={place.id} value={place.id}>
-                      {place.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {placesError ? (
-                <p className="banner warning">Список мест недоступен: {placesError}</p>
-              ) : null}
-              {selectedPlace ? (
-                <p className="muted small">
-                  Выбрано место: <strong>{selectedPlace.name}</strong> ·{" "}
-                  {placeSummary(selectedPlace)}
-                </p>
-              ) : draft.placeId ? (
-                <p className="muted small">
-                  Выбрано место: <strong>{draft.placeId}</strong>
-                </p>
-              ) : (
-                <p className="muted small">Место не выбрано.</p>
-              )}
-              <label className="field">
-                <span>Адрес (ad-hoc)</span>
-                <input
-                  type="text"
-                  value={draft.address}
-                  maxLength={PLACE_ADDRESS_MAX_LENGTH}
-                  placeholder="Адрес или описание местоположения"
-                  onChange={(event) => patchDraft({ address: event.target.value })}
-                />
-              </label>
-              <div className="field-grid">
-                <label className="field">
-                  <span>Широта</span>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={draft.latitude}
-                    placeholder="55.7558"
-                    onChange={(event) => patchDraft({ latitude: event.target.value })}
-                  />
-                </label>
-                <label className="field">
-                  <span>Долгота</span>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={draft.longitude}
-                    placeholder="37.6173"
-                    onChange={(event) => patchDraft({ longitude: event.target.value })}
-                  />
-                </label>
-              </div>
-              <div className="place-coordinate-row">
-                <span className="chip place-coordinate-chip">
-                  {formatCoordinates(
-                    locationCoordinates?.lat ?? null,
-                    locationCoordinates?.lon ?? null,
-                  )}
-                </span>
-                <button
-                  type="button"
-                  className="ghost small"
-                  disabled={!canEdit || busy}
-                  onClick={handleClearLocation}
-                >
-                  Очистить место и адрес
-                </button>
-              </div>
-              <PlaceLocationPicker
-                config={mapsConfig}
-                configLoading={mapsConfigLoading}
-                configError={mapsConfigError}
-                coordinates={locationCoordinates}
-                disabled={!canEdit || busy}
-                compactMap
-                onCoordinatesChange={handleTaskCoordinatesChange}
-                onGeocodeResult={handleTaskGeocodeResult}
-              />
-              {locationError ? (
-                <p className="field-error small" role="alert">
-                  {locationError}
-                </p>
-              ) : null}
-            </fieldset>
-            <div className="button-row end">
+            <section className="panel-section accordion-section">
               <button
                 type="button"
-                className="primary"
-                disabled={!canEdit || busy}
-                onClick={() => void handleSave()}
+                className="accordion-trigger"
+                aria-expanded={openSections.location}
+                aria-controls="task-section-location"
+                onClick={() => toggleSection("location")}
               >
-                Сохранить изменения
+                <span className="accordion-title">
+                  Место
+                  {selectedPlace ? (
+                    <span className="muted small"> · {selectedPlace.name}</span>
+                  ) : draft.address.trim() ? (
+                    <span className="muted small"> · задан адрес</span>
+                  ) : null}
+                </span>
+                <span className="accordion-chevron" aria-hidden="true">
+                  {openSections.location ? "▾" : "▸"}
+                </span>
               </button>
-            </div>
-
-            {fieldsLoading || fieldsError || visibleFieldSettings.length > 0 ? (
-              <section className="panel-section task-fields-section">
-                <h3>Поля задачи</h3>
-                {fieldsLoading ? <p className="muted small">Загрузка полей…</p> : null}
-                {fieldsError ? <p className="banner warning">{fieldsError}</p> : null}
-                {visibleFieldSettings.map((setting) => {
-                  const fieldId = setting.fieldId;
-                  const chips = buildFieldChips(setting, fieldValues[fieldId], { members });
-                  const saving = fieldSaving[fieldId] === true;
-                  const fieldError = fieldErrors[fieldId];
-                  return (
-                    <div key={fieldId} className="task-field-row">
-                      {chips.length > 0 ? (
-                        <FieldChips chips={chips} className="task-field-chips" />
-                      ) : null}
-                      {renderFieldEditor(setting)}
-                      {saving ? <span className="muted small">Сохранение…</span> : null}
-                      {fieldError ? (
-                        <span className="field-error small" role="alert">
-                          {fieldError}
-                        </span>
-                      ) : null}
+              {openSections.location ? (
+                <div id="task-section-location" className="accordion-content">
+                  <fieldset className="task-form task-location-form" disabled={!canEdit || busy}>
+                    <label className="field">
+                      <span>Сохранённое место</span>
+                      <select
+                        value={draft.placeId}
+                        onChange={(event) => handlePlaceSelect(event.target.value)}
+                        onBlur={() => flushComplexFieldOnBlur()}
+                      >
+                        <option value="">Не выбрано</option>
+                        {draft.placeId && !places.some((place) => place.id === draft.placeId) ? (
+                          <option value={draft.placeId}>
+                            {placesLoading ? "Загрузка места…" : draft.placeId}
+                          </option>
+                        ) : null}
+                        {places.map((place) => (
+                          <option key={place.id} value={place.id}>
+                            {place.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {placesError ? (
+                      <p className="banner warning">Список мест недоступен: {placesError}</p>
+                    ) : null}
+                    {selectedPlace ? (
+                      <p className="muted small">
+                        Выбрано место: <strong>{selectedPlace.name}</strong> ·{" "}
+                        {placeSummary(selectedPlace)}
+                      </p>
+                    ) : draft.placeId ? (
+                      <p className="muted small">
+                        Выбрано место: <strong>{draft.placeId}</strong>
+                      </p>
+                    ) : (
+                      <p className="muted small">Место не выбрано.</p>
+                    )}
+                    <label className="field">
+                      <span>Адрес (ad-hoc)</span>
+                      <input
+                        type="text"
+                        value={draft.address}
+                        maxLength={PLACE_ADDRESS_MAX_LENGTH}
+                        placeholder="Адрес или описание местоположения"
+                        onChange={(event) => patchDraft({ address: event.target.value })}
+                        onBlur={() => flushComplexFieldOnBlur()}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            flushComplexFieldOnBlur(true);
+                          }
+                        }}
+                      />
+                    </label>
+                    <div className="field-grid">
+                      <label className="field">
+                        <span>Широта</span>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={draft.latitude}
+                          placeholder="55.7558"
+                          onChange={(event) => patchDraft({ latitude: event.target.value })}
+                          onBlur={flushCoordinatesOnBlur}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              flushComplexFieldOnBlur(true);
+                            }
+                          }}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>Долгота</span>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={draft.longitude}
+                          placeholder="37.6173"
+                          onChange={(event) => patchDraft({ longitude: event.target.value })}
+                          onBlur={flushCoordinatesOnBlur}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              flushComplexFieldOnBlur(true);
+                            }
+                          }}
+                        />
+                      </label>
                     </div>
-                  );
-                })}
-              </section>
-            ) : null}
-
-            <section className="panel-section">
-              <h3>Родитель и подзадачи</h3>
-              <p className="muted small">
-                Родительская задача:{" "}
-                {task.parentId
-                  ? (projectTasks.find((candidate) => candidate.id === task.parentId)?.humanId ??
-                    task.parentId)
-                  : "нет"}
-              </p>
-              {subtasks.length > 0 ? (
-                <ul className="subtask-list">
-                  {subtasks.map((subtask) => (
-                    <li key={subtask.id}>
+                    <div className="place-coordinate-row">
+                      <span className="chip place-coordinate-chip">
+                        {formatCoordinates(
+                          locationCoordinates?.lat ?? null,
+                          locationCoordinates?.lon ?? null,
+                        )}
+                      </span>
                       <button
                         type="button"
-                        className="link-button"
-                        onClick={() => onOpenTask(subtask.id)}
+                        className="ghost small"
+                        disabled={!canEdit || busy}
+                        onClick={handleClearLocation}
                       >
-                        {subtask.humanId} — {subtask.title}
+                        Очистить место и адрес
                       </button>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="muted small">Подзадач пока нет.</p>
-              )}
-              {canEdit ? (
-                <div className="inline-form">
-                  <input
-                    type="text"
-                    value={subtaskTitle}
-                    onChange={(event) => setSubtaskTitle(event.target.value)}
-                    placeholder="Новая подзадача"
-                    aria-label="Название подзадачи"
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        event.preventDefault();
-                        void handleAddSubtask();
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="ghost small"
-                    disabled={busy || !subtaskTitle.trim()}
-                    onClick={() => void handleAddSubtask()}
-                  >
-                    Добавить
-                  </button>
+                    </div>
+                    <PlaceLocationPicker
+                      config={mapsConfig}
+                      configLoading={mapsConfigLoading}
+                      configError={mapsConfigError}
+                      coordinates={locationCoordinates}
+                      disabled={!canEdit || busy}
+                      compactMap
+                      onCoordinatesChange={handleTaskCoordinatesChange}
+                      onGeocodeResult={handleTaskGeocodeResult}
+                    />
+                    {locationError ? (
+                      <p className="field-error small" role="alert">
+                        {locationError}
+                      </p>
+                    ) : null}
+                  </fieldset>
                 </div>
               ) : null}
             </section>
 
-            <section className="panel-section">
-              <h3>Чек-листы</h3>
-              {task.checklists.length > 0 ? (
-                task.checklists.map((checklist) => renderChecklist(checklist))
-              ) : (
-                <p className="muted small">Чек-листов пока нет.</p>
-              )}
-              {canEdit ? (
-                <div className="inline-form">
-                  <input
-                    type="text"
-                    value={checklistTitle}
-                    onChange={(event) => setChecklistTitle(event.target.value)}
-                    placeholder="Новый чек-лист"
-                    aria-label="Название чек-листа"
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        event.preventDefault();
-                        void handleCreateChecklist();
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="ghost small"
-                    disabled={busy || !checklistTitle.trim()}
-                    onClick={() => void handleCreateChecklist()}
-                  >
-                    Создать
-                  </button>
+            {fieldsLoading || fieldsError || visibleFieldSettings.length > 0 ? (
+              <section className="panel-section accordion-section task-fields-section">
+                <button
+                  type="button"
+                  className="accordion-trigger"
+                  aria-expanded={openSections.fields}
+                  aria-controls="task-section-fields"
+                  onClick={() => toggleSection("fields")}
+                >
+                  <span className="accordion-title">
+                    Поля задачи
+                    {visibleFieldSettings.length > 0 ? (
+                      <span className="accordion-count">{visibleFieldSettings.length}</span>
+                    ) : null}
+                  </span>
+                  <span className="accordion-chevron" aria-hidden="true">
+                    {openSections.fields ? "▾" : "▸"}
+                  </span>
+                </button>
+                {openSections.fields ? (
+                  <div id="task-section-fields" className="accordion-content">
+                    {fieldsLoading ? <p className="muted small">Загрузка полей…</p> : null}
+                    {fieldsError ? <p className="banner warning">{fieldsError}</p> : null}
+                    {visibleFieldSettings.map((setting) => {
+                      const fieldId = setting.fieldId;
+                      const chips = buildFieldChips(setting, fieldValues[fieldId], { members });
+                      const saving = fieldSaving[fieldId] === true;
+                      const fieldError = fieldErrors[fieldId];
+                      return (
+                        <div key={fieldId} className="task-field-row">
+                          {chips.length > 0 ? (
+                            <FieldChips chips={chips} className="task-field-chips" />
+                          ) : null}
+                          {renderFieldEditor(setting)}
+                          {saving ? <span className="muted small">Сохранение…</span> : null}
+                          {fieldError ? (
+                            <span className="field-error small" role="alert">
+                              {fieldError}
+                            </span>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
+
+            <section className="panel-section accordion-section">
+              <button
+                type="button"
+                className="accordion-trigger"
+                aria-expanded={openSections.relations}
+                aria-controls="task-section-relations"
+                onClick={() => toggleSection("relations")}
+              >
+                <span className="accordion-title">
+                  Родитель и подзадачи
+                  {subtasks.length + (task.parentId ? 1 : 0) > 0 ? (
+                    <span className="accordion-count">
+                      {subtasks.length + (task.parentId ? 1 : 0)}
+                    </span>
+                  ) : null}
+                </span>
+                <span className="accordion-chevron" aria-hidden="true">
+                  {openSections.relations ? "▾" : "▸"}
+                </span>
+              </button>
+              {openSections.relations ? (
+                <div id="task-section-relations" className="accordion-content">
+                  <p className="muted small">
+                    Родительская задача:{" "}
+                    {task.parentId
+                      ? (projectTasks.find((candidate) => candidate.id === task.parentId)
+                          ?.humanId ?? task.parentId)
+                      : "нет"}
+                  </p>
+                  {subtasks.length > 0 ? (
+                    <ul className="subtask-list">
+                      {subtasks.map((subtask) => (
+                        <li key={subtask.id}>
+                          <button
+                            type="button"
+                            className="link-button"
+                            onClick={() => onOpenTask(subtask.id)}
+                          >
+                            {subtask.humanId} — {subtask.title}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="muted small">Подзадач пока нет.</p>
+                  )}
+                  {canEdit ? (
+                    <div className="inline-form">
+                      <input
+                        type="text"
+                        value={subtaskTitle}
+                        onChange={(event) => setSubtaskTitle(event.target.value)}
+                        placeholder="Новая подзадача"
+                        aria-label="Название подзадачи"
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void handleAddSubtask();
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="ghost small"
+                        disabled={busy || !subtaskTitle.trim()}
+                        onClick={() => void handleAddSubtask()}
+                      >
+                        Добавить
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </section>
+
+            <section className="panel-section accordion-section">
+              <button
+                type="button"
+                className="accordion-trigger"
+                aria-expanded={openSections.checklists}
+                aria-controls="task-section-checklists"
+                onClick={() => toggleSection("checklists")}
+              >
+                <span className="accordion-title">
+                  Чек-листы
+                  {task.checklists.length > 0 ? (
+                    <span className="accordion-count">{task.checklists.length}</span>
+                  ) : null}
+                </span>
+                <span className="accordion-chevron" aria-hidden="true">
+                  {openSections.checklists ? "▾" : "▸"}
+                </span>
+              </button>
+              {openSections.checklists ? (
+                <div id="task-section-checklists" className="accordion-content">
+                  {task.checklists.length > 0 ? (
+                    task.checklists.map((checklist) => renderChecklist(checklist))
+                  ) : (
+                    <p className="muted small">Чек-листов пока нет.</p>
+                  )}
+                  {canEdit ? (
+                    <div className="inline-form">
+                      <input
+                        type="text"
+                        value={checklistTitle}
+                        onChange={(event) => setChecklistTitle(event.target.value)}
+                        placeholder="Новый чек-лист"
+                        aria-label="Название чек-листа"
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void handleCreateChecklist();
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="ghost small"
+                        disabled={busy || !checklistTitle.trim()}
+                        onClick={() => void handleCreateChecklist()}
+                      >
+                        Создать
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </section>
@@ -1814,75 +2457,235 @@ export function TaskPanel({
               </section>
             ) : null}
 
-            <section className="panel-section">
-              <h3>Комментарии</h3>
-              {commentsError ? <p className="banner warning">{commentsError}</p> : null}
-              {comments.length > 0 ? (
-                <div className="comments-list">
-                  {comments.map((comment) => renderComment(comment))}
+            <section className="panel-section accordion-section">
+              <button
+                type="button"
+                className="accordion-trigger"
+                aria-expanded={openSections.comments}
+                aria-controls="task-section-comments"
+                onClick={() => toggleSection("comments")}
+              >
+                <span className="accordion-title">
+                  Комментарии
+                  {comments.length > 0 ? (
+                    <span className="accordion-count">{comments.length}</span>
+                  ) : null}
+                </span>
+                <span className="accordion-chevron" aria-hidden="true">
+                  {openSections.comments ? "▾" : "▸"}
+                </span>
+              </button>
+              {openSections.comments ? (
+                <div id="task-section-comments" className="accordion-content">
+                  {commentsError ? <p className="banner warning">{commentsError}</p> : null}
+                  {comments.length > 0 ? (
+                    <div className="comments-list">
+                      {comments.map((comment) => renderComment(comment))}
+                    </div>
+                  ) : (
+                    <p className="muted small">Комментариев пока нет.</p>
+                  )}
+                  {canComment ? (
+                    <div className="form-stack">
+                      <textarea
+                        rows={3}
+                        value={commentBody}
+                        onChange={(event) => setCommentBody(event.target.value)}
+                        placeholder="Написать комментарий"
+                        aria-label="Новый комментарий"
+                      />
+                      <div className="button-row end">
+                        <button
+                          type="button"
+                          className="primary small"
+                          disabled={busy || !commentBody.trim()}
+                          onClick={() => void handleCreateComment()}
+                        >
+                          Отправить
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="muted small">Нет прав на комментирование.</p>
+                  )}
                 </div>
-              ) : (
-                <p className="muted small">Комментариев пока нет.</p>
-              )}
-              {canComment ? (
-                <div className="form-stack">
-                  <textarea
-                    rows={3}
-                    value={commentBody}
-                    onChange={(event) => setCommentBody(event.target.value)}
-                    placeholder="Написать комментарий"
-                    aria-label="Новый комментарий"
-                  />
-                  <div className="button-row end">
-                    <button
-                      type="button"
-                      className="primary small"
-                      disabled={busy || !commentBody.trim()}
-                      onClick={() => void handleCreateComment()}
-                    >
-                      Отправить
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <p className="muted small">Нет прав на комментирование.</p>
-              )}
+              ) : null}
             </section>
 
-            <section className="panel-section">
-              <h3>История</h3>
-              {activityError ? <p className="banner warning">{activityError}</p> : null}
-              {activity.length > 0 ? (
-                <ul className="activity-list">
-                  {activity.map((event) => {
-                    const changes = summarizeActivityChanges(event.changes);
-                    return (
-                      <li key={event.id} className="activity-item">
-                        <div className="activity-head">
-                          <strong>{activityLabel(event.type)}</strong>
-                          <span className="muted small">
-                            {event.actorId ? nameForUser(event.actorId) : "Система"} ·{" "}
-                            {formatDateTime(event.createdAt)}
-                          </span>
+            <section className="panel-section accordion-section">
+              <button
+                type="button"
+                className="accordion-trigger"
+                aria-expanded={openSections.history}
+                aria-controls="task-section-history"
+                onClick={() => toggleSection("history")}
+              >
+                <span className="accordion-title">
+                  История
+                  {activity.length > 0 ? (
+                    <span className="accordion-count">{activity.length}</span>
+                  ) : null}
+                </span>
+                <span className="accordion-chevron" aria-hidden="true">
+                  {openSections.history ? "▾" : "▸"}
+                </span>
+              </button>
+              {openSections.history ? (
+                <div id="task-section-history" className="accordion-content">
+                  {activityError ? <p className="banner warning">{activityError}</p> : null}
+                  {visibleActivitySlice.visible.length > 0 ? (
+                    <>
+                      <ul className="activity-list">
+                        {visibleActivitySlice.visible.map((event) => {
+                          const changes = summarizeActivityChanges(event.changes);
+                          return (
+                            <li key={event.id} className="activity-item">
+                              <div className="activity-head">
+                                <strong>{activityLabel(event.type)}</strong>
+                                <span className="muted small">
+                                  {event.actorId ? nameForUser(event.actorId) : "Система"} ·{" "}
+                                  {formatDateTime(event.createdAt)}
+                                </span>
+                              </div>
+                              {changes.length > 0 ? (
+                                <ul className="activity-changes">
+                                  {changes.map((line, index) => (
+                                    <li key={`${event.id}-${index}`}>{line}</li>
+                                  ))}
+                                </ul>
+                              ) : null}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                      {visibleActivitySlice.hiddenCount > 0 ? (
+                        <div className="button-row">
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() => setActivityExpanded(true)}
+                          >
+                            Показать все ({activity.length})
+                          </button>
                         </div>
-                        {changes.length > 0 ? (
-                          <ul className="activity-changes">
-                            {changes.map((line, index) => (
-                              <li key={`${event.id}-${index}`}>{line}</li>
-                            ))}
-                          </ul>
-                        ) : null}
-                      </li>
-                    );
-                  })}
-                </ul>
-              ) : (
-                <p className="muted small">История пока пуста.</p>
-              )}
+                      ) : activityExpanded && activity.length > DEFAULT_ACTIVITY_LIMIT ? (
+                        <div className="button-row">
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() => setActivityExpanded(false)}
+                          >
+                            Свернуть
+                          </button>
+                        </div>
+                      ) : null}
+                    </>
+                  ) : (
+                    <p className="muted small">История пока пуста.</p>
+                  )}
+                </div>
+              ) : null}
             </section>
           </div>
         ) : null}
+        {task && !loadLoading && !loadError && canEdit ? (
+          <footer className="task-panel-footer">
+            <div
+              className={`task-save-status status-${saveStatus}`}
+              role="status"
+              aria-live="polite"
+            >
+              <span className="task-save-dot" aria-hidden="true" />
+              <div className="task-save-text">
+                <span>{getTaskSaveStatusLabel(saveStatus)}</span>
+                {saveError && (saveStatus === "error" || saveStatus === "invalid") ? (
+                  <span className="task-save-error small">{saveError}</span>
+                ) : null}
+              </div>
+            </div>
+            <div className="task-footer-actions">
+              {saveStatus === "error" ? (
+                <button
+                  type="button"
+                  className="primary small"
+                  disabled={busy}
+                  onClick={() => void handleSave()}
+                >
+                  Повторить
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="primary small"
+                  disabled={busy || !isDirty || saveStatus === "saving"}
+                  onClick={() => void handleSave()}
+                >
+                  {saveStatus === "saving" ? "Сохранение…" : "Сохранить изменения"}
+                </button>
+              )}
+            </div>
+          </footer>
+        ) : null}
       </aside>
+      {dirtyGuardOpen ? (
+        <div
+          className="modal-backdrop dirty-guard-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              handleDirtyGuardCancel();
+            }
+          }}
+        >
+          <div
+            ref={dirtyDialogRef}
+            className="modal dirty-guard-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="task-dirty-guard-title"
+            aria-describedby="task-dirty-guard-desc"
+          >
+            <h3 id="task-dirty-guard-title">Есть несохранённые изменения</h3>
+            <p id="task-dirty-guard-desc" className="muted">
+              {saveError
+                ? `Не удалось сохранить задачу: ${saveError}`
+                : dirtyFieldErrorMessage
+                  ? `Не удалось сохранить поле: ${dirtyFieldErrorMessage}`
+                  : "Изменения задачи ещё не сохранены. Сохранить их перед закрытием?"}
+            </p>
+            <div className="button-row end">
+              <button
+                type="button"
+                className="ghost"
+                disabled={dirtyGuardBusy}
+                onClick={handleDirtyGuardCancel}
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                className="danger"
+                disabled={dirtyGuardBusy}
+                onClick={handleDirtyGuardDiscard}
+              >
+                Не сохранять
+              </button>
+              <button
+                type="button"
+                className="primary dirty-guard-save"
+                disabled={dirtyGuardBusy}
+                onClick={handleDirtyGuardSave}
+              >
+                {dirtyGuardBusy
+                  ? "Сохранение…"
+                  : saveStatus === "error" || dirtyFieldErrorMessage
+                    ? "Повторить"
+                    : "Сохранить"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
