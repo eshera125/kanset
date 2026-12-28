@@ -38,6 +38,9 @@ export const registerFieldRoutes = (app: Hono, options: FieldRoutesOptions): voi
         name: body.name,
         type: body.type,
         options: body.options,
+        color: body.color,
+        icon: body.icon,
+        projectId: body.projectId,
       });
       return c.json({ field }, 201);
     } catch (error) {
@@ -52,6 +55,8 @@ export const registerFieldRoutes = (app: Hono, options: FieldRoutesOptions): voi
       const field = requireService().updateField(user.id, c.req.param("id"), {
         name: body.name,
         options: body.options,
+        color: body.color,
+        icon: body.icon,
         archived: body.archived,
       });
       return c.json({ field }, 200);
@@ -65,6 +70,19 @@ export const registerFieldRoutes = (app: Hono, options: FieldRoutesOptions): voi
       const { user } = requireUser(c, authService);
       requireService().deleteField(user.id, c.req.param("id"));
       return c.json({ ok: true }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/fields/:id/duplicate", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const field = requireService().duplicateField(user.id, c.req.param("id"), {
+        projectId: body.projectId,
+      });
+      return c.json({ field }, 201);
     } catch (error) {
       return handleApiError(c, error);
     }

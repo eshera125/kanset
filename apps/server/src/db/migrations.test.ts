@@ -268,6 +268,8 @@ describe("migration runner", () => {
           "name",
           "type",
           "options",
+          "color",
+          "icon",
           "created_by",
           "created_at",
           "updated_at",
@@ -627,7 +629,7 @@ describe("migration runner", () => {
           .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
           .get("idx_reseed_operations_workspace_created"),
       ).toBeDefined();
-      expect(migrations[migrations.length - 1]?.version).toBe(27);
+      expect(migrations[migrations.length - 1]?.version).toBe(28);
       expect(columnNames(db, "instance_entitlements")).toEqual([
         "id",
         "plan_id",
@@ -1801,7 +1803,7 @@ describe("migration runner", () => {
 
       const upgraded = runMigrations(db, migrations);
       expect(upgraded.applied).toEqual([
-        10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+        10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
       ]);
       expect(
         db
@@ -2761,7 +2763,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([18, 19, 20, 21, 22, 23, 24, 25, 26, 27]);
+      expect(upgraded.applied).toEqual([18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
 
       const backfilled = db.prepare("SELECT project_id FROM comments WHERE id = 'c1'").get() as {
         project_id: string | null;
@@ -2955,7 +2957,9 @@ describe("migration runner", () => {
       ).toBe("p3");
 
       // Step 2: Upgrade v18 -> v21 repairs all transferred-task comments and sets activity source_project_id.
-      expect(runMigrations(db, migrations).applied).toEqual([19, 20, 21, 22, 23, 24, 25, 26, 27]);
+      expect(runMigrations(db, migrations).applied).toEqual([
+        19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+      ]);
       const getCommentOrigin = (id: string) =>
         db.prepare("SELECT project_id, content_project_id FROM comments WHERE id = ?").get(id) as {
           project_id: string | null;
@@ -3118,7 +3122,7 @@ describe("migration runner", () => {
       run(db, "UPDATE activity_events SET source_project_id = 'p2' WHERE id = 'ev-o1-p2-ment'");
 
       // Step 2: Upgrade v19 -> v21 repairs both field-level comment provenance and transferred-task activity sources
-      expect(runMigrations(db, migrations).applied).toEqual([20, 21, 22, 23, 24, 25, 26, 27]);
+      expect(runMigrations(db, migrations).applied).toEqual([20, 21, 22, 23, 24, 25, 26, 27, 28]);
 
       const getComment = (id: string) =>
         db
@@ -3306,7 +3310,7 @@ describe("migration runner", () => {
       );
       seedTransferredWsEditedComments(dbV16, {});
       expect(runMigrations(dbV16, migrations).applied).toEqual([
-        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
       ]);
       assertRepaired(dbV16, null);
     } finally {
@@ -3321,7 +3325,9 @@ describe("migration runner", () => {
         migrations.filter((m) => m.version <= 19),
       );
       seedTransferredWsEditedComments(dbV19, { withV19ProjectIds: true });
-      expect(runMigrations(dbV19, migrations).applied).toEqual([20, 21, 22, 23, 24, 25, 26, 27]);
+      expect(runMigrations(dbV19, migrations).applied).toEqual([
+        20, 21, 22, 23, 24, 25, 26, 27, 28,
+      ]);
       assertRepaired(dbV19, "p2");
     } finally {
       dbV19.close();
@@ -3335,7 +3341,7 @@ describe("migration runner", () => {
         migrations.filter((m) => m.version <= 20),
       );
       seedTransferredWsEditedComments(dbV20, { withPollutedV20: true });
-      expect(runMigrations(dbV20, migrations).applied).toEqual([21, 22, 23, 24, 25, 26, 27]);
+      expect(runMigrations(dbV20, migrations).applied).toEqual([21, 22, 23, 24, 25, 26, 27, 28]);
       assertRepaired(dbV20, "p2");
 
       const getEvent = (id: string) =>
@@ -3371,7 +3377,7 @@ describe("migration runner", () => {
         "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
       );
       run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
-      expect(runMigrations(db, migrations).applied).toEqual([27]);
+      expect(runMigrations(db, migrations).applied).toEqual([27, 28]);
       expect(columnNames(db, "workspaces")).toContain("background");
       expect(db.prepare("SELECT background FROM workspaces WHERE id = 'w1'").get()).toEqual({
         background: null,
@@ -3383,6 +3389,32 @@ describe("migration runner", () => {
       );
       run(db, "DELETE FROM workspaces WHERE id = 'w1'");
       expect(count(db, "SELECT COUNT(*) AS count FROM workspace_wallpapers")).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("upgrades v27 to v28 adding nullable field appearance defaults", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 27),
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO sticker_definitions (id, workspace_id, name, type, created_by) " +
+          "VALUES ('f1', 'w1', 'Sticker', 'checkbox', 'u1')",
+      );
+      expect(runMigrations(db, migrations).applied).toEqual([28]);
+      expect(
+        db.prepare("SELECT id, color, icon FROM sticker_definitions WHERE id = 'f1'").get(),
+      ).toEqual({ id: "f1", color: null, icon: null });
     } finally {
       db.close();
     }

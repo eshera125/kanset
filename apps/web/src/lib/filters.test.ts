@@ -9,6 +9,8 @@ describe("activeFilterKeys", () => {
       "priorities",
       "rootOnly",
     ]);
+    expect(activeFilterKeys({ fieldFilters: {} })).toEqual([]);
+    expect(activeFilterKeys({ fieldFilters: { "f-1": ["a"] } })).toEqual(["fieldFilters"]);
   });
 });
 

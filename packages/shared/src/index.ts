@@ -342,6 +342,7 @@ export {
 
 export type {
   CreateFieldRequest,
+  DuplicateFieldRequest,
   FieldDefinitionDto,
   FieldDefinitionListResponse,
   FieldDefinitionResponse,
@@ -358,6 +359,7 @@ export type {
 } from "./fields";
 export {
   FIELD_COLOR_MAX_LENGTH,
+  FIELD_FILTER_EMPTY_TOKEN,
   FIELD_DATE_MAX_LENGTH,
   FIELD_ICON_MAX_LENGTH,
   FIELD_ID_MAX_LENGTH,
@@ -371,6 +373,9 @@ export {
   FIELD_TYPES,
   FIELD_VALUES_MAX_ENTRIES,
   TASK_FIELDS_BATCH_MAX_IDS,
+  matchesFieldFilterValue,
+  validateFieldColor,
+  validateFieldIcon,
   validateFieldId,
   validateFieldName,
   validateFieldOptions,

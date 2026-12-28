@@ -11,6 +11,17 @@ const queryValue = (c: Context, keys: readonly string[]): string | undefined => 
   return undefined;
 };
 
+const parseJsonQueryValue = (value: string | undefined): unknown => {
+  if (value === undefined || value.trim().length === 0) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return value;
+  }
+};
+
 export const taskListFilterInputFromQuery = (c: Context): TaskListFilterInput => ({
   statusIds: queryValue(c, ["statusIds", "statusId", "status", "columnIds", "columnId"]),
   priority: queryValue(c, ["priority", "priorities"]),
@@ -25,6 +36,7 @@ export const taskListFilterInputFromQuery = (c: Context): TaskListFilterInput =>
   dueTo: queryValue(c, ["dueTo", "dueDateTo", "dueToDate", "dueBefore"]),
   search: queryValue(c, ["search", "q"]),
   projectIds: queryValue(c, ["projectIds", "projectId", "projects"]),
+  fieldFilters: parseJsonQueryValue(c.req.query("fieldFilters")),
   limit: queryValue(c, ["limit"]),
   offset: queryValue(c, ["offset"]),
   sort: queryValue(c, ["sort", "sortBy", "sortField"]),

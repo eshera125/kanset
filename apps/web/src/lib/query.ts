@@ -69,6 +69,9 @@ export const buildTaskListParams = (
   setListParam(params, "responsible", filters.responsibleIds);
   setListParam(params, "tag", filters.tagIds);
   setListParam(params, "projectIds", filters.projectIds);
+  if (filters.fieldFilters && Object.keys(filters.fieldFilters).length > 0) {
+    params.set("fieldFilters", JSON.stringify(filters.fieldFilters));
+  }
   if (filters.archived) {
     params.set("archived", filters.archived);
   }

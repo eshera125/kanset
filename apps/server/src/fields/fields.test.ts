@@ -1720,3 +1720,256 @@ describe("field Yjs materialization", () => {
     invalidUpdateDoc.destroy();
   });
 });
+
+describe("sticker appearance, usage and field filters", () => {
+  it("stores appearance defaults, tracks usage, duplicates and attaches to projects", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const member = await register(app, "member@example.com", "Member");
+    const team = await createTeam(app, owner.token);
+    await ensureWorkspaceMember(app, owner.token, team.id, member.id);
+    const project = await createProject(app, owner.token, team.id, {
+      name: "Stickers",
+      prefix: "STK",
+    });
+
+    const sticker = await createField(app, owner.token, team.id, {
+      name: "Срочно",
+      type: "checkbox",
+      color: "#e5484d",
+      icon: "🔥",
+      projectId: project.id,
+    });
+    expect(sticker).toMatchObject({
+      name: "Срочно",
+      type: "checkbox",
+      color: "#e5484d",
+      icon: "🔥",
+      usageCount: 0,
+    });
+    const initialSettings = await getJson<{ fields: ProjectFieldSettingDto[] }>(
+      app,
+      `/api/projects/${project.id}/fields`,
+      owner.token,
+    );
+    expect(initialSettings.fields.map((item) => item.fieldId)).toEqual([sticker.id]);
+    expect(initialSettings.fields[0]?.field).toMatchObject({
+      color: "#e5484d",
+      icon: "🔥",
+    });
+
+    const taskOne = await createTask(app, owner.token, project.id, { title: "One" });
+    const taskTwo = await createTask(app, owner.token, project.id, { title: "Two" });
+    await patchTaskFields(app, owner.token, taskOne.id, { [sticker.id]: true });
+    await patchTaskFields(app, owner.token, taskTwo.id, { [sticker.id]: true });
+
+    const withUsage = await getJson<{ fields: FieldDefinitionDto[] }>(
+      app,
+      `/api/workspaces/${team.id}/fields`,
+      owner.token,
+    );
+    expect(withUsage.fields.find((field) => field.id === sticker.id)?.usageCount).toBe(2);
+
+    await patchTaskFields(app, owner.token, taskTwo.id, { [sticker.id]: null });
+    await patchTaskFields(app, owner.token, taskTwo.id, { [sticker.id]: false });
+    const afterClear = await getJson<{ fields: FieldDefinitionDto[] }>(
+      app,
+      `/api/workspaces/${team.id}/fields`,
+      owner.token,
+    );
+    expect(afterClear.fields.find((field) => field.id === sticker.id)?.usageCount).toBe(1);
+
+    const updatedRes = await app.request(
+      `/api/fields/${sticker.id}`,
+      methodRequest("PATCH", owner.token, { color: "#22c55e", icon: "✅" }),
+    );
+    expect(updatedRes.status).toBe(200);
+    expect(((await updatedRes.json()) as { field: FieldDefinitionDto }).field).toMatchObject({
+      color: "#22c55e",
+      icon: "✅",
+      usageCount: 1,
+    });
+
+    const badColor = await app.request(
+      `/api/fields/${sticker.id}`,
+      methodRequest("PATCH", owner.token, { color: "x".repeat(33) }),
+    );
+    expect(badColor.status).toBe(400);
+
+    const duplicateRes = await app.request(
+      `/api/fields/${sticker.id}/duplicate`,
+      jsonRequest({ projectId: project.id }, owner.token),
+    );
+    expect(duplicateRes.status).toBe(201);
+    const duplicated = ((await duplicateRes.json()) as { field: FieldDefinitionDto }).field;
+    expect(duplicated).toMatchObject({
+      name: "Срочно (копия)",
+      type: "checkbox",
+      color: "#22c55e",
+      icon: "✅",
+      usageCount: 0,
+    });
+    expect(duplicated.id).not.toBe(sticker.id);
+
+    const duplicateAgainRes = await app.request(
+      `/api/fields/${sticker.id}/duplicate`,
+      jsonRequest({}, owner.token),
+    );
+    expect(duplicateAgainRes.status).toBe(201);
+    expect(((await duplicateAgainRes.json()) as { field: FieldDefinitionDto }).field.name).toBe(
+      "Срочно (копия 2)",
+    );
+
+    const projectFields = await getJson<{ fields: ProjectFieldSettingDto[] }>(
+      app,
+      `/api/projects/${project.id}/fields`,
+      owner.token,
+    );
+    expect(projectFields.fields.map((item) => item.fieldId)).toEqual([sticker.id, duplicated.id]);
+
+    const memberDuplicate = await app.request(
+      `/api/fields/${sticker.id}/duplicate`,
+      jsonRequest({ projectId: project.id }, member.token),
+    );
+    expect(memberDuplicate.status).toBe(403);
+  });
+
+  it("filters tasks by field values in task lists and saved views", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const team = await createTeam(app, owner.token);
+    const project = await createProject(app, owner.token, team.id, {
+      name: "Filtered",
+      prefix: "FLT",
+    });
+    const urgent = await createField(app, owner.token, team.id, {
+      name: "Urgent",
+      type: "checkbox",
+      color: "#e5484d",
+      icon: "🔥",
+      projectId: project.id,
+    });
+    const stage = await createField(app, owner.token, team.id, {
+      name: "Stage",
+      type: "select",
+      options: [
+        { id: "low", label: "Low" },
+        { id: "high", label: "High" },
+      ],
+      projectId: project.id,
+    });
+    const scopes = await createField(app, owner.token, team.id, {
+      name: "Scopes",
+      type: "multi_select",
+      options: [
+        { id: "front", label: "Frontend" },
+        { id: "back", label: "Backend" },
+      ],
+      projectId: project.id,
+    });
+    const taskOne = await createTask(app, owner.token, project.id, { title: "One" });
+    const taskTwo = await createTask(app, owner.token, project.id, { title: "Two" });
+    const taskThree = await createTask(app, owner.token, project.id, { title: "Three" });
+    await putTaskFields(app, owner.token, taskOne.id, {
+      values: { [urgent.id]: true, [stage.id]: "low" },
+    });
+    await putTaskFields(app, owner.token, taskTwo.id, {
+      values: { [stage.id]: "high" },
+    });
+    await putTaskFields(app, owner.token, taskThree.id, {
+      values: { [scopes.id]: ["front"] },
+    });
+
+    const filterQuery = (fieldFilters: Record<string, string[]>): string =>
+      `fieldFilters=${encodeURIComponent(JSON.stringify(fieldFilters))}`;
+
+    const urgentTasks = await getJson<{ tasks: TaskDto[]; total: number }>(
+      app,
+      `/api/projects/${project.id}/tasks?${filterQuery({ [urgent.id]: ["true"] })}`,
+      owner.token,
+    );
+    expect(urgentTasks.tasks.map((task) => task.id)).toEqual([taskOne.id]);
+    expect(urgentTasks.total).toBe(1);
+
+    const notUrgentTasks = await getJson<{ tasks: TaskDto[] }>(
+      app,
+      `/api/projects/${project.id}/tasks?${filterQuery({ [urgent.id]: ["false"] })}`,
+      owner.token,
+    );
+    expect(notUrgentTasks.tasks.map((task) => task.id)).toEqual([taskTwo.id, taskThree.id]);
+
+    const stageTasks = await getJson<{ tasks: TaskDto[] }>(
+      app,
+      `/api/projects/${project.id}/tasks?${filterQuery({ [stage.id]: ["low"] })}`,
+      owner.token,
+    );
+    expect(stageTasks.tasks.map((task) => task.id)).toEqual([taskOne.id]);
+
+    const scopeTasks = await getJson<{ tasks: TaskDto[] }>(
+      app,
+      `/api/projects/${project.id}/tasks?${filterQuery({ [scopes.id]: ["front"] })}`,
+      owner.token,
+    );
+    expect(scopeTasks.tasks.map((task) => task.id)).toEqual([taskThree.id]);
+
+    const invalidFilter = await app.request(
+      `/api/projects/${project.id}/tasks?fieldFilters=not-json`,
+      { headers: authHeaders(owner.token) },
+    );
+    expect(invalidFilter.status).toBe(400);
+
+    const viewRes = await app.request(
+      `/api/projects/${project.id}/views`,
+      jsonRequest(
+        {
+          name: "Urgent view",
+          kind: "table",
+          filters: { fieldFilters: { [urgent.id]: ["true"] } },
+        },
+        owner.token,
+      ),
+    );
+    expect(viewRes.status).toBe(201);
+    const viewBody = (await viewRes.json()) as {
+      view: { id: string; filters: Record<string, unknown> };
+    };
+    const view = viewBody.view;
+    expect(view.filters.fieldFilters).toEqual({ [urgent.id]: ["true"] });
+    const viewTasks = await getJson<{ tasks: TaskDto[]; total: number }>(
+      app,
+      `/api/views/${view.id}/tasks`,
+      owner.token,
+    );
+    expect(viewTasks.tasks.map((task) => task.id)).toEqual([taskOne.id]);
+    expect(viewTasks.total).toBe(1);
+
+    const unknownViewRes = await app.request(
+      `/api/projects/${project.id}/views`,
+      jsonRequest(
+        {
+          name: "Unknown field view",
+          kind: "table",
+          filters: { fieldFilters: { "missing-field": ["x"] } },
+        },
+        owner.token,
+      ),
+    );
+    expect(unknownViewRes.status).toBe(201);
+    const unknownViewBody = (await unknownViewRes.json()) as {
+      view: { filters: Record<string, unknown> };
+    };
+    expect(unknownViewBody.view.filters.fieldFilters).toBeUndefined();
+
+    const archiveRes = await app.request(
+      `/api/fields/${urgent.id}`,
+      methodRequest("PATCH", owner.token, { archived: true }),
+    );
+    expect(archiveRes.status).toBe(200);
+    const archivedTasks = await getJson<{ tasks: TaskDto[] }>(
+      app,
+      `/api/projects/${project.id}/tasks?${filterQuery({ [urgent.id]: ["true"] })}`,
+      owner.token,
+    );
+    expect(archivedTasks.tasks).toEqual([]);
+  });
+});

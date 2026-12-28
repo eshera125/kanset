@@ -21,6 +21,8 @@ describe("api error helpers", () => {
     expect(describeApiError(409, "role_in_use")).toContain("назначена участникам");
     expect(describeApiError(409, "token_limit_exceeded")).toContain("токенов MCP");
     expect(describeApiError(403, "write_disabled")).toContain("MCP");
+    expect(describeApiError(400, "field_color_invalid")).toContain("цвет");
+    expect(describeApiError(400, "field_icon_invalid")).toContain("иконка");
     expect(describeApiError(0, "network_error")).toBe("Сервер недоступен. Проверьте подключение.");
   });
 

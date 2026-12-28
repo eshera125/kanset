@@ -114,6 +114,25 @@ describe("view validators", () => {
     });
     expect(validateViewFilters({ archived: "bogus" }).ok).toBe(false);
     expect(validateViewFilters({ unknown: true }).ok).toBe(false);
+    expect(
+      validateViewFilters({
+        fieldFilters: { "field-1": ["option-a", 2, true], "field-2": "option-b, option-c" },
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        fieldFilters: {
+          "field-1": ["option-a", "2", "true"],
+          "field-2": ["option-b", "option-c"],
+        },
+      },
+    });
+    expect(validateViewFilters({ fieldFilters: { "": ["x"] } }).ok).toBe(false);
+    expect(validateViewFilters({ fieldFilters: { "field-1": { nested: true } } }).ok).toBe(false);
+    expect(validateViewFilters({ fieldFilters: { "field-1": [] } })).toEqual({
+      ok: true,
+      value: {},
+    });
     expect(validateViewFilters({ status: "a", columnId: "b" }).ok).toBe(false);
     expect(validateViewFilters({ status: "a", columnId: "a" }).ok).toBe(true);
     expect(validateViewFilters({ includeArchived: "true" })).toEqual({

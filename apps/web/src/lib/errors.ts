@@ -87,6 +87,8 @@ const ERROR_MESSAGES: Record<string, string> = {
   field_name_too_long: "Название поля слишком длинное.",
   field_name_taken: "Поле с таким названием уже существует.",
   field_type_invalid: "Некорректный тип поля.",
+  field_color_invalid: "Некорректный цвет поля.",
+  field_icon_invalid: "Некорректная иконка поля.",
   field_options_invalid: "Проверьте варианты поля.",
   field_options_not_allowed: "Варианты доступны только для полей со списком.",
   field_setting_invalid: "Некорректные настройки поля.",

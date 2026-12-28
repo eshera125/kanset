@@ -178,6 +178,21 @@ describe("view utils", () => {
     expect(matchesTaskFilters(task, { search: "missing" })).toBe(false);
     expect(matchesTaskFilters(task, { dueFrom: "2026-12-20", dueTo: "2026-12-21" })).toBe(true);
     expect(matchesTaskFilters(task, { dueTo: "2026-12-19" })).toBe(false);
+    expect(
+      matchesTaskFilters(
+        task,
+        { fieldFilters: { "f-1": ["true"] } },
+        { fieldValues: { "f-1": true } },
+      ),
+    ).toBe(true);
+    expect(
+      matchesTaskFilters(
+        task,
+        { fieldFilters: { "f-1": ["low"] } },
+        { fieldValues: { "f-1": "high" } },
+      ),
+    ).toBe(false);
+    expect(matchesTaskFilters(task, { fieldFilters: { "f-1": ["__empty__"] } })).toBe(true);
     expect(matchesTaskFilters(task, { dueFrom: "2026-12-25" })).toBe(false);
     expect(matchesTaskFilters(makeTask({ parentId: "t-0" }), { rootOnly: true })).toBe(false);
     expect(matchesTaskFilters(makeTask({ responsible: null }), { responsibleIds: ["none"] })).toBe(

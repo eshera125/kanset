@@ -2,6 +2,7 @@ import {
   customFieldIdFromGroupField,
   isCustomFieldGroupField,
   makeProjectPermissionFlags,
+  matchesFieldFilterValue,
   PRIORITY_LABELS,
   TASK_PRIORITIES,
   type BoardDto,
@@ -132,7 +133,15 @@ export const resolveTableColumns = (
   });
 };
 
-export const matchesTaskFilters = (task: TaskDto, filters: ViewFiltersDto): boolean => {
+export interface TaskFilterContext {
+  readonly fieldValues?: Readonly<Record<string, unknown>>;
+}
+
+export const matchesTaskFilters = (
+  task: TaskDto,
+  filters: ViewFiltersDto,
+  context: TaskFilterContext = {},
+): boolean => {
   if (
     filters.projectIds !== undefined &&
     filters.projectIds.length > 0 &&
@@ -169,6 +178,13 @@ export const matchesTaskFilters = (task: TaskDto, filters: ViewFiltersDto): bool
     const matches = filters.tagIds.some((tagId) => task.tagIds.includes(tagId));
     if (!matches) {
       return false;
+    }
+  }
+  if (filters.fieldFilters !== undefined) {
+    for (const [fieldId, tokens] of Object.entries(filters.fieldFilters)) {
+      if (!matchesFieldFilterValue(context.fieldValues?.[fieldId] ?? null, tokens)) {
+        return false;
+      }
     }
   }
   if (filters.rootOnly === true && task.parentId !== null) {
@@ -292,9 +308,12 @@ export const filterAndSortTasks = (
   tasks: readonly TaskDto[],
   filters: ViewFiltersDto,
   sort: readonly ViewSortDto[],
+  fieldValuesByTask: Readonly<Record<string, Record<string, unknown> | undefined>> = {},
 ): TaskDto[] =>
   sortTasksForView(
-    tasks.filter((task) => matchesTaskFilters(task, filters)),
+    tasks.filter((task) =>
+      matchesTaskFilters(task, filters, { fieldValues: fieldValuesByTask[task.id] }),
+    ),
     sort,
   );
 
@@ -325,6 +344,7 @@ const orderGroups = (groups: BoardGroupDto[], columnOrder: readonly string[]): B
 export interface BoardViewOverrides {
   filters?: ViewFiltersDto;
   sort?: ViewSortDto[];
+  fieldValuesByTask?: Readonly<Record<string, Record<string, unknown> | undefined>>;
 }
 
 export const applyViewToBoard = (
@@ -346,7 +366,7 @@ export const applyViewToBoard = (
     )
     .map((group) => ({
       ...group,
-      tasks: filterAndSortTasks(group.tasks, filters, sort),
+      tasks: filterAndSortTasks(group.tasks, filters, sort, overrides?.fieldValuesByTask),
     }));
   return orderGroups(groups, compatibleView?.columnOrder ?? []);
 };
@@ -746,6 +766,17 @@ export const sanitizeViewFilters = (filters: ViewFiltersDto): ViewFiltersDto => 
   }
   if (filters.projectIds && filters.projectIds.length > 0) {
     next.projectIds = [...filters.projectIds];
+  }
+  if (filters.fieldFilters && Object.keys(filters.fieldFilters).length > 0) {
+    const fieldFilters: Record<string, string[]> = {};
+    for (const [fieldId, tokens] of Object.entries(filters.fieldFilters)) {
+      if (tokens.length > 0) {
+        fieldFilters[fieldId] = [...tokens];
+      }
+    }
+    if (Object.keys(fieldFilters).length > 0) {
+      next.fieldFilters = fieldFilters;
+    }
   }
   return next;
 };

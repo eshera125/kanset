@@ -1,4 +1,5 @@
 import type { ValidationResult } from "./auth";
+import { validateFieldId } from "./fields";
 import type { TaskPriority } from "./index";
 import type { ProjectPermissionsDto } from "./projects";
 import {
@@ -64,6 +65,7 @@ export interface ViewFiltersDto {
   dueTo?: string;
   search?: string;
   projectIds?: string[];
+  fieldFilters?: Record<string, string[]>;
 }
 
 export interface SavedViewDto {
@@ -908,6 +910,7 @@ export function validateViewFilters(input: unknown): ValidationResult<ViewFilter
     "projectId",
     "projectIds",
     "projects",
+    "fieldFilters",
   ]);
   for (const key of Object.keys(input)) {
     if (!allowedKeys.has(key)) {
@@ -1118,6 +1121,57 @@ export function validateViewFilters(input: unknown): ValidationResult<ViewFilter
       if (!set.ok) {
         return set;
       }
+    }
+  }
+
+  if (hasOwn(input, "fieldFilters") && input.fieldFilters !== undefined) {
+    if (!isRecord(input.fieldFilters)) {
+      return fail("filters_invalid");
+    }
+    const fieldFilters: Record<string, string[]> = {};
+    for (const [rawFieldId, rawValues] of Object.entries(input.fieldFilters)) {
+      const fieldIdResult = validateFieldId(rawFieldId);
+      if (!fieldIdResult.ok) {
+        return fail("filters_invalid");
+      }
+      const rawItems = splitListValue(rawValues);
+      if (rawItems === null) {
+        return fail("filters_invalid");
+      }
+      const values: string[] = [];
+      const seen = new Set<string>();
+      for (const item of rawItems) {
+        if (typeof item !== "string" && typeof item !== "number" && typeof item !== "boolean") {
+          return fail("filters_invalid");
+        }
+        const trimmed = String(item).trim();
+        if (trimmed.length === 0) {
+          continue;
+        }
+        if (trimmed.length > VIEW_ID_MAX_LENGTH) {
+          return fail("filters_invalid");
+        }
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          values.push(trimmed);
+        }
+        if (values.length > VIEW_FILTER_MAX_IDS) {
+          return fail("filters_invalid");
+        }
+      }
+      if (values.length > 0) {
+        fieldFilters[fieldIdResult.value] = values;
+      }
+      if (Object.keys(fieldFilters).length > VIEW_FILTER_MAX_IDS) {
+        return fail("filters_invalid");
+      }
+    }
+    const set = setField(
+      "fieldFilters",
+      Object.keys(fieldFilters).length > 0 ? fieldFilters : undefined,
+    );
+    if (!set.ok) {
+      return set;
     }
   }
 

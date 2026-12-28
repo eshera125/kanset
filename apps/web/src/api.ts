@@ -43,6 +43,7 @@ import type {
   CreateSavedViewRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
+  DuplicateFieldRequest,
   FieldDefinitionDto,
   FieldDefinitionListResponse,
   FieldDefinitionResponse,
@@ -596,6 +597,13 @@ export const api = {
     ),
   deleteField: (fieldId: string): Promise<void> =>
     remove<{ ok: boolean }>(`/api/fields/${segment(fieldId)}`).then(() => undefined),
+  duplicateField: (
+    fieldId: string,
+    input: DuplicateFieldRequest = {},
+  ): Promise<FieldDefinitionDto> =>
+    ok<FieldDefinitionResponse>(`/api/fields/${segment(fieldId)}/duplicate`, input).then(
+      (res) => res.field,
+    ),
   listProjectFields: (projectId: string): Promise<ProjectFieldSettingDto[]> =>
     request<ProjectFieldSettingsResponse>(`/api/projects/${segment(projectId)}/fields`).then(
       (res) => res.fields,

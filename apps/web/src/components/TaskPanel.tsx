@@ -7,6 +7,7 @@ import {
   type ChecklistDto,
   type ColumnDto,
   type CommentDto,
+  type FieldDefinitionDto,
   type GeocodeResultDto,
   type MapsConfigDto,
   type NoteDto,
@@ -28,6 +29,7 @@ import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack"
 import {
   buildFieldChips,
   buildFieldEditorDrafts,
+  canManageWorkspaceFields,
   fieldEditorValue,
   parseFieldEditorValue,
   resolveFieldLabel,
@@ -76,6 +78,7 @@ import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/
 import { FieldChips } from "./FieldChips";
 import { MultiSelectPicker } from "./MultiSelectPicker";
 import { PlaceLocationPicker } from "./PlaceLocationPicker";
+import { StickerQuickModal } from "./StickerQuickModal";
 import { TaskChecklistsSection, TaskSubtasksSection } from "./TaskPanelSections";
 
 export interface TaskPanelGuardHandle {
@@ -203,6 +206,7 @@ export function TaskPanel({
   const [fieldSaving, setFieldSaving] = useState<Record<string, boolean>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string | null>>({});
   const [flushingFields, setFlushingFields] = useState(false);
+  const [stickerModalOpen, setStickerModalOpen] = useState(false);
   const [activity, setActivity] = useState<ActivityEventDto[]>([]);
   const [activityError, setActivityError] = useState<string | null>(null);
   const [noteBacklinks, setNoteBacklinks] = useState<NoteLinkDto[]>([]);
@@ -390,6 +394,7 @@ export function TaskPanel({
     setFieldSaving({});
     setFieldErrors({});
     setFlushingFields(false);
+    setStickerModalOpen(false);
     setActionError(null);
     setChecklistTitle("");
     setItemDrafts({});
@@ -802,6 +807,9 @@ export function TaskPanel({
   canEditRef.current = canEdit;
   const canComment = flags?.comment ?? false;
   const canManageBoard = flags?.manage_board ?? false;
+  const canCreateSticker =
+    canManageWorkspaceFields(permissions?.workspaceRole ?? null) &&
+    (permissions?.projectFlags.manage_fields ?? false);
   const readOnly = permissions !== null && !canEdit;
   const dirtyFields = useMemo(
     () => getDirtyTaskFields(baselineDraft, draft),
@@ -1827,6 +1835,47 @@ export function TaskPanel({
     );
   };
 
+  const handleStickerCreated = async (created: FieldDefinitionDto) => {
+    const currentTask = taskRef.current;
+    if (!currentTask) {
+      setStickerModalOpen(false);
+      return;
+    }
+    const currentTaskId = currentTask.id;
+    try {
+      const settings = await api.listProjectFields(currentTask.projectId);
+      const setting = settings.find((item) => item.fieldId === created.id);
+      if (!setting) {
+        throw new Error("Стикер не добавлен в проект.");
+      }
+      const response = await api.updateTaskFieldValues(currentTaskId, {
+        values: { [created.id]: true },
+      });
+      if (!isCurrent(currentTaskId)) {
+        return;
+      }
+      fieldSettingsRef.current = settings;
+      fieldValuesRef.current = response.fieldValues;
+      const nextDrafts = {
+        ...fieldDraftsRef.current,
+        [created.id]: fieldEditorValue(setting, response.fieldValues[created.id]),
+      };
+      fieldDraftsRef.current = nextDrafts;
+      setFieldSettings(settings);
+      setFieldValues(response.fieldValues);
+      setFieldDrafts(nextDrafts);
+      setOpenSections((current) => ({ ...current, fields: true }));
+      setStickerModalOpen(false);
+      setActivityVersion((value) => value + 1);
+      onChanged();
+    } catch (caught) {
+      if (isCurrent(currentTaskId)) {
+        setActionError(errorMessage(caught));
+        setStickerModalOpen(false);
+      }
+    }
+  };
+
   const renderFieldEditor = (setting: ProjectFieldSettingDto) => {
     const fieldId = setting.fieldId;
     const label = resolveFieldLabel(setting);
@@ -2411,7 +2460,7 @@ export function TaskPanel({
               ) : null}
             </section>
 
-            {fieldsLoading || fieldsError || visibleFieldSettings.length > 0 ? (
+            {fieldsLoading || fieldsError || visibleFieldSettings.length > 0 || canCreateSticker ? (
               <section className="panel-section accordion-section task-fields-section">
                 <button
                   type="button"
@@ -2434,6 +2483,18 @@ export function TaskPanel({
                   <div id="task-section-fields" className="accordion-content">
                     {fieldsLoading ? <p className="muted small">Загрузка полей…</p> : null}
                     {fieldsError ? <p className="banner warning">{fieldsError}</p> : null}
+                    {canCreateSticker ? (
+                      <div className="task-fields-toolbar">
+                        <button
+                          type="button"
+                          className="ghost small"
+                          disabled={!canEdit}
+                          onClick={() => setStickerModalOpen(true)}
+                        >
+                          + Стикер
+                        </button>
+                      </div>
+                    ) : null}
                     {visibleFieldSettings.map((setting) => {
                       const fieldId = setting.fieldId;
                       const chips = buildFieldChips(setting, fieldValues[fieldId], { members });
@@ -2742,6 +2803,17 @@ export function TaskPanel({
           </footer>
         ) : null}
       </aside>
+      {stickerModalOpen && task && permissions && typeof document !== "undefined"
+        ? createPortal(
+            <StickerQuickModal
+              workspaceId={permissions.workspaceId}
+              projectId={task.projectId}
+              onCreated={handleStickerCreated}
+              onClose={() => setStickerModalOpen(false)}
+            />,
+            document.body,
+          )
+        : null}
       {dirtyGuardOpen && typeof document !== "undefined"
         ? createPortal(
             <div

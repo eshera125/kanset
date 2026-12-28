@@ -3,6 +3,9 @@ import {
   FIELD_OPTIONS_MAX_COUNT,
   FIELD_TEXT_MAX_LENGTH,
   validateFieldId,
+  matchesFieldFilterValue,
+  validateFieldColor,
+  validateFieldIcon,
   validateFieldName,
   validateFieldOptions,
   validateFieldType,
@@ -56,6 +59,13 @@ describe("field validators", () => {
       ).ok,
     ).toBe(false);
     expect(validateFieldOptions(selectOptions, "text").ok).toBe(false);
+    expect(validateFieldColor("  #60a5fa  ")).toEqual({ ok: true, value: "#60a5fa" });
+    expect(validateFieldColor("")).toEqual({ ok: true, value: null });
+    expect(validateFieldColor("x".repeat(33)).ok).toBe(false);
+    expect(validateFieldColor(42).ok).toBe(false);
+    expect(validateFieldIcon("  🔥  ")).toEqual({ ok: true, value: "🔥" });
+    expect(validateFieldIcon(undefined)).toEqual({ ok: true, value: null });
+    expect(validateFieldIcon("x".repeat(101)).ok).toBe(false);
     expect(validateFieldOptions([{ id: "a", label: "A", extra: 1 }], "select").ok).toBe(false);
     expect(
       validateFieldOptions(
@@ -198,5 +208,21 @@ describe("field validators", () => {
     expect(validateBoardGroupField("field:").ok).toBe(false);
     expect(validateBoardGroupField("field:   ").ok).toBe(false);
     expect(validateBoardGroupField(`field:${"a".repeat(120)}`).ok).toBe(false);
+  });
+});
+
+describe("field filter value matching", () => {
+  it("matches scalars, arrays, booleans and empty values", () => {
+    expect(matchesFieldFilterValue("low", ["low", "high"])).toBe(true);
+    expect(matchesFieldFilterValue("low", ["high"])).toBe(false);
+    expect(matchesFieldFilterValue(["a", "b"], ["b"])).toBe(true);
+    expect(matchesFieldFilterValue(["a"], ["b"])).toBe(false);
+    expect(matchesFieldFilterValue(true, ["true"])).toBe(true);
+    expect(matchesFieldFilterValue(false, ["false"])).toBe(true);
+    expect(matchesFieldFilterValue(null, ["true"])).toBe(false);
+    expect(matchesFieldFilterValue(null, ["false"])).toBe(true);
+    expect(matchesFieldFilterValue(null, ["__empty__"])).toBe(true);
+    expect(matchesFieldFilterValue(5, ["5"])).toBe(true);
+    expect(matchesFieldFilterValue("low", [])).toBe(true);
   });
 });

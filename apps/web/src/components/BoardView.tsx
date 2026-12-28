@@ -32,7 +32,7 @@ import {
 } from "../lib/columns";
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
-import { buildCardFieldChips } from "../lib/fields";
+import { buildCardFieldChips, splitCardFieldChips } from "../lib/fields";
 import { cardChipLimits } from "../lib/filters";
 import { formatDueDate, isDueDateOverdue } from "../lib/format";
 import { applyQuickMoveKey, buildQuickMoveTargets, type QuickMoveTarget } from "../lib/quick-move";
@@ -833,6 +833,7 @@ export function BoardView({
                       task.assignees.length > 0,
                       task.tags.length,
                     );
+                    const cardFieldChips = splitCardFieldChips(fieldChips, chipLimits.fields);
                     const cardProject = cardProjectById.get(task.projectId);
                     const cardClass = [
                       "task-card",
@@ -1075,7 +1076,21 @@ export function BoardView({
                                 {tag.name}
                               </span>
                             ))}
-                            <FieldChips chips={fieldChips.slice(0, chipLimits.fields)} />
+                            <FieldChips chips={cardFieldChips.visible} />
+                            {cardFieldChips.hidden.length > 0 ? (
+                              <span
+                                className="chip sticker-chip sticker-overflow-chip"
+                                title={`Ещё стикеры: ${cardFieldChips.hidden
+                                  .map((chip) =>
+                                    chip.hideFieldLabel
+                                      ? chip.text
+                                      : `${chip.fieldLabel}: ${chip.text}`,
+                                  )
+                                  .join(", ")}`}
+                              >
+                                +{cardFieldChips.hidden.length}
+                              </span>
+                            ) : null}
                           </div>
                         ) : null}
                       </article>

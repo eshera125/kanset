@@ -2387,4 +2387,12 @@ export const migrations: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 28,
+    name: "field_definition_appearance",
+    sql: `
+      ALTER TABLE sticker_definitions ADD COLUMN color TEXT;
+      ALTER TABLE sticker_definitions ADD COLUMN icon TEXT;
+    `,
+  },
 ];

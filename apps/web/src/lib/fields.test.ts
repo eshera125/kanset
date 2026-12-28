@@ -17,6 +17,7 @@ import {
   canManageProjectFields,
   canManageWorkspaceFields,
   fieldEditorValue,
+  formatFieldFilterToken,
   groupingFieldLabel,
   isCustomFieldGroupingDragDisabled,
   moveProjectFieldDraft,
@@ -24,6 +25,9 @@ import {
   parseFieldEditorValue,
   resolveFieldLabel,
   resolveFieldPresentation,
+  setFieldFilterValues,
+  splitCardFieldChips,
+  toggleFieldFilterValue,
   toggleMultiSelectValue,
   validateFieldDefinitionForm,
 } from "./fields";
@@ -89,6 +93,12 @@ describe("field presentation helpers", () => {
       color: "#22c55e",
       icon: "✅",
     });
+    const fallback = makeSetting({ color: null, icon: null }, { color: "#3b82f6", icon: "🔥" });
+    expect(resolveFieldPresentation(fallback)).toEqual({
+      label: "Этап",
+      color: "#3b82f6",
+      icon: "🔥",
+    });
   });
 
   it("formats chips for all field types", () => {
@@ -147,6 +157,14 @@ describe("field presentation helpers", () => {
       { key: "f-1:b", text: "Низкий", color: "#abcabc", icon: "◆" },
     ]);
     expect(buildFieldChips(setting, "missing")).toMatchObject([{ text: "Опция недоступна" }]);
+    const sticker = makeSetting(
+      { label: null, color: null, icon: null },
+      { type: "checkbox", name: "Срочно", color: "#e5484d", icon: "🔥" },
+    );
+    expect(buildFieldChips(sticker, true)).toMatchObject([
+      { text: "Срочно", color: "#e5484d", icon: "🔥", hideFieldLabel: true },
+    ]);
+    expect(buildFieldChips(sticker, false)).toEqual([]);
   });
 
   it("filters visible and showOnCard settings for card chips", () => {
@@ -166,6 +184,15 @@ describe("field presentation helpers", () => {
         (chip) => chip.text,
       ),
     ).toEqual(["A", "C"]);
+    const chips = buildFieldChips(makeSetting({}, { type: "text" }), "A");
+    expect(splitCardFieldChips([...chips, ...chips, ...chips], 2)).toMatchObject({
+      visible: [{ text: "A" }, { text: "A" }],
+      hidden: [{ text: "A" }],
+    });
+    expect(splitCardFieldChips([...chips, ...chips], 0)).toMatchObject({
+      visible: [],
+      hidden: [{ text: "A" }, { text: "A" }],
+    });
   });
 });
 
@@ -243,8 +270,32 @@ describe("field definition and project settings helpers", () => {
         name: "Приоритет",
         type: "select",
         options: [{ id: "a", label: "Высокий", color: "#f00", icon: null }],
+        color: null,
+        icon: null,
       },
     });
+    expect(
+      validateFieldDefinitionForm({
+        name: " Срочно ",
+        type: "checkbox",
+        color: "#e5484d",
+        icon: "🔥",
+        projectId: " p-1 ",
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        name: "Срочно",
+        type: "checkbox",
+        options: [],
+        color: "#e5484d",
+        icon: "🔥",
+        projectId: "p-1",
+      },
+    });
+    expect(
+      validateFieldDefinitionForm({ name: "Срочно", type: "checkbox", color: "x".repeat(33) }).ok,
+    ).toBe(false);
     expect(validateFieldDefinitionForm({ name: "", type: "text" })).toEqual({
       ok: false,
       error: "field_name_required",
@@ -392,5 +443,42 @@ describe("field definition and project settings helpers", () => {
     expect(canManageWorkspaceFields("admin")).toBe(true);
     expect(canManageWorkspaceFields("member")).toBe(false);
     expect(canManageWorkspaceFields(null)).toBe(false);
+  });
+});
+
+describe("field filter helpers", () => {
+  it("formats filter tokens and updates fieldFilters immutably", () => {
+    const checkbox = makeSetting({ fieldId: "f-check" }, { id: "f-check", type: "checkbox" });
+    const select = makeSetting(
+      { fieldId: "f-select" },
+      {
+        id: "f-select",
+        type: "select",
+        options: [{ id: "a", label: "Высокий", color: null, icon: null }],
+      },
+    );
+    expect(formatFieldFilterToken(checkbox, "true")).toBe("Отмечено");
+    expect(formatFieldFilterToken(checkbox, "false")).toBe("Не отмечено");
+    expect(formatFieldFilterToken(select, "a")).toBe("Высокий");
+    expect(formatFieldFilterToken(select, "__empty__")).toBe("Не заполнено");
+    expect(formatFieldFilterToken(select, "missing")).toBe("missing");
+
+    const base = { archived: "active" as const };
+    const withFilter = setFieldFilterValues(base, "f-1", ["a"]);
+    expect(withFilter).toEqual({ archived: "active", fieldFilters: { "f-1": ["a"] } });
+    expect(base).toEqual({ archived: "active" });
+    expect(setFieldFilterValues(withFilter, "f-1", undefined)).toEqual({ archived: "active" });
+    expect(setFieldFilterValues(withFilter, "f-2", ["b"])).toEqual({
+      archived: "active",
+      fieldFilters: { "f-1": ["a"], "f-2": ["b"] },
+    });
+    const multi = toggleFieldFilterValue(withFilter, "f-1", "b");
+    expect(multi).toEqual({ archived: "active", fieldFilters: { "f-1": ["a", "b"] } });
+    expect(toggleFieldFilterValue(multi, "f-1", "a")).toEqual({
+      archived: "active",
+      fieldFilters: { "f-1": ["b"] },
+    });
+    expect(toggleFieldFilterValue(base, "f-1", "a")).toEqual(withFilter);
+    expect(toggleFieldFilterValue(withFilter, "f-1", "a")).toEqual({ archived: "active" });
   });
 });

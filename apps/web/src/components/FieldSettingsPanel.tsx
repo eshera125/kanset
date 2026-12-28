@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { FieldDefinitionDto, ProjectDto, WorkspaceDto } from "@kanset/shared";
+import type { FieldDefinitionDto, FieldType, ProjectDto, WorkspaceDto } from "@kanset/shared";
 import { api } from "../api";
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
@@ -11,6 +11,7 @@ import {
   type ProjectFieldDraft,
 } from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
+import { stickerChipStyle } from "../lib/stickers";
 import { FieldEditorModal } from "./FieldEditorModal";
 
 interface FieldSettingsPanelProps {
@@ -23,7 +24,11 @@ interface FieldSettingsPanelProps {
 }
 
 type EditorState =
-  | { readonly mode: "create" }
+  | {
+      readonly mode: "create";
+      readonly initialType?: FieldType;
+      readonly attachToProject?: boolean;
+    }
   | { readonly mode: "edit"; readonly field: FieldDefinitionDto }
   | null;
 
@@ -158,11 +163,31 @@ export function FieldSettingsPanel({
     }
   };
 
+  const handleDuplicateField = async (field: FieldDefinitionDto) => {
+    if (!canManageWorkspaceFields) {
+      return;
+    }
+    setBusyFieldId(field.id);
+    setDefinitionError(null);
+    try {
+      await api.duplicateField(field.id, { projectId: project.id });
+      reload();
+      onFieldsChanged();
+    } catch (caught) {
+      setDefinitionError(errorMessage(caught));
+    } finally {
+      setBusyFieldId(null);
+    }
+  };
+
   const handleDeleteField = async (field: FieldDefinitionDto) => {
     if (!canManageWorkspaceFields) {
       return;
     }
-    if (!window.confirm(`Удалить поле «${field.name}»? Значения поля на задачах будут удалены.`)) {
+    const usage = field.usageCount ?? 0;
+    const usageNote =
+      usage > 0 ? ` Стикер используется в ${usage} задачах, их значения будут удалены.` : "";
+    if (!window.confirm(`Удалить поле «${field.name}»?${usageNote}`)) {
       return;
     }
     setBusyFieldId(field.id);
@@ -372,14 +397,30 @@ export function FieldSettingsPanel({
                   </p>
                 </div>
                 {canManageWorkspaceFields ? (
-                  <button
-                    type="button"
-                    className="ghost small"
-                    disabled={!canEditDefinitions}
-                    onClick={() => setEditor({ mode: "create" })}
-                  >
-                    Создать поле
-                  </button>
+                  <div className="button-row">
+                    <button
+                      type="button"
+                      className="primary small"
+                      disabled={!canEditDefinitions}
+                      onClick={() =>
+                        setEditor({
+                          mode: "create",
+                          initialType: "checkbox",
+                          attachToProject: true,
+                        })
+                      }
+                    >
+                      Создать стикер
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost small"
+                      disabled={!canEditDefinitions}
+                      onClick={() => setEditor({ mode: "create" })}
+                    >
+                      Создать поле
+                    </button>
+                  </div>
                 ) : null}
               </div>
               {!canManageWorkspaceFields ? (
@@ -405,9 +446,25 @@ export function FieldSettingsPanel({
                         className={`field-definition-row ${archived ? "archived" : ""}`}
                       >
                         <div className="field-definition-info">
-                          <strong>{field.name}</strong>
+                          <span
+                            className="chip sticker-chip"
+                            style={stickerChipStyle(field.color)}
+                            title={field.name}
+                          >
+                            {field.icon ? (
+                              <span className="sticker-chip-icon" aria-hidden="true">
+                                {field.icon}
+                              </span>
+                            ) : null}
+                            <span className="sticker-chip-text">{field.name}</span>
+                          </span>
                           <span className="field-type-badge">{fieldTypeLabel(field.type)}</span>
                           {archived ? <span className="chip muted-chip">Архив</span> : null}
+                          {(field.usageCount ?? 0) > 0 ? (
+                            <span className="muted small">
+                              Используется в задачах: {field.usageCount}
+                            </span>
+                          ) : null}
                           {field.options.length > 0 ? (
                             <span className="muted small">
                               Варианты: {field.options.map((option) => option.label).join(", ")}
@@ -416,6 +473,14 @@ export function FieldSettingsPanel({
                         </div>
                         {canManageWorkspaceFields ? (
                           <div className="field-definition-actions">
+                            <button
+                              type="button"
+                              className="ghost small"
+                              disabled={busy}
+                              onClick={() => void handleDuplicateField(field)}
+                            >
+                              Копировать
+                            </button>
                             <button
                               type="button"
                               className="ghost small"
@@ -454,7 +519,10 @@ export function FieldSettingsPanel({
       {editor ? (
         <FieldEditorModal
           workspaceId={workspace.id}
+          projectId={project.id}
           mode={editor.mode}
+          initialType={editor.mode === "create" ? editor.initialType : undefined}
+          attachToProject={editor.mode === "create" ? editor.attachToProject : false}
           field={editor.mode === "edit" ? editor.field : undefined}
           onSaved={handleFieldSaved}
           onClose={() => setEditor(null)}

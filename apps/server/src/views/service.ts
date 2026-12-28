@@ -545,6 +545,25 @@ export class ViewsService {
         delete next.parentId;
       }
     }
+    if (filters.fieldFilters !== undefined) {
+      const fieldRows = this.db
+        .prepare(
+          "SELECT id FROM sticker_definitions WHERE workspace_id = ? AND archived_at IS NULL",
+        )
+        .all(workspaceId) as unknown as { id: string }[];
+      const allowedFieldIds = new Set(fieldRows.map((row) => row.id));
+      const fieldFilters: Record<string, string[]> = {};
+      for (const [fieldId, tokens] of Object.entries(filters.fieldFilters)) {
+        if (allowedFieldIds.has(fieldId) && tokens.length > 0) {
+          fieldFilters[fieldId] = [...tokens];
+        }
+      }
+      if (Object.keys(fieldFilters).length === 0) {
+        delete next.fieldFilters;
+      } else {
+        next.fieldFilters = fieldFilters;
+      }
+    }
     return next;
   }
 

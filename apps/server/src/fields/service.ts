@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  FIELD_NAME_MAX_LENGTH,
   parseArchivedFilterValues,
   TASK_FIELDS_BATCH_MAX_IDS,
+  validateFieldColor,
+  validateFieldIcon,
   validateFieldId,
   validateFieldName,
   validateFieldOptions,
@@ -58,12 +61,21 @@ export interface CreateFieldInput {
   readonly name?: unknown;
   readonly type?: unknown;
   readonly options?: unknown;
+  readonly color?: unknown;
+  readonly icon?: unknown;
+  readonly projectId?: unknown;
 }
 
 export interface UpdateFieldInput {
   readonly name?: unknown;
   readonly options?: unknown;
+  readonly color?: unknown;
+  readonly icon?: unknown;
   readonly archived?: unknown;
+}
+
+export interface DuplicateFieldInput {
+  readonly projectId?: unknown;
 }
 
 export interface UpdateProjectFieldsInput {
@@ -76,6 +88,8 @@ interface FieldRow {
   name: string;
   type: string;
   options: string;
+  color: string | null;
+  icon: string | null;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -112,8 +126,8 @@ interface TaskContextRow {
 }
 
 const FIELD_SELECT =
-  "SELECT f.id, f.workspace_id, f.name, f.type, f.options, f.created_by, f.created_at, " +
-  "f.updated_at, f.archived_at FROM sticker_definitions f ";
+  "SELECT f.id, f.workspace_id, f.name, f.type, f.options, f.color, f.icon, f.created_by, " +
+  "f.created_at, f.updated_at, f.archived_at FROM sticker_definitions f ";
 
 const PROJECT_FIELD_SETTING_SELECT =
   "SELECT s.workspace_id, s.project_id, s.field_id, s.position, s.visible, s.label, s.color, " +
@@ -122,6 +136,20 @@ const PROJECT_FIELD_SETTING_SELECT =
 
 const invalidInput = (): never => {
   throw new FieldError("invalid_input", 400);
+};
+
+const parseOptionalProjectId = (value: unknown): string | undefined => {
+  if (value === undefined || value === null || value === "") {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    return invalidInput();
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return invalidInput();
+  }
+  return trimmed;
 };
 
 const unwrap = <T>(result: ValidationResult<T>): T => {
@@ -265,6 +293,16 @@ export class FieldsService {
     return parsed.ok ? parsed.value : [];
   }
 
+  private countFieldUsage(fieldId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM task_field_values " +
+          "WHERE field_id = ? AND value NOT IN ('null', 'false', '[]', '\"\"')",
+      )
+      .get(fieldId) as { count: number } | undefined;
+    return Number(row?.count ?? 0);
+  }
+
   private toFieldDto(row: FieldRow): FieldDefinitionDto {
     const type = validateFieldType(row.type);
     if (!type.ok) {
@@ -276,6 +314,9 @@ export class FieldsService {
       name: row.name,
       type: type.value,
       options: this.parseOptionsRow(row),
+      color: row.color ?? null,
+      icon: row.icon ?? null,
+      usageCount: this.countFieldUsage(row.id),
       createdBy: row.created_by,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -326,12 +367,72 @@ export class FieldsService {
       .map((row) => this.toFieldDto(row));
   }
 
+  private uniqueCopyName(workspaceId: string, sourceName: string): string {
+    const makeCandidate = (suffix: string): string => {
+      const maxBase = Math.max(1, FIELD_NAME_MAX_LENGTH - suffix.length);
+      const base =
+        sourceName.length > maxBase ? sourceName.slice(0, maxBase).trimEnd() : sourceName;
+      return `${base}${suffix}`;
+    };
+    let candidate = makeCandidate(" (копия)");
+    let index = 2;
+    while (this.fieldNameConflict(workspaceId, candidate)) {
+      candidate = makeCandidate(` (копия ${index})`);
+      index += 1;
+    }
+    return candidate;
+  }
+
+  private requireProjectForFieldAttach(
+    userId: string,
+    workspaceId: string,
+    projectId: string,
+  ): ProjectRow {
+    const access = this.requireProjectAccess(userId, projectId);
+    if (access.project.workspace_id !== workspaceId) {
+      throw new FieldError("project_not_found", 404);
+    }
+    if (!access.permissions.canProject("manage_fields")) {
+      throw new FieldError("forbidden", 403);
+    }
+    return access.project;
+  }
+
+  private attachFieldToProject(
+    workspaceId: string,
+    projectId: string,
+    fieldId: string,
+    timestamp: string,
+  ): void {
+    this.db
+      .prepare(
+        "INSERT INTO project_field_settings (workspace_id, project_id, field_id, position, " +
+          "visible, label, color, icon, required, show_on_card, created_at, updated_at) " +
+          "VALUES (?, ?, ?, ?, 1, NULL, NULL, NULL, 0, 1, ?, ?) " +
+          "ON CONFLICT(project_id, field_id) DO NOTHING",
+      )
+      .run(
+        workspaceId,
+        projectId,
+        fieldId,
+        this.nextProjectFieldPosition(projectId),
+        timestamp,
+        timestamp,
+      );
+  }
+
   createField(userId: string, workspaceId: string, input: CreateFieldInput): FieldDefinitionDto {
     this.requireWorkspaceAdmin(userId, workspaceId);
     const name = unwrap(validateFieldName(input.name));
     const type = unwrap(validateFieldType(input.type));
     const options = unwrap(validateFieldOptions(input.options, type));
-    return this.transaction(() => {
+    const color = input.color === undefined ? null : unwrap(validateFieldColor(input.color));
+    const icon = input.icon === undefined ? null : unwrap(validateFieldIcon(input.icon));
+    const targetProjectId = parseOptionalProjectId(input.projectId);
+    if (targetProjectId !== undefined) {
+      this.requireProjectForFieldAttach(userId, workspaceId, targetProjectId);
+    }
+    const dto = this.transaction(() => {
       if (this.fieldNameConflict(workspaceId, name)) {
         throw new FieldError("field_name_taken", 409);
       }
@@ -339,16 +440,73 @@ export class FieldsService {
       const now = this.nowIso();
       this.db
         .prepare(
-          "INSERT INTO sticker_definitions (id, workspace_id, name, type, options, created_by, " +
-            "created_at, updated_at, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+          "INSERT INTO sticker_definitions (id, workspace_id, name, type, options, color, icon, " +
+            "created_by, created_at, updated_at, archived_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         )
-        .run(id, workspaceId, name, type, JSON.stringify(options), userId, now, now);
+        .run(id, workspaceId, name, type, JSON.stringify(options), color, icon, userId, now, now);
+      if (targetProjectId) {
+        this.attachFieldToProject(workspaceId, targetProjectId, id, now);
+      }
       const row = this.getFieldRow(id);
       if (!row) {
         throw new FieldError("field_not_found", 404);
       }
       return this.toFieldDto(row);
     });
+    if (targetProjectId) {
+      this.syncSnapshot(`project:${targetProjectId}`);
+    }
+    return dto;
+  }
+
+  duplicateField(
+    userId: string,
+    fieldId: string,
+    input: DuplicateFieldInput = {},
+  ): FieldDefinitionDto {
+    const { row: current, workspaceId } = this.requireFieldForAdmin(userId, fieldId);
+    const targetProjectId = parseOptionalProjectId(input.projectId);
+    if (targetProjectId !== undefined) {
+      this.requireProjectForFieldAttach(userId, workspaceId, targetProjectId);
+    }
+    const type = unwrap(validateFieldType(current.type));
+    const options = this.parseOptionsRow(current);
+    const dto = this.transaction(() => {
+      const name = this.uniqueCopyName(workspaceId, current.name);
+      const id = randomUUID();
+      const now = this.nowIso();
+      this.db
+        .prepare(
+          "INSERT INTO sticker_definitions (id, workspace_id, name, type, options, color, icon, " +
+            "created_by, created_at, updated_at, archived_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        )
+        .run(
+          id,
+          workspaceId,
+          name,
+          type,
+          JSON.stringify(options),
+          current.color,
+          current.icon,
+          userId,
+          now,
+          now,
+        );
+      if (targetProjectId) {
+        this.attachFieldToProject(workspaceId, targetProjectId, id, now);
+      }
+      const row = this.getFieldRow(id);
+      if (!row) {
+        throw new FieldError("field_not_found", 404);
+      }
+      return this.toFieldDto(row);
+    });
+    if (targetProjectId) {
+      this.syncSnapshot(`project:${targetProjectId}`);
+    }
+    return dto;
   }
 
   updateField(userId: string, fieldId: string, input: UpdateFieldInput): FieldDefinitionDto {
@@ -356,12 +514,20 @@ export class FieldsService {
     const currentType = unwrap(validateFieldType(current.type));
     let nextName = current.name;
     let nextOptions = this.parseOptionsRow(current);
+    let nextColor = current.color ?? null;
+    let nextIcon = current.icon ?? null;
     let nextArchivedAt = current.archived_at;
     if (input.name !== undefined) {
       nextName = unwrap(validateFieldName(input.name));
     }
     if (input.options !== undefined) {
       nextOptions = unwrap(validateFieldOptions(input.options, currentType));
+    }
+    if (input.color !== undefined) {
+      nextColor = unwrap(validateFieldColor(input.color));
+    }
+    if (input.icon !== undefined) {
+      nextIcon = unwrap(validateFieldIcon(input.icon));
     }
     if (input.archived !== undefined) {
       if (typeof input.archived !== "boolean") {
@@ -376,10 +542,19 @@ export class FieldsService {
       const now = this.nowIso();
       this.db
         .prepare(
-          "UPDATE sticker_definitions SET name = ?, options = ?, archived_at = ?, updated_at = ? " +
-            "WHERE id = ? AND workspace_id = ?",
+          "UPDATE sticker_definitions SET name = ?, options = ?, color = ?, icon = ?, " +
+            "archived_at = ?, updated_at = ? WHERE id = ? AND workspace_id = ?",
         )
-        .run(nextName, JSON.stringify(nextOptions), nextArchivedAt, now, fieldId, workspaceId);
+        .run(
+          nextName,
+          JSON.stringify(nextOptions),
+          nextColor,
+          nextIcon,
+          nextArchivedAt,
+          now,
+          fieldId,
+          workspaceId,
+        );
       const affectedTaskIds: string[] = [];
       if (
         input.options !== undefined &&

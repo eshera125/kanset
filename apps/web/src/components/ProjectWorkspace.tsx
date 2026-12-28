@@ -517,8 +517,16 @@ export function ProjectWorkspace({
         ids.push(groupingFieldId);
       }
     }
+    for (const fieldId of Object.keys(boardFilters.fieldFilters ?? {})) {
+      if (
+        fieldSettings.some((setting) => setting.fieldId === fieldId && setting.visible) &&
+        !ids.includes(fieldId)
+      ) {
+        ids.push(fieldId);
+      }
+    }
     return ids.join("|");
-  }, [fieldSettings, boardGroupBy]);
+  }, [fieldSettings, boardGroupBy, boardFilters.fieldFilters]);
   const cardTaskIds = useMemo(() => collectBoardTaskIds(board), [board]);
   const cardTaskIdsKey = cardTaskIds.join("|");
 
@@ -968,7 +976,11 @@ export function ProjectWorkspace({
   };
 
   const displayedGroups = board
-    ? applyViewToBoard(board, null, showHiddenColumns, { filters: boardFilters, sort: boardSort })
+    ? applyViewToBoard(board, null, showHiddenColumns, {
+        filters: boardFilters,
+        sort: boardSort,
+        fieldValuesByTask,
+      })
     : [];
 
   const boardGroupTriggerClass =
@@ -984,6 +996,7 @@ export function ProjectWorkspace({
           columns={columns}
           members={members}
           tags={tags}
+          fieldSettings={fieldSettings}
           onChange={setBoardFilters}
           sort={boardPrimarySort}
           sortOptions={SORT_OPTIONS}
@@ -1178,6 +1191,7 @@ export function ProjectWorkspace({
       columnOrder={[]}
       columns={columns}
       projects={projectList}
+      fieldSettings={fieldSettings}
       multiProject={false}
       members={members}
       tags={tags}
@@ -1342,11 +1356,14 @@ export function ProjectWorkspace({
         <NewTaskModal
           key={`${project.id}:${newTaskInitialColumnId ?? ""}:${newTaskInitialTitle}`}
           projectId={project.id}
+          workspaceId={workspace.id}
+          canManageStickers={canManageWorkspaceFieldsRole}
           columns={columns}
           initialTitle={newTaskInitialTitle}
           initialColumnId={newTaskInitialColumnId}
           onClose={closeNewTaskModal}
           onCreated={handleCreatedTask}
+          onFieldsChanged={handleFieldsChanged}
         />
       ) : null}
       {fieldsOpen ? (
