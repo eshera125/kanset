@@ -2395,4 +2395,13 @@ export const migrations: readonly Migration[] = [
       ALTER TABLE sticker_definitions ADD COLUMN icon TEXT;
     `,
   },
+  {
+    version: 29,
+    name: "invite_project_binding",
+    sql: `
+      ALTER TABLE invites ADD COLUMN project_id TEXT REFERENCES projects (id) ON DELETE SET NULL;
+      ALTER TABLE invites ADD COLUMN project_role_id TEXT REFERENCES project_roles (id) ON DELETE SET NULL;
+      CREATE INDEX idx_invites_project_id ON invites (project_id);
+    `,
+  },
 ];

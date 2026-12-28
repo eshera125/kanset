@@ -4,12 +4,15 @@ import {
   PASSWORD_MAX_LENGTH,
   validateDisplayName,
   validateEmail,
+  validateInviteProjectBinding,
   validateInviteRole,
   validateInviteTtlHours,
   validatePassword,
   type AcceptInviteResponse,
   type CreateInviteResponse,
+  type InvitePreviewResponse,
   type InviteRole,
+  type ProjectRolePreset,
   type UserDto,
   type WorkspaceInviteDto,
   type WorkspaceRole,
@@ -82,18 +85,49 @@ interface InviteRow {
   created_by: string;
   workspace_kind: string;
   revoked_at: string | null;
+  project_id: string | null;
+  project_role_id: string | null;
 }
 
 interface InviteListRow {
   id: string;
   workspace_id: string;
   role: WorkspaceRole;
+  project_id: string | null;
+  project_name: string | null;
+  project_role_id: string | null;
+  project_role_name: string | null;
+  project_role_preset: string | null;
   expires_at: string;
   used_at: string | null;
   used_by: string | null;
   created_by: string;
   created_at: string;
   revoked_at: string | null;
+}
+
+interface InvitePreviewRow extends InviteRow {
+  workspace_name: string;
+  workspace_color: string | null;
+  workspace_icon: string | null;
+  project_name: string | null;
+  project_role_name: string | null;
+  project_role_preset: string | null;
+}
+
+interface ProjectRow {
+  id: string;
+  name: string;
+}
+
+interface ProjectRoleRow {
+  id: string;
+  name: string;
+  preset: string | null;
+}
+
+interface IdRow {
+  id: string;
 }
 
 const toUserDto = (row: UserRow): UserDto => ({
@@ -107,6 +141,11 @@ const toInviteDto = (row: InviteListRow): WorkspaceInviteDto => ({
   id: row.id,
   workspaceId: row.workspace_id,
   role: row.role,
+  projectId: row.project_id,
+  projectName: row.project_name,
+  projectRoleId: row.project_role_id,
+  projectRoleName: row.project_role_name,
+  projectRolePreset: row.project_role_preset as ProjectRolePreset | null,
   createdBy: row.created_by,
   createdAt: row.created_at,
   expiresAt: row.expires_at,
@@ -114,6 +153,19 @@ const toInviteDto = (row: InviteListRow): WorkspaceInviteDto => ({
   usedBy: row.used_by,
   revokedAt: row.revoked_at,
 });
+
+const INVITE_LIST_SELECT =
+  "SELECT i.id, i.workspace_id, i.role, i.project_id, p.name AS project_name, " +
+  "i.project_role_id, pr.name AS project_role_name, pr.preset AS project_role_preset, " +
+  "i.expires_at, i.used_at, i.used_by, " +
+  "i.created_by, i.created_at, i.revoked_at " +
+  "FROM invites i LEFT JOIN projects p ON p.id = i.project_id AND p.workspace_id = i.workspace_id " +
+  "LEFT JOIN project_roles pr ON pr.id = i.project_role_id AND pr.project_id = i.project_id ";
+
+const INVITE_ACCEPT_SELECT =
+  "SELECT i.id, i.workspace_id, i.role, i.expires_at, i.used_at, i.created_by, " +
+  "i.revoked_at, i.project_id, i.project_role_id, w.kind AS workspace_kind " +
+  "FROM invites i JOIN workspaces w ON w.id = i.workspace_id WHERE i.token_hash = ?";
 
 const isUniqueConstraintError = (error: unknown): boolean =>
   error instanceof Error && /UNIQUE constraint failed/i.test(error.message);
@@ -339,6 +391,8 @@ export class AuthService {
     workspaceId: unknown;
     role: unknown;
     expiresInHours: unknown;
+    projectId?: unknown;
+    projectRoleId?: unknown;
   }): CreateInviteResponse {
     if (typeof input.workspaceId !== "string" || input.workspaceId.length === 0) {
       throw new AuthError("invalid_input", 400);
@@ -351,6 +405,10 @@ export class AuthService {
     if (!ttlResult.ok) {
       throw new AuthError("invalid_input", 400);
     }
+    const binding = validateInviteProjectBinding(input.projectId, input.projectRoleId);
+    if (!binding.ok) {
+      throw new AuthError("invalid_input", 400);
+    }
 
     const manager = this.requireInviteManager(input.userId, input.workspaceId);
     const invitedRole: InviteRole = roleResult.value;
@@ -358,6 +416,51 @@ export class AuthService {
       throw new AuthError("forbidden", 403);
     }
     const workspaceId = manager.workspaceId;
+    let projectId: string | null = null;
+    let projectName: string | null = null;
+    let projectRoleId: string | null = null;
+    let projectRoleName: string | null = null;
+    let projectRolePreset: ProjectRolePreset | null = null;
+    if (binding.value.projectId !== null) {
+      const project = this.db
+        .prepare("SELECT id, name FROM projects WHERE id = ? AND workspace_id = ?")
+        .get(binding.value.projectId, workspaceId) as ProjectRow | undefined;
+      if (!project) {
+        throw new AuthError("invalid_input", 400);
+      }
+      projectId = project.id;
+      projectName = project.name;
+      if (binding.value.projectRoleId !== null) {
+        const role = this.db
+          .prepare(
+            "SELECT id, name, preset FROM project_roles " +
+              "WHERE id = ? AND project_id = ? AND workspace_id = ?",
+          )
+          .get(binding.value.projectRoleId, project.id, workspaceId) as ProjectRoleRow | undefined;
+        if (!role) {
+          throw new AuthError("invalid_input", 400);
+        }
+        projectRoleId = role.id;
+        projectRoleName = role.name;
+        projectRolePreset = role.preset as ProjectRolePreset | null;
+      } else {
+        const role = this.db
+          .prepare(
+            "SELECT id, name, preset FROM project_roles " +
+              "WHERE project_id = ? AND workspace_id = ? " +
+              "ORDER BY CASE WHEN builtin = 1 AND preset = 'member' THEN 0 " +
+              "WHEN preset = 'viewer' THEN 1 WHEN preset = 'manager' THEN 2 ELSE 3 END, " +
+              "created_at ASC, id ASC LIMIT 1",
+          )
+          .get(project.id, workspaceId) as ProjectRoleRow | undefined;
+        if (!role) {
+          throw new AuthError("invalid_input", 400);
+        }
+        projectRoleId = role.id;
+        projectRoleName = role.name;
+        projectRolePreset = role.preset as ProjectRolePreset | null;
+      }
+    }
     const token = generateOpaqueToken();
     const id = randomUUID();
     const expiresAt = new Date(
@@ -365,15 +468,30 @@ export class AuthService {
     ).toISOString();
     this.db
       .prepare(
-        "INSERT INTO invites (id, workspace_id, token_hash, role, expires_at, created_by, created_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO invites (id, workspace_id, token_hash, role, project_id, project_role_id, " +
+          "expires_at, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(id, workspaceId, hashToken(token), invitedRole, expiresAt, input.userId, this.nowIso());
+      .run(
+        id,
+        workspaceId,
+        hashToken(token),
+        invitedRole,
+        projectId,
+        projectRoleId,
+        expiresAt,
+        input.userId,
+        this.nowIso(),
+      );
 
     return {
       id,
       workspaceId,
       role: invitedRole,
+      projectId,
+      projectName,
+      projectRoleId,
+      projectRoleName,
+      projectRolePreset,
       expiresAt,
       token,
       inviteUrl: `/invite/${token}`,
@@ -384,9 +502,7 @@ export class AuthService {
     const { workspaceId } = this.requireInviteManager(input.userId, input.workspaceId);
     const rows = this.db
       .prepare(
-        "SELECT id, workspace_id, role, expires_at, used_at, used_by, created_by, created_at, " +
-          "revoked_at FROM invites WHERE workspace_id = ? " +
-          "ORDER BY created_at DESC, id DESC",
+        `${INVITE_LIST_SELECT}WHERE i.workspace_id = ? ORDER BY i.created_at DESC, i.id DESC`,
       )
       .all(workspaceId) as unknown as InviteListRow[];
     return rows.map(toInviteDto);
@@ -405,12 +521,13 @@ export class AuthService {
     if (!existing) {
       throw new AuthError("invite_not_found", 404);
     }
-    if (existing.revoked_at !== null) {
+    if (existing.used_at !== null || existing.revoked_at !== null) {
       return toInviteDto(existing);
     }
     this.db
       .prepare(
-        "UPDATE invites SET revoked_at = ? WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL",
+        "UPDATE invites SET revoked_at = ? WHERE id = ? AND workspace_id = ? " +
+          "AND revoked_at IS NULL AND used_at IS NULL",
       )
       .run(this.nowIso(), input.inviteId, workspaceId);
     const updated = this.getInviteRow(workspaceId, input.inviteId);
@@ -422,10 +539,7 @@ export class AuthService {
 
   private getInviteRow(workspaceId: string, inviteId: string): InviteListRow | undefined {
     return this.db
-      .prepare(
-        "SELECT id, workspace_id, role, expires_at, used_at, used_by, created_by, created_at, " +
-          "revoked_at FROM invites WHERE id = ? AND workspace_id = ?",
-      )
+      .prepare(`${INVITE_LIST_SELECT}WHERE i.id = ? AND i.workspace_id = ?`)
       .get(inviteId, workspaceId) as unknown as InviteListRow | undefined;
   }
 
@@ -455,6 +569,64 @@ export class AuthService {
     return { workspaceId: workspace.id, role };
   }
 
+  private validateInviteUsable(invite: InviteRow): void {
+    if (invite.workspace_kind !== "team") {
+      throw new AuthError("workspace_not_team", 400);
+    }
+    if (invite.revoked_at !== null) {
+      throw new AuthError("invite_revoked", 410);
+    }
+    if (invite.used_at !== null) {
+      throw new AuthError("invite_used", 410);
+    }
+    if (invite.expires_at <= this.nowIso()) {
+      throw new AuthError("invite_expired", 410);
+    }
+  }
+
+  previewInvite(input: { token: unknown }): InvitePreviewResponse {
+    if (typeof input.token !== "string" || input.token.trim().length === 0) {
+      throw new AuthError("invite_invalid", 404);
+    }
+    const tokenHash = hashToken(input.token.trim());
+    const row = this.db
+      .prepare(
+        "SELECT i.id, i.workspace_id, i.role, i.expires_at, i.used_at, i.created_by, " +
+          "i.revoked_at, i.project_id, i.project_role_id, w.kind AS workspace_kind, " +
+          "w.name AS workspace_name, w.color AS workspace_color, w.icon AS workspace_icon, " +
+          "p.name AS project_name, pr.name AS project_role_name, " +
+          "pr.preset AS project_role_preset " +
+          "FROM invites i JOIN workspaces w ON w.id = i.workspace_id " +
+          "LEFT JOIN projects p ON p.id = i.project_id AND p.workspace_id = i.workspace_id " +
+          "LEFT JOIN project_roles pr ON pr.id = i.project_role_id AND pr.project_id = i.project_id " +
+          "WHERE i.token_hash = ?",
+      )
+      .get(tokenHash) as InvitePreviewRow | undefined;
+    if (!row) {
+      throw new AuthError("invite_invalid", 404);
+    }
+    this.validateInviteUsable(row);
+    const hasProject = row.project_id !== null && row.project_name !== null;
+    return {
+      workspaceName: row.workspace_name,
+      workspaceColor: row.workspace_color,
+      workspaceIcon: row.workspace_icon,
+      role: row.role,
+      projectId: hasProject ? row.project_id : null,
+      projectName: hasProject ? row.project_name : null,
+      projectRoleId:
+        hasProject && row.project_role_id !== null && row.project_role_name !== null
+          ? row.project_role_id
+          : null,
+      projectRoleName: hasProject ? row.project_role_name : null,
+      projectRolePreset:
+        hasProject && row.project_role_preset !== null
+          ? (row.project_role_preset as ProjectRolePreset)
+          : null,
+      expiresAt: row.expires_at,
+    };
+  }
+
   acceptInvite(input: { userId: string; token: unknown }): AcceptInviteResponse {
     if (typeof input.token !== "string" || input.token.trim().length === 0) {
       throw new AuthError("invite_invalid", 404);
@@ -463,36 +635,20 @@ export class AuthService {
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const invite = this.db
-        .prepare(
-          "SELECT i.id, i.workspace_id, i.role, i.expires_at, i.used_at, i.created_by, " +
-            "i.revoked_at, w.kind AS workspace_kind " +
-            "FROM invites i JOIN workspaces w ON w.id = i.workspace_id WHERE i.token_hash = ?",
-        )
-        .get(tokenHash) as InviteRow | undefined;
+      const invite = this.db.prepare(INVITE_ACCEPT_SELECT).get(tokenHash) as InviteRow | undefined;
 
       if (!invite) {
         throw new AuthError("invite_invalid", 404);
       }
-      if (invite.workspace_kind !== "team") {
-        throw new AuthError("workspace_not_team", 400);
-      }
-      if (invite.revoked_at !== null) {
-        throw new AuthError("invite_revoked", 410);
-      }
-      if (invite.used_at !== null) {
-        throw new AuthError("invite_used", 410);
-      }
-      if (invite.expires_at <= this.nowIso()) {
-        throw new AuthError("invite_expired", 410);
-      }
+      this.validateInviteUsable(invite);
 
+      const nowIso = this.nowIso();
       const result = this.db
         .prepare(
           "UPDATE invites SET used_at = ?, used_by = ? " +
             "WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL",
         )
-        .run(this.nowIso(), input.userId, invite.id);
+        .run(nowIso, input.userId, invite.id);
       if (Number(result.changes) !== 1) {
         throw new AuthError("invite_used", 410);
       }
@@ -502,13 +658,75 @@ export class AuthService {
           "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) " +
             "VALUES (?, ?, ?, ?) ON CONFLICT (workspace_id, user_id) DO NOTHING",
         )
-        .run(invite.workspace_id, input.userId, invite.role, this.nowIso());
+        .run(invite.workspace_id, input.userId, invite.role, nowIso);
 
       const membership = this.db
         .prepare("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
         .get(invite.workspace_id, input.userId) as { role: WorkspaceRole };
 
+      let projectBinding: { projectId: string; projectRoleId: string } | null = null;
+      if (invite.project_id !== null) {
+        const project = this.db
+          .prepare("SELECT id FROM projects WHERE id = ? AND workspace_id = ?")
+          .get(invite.project_id, invite.workspace_id) as { id: string } | undefined;
+        if (project) {
+          let roleId: string | null = null;
+          if (invite.project_role_id !== null) {
+            const role = this.db
+              .prepare(
+                "SELECT id FROM project_roles WHERE id = ? AND project_id = ? AND workspace_id = ?",
+              )
+              .get(invite.project_role_id, project.id, invite.workspace_id) as IdRow | undefined;
+            roleId = role?.id ?? null;
+          }
+          if (roleId === null) {
+            const fallback = this.db
+              .prepare(
+                "SELECT id FROM project_roles WHERE project_id = ? AND workspace_id = ? " +
+                  "ORDER BY CASE WHEN builtin = 1 AND preset = 'member' THEN 0 " +
+                  "WHEN preset = 'viewer' THEN 1 WHEN preset = 'manager' THEN 2 ELSE 3 END, " +
+                  "created_at ASC, id ASC LIMIT 1",
+              )
+              .get(project.id, invite.workspace_id) as { id: string } | undefined;
+            roleId = fallback?.id ?? null;
+          }
+          if (roleId !== null) {
+            if (membership.role === "member") {
+              const existing = this.db
+                .prepare("SELECT id FROM project_members WHERE project_id = ? AND user_id = ?")
+                .get(project.id, input.userId);
+              if (!existing) {
+                this.db
+                  .prepare(
+                    "INSERT INTO project_members (id, workspace_id, project_id, user_id, " +
+                      "group_id, role_id, created_at, updated_at) " +
+                      "VALUES (?, ?, ?, ?, NULL, ?, ?, ?)",
+                  )
+                  .run(
+                    randomUUID(),
+                    invite.workspace_id,
+                    project.id,
+                    input.userId,
+                    roleId,
+                    nowIso,
+                    nowIso,
+                  );
+              }
+            }
+            projectBinding = { projectId: project.id, projectRoleId: roleId };
+          }
+        }
+      }
+
       this.db.exec("COMMIT");
+      if (projectBinding) {
+        return {
+          workspaceId: invite.workspace_id,
+          role: membership.role,
+          projectId: projectBinding.projectId,
+          projectRoleId: projectBinding.projectRoleId,
+        };
+      }
       return { workspaceId: invite.workspace_id, role: membership.role };
     } catch (error) {
       this.db.exec("ROLLBACK");

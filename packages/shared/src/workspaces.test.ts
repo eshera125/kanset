@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { validateInviteProjectBinding } from "./auth";
 import {
   GROUP_NAME_MAX_LENGTH,
   isWorkspaceMemberStatus,
@@ -87,6 +88,41 @@ describe("workspace validators", () => {
     expect(validateUserId("  user-1  ")).toEqual({ ok: true, value: "user-1" });
     expect(validateUserId("")).toEqual({ ok: false, error: "user_id_required" });
     expect(validateUserId(null)).toEqual({ ok: false, error: "user_id_required" });
+  });
+
+  it("validates optional invite project bindings", () => {
+    expect(validateInviteProjectBinding(undefined, undefined)).toEqual({
+      ok: true,
+      value: { projectId: null, projectRoleId: null },
+    });
+    expect(validateInviteProjectBinding(null, null)).toEqual({
+      ok: true,
+      value: { projectId: null, projectRoleId: null },
+    });
+    expect(validateInviteProjectBinding(" p1 ", " r1 ")).toEqual({
+      ok: true,
+      value: { projectId: "p1", projectRoleId: "r1" },
+    });
+    expect(validateInviteProjectBinding("p1", null)).toEqual({
+      ok: true,
+      value: { projectId: "p1", projectRoleId: null },
+    });
+    expect(validateInviteProjectBinding("   ", null)).toEqual({
+      ok: false,
+      error: "invite_project_invalid",
+    });
+    expect(validateInviteProjectBinding(42, null)).toEqual({
+      ok: false,
+      error: "invite_project_invalid",
+    });
+    expect(validateInviteProjectBinding(null, "r1")).toEqual({
+      ok: false,
+      error: "invite_project_role_invalid",
+    });
+    expect(validateInviteProjectBinding("p1", 42)).toEqual({
+      ok: false,
+      error: "invite_project_role_invalid",
+    });
   });
 
   it("validates workspace backgrounds and wallpaper markers", () => {

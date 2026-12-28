@@ -74,6 +74,17 @@ export const registerAuthRoutes = (app: Hono, options: AuthRoutesOptions): void 
     }
   });
 
+  app.post("/api/invites/preview", async (c) => {
+    try {
+      const auth = requireService();
+      const body = await parseJsonBody(c);
+      const preview = auth.previewInvite({ token: body.token });
+      return c.json(preview, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
   app.post("/api/invites", async (c) => {
     try {
       const { auth, user } = requireUser(c, service);
@@ -83,6 +94,8 @@ export const registerAuthRoutes = (app: Hono, options: AuthRoutesOptions): void 
         workspaceId: body.workspaceId,
         role: body.role,
         expiresInHours: body.expiresInHours,
+        projectId: body.projectId,
+        projectRoleId: body.projectRoleId,
       });
       return c.json(invite, 201);
     } catch (error) {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
+import type { InvitePreviewResponse, ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { api } from "./api";
 import { AuthScreen } from "./components/AuthScreen";
 import { AccountSettingsDialog } from "./components/AccountSettingsDialog";
@@ -116,6 +116,10 @@ export function App() {
       ? null
       : inviteTokenFromLocation(window.location.pathname, window.location.search),
   );
+  const [invitePreview, setInvitePreview] = useState<InvitePreviewResponse | null>(null);
+  const [invitePreviewLoading, setInvitePreviewLoading] = useState(false);
+  const [invitePreviewError, setInvitePreviewError] = useState<string | null>(null);
+  const [invitePreviewAttempt, setInvitePreviewAttempt] = useState(0);
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [workspaceSettingsOpen, setWorkspaceSettingsOpen] = useState(false);
@@ -152,6 +156,7 @@ export function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [notesFocus, setNotesFocus] = useState<NoteFocusRequest | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [projectsReloadToken, setProjectsReloadToken] = useState(0);
   const [columnsVersion, setColumnsVersion] = useState(0);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -401,6 +406,39 @@ export function App() {
     writeThemePreference(preference);
   };
 
+  useEffect(() => {
+    if (!inviteToken) {
+      setInvitePreview(null);
+      setInvitePreviewLoading(false);
+      setInvitePreviewError(null);
+      return;
+    }
+    let cancelled = false;
+    setInvitePreview(null);
+    setInvitePreviewLoading(true);
+    setInvitePreviewError(null);
+    api
+      .previewInvite(inviteToken)
+      .then((preview) => {
+        if (!cancelled) {
+          setInvitePreview(preview);
+        }
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setInvitePreviewError(errorMessage(caught));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setInvitePreviewLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [inviteToken, invitePreviewAttempt]);
+
   const loadWorkspaces = useCallback(async (preferredId?: string) => {
     setWorkspacesLoading(true);
     setWorkspaceError(null);
@@ -565,7 +603,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [user, selectedWorkspaceId, selectedWorkspaceKind]);
+  }, [user, selectedWorkspaceId, selectedWorkspaceKind, projectsReloadToken]);
 
   useEffect(() => {
     if (selectedWorkspaceId && selectedProjectId) {
@@ -692,12 +730,33 @@ export function App() {
       );
       setInviteToken(null);
       setProjectAction(null);
+      const sameWorkspace = selectedWorkspaceId === result.workspaceId;
+      pendingProjectRef.current = result.projectId ?? null;
       setNavMode("project");
       await loadWorkspaces(result.workspaceId);
+      if (result.projectId && sameWorkspace) {
+        setProjectsReloadToken((value) => value + 1);
+      }
     } catch (caught) {
       setInviteError(errorMessage(caught));
     } finally {
       setInviteBusy(false);
+    }
+  };
+
+  const dismissInvite = () => {
+    window.history.replaceState(
+      window.history.state,
+      "",
+      locationWithoutInvite(window.location.href),
+    );
+    setInviteToken(null);
+    setInviteError(null);
+    setInvitePreview(null);
+    setInvitePreviewError(null);
+    setInvitePreviewLoading(false);
+    if (user) {
+      void loadWorkspaces();
     }
   };
 
@@ -1323,7 +1382,15 @@ export function App() {
 
   if (!user) {
     return (
-      <AuthScreen onAuthenticated={handleAuthenticated} invitePending={Boolean(inviteToken)} />
+      <AuthScreen
+        onAuthenticated={handleAuthenticated}
+        invitePending={Boolean(inviteToken)}
+        invitePreview={invitePreview}
+        invitePreviewLoading={invitePreviewLoading}
+        invitePreviewError={invitePreviewError}
+        onRetryInvite={() => setInvitePreviewAttempt((value) => value + 1)}
+        onDismissInvite={dismissInvite}
+      />
     );
   }
 
@@ -1331,20 +1398,15 @@ export function App() {
     return (
       <InviteAcceptScreen
         user={user}
+        preview={invitePreview}
+        previewLoading={invitePreviewLoading}
+        previewError={invitePreviewError}
         busy={inviteBusy}
         error={inviteError}
+        onRetryPreview={() => setInvitePreviewAttempt((value) => value + 1)}
         onAccept={() => void acceptPendingInvite()}
         onSwitchAccount={() => void performLogout()}
-        onCancel={() => {
-          window.history.replaceState(
-            window.history.state,
-            "",
-            locationWithoutInvite(window.location.href),
-          );
-          setInviteToken(null);
-          setInviteError(null);
-          void loadWorkspaces();
-        }}
+        onCancel={dismissInvite}
       />
     );
   }

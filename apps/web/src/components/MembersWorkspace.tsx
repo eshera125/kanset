@@ -20,16 +20,20 @@ import {
   directAccessForProject,
   enabledPermissionLabels,
   filterAccessMatrixMembers,
+  filterInvitesByStatus,
+  INVITE_STATUS_FILTERS,
   inviteLifecycleLabels,
   inviteLifecycleStatus,
+  inviteProjectSummary,
   memberInitials,
   projectAccessEntries,
   visibleAccessMatrixProjects,
   workspaceMemberStatusLabels,
+  type InviteStatusFilter,
 } from "../lib/access-matrix";
 import { errorMessage } from "../lib/errors";
 import { formatDateTime } from "../lib/format";
-import { canManageInvites, inviteUrls, isActiveInvite, workspaceRoleLabels } from "../lib/invites";
+import { canManageInvites, inviteUrls, workspaceRoleLabels } from "../lib/invites";
 import { projectRoleDisplayNameByPreset } from "../lib/settings";
 
 interface MembersWorkspaceProps {
@@ -58,6 +62,9 @@ export function MembersWorkspace({
   const [pendingRoles, setPendingRoles] = useState<Record<string, string>>({});
   const [inviteRole, setInviteRole] = useState<InviteRole>("member");
   const [inviteHours, setInviteHours] = useState(168);
+  const [inviteProjectId, setInviteProjectId] = useState("");
+  const [inviteProjectRoleId, setInviteProjectRoleId] = useState("");
+  const [inviteStatusFilter, setInviteStatusFilter] = useState<InviteStatusFilter>("all");
   const [copied, setCopied] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
 
@@ -161,31 +168,54 @@ export function MembersWorkspace({
     [matrix, projectFilter],
   );
   const busy = busyKey !== null;
+  const selectedInviteProject = useMemo(
+    () => matrix?.projects.find((project) => project.id === inviteProjectId) ?? null,
+    [inviteProjectId, matrix],
+  );
+  const filteredInvites = useMemo(
+    () => filterInvitesByStatus(invites, inviteStatusFilter),
+    [inviteStatusFilter, invites],
+  );
 
   const handleCreateInvite = (event: FormEvent) => {
     event.preventDefault();
-    void runAction("create-invite", async () => {
-      const created = await api.createWorkspaceInvite(workspace.id, {
-        role: inviteRole,
-        expiresInHours: inviteHours,
-      });
-      inviteUrls.set(created.id, new URL(created.inviteUrl, window.location.origin).href);
-      setInvites((items) => [
-        {
-          id: created.id,
-          workspaceId: created.workspaceId,
-          role: created.role,
-          createdBy: currentUserId,
-          createdAt: new Date().toISOString(),
-          expiresAt: created.expiresAt,
-          usedAt: null,
-          usedBy: null,
-          revokedAt: null,
-        },
-        ...items,
-      ]);
-      setInvitesLoaded(true);
-    });
+    void runAction(
+      "create-invite",
+      async () => {
+        const created = await api.createWorkspaceInvite(workspace.id, {
+          role: inviteRole,
+          expiresInHours: inviteHours,
+          ...(selectedInviteProject
+            ? {
+                projectId: selectedInviteProject.id,
+                projectRoleId: inviteProjectRoleId || undefined,
+              }
+            : {}),
+        });
+        inviteUrls.set(created.id, new URL(created.inviteUrl, window.location.origin).href);
+        setInvites((items) => [
+          {
+            id: created.id,
+            workspaceId: created.workspaceId,
+            role: created.role,
+            projectId: created.projectId,
+            projectName: created.projectName,
+            projectRoleId: created.projectRoleId,
+            projectRoleName: created.projectRoleName,
+            projectRolePreset: created.projectRolePreset,
+            createdBy: currentUserId,
+            createdAt: new Date().toISOString(),
+            expiresAt: created.expiresAt,
+            usedAt: null,
+            usedBy: null,
+            revokedAt: null,
+          },
+          ...items,
+        ]);
+        setInvitesLoaded(true);
+      },
+      { successNotice: "Приглашение создано. Ссылку можно скопировать до перезагрузки." },
+    );
   };
 
   const renderProjectAccess = (member: AccessMatrixMemberDto, project: AccessMatrixProjectDto) => {
@@ -583,7 +613,7 @@ export function MembersWorkspace({
           </div>
           <form className="members-invite-form" onSubmit={handleCreateInvite}>
             <label className="field">
-              <span>Роль</span>
+              <span>Роль в пространстве</span>
               <select
                 value={inviteRole}
                 onChange={(event) => setInviteRole(event.target.value as InviteRole)}
@@ -592,6 +622,41 @@ export function MembersWorkspace({
                 {workspace.role === "owner" ? <option value="admin">Администратор</option> : null}
               </select>
             </label>
+            <label className="field">
+              <span>Проект</span>
+              <select
+                value={inviteProjectId}
+                onChange={(event) => {
+                  const nextProjectId = event.target.value;
+                  setInviteProjectId(nextProjectId);
+                  const nextProject =
+                    matrix?.projects.find((project) => project.id === nextProjectId) ?? null;
+                  setInviteProjectRoleId(nextProject ? defaultProjectRoleId(nextProject) : "");
+                }}
+              >
+                <option value="">Только пространство</option>
+                {(matrix?.projects ?? []).map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {selectedInviteProject ? (
+              <label className="field">
+                <span>Роль в проекте</span>
+                <select
+                  value={inviteProjectRoleId}
+                  onChange={(event) => setInviteProjectRoleId(event.target.value)}
+                >
+                  {selectedInviteProject.roles.map((role) => (
+                    <option key={role.id} value={role.id}>
+                      {projectRoleDisplayNameByPreset(role.name, role.preset)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
             <label className="field">
               <span>Срок действия, часов</span>
               <input
@@ -607,20 +672,50 @@ export function MembersWorkspace({
               Создать ссылку
             </button>
           </form>
+          <p className="muted small">
+            Срок действия — от 1 до 720 часов. Ссылка с токеном показывается только сразу после
+            создания и не сохраняется на сервере в открытом виде.
+          </p>
+          <div className="members-invite-filters">
+            <label className="field compact-field">
+              <span>Статус приглашений</span>
+              <select
+                value={inviteStatusFilter}
+                onChange={(event) =>
+                  setInviteStatusFilter(event.target.value as InviteStatusFilter)
+                }
+              >
+                {INVITE_STATUS_FILTERS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
           {invitesLoaded && invites.length === 0 ? (
             <p className="muted">Приглашений пока нет.</p>
           ) : null}
-          {invites.length > 0 ? (
+          {invites.length > 0 && filteredInvites.length === 0 ? (
+            <p className="muted">Приглашений с выбранным статусом нет.</p>
+          ) : null}
+          {filteredInvites.length > 0 ? (
             <div className="members-invites-list">
-              {invites.map((invite) => {
+              {invitesLoaded && filteredInvites.length < invites.length ? (
+                <p className="muted small">
+                  Показано {filteredInvites.length} из {invites.length}.
+                </p>
+              ) : null}
+              {filteredInvites.map((invite) => {
                 const status = inviteLifecycleStatus(invite);
                 const url = inviteUrls.get(invite.id);
-                const active = status === "active" && isActiveInvite(invite, Date.now());
+                const active = status === "active";
                 return (
                   <div className="members-invite-row" key={invite.id}>
                     <div className="members-invite-info">
                       <strong>{workspaceRoleLabels[invite.role]}</strong>
                       <span className="badge">{inviteLifecycleLabels[status]}</span>
+                      <span className="muted small">{inviteProjectSummary(invite)}</span>
                       <span className="muted small">до {formatDateTime(invite.expiresAt)}</span>
                     </div>
                     {active ? (

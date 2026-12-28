@@ -16,8 +16,11 @@ import {
   directAccessForProject,
   enabledPermissionLabels,
   filterAccessMatrixMembers,
+  filterInvitesByStatus,
+  INVITE_STATUS_FILTERS,
   inviteLifecycleLabels,
   inviteLifecycleStatus,
+  inviteProjectSummary,
   memberInitials,
   projectAccessEntries,
   visibleAccessMatrixProjects,
@@ -159,6 +162,11 @@ describe("access matrix helpers", () => {
       id: "i1",
       workspaceId: "w1",
       role: "member",
+      projectId: "p1",
+      projectName: "Alpha",
+      projectRoleId: "p1-member",
+      projectRoleName: "member",
+      projectRolePreset: "member",
       createdBy: "u1",
       createdAt: "2026-01-01T00:00:00.000Z",
       expiresAt: "2026-01-02T00:00:00.000Z",
@@ -175,6 +183,26 @@ describe("access matrix helpers", () => {
     expect(inviteLifecycleStatus({ ...invite, revokedAt: "2026-01-01T13:00:00.000Z" }, now)).toBe(
       "revoked",
     );
+    expect(inviteProjectSummary(invite)).toBe("Проект «Alpha» · Участник");
+    expect(inviteProjectSummary({ ...invite, projectId: null, projectName: null })).toBe(
+      "Только пространство",
+    );
+    expect(INVITE_STATUS_FILTERS.map((option) => option.value)).toEqual([
+      "all",
+      "active",
+      "expired",
+      "used",
+      "revoked",
+    ]);
+    const expired = { ...invite, expiresAt: "2026-01-01T06:00:00.000Z" };
+    const used = { ...invite, usedAt: "2026-01-01T13:00:00.000Z" };
+    const revoked = { ...invite, revokedAt: "2026-01-01T13:00:00.000Z" };
+    const list = [invite, expired, used, revoked];
+    expect(filterInvitesByStatus(list, "all", now)).toHaveLength(4);
+    expect(filterInvitesByStatus(list, "active", now).map((item) => item.id)).toEqual(["i1"]);
+    expect(filterInvitesByStatus(list, "expired", now)).toEqual([expired]);
+    expect(filterInvitesByStatus(list, "used", now)).toEqual([used]);
+    expect(filterInvitesByStatus(list, "revoked", now)).toEqual([revoked]);
   });
 
   it("resolves direct project access and guards owner/admin mutations", () => {

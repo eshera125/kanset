@@ -1,4 +1,5 @@
-import type { WorkspaceInviteDto, WorkspaceRole } from "@kanset/shared";
+import type { InvitePreviewResponse, WorkspaceInviteDto, WorkspaceRole } from "@kanset/shared";
+import { projectRoleDisplayNameByPreset } from "./settings";
 
 export const workspaceRoleLabels: Record<WorkspaceRole, string> = {
   owner: "Владелец",
@@ -36,6 +37,24 @@ export const canRemoveMember = (role: WorkspaceRole, target: WorkspaceRole): boo
   role === "owner" || (role === "admin" && target === "member");
 export const isActiveInvite = (invite: WorkspaceInviteDto, now: number): boolean =>
   !invite.usedAt && !invite.revokedAt && Date.parse(invite.expiresAt) > now;
+
+export const invitePreviewProjectLabel = (
+  preview: Pick<
+    InvitePreviewResponse,
+    "projectId" | "projectName" | "projectRoleName" | "projectRolePreset"
+  >,
+): string | null => {
+  if (!preview.projectId || !preview.projectName) {
+    return null;
+  }
+  if (!preview.projectRoleName) {
+    return `Проект «${preview.projectName}»`;
+  }
+  return `Проект «${preview.projectName}» · ${projectRoleDisplayNameByPreset(
+    preview.projectRoleName,
+    preview.projectRolePreset,
+  )}`;
+};
 
 // Tokens are available only in the creation response; keep them in memory for this page session.
 export const inviteUrls = new Map<string, string>();

@@ -201,6 +201,11 @@ export interface WorkspaceInviteDto {
   id: string;
   workspaceId: string;
   role: WorkspaceRole;
+  projectId?: string | null;
+  projectName?: string | null;
+  projectRoleId?: string | null;
+  projectRoleName?: string | null;
+  projectRolePreset?: ProjectRolePreset | null;
   createdBy: string;
   createdAt: string;
   expiresAt: string;
@@ -220,6 +225,8 @@ export interface WorkspaceInviteResponse {
 export interface CreateWorkspaceInviteRequest {
   role?: InviteRole;
   expiresInHours?: number;
+  projectId?: string | null;
+  projectRoleId?: string | null;
 }
 
 export function validateWorkspaceName(name: unknown): ValidationResult<string> {

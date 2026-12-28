@@ -1,4 +1,5 @@
 import type { WorkspaceRole } from "./index";
+import type { ProjectRolePreset } from "./projects";
 
 export const EMAIL_MAX_LENGTH = 254;
 export const PASSWORD_MIN_LENGTH = 8;
@@ -32,12 +33,19 @@ export interface CreateInviteRequest {
   workspaceId: string;
   role?: InviteRole;
   expiresInHours?: number;
+  projectId?: string | null;
+  projectRoleId?: string | null;
 }
 
 export interface CreateInviteResponse {
   id: string;
   workspaceId: string;
   role: WorkspaceRole;
+  projectId?: string | null;
+  projectName?: string | null;
+  projectRoleId?: string | null;
+  projectRoleName?: string | null;
+  projectRolePreset?: ProjectRolePreset | null;
   expiresAt: string;
   token: string;
   inviteUrl: string;
@@ -50,6 +58,25 @@ export interface AcceptInviteRequest {
 export interface AcceptInviteResponse {
   workspaceId: string;
   role: WorkspaceRole;
+  projectId?: string;
+  projectRoleId?: string;
+}
+
+export interface InvitePreviewRequest {
+  token: string;
+}
+
+export interface InvitePreviewResponse {
+  workspaceName: string;
+  workspaceColor: string | null;
+  workspaceIcon: string | null;
+  role: WorkspaceRole;
+  projectId: string | null;
+  projectName: string | null;
+  projectRoleId: string | null;
+  projectRoleName: string | null;
+  projectRolePreset: ProjectRolePreset | null;
+  expiresAt: string;
 }
 
 export interface RegisterRequest {
@@ -142,4 +169,38 @@ export function validateInviteTtlHours(hours: unknown): ValidationResult<number>
     return { ok: false, error: "invite_ttl_invalid" };
   }
   return { ok: true, value: Math.floor(hours) };
+}
+
+export interface InviteProjectBinding {
+  projectId: string | null;
+  projectRoleId: string | null;
+}
+
+export function validateInviteProjectBinding(
+  projectId: unknown,
+  projectRoleId: unknown,
+): ValidationResult<InviteProjectBinding> {
+  const emptyRole =
+    projectRoleId === undefined ||
+    projectRoleId === null ||
+    (typeof projectRoleId === "string" && projectRoleId.trim().length === 0);
+  if (projectId === undefined || projectId === null) {
+    if (!emptyRole) {
+      return { ok: false, error: "invite_project_role_invalid" };
+    }
+    return { ok: true, value: { projectId: null, projectRoleId: null } };
+  }
+  if (typeof projectId !== "string" || projectId.trim().length === 0) {
+    return { ok: false, error: "invite_project_invalid" };
+  }
+  if (emptyRole) {
+    return { ok: true, value: { projectId: projectId.trim(), projectRoleId: null } };
+  }
+  if (typeof projectRoleId !== "string" || projectRoleId.trim().length === 0) {
+    return { ok: false, error: "invite_project_role_invalid" };
+  }
+  return {
+    ok: true,
+    value: { projectId: projectId.trim(), projectRoleId: projectRoleId.trim() },
+  };
 }

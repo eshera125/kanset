@@ -48,6 +48,38 @@ export const inviteLifecycleStatus = (
   return "active";
 };
 
+export type InviteStatusFilter = "all" | InviteLifecycleStatus;
+
+export const INVITE_STATUS_FILTERS: readonly { value: InviteStatusFilter; label: string }[] = [
+  { value: "all", label: "Все статусы" },
+  { value: "active", label: "Активные" },
+  { value: "expired", label: "Просроченные" },
+  { value: "used", label: "Использованные" },
+  { value: "revoked", label: "Отозванные" },
+];
+
+export const filterInvitesByStatus = (
+  invites: readonly WorkspaceInviteDto[],
+  filter: InviteStatusFilter,
+  now: number = Date.now(),
+): WorkspaceInviteDto[] =>
+  filter === "all"
+    ? [...invites]
+    : invites.filter((invite) => inviteLifecycleStatus(invite, now) === filter);
+
+export const inviteProjectSummary = (invite: WorkspaceInviteDto): string => {
+  if (!invite.projectId || !invite.projectName) {
+    return "Только пространство";
+  }
+  if (!invite.projectRoleName) {
+    return `Проект «${invite.projectName}»`;
+  }
+  return `Проект «${invite.projectName}» · ${projectRoleDisplayNameByPreset(
+    invite.projectRoleName,
+    invite.projectRolePreset ?? null,
+  )}`;
+};
+
 export const memberInitials = (displayName: string, email: string): string => {
   const parts = displayName
     .trim()

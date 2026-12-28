@@ -52,6 +52,7 @@ import type {
   GeocodeSearchResponse,
   GroupDto,
   GroupListResponse,
+  InvitePreviewResponse,
   LoginRequest,
   MapsConfigDto,
   MapsConfigResponse,
@@ -310,6 +311,8 @@ export const api = {
     remove<WorkspaceInviteResponse>(
       `/api/workspaces/${segment(workspaceId)}/invites/${segment(inviteId)}`,
     ).then((res) => res.invite),
+  previewInvite: (token: string): Promise<InvitePreviewResponse> =>
+    ok<InvitePreviewResponse>("/api/invites/preview", { token }),
   acceptInvite: (token: string): Promise<AcceptInviteResponse> =>
     ok<AcceptInviteResponse>("/api/invites/accept", { token }),
   listTags: (workspaceId: string): Promise<TagDto[]> =>

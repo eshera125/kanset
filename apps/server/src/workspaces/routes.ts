@@ -364,6 +364,8 @@ export const registerWorkspaceRoutes = (app: Hono, options: WorkspaceRoutesOptio
         workspaceId: c.req.param("id"),
         role: body.role,
         expiresInHours: body.expiresInHours,
+        projectId: body.projectId,
+        projectRoleId: body.projectRoleId,
       });
       return c.json(invite, 201);
     } catch (error) {

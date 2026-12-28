@@ -3,6 +3,7 @@ import type { WorkspaceInviteDto } from "@kanset/shared";
 import {
   canManageInvites,
   canRemoveMember,
+  invitePreviewProjectLabel,
   inviteTokenFromLocation,
   isActiveInvite,
   locationWithoutInvite,
@@ -38,11 +39,42 @@ describe("invites", () => {
     expect(canRemoveMember("admin", "member")).toBe(true);
     expect(canRemoveMember("owner", "admin")).toBe(true);
   });
+  it("formats invite preview project labels", () => {
+    expect(
+      invitePreviewProjectLabel({
+        projectId: null,
+        projectName: null,
+        projectRoleName: null,
+        projectRolePreset: null,
+      }),
+    ).toBeNull();
+    expect(
+      invitePreviewProjectLabel({
+        projectId: "p1",
+        projectName: "Alpha",
+        projectRoleName: "member",
+        projectRolePreset: "member",
+      }),
+    ).toBe("Проект «Alpha» · Участник");
+    expect(
+      invitePreviewProjectLabel({
+        projectId: "p1",
+        projectName: "Alpha",
+        projectRoleName: "custom",
+        projectRolePreset: null,
+      }),
+    ).toBe("Проект «Alpha» · custom");
+  });
   it("excludes expired, used and revoked invitations", () => {
     const invite: WorkspaceInviteDto = {
       id: "i",
       workspaceId: "w",
       role: "member",
+      projectId: null,
+      projectName: null,
+      projectRoleId: null,
+      projectRoleName: null,
+      projectRolePreset: null,
       createdBy: "u",
       createdAt: "2026-01-01",
       expiresAt: "2027-01-01",
