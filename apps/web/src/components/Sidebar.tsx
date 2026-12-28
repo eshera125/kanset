@@ -416,10 +416,7 @@ export function Sidebar({
         </div>
       </section>
 
-      <nav className="sidebar-section">
-        <div className="section-head">
-          <h2>Представления</h2>
-        </div>
+      <nav className="sidebar-section" aria-label="Навигация">
         <button
           type="button"
           className={`sidebar-item ${navMode === "my-tasks" ? "active" : ""}`}

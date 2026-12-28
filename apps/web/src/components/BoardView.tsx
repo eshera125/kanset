@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   COLUMN_NAME_MAX_LENGTH,
+  TASK_TITLE_MAX_LENGTH,
   isCustomFieldGroupField,
   type BoardGroupDto,
   type BoardGroupingField,
@@ -49,10 +50,13 @@ interface BoardViewProps {
   columns?: readonly ColumnDto[];
   canManageColumns?: boolean;
   columnBusy?: boolean;
+  canCreateTasks?: boolean;
   onCreateColumn?: (input: CreateColumnRequest) => Promise<void>;
   onUpdateColumn?: (columnId: string, input: UpdateColumnRequest) => Promise<void>;
   onDeleteColumn?: (columnId: string, moveTo?: string) => Promise<void>;
   onReorderColumns?: (columnIds: string[]) => Promise<void>;
+  onCreateTask?: (group: BoardGroupDto, title: string) => Promise<void>;
+  onOpenFullCreate?: (group: BoardGroupDto, draftTitle: string) => void;
   onOpenTask: (taskId: string) => void;
   onMove: (task: TaskDto, source: BoardGroupDto, target: BoardGroupDto) => void;
 }
@@ -77,10 +81,13 @@ export function BoardView({
   columns = [],
   canManageColumns = false,
   columnBusy = false,
+  canCreateTasks = false,
   onCreateColumn,
   onUpdateColumn,
   onDeleteColumn,
   onReorderColumns,
+  onCreateTask,
+  onOpenFullCreate,
   onOpenTask,
   onMove,
 }: BoardViewProps) {
@@ -93,6 +100,10 @@ export function BoardView({
   const [addingColumn, setAddingColumn] = useState(false);
   const [newColumnName, setNewColumnName] = useState("");
   const [newColumnError, setNewColumnError] = useState<string | null>(null);
+  const [composerGroupKey, setComposerGroupKey] = useState<string | null>(null);
+  const [composerTitle, setComposerTitle] = useState("");
+  const [composerSubmitting, setComposerSubmitting] = useState(false);
+  const [composerError, setComposerError] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<ColumnDto | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{
     column: ColumnDto;
@@ -100,6 +111,7 @@ export function BoardView({
   } | null>(null);
   const openMenuRef = useRef<HTMLDivElement | null>(null);
   const newColumnInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
 
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
   const nameFor = (id: string): string => memberNames.get(id) ?? "Неизвестный участник";
@@ -150,6 +162,53 @@ export function BoardView({
     }
   }, [addingColumn]);
 
+  useEffect(() => {
+    if (composerGroupKey !== null) {
+      composerInputRef.current?.focus();
+    }
+  }, [composerGroupKey]);
+
+  useEffect(() => {
+    setComposerGroupKey(null);
+    setComposerTitle("");
+    setComposerError(null);
+  }, [groupBy]);
+
+  const closeComposer = () => {
+    setComposerGroupKey(null);
+    setComposerTitle("");
+    setComposerError(null);
+  };
+
+  const openComposer = (groupKey: string) => {
+    closeMenu();
+    setComposerTitle("");
+    setComposerError(null);
+    setComposerGroupKey(groupKey);
+  };
+
+  const handleCreateTaskSubmit = async (event: FormEvent, group: BoardGroupDto) => {
+    event.preventDefault();
+    if (!onCreateTask || composerSubmitting) {
+      return;
+    }
+    const trimmed = composerTitle.trim();
+    if (!trimmed) {
+      setComposerError("Укажите название задачи.");
+      return;
+    }
+    setComposerSubmitting(true);
+    setComposerError(null);
+    try {
+      await onCreateTask(group, trimmed);
+      closeComposer();
+    } catch (caught) {
+      setComposerError(errorMessage(caught));
+    } finally {
+      setComposerSubmitting(false);
+    }
+  };
+
   const canEditTask = (task: TaskDto): boolean =>
     movingTaskId === null &&
     !fieldGrouping &&
@@ -199,7 +258,7 @@ export function BoardView({
       return null;
     }
     return (
-      <div className="board-add-column">
+      <div className={`board-add-column ${addingColumn ? "is-open" : ""}`.trim()}>
         {addingColumn ? (
           <form
             className="board-add-column-form"
@@ -253,6 +312,9 @@ export function BoardView({
           <button
             type="button"
             className="ghost board-add-column-trigger"
+            aria-label="Добавить колонку"
+            title="Добавить колонку"
+            data-tooltip="Добавить колонку"
             disabled={columnBusy}
             onClick={() => {
               closeMenu();
@@ -260,7 +322,9 @@ export function BoardView({
               setAddingColumn(true);
             }}
           >
-            + Колонка
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">
+              <path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5Z" fill="currentColor" />
+            </svg>
           </button>
         )}
       </div>
@@ -310,6 +374,7 @@ export function BoardView({
             ]
               .filter(Boolean)
               .join(" ");
+            const groupTitle = localizeBoardGroupTitle(group, groupBy, members);
             const menuOpen = managedColumn !== undefined && openMenuColumnId === managedColumn.id;
             const colorPickerOpen =
               managedColumn !== undefined && colorPickerColumnId === managedColumn.id;
@@ -413,7 +478,7 @@ export function BoardView({
                     style={{ background: group.color ?? undefined }}
                     aria-hidden="true"
                   />
-                  <h3>{localizeBoardGroupTitle(group, groupBy, members)}</h3>
+                  <h3>{groupTitle}</h3>
                   <span className="count">{group.tasks.length}</span>
                   {group.isDone ? <span className="chip done">готовая</span> : null}
                   {group.hidden ? <span className="chip muted-chip">скрыта</span> : null}
@@ -710,6 +775,104 @@ export function BoardView({
                   })}
                   {group.tasks.length === 0 ? <p className="column-empty">Нет задач</p> : null}
                 </div>
+                {canCreateTasks && onCreateTask ? (
+                  composerGroupKey === group.key ? (
+                    <form
+                      className="column-composer"
+                      onSubmit={(event) => void handleCreateTaskSubmit(event, group)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape" && !composerSubmitting) {
+                          event.stopPropagation();
+                          closeComposer();
+                        }
+                      }}
+                    >
+                      <input
+                        ref={composerInputRef}
+                        type="text"
+                        value={composerTitle}
+                        maxLength={TASK_TITLE_MAX_LENGTH}
+                        disabled={composerSubmitting}
+                        placeholder="Название задачи"
+                        aria-label={`Название новой задачи в колонке ${groupTitle}`}
+                        onChange={(event) => {
+                          setComposerTitle(event.target.value);
+                          setComposerError(null);
+                        }}
+                      />
+                      {composerError ? (
+                        <p className="field-error column-dialog-error" role="alert">
+                          {composerError}
+                        </p>
+                      ) : null}
+                      <div className="column-composer-actions">
+                        <button
+                          type="submit"
+                          className="primary small"
+                          disabled={composerSubmitting}
+                        >
+                          {composerSubmitting ? "Создание…" : "Добавить"}
+                        </button>
+                        {onOpenFullCreate ? (
+                          <button
+                            type="button"
+                            className="icon-button column-composer-expand"
+                            aria-label="Открыть полную форму задачи"
+                            title="Полная форма задачи"
+                            disabled={composerSubmitting}
+                            onClick={() => {
+                              const draftTitle = composerTitle.trim();
+                              closeComposer();
+                              onOpenFullCreate(group, draftTitle);
+                            }}
+                          >
+                            <svg
+                              viewBox="0 0 24 24"
+                              width="15"
+                              height="15"
+                              aria-hidden="true"
+                              focusable="false"
+                            >
+                              <path
+                                d="M14 3h7v7h-2V6.41l-5.29 5.3-1.42-1.42L17.59 5H14V3ZM10 21H3v-7h2v3.59l5.29-5.3 1.42 1.42L6.41 19H10v2Z"
+                                fill="currentColor"
+                              />
+                            </svg>
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="icon-button column-composer-cancel"
+                          aria-label="Отменить добавление задачи"
+                          title="Отмена"
+                          disabled={composerSubmitting}
+                          onClick={closeComposer}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ghost column-add-task-trigger"
+                      aria-label={`Добавить задачу в колонку ${groupTitle}`}
+                      title="Добавить задачу"
+                      onClick={() => openComposer(group.key)}
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        width="14"
+                        height="14"
+                        aria-hidden="true"
+                        focusable="false"
+                      >
+                        <path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5Z" fill="currentColor" />
+                      </svg>
+                      <span>Добавить задачу</span>
+                    </button>
+                  )
+                ) : null}
               </section>
             );
           })}

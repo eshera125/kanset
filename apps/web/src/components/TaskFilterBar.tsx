@@ -1,18 +1,32 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import {
   ARCHIVED_FILTERS,
   TASK_PRIORITIES,
   type ArchivedFilter,
+  type BoardGroupingField,
   type ColumnDto,
+  type SortDirection,
   type TagDto,
   type TaskPriority,
+  type TaskSortField,
   type ViewFiltersDto,
+  type ViewSortDto,
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { activeFilterKeys } from "../lib/filters";
 import { ARCHIVED_LABELS, PRIORITY_LABELS } from "../lib/view-utils";
+
+export interface TaskSortOption {
+  readonly value: TaskSortField;
+  readonly label: string;
+}
+
+export interface TaskGroupOption {
+  readonly value: BoardGroupingField;
+  readonly label: string;
+}
 
 interface Props {
   filters: ViewFiltersDto;
@@ -21,14 +35,55 @@ interface Props {
   tags: TagDto[];
   disabled?: boolean;
   onChange: (filters: ViewFiltersDto) => void;
+  sort?: ViewSortDto;
+  sortOptions?: readonly TaskSortOption[];
+  onSortChange?: (sort: ViewSortDto) => void;
+  groupBy?: BoardGroupingField;
+  groupOptions?: readonly TaskGroupOption[];
+  defaultGroupBy?: BoardGroupingField;
+  onGroupByChange?: (groupBy: BoardGroupingField) => void;
 }
 
-export function TaskFilterBar({ filters, columns, members, tags, disabled, onChange }: Props) {
+const DEFAULT_SORT: ViewSortDto = { field: "position", direction: "asc" };
+
+const computePopoverStyle = (trigger: HTMLButtonElement | null): CSSProperties | null => {
+  if (!trigger || typeof window === "undefined" || window.innerWidth <= 900) {
+    return null;
+  }
+  const rect = trigger.getBoundingClientRect();
+  const width = Math.min(400, window.innerWidth - 24);
+  const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
+  const top = Math.max(12, Math.min(rect.bottom + 6, window.innerHeight - 240));
+  const maxHeight = Math.max(180, window.innerHeight - top - 16);
+  return { position: "fixed", top, left, width, maxHeight };
+};
+
+export function TaskFilterBar({
+  filters,
+  columns,
+  members,
+  tags,
+  disabled,
+  onChange,
+  sort,
+  sortOptions,
+  onSortChange,
+  groupBy,
+  groupOptions,
+  defaultGroupBy = "status",
+  onGroupByChange,
+}: Props) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(filters);
+  const [draftSort, setDraftSort] = useState<ViewSortDto>(sort ?? DEFAULT_SORT);
+  const [draftGroupBy, setDraftGroupBy] = useState<BoardGroupingField>(groupBy ?? defaultGroupBy);
+  const [popoverStyle, setPopoverStyle] = useState<CSSProperties | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const keys = activeFilterKeys(filters);
+  const hasSortControl = Boolean(sortOptions && sortOptions.length > 0 && onSortChange);
+  const hasGroupControl = Boolean(groupOptions && groupOptions.length > 0 && onGroupByChange);
+
   const close = () => {
     setOpen(false);
     trigger.current?.focus();
@@ -36,8 +91,15 @@ export function TaskFilterBar({ filters, columns, members, tags, disabled, onCha
 
   useEffect(() => {
     if (!open) return;
+    const updatePosition = () => setPopoverStyle(computePopoverStyle(trigger.current));
+    updatePosition();
     dialog.current?.querySelector<HTMLElement>("input, select, button")?.focus();
-    return registerEscapeLayer(close, ESCAPE_LAYER_PRIORITY.modal);
+    window.addEventListener("resize", updatePosition);
+    const unregisterEscape = registerEscapeLayer(close, ESCAPE_LAYER_PRIORITY.modal);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      unregisterEscape();
+    };
   }, [open]);
 
   const trapFocus = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -94,30 +156,41 @@ export function TaskFilterBar({ filters, columns, members, tags, disabled, onCha
         : "Да";
   };
 
+  const triggerLabel = keys.length > 0 ? `Фильтры (${keys.length})` : "Фильтры";
+  const triggerTooltip =
+    hasSortControl || hasGroupControl ? "Фильтры, сортировка и группировка" : "Фильтры";
+
+  const triggerClass =
+    `icon-button toolbar-icon-btn filter-trigger-btn ${keys.length > 0 ? "has-active" : ""}`.trim();
   return (
     <>
       <button
         ref={trigger}
         type="button"
-        className="ghost"
+        className={triggerClass}
         disabled={disabled}
+        aria-label={triggerLabel}
         aria-expanded={open}
+        aria-haspopup="dialog"
+        title={triggerTooltip}
+        data-tooltip={triggerTooltip}
         onClick={() => {
           setDraft(filters);
+          setDraftSort(sort ?? DEFAULT_SORT);
+          setDraftGroupBy(groupBy ?? defaultGroupBy);
+          setPopoverStyle(computePopoverStyle(trigger.current));
           setOpen(true);
         }}
       >
-        Фильтры{keys.length > 0 ? ` (${keys.length})` : ""}
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+          <path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z" fill="currentColor" />
+        </svg>
+        {keys.length > 0 ? (
+          <span className="filter-badge" aria-hidden="true">
+            {keys.length}
+          </span>
+        ) : null}
       </button>
-      {keys.length > 0 && !disabled ? (
-        <button
-          type="button"
-          className="ghost small"
-          onClick={() => onChange({ archived: "active" })}
-        >
-          Сбросить
-        </button>
-      ) : null}
       {keys.length > 0 ? (
         <div className="active-filter-chips" aria-label="Активные фильтры">
           {keys.map((key) => (
@@ -134,24 +207,45 @@ export function TaskFilterBar({ filters, columns, members, tags, disabled, onCha
               {labels[key]}: {display(key)} ×
             </button>
           ))}
+          {!disabled ? (
+            <button
+              type="button"
+              className="chip chip-reset"
+              onClick={() => onChange({ archived: "active" })}
+            >
+              Сбросить
+            </button>
+          ) : null}
         </div>
       ) : null}
       {open
         ? createPortal(
             <div
-              className="filter-overlay"
+              className={`filter-overlay ${popoverStyle ? "is-popover" : ""}`.trim()}
               onMouseDown={(event) => {
                 if (event.target === event.currentTarget) close();
               }}
             >
               <div
                 ref={dialog}
-                className="filter-dialog"
+                className={`filter-dialog ${popoverStyle ? "is-popover" : ""}`.trim()}
+                style={popoverStyle ?? undefined}
                 role="dialog"
                 aria-modal="true"
                 aria-label="Фильтры задач"
                 onKeyDown={trapFocus}
               >
+                <div className="filter-dialog-header">
+                  <strong>{triggerTooltip}</strong>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label="Закрыть фильтры"
+                    onClick={close}
+                  >
+                    ×
+                  </button>
+                </div>
                 <label>
                   Поиск
                   <input
@@ -260,11 +354,69 @@ export function TaskFilterBar({ filters, columns, members, tags, disabled, onCha
                     ))}
                   </select>
                 </label>
+                {hasSortControl && sortOptions ? (
+                  <div className="filter-section-group">
+                    <label>
+                      Сортировка
+                      <select
+                        value={draftSort.field}
+                        onChange={(event) =>
+                          setDraftSort((current) => ({
+                            ...current,
+                            field: event.target.value as TaskSortField,
+                          }))
+                        }
+                      >
+                        {sortOptions.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Направление
+                      <select
+                        value={draftSort.direction}
+                        onChange={(event) =>
+                          setDraftSort((current) => ({
+                            ...current,
+                            direction: event.target.value as SortDirection,
+                          }))
+                        }
+                      >
+                        <option value="asc">По возрастанию</option>
+                        <option value="desc">По убыванию</option>
+                      </select>
+                    </label>
+                  </div>
+                ) : null}
+                {hasGroupControl && groupOptions ? (
+                  <label>
+                    Группировка
+                    <select
+                      value={draftGroupBy}
+                      onChange={(event) =>
+                        setDraftGroupBy(event.target.value as BoardGroupingField)
+                      }
+                    >
+                      {groupOptions.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
                 <div className="filter-actions">
                   <button
                     type="button"
                     className="ghost"
-                    onClick={() => setDraft({ archived: "active" })}
+                    onClick={() => {
+                      setDraft({ archived: "active" });
+                      setDraftSort(DEFAULT_SORT);
+                      setDraftGroupBy(defaultGroupBy);
+                    }}
                   >
                     Сбросить
                   </button>
@@ -273,6 +425,16 @@ export function TaskFilterBar({ filters, columns, members, tags, disabled, onCha
                     className="primary"
                     onClick={() => {
                       onChange({ ...draft, search: draft.search?.trim() || undefined });
+                      if (
+                        hasSortControl &&
+                        onSortChange &&
+                        (draftSort.field !== sort?.field || draftSort.direction !== sort?.direction)
+                      ) {
+                        onSortChange(draftSort);
+                      }
+                      if (hasGroupControl && onGroupByChange && draftGroupBy !== groupBy) {
+                        onGroupByChange(draftGroupBy);
+                      }
                       close();
                     }}
                   >

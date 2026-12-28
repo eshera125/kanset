@@ -18,7 +18,6 @@ import {
   type ProjectDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
-  type SavedViewDto,
   type SortDirection,
   type TagDto,
   type TaskDto,
@@ -26,13 +25,11 @@ import {
   type TaskSortField,
   type UpdateColumnRequest,
   type ViewFiltersDto,
-  type ViewKind,
   type ViewSortDto,
   type WorkspaceDto,
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { api } from "../api";
-import { calendarScopeKey } from "../lib/calendar";
 import { removeDeletedColumnFromFilters } from "../lib/columns";
 import { describeApiError, errorMessage } from "../lib/errors";
 import { TASK_SORT_LABELS } from "../lib/format";
@@ -46,20 +43,14 @@ import {
 import { decideNoteNavigationGuard } from "../lib/notes";
 import {
   buildBoardParams,
-  buildPaginationParams,
   buildTaskListParams,
   defaultBoardGroupField,
   fetchAllPaginatedTasks,
 } from "../lib/query";
 import {
   applyViewToBoard,
-  buildBoardFromTasks,
-  buildBoardHiddenColumnOptions,
+  buildBoardGroupCreatePayload,
   buildBoardMoveRequest,
-  buildSavedViewPayload,
-  canManageSavedView,
-  isMultiProjectView,
-  resolveDialogHiddenColumns,
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
 import type { ResolvedTheme } from "../lib/theme";
@@ -72,7 +63,6 @@ import { FieldSettingsPanel } from "./FieldSettingsPanel";
 import { NewTaskModal } from "./NewTaskModal";
 import { NotesPanel } from "./NotesPanel";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
-import { SavedViewDialog, type SavedViewDialogData } from "./SavedViewDialog";
 import { TableView } from "./TableView";
 import { TaskFilterBar } from "./TaskFilterBar";
 import { WallpaperPanel } from "./WallpaperPanel";
@@ -85,6 +75,52 @@ const WORKSPACE_TABS: readonly { value: WorkspaceTab; label: string }[] = [
   { value: "calendar", label: "Календарь" },
   { value: "notes", label: "Заметки" },
 ];
+
+const SORT_OPTIONS = TASK_SORT_FIELDS.map((field) => ({
+  value: field,
+  label: TASK_SORT_LABELS[field],
+}));
+
+const renderTabIcon = (tab: WorkspaceTab) => {
+  switch (tab) {
+    case "board":
+      return (
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+          <path
+            d="M4 5a1 1 0 0 1 1-1h4v16H5a1 1 0 0 1-1-1V5Zm6-1h4v11h-4V4Zm6 0h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3V4Z"
+            fill="currentColor"
+          />
+        </svg>
+      );
+    case "table":
+      return (
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+          <path
+            d="M4 5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5Zm2 4h5v4H6V9Zm7 0h5v4h-5V9Zm-7 6h5v3H6v-3Zm7 0h5v3h-5v-3Z"
+            fill="currentColor"
+          />
+        </svg>
+      );
+    case "calendar":
+      return (
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+          <path
+            d="M7 2h2v2h6V2h2v2h2a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2V2Zm12 8H5v9h14v-9Zm-9 2h3v3h-3v-3Z"
+            fill="currentColor"
+          />
+        </svg>
+      );
+    case "notes":
+      return (
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+          <path
+            d="M6 3h9l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Zm8 2v3h3l-3-3ZM8 11v2h8v-2H8Zm0 4v2h6v-2H8Z"
+            fill="currentColor"
+          />
+        </svg>
+      );
+  }
+};
 
 interface ProjectWorkspaceProps {
   project: ProjectDto;
@@ -105,8 +141,6 @@ interface ProjectWorkspaceProps {
 
 const defaultFilters = (): ViewFiltersDto => ({ archived: "active" });
 const defaultSort = (): ViewSortDto[] => [{ field: "position", direction: "asc" }];
-const scopeLabel = (view: SavedViewDto): string =>
-  view.scopeKind === "workspace" ? "всё пространство" : "выбранные проекты";
 
 export function ProjectWorkspace({
   project,
@@ -123,22 +157,13 @@ export function ProjectWorkspace({
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
   const defaultGroupField = defaultBoardGroupField(project.boardSettings.defaultGroupField);
-  const resolveViewGrouping = (value: SavedViewDto["groupingField"]): BoardGroupingField =>
-    value ?? defaultGroupField;
   const [tab, setTab] = useState<WorkspaceTab>("board");
   const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
   const [tags, setTags] = useState<TagDto[]>([]);
   const [columns, setColumns] = useState<ColumnDto[]>([]);
   const [permissions, setPermissions] = useState<ProjectPermissionsDto | null>(null);
-  const [projectPermissions, setProjectPermissions] = useState<
-    Record<string, ProjectPermissionsDto>
-  >({});
-  const [projectColumns, setProjectColumns] = useState<Record<string, ColumnDto[]>>({});
   const [metaLoading, setMetaLoading] = useState(true);
   const [metaError, setMetaError] = useState<string | null>(null);
-  const [views, setViews] = useState<SavedViewDto[]>([]);
-  const [viewsError, setViewsError] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<SavedViewDto | null>(null);
   const [fieldSettings, setFieldSettings] = useState<ProjectFieldSettingDto[]>([]);
   const [fieldsLoaded, setFieldsLoaded] = useState(false);
   const [fieldValuesByTask, setFieldValuesByTask] = useState<
@@ -152,14 +177,11 @@ export function ProjectWorkspace({
   const [boardFilters, setBoardFilters] = useState<ViewFiltersDto>(defaultFilters);
   const [boardSort, setBoardSort] = useState<ViewSortDto[]>(defaultSort);
   const [board, setBoard] = useState<BoardDto | null>(null);
-  const [multiBoardTasks, setMultiBoardTasks] = useState<TaskDto[] | null>(null);
   const [boardLoading, setBoardLoading] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
   const [showHiddenColumns, setShowHiddenColumns] = useState(false);
   const [tableFilters, setTableFilters] = useState<ViewFiltersDto>(defaultFilters);
   const [tableSort, setTableSort] = useState<ViewSortDto[]>(defaultSort);
-  const [tableHiddenColumns, setTableHiddenColumns] = useState<string[]>([]);
-  const [tableColumnOrder, setTableColumnOrder] = useState<string[]>([]);
   const [tableLimit, setTableLimit] = useState(25);
   const [tableOffset, setTableOffset] = useState(0);
   const [tableResult, setTableResult] = useState<TaskListResponse | null>(null);
@@ -184,7 +206,10 @@ export function ProjectWorkspace({
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
   const [columnBusy, setColumnBusy] = useState(false);
   const [showNewTask, setShowNewTask] = useState(false);
-  const [dialogMode, setDialogMode] = useState<"create" | "edit" | null>(null);
+  const [newTaskInitialTitle, setNewTaskInitialTitle] = useState("");
+  const [newTaskInitialColumnId, setNewTaskInitialColumnId] = useState<string | undefined>(
+    undefined,
+  );
   const [wallpaperOpen, setWallpaperOpen] = useState(false);
   const [wallpaperSaving, setWallpaperSaving] = useState(false);
   const [wallpaperUploading, setWallpaperUploading] = useState(false);
@@ -195,37 +220,11 @@ export function ProjectWorkspace({
     readonly checksum: string;
   } | null>(null);
 
-  const loadViews = useCallback(async () => {
-    try {
-      const [projectList, workspaceList] = await Promise.all([
-        api.listProjectViews(project.id),
-        api.listWorkspaceViews(workspace.id).catch(() => [] as SavedViewDto[]),
-      ]);
-      const merged = new Map<string, SavedViewDto>();
-      for (const view of projectList) {
-        merged.set(view.id, view);
-      }
-      for (const view of workspaceList) {
-        if (
-          (view.scopeKind === "workspace" || view.scopeProjectIds.includes(project.id)) &&
-          !merged.has(view.id)
-        ) {
-          merged.set(view.id, view);
-        }
-      }
-      const list = [...merged.values()];
-      setViews(list);
-      setViewsError(null);
-      setActiveView((current) => {
-        if (!current) {
-          return null;
-        }
-        return list.find((view) => view.id === current.id) ?? null;
-      });
-    } catch (caught) {
-      setViewsError(errorMessage(caught));
-    }
-  }, [project.id, workspace.id]);
+  useEffect(() => {
+    setShowNewTask(false);
+    setNewTaskInitialTitle("");
+    setNewTaskInitialColumnId(undefined);
+  }, [project.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -286,11 +285,10 @@ export function ProjectWorkspace({
           setColumns([]);
         }
       });
-    void loadViews();
     return () => {
       cancelled = true;
     };
-  }, [project.id, workspace.id, loadViews, refreshToken]);
+  }, [project.id, workspace.id, refreshToken]);
 
   useEffect(() => {
     let cancelled = false;
@@ -328,15 +326,8 @@ export function ProjectWorkspace({
   }, [fieldsLoaded, fieldSettings, boardGroupBy, defaultGroupField]);
 
   const permissionsReady = permissions !== null;
-  const multiProject = isMultiProjectView(activeView);
-  const isMultiBoard = tab === "board" && multiProject && activeView !== null;
-  const isMultiTable = tab === "table" && multiProject && activeView !== null;
   const boardArchivedFilter = boardFilters.archived;
-  const activeViewId = activeView?.id ?? null;
-  const activeViewUpdatedAt = activeView?.updatedAt ?? null;
-  const activeCalendarView = activeView?.kind === "calendar" ? activeView : null;
-  const activeCalendarViewId = activeCalendarView?.id ?? null;
-  const activeCalendarScopeKey = calendarScopeKey(project.id, activeCalendarView);
+  const activeCalendarScopeKey = `project:${project.id}`;
 
   useEffect(() => {
     if (tab !== "board" || !permissionsReady) {
@@ -345,32 +336,6 @@ export function ProjectWorkspace({
     let cancelled = false;
     setBoardLoading(true);
     setBoardError(null);
-    if (isMultiBoard && activeViewId) {
-      setBoard(null);
-      fetchAllPaginatedTasks((limit, offset) =>
-        api.getViewTasks(activeViewId, buildPaginationParams(limit, offset)),
-      )
-        .then((tasks) => {
-          if (!cancelled) {
-            setMultiBoardTasks(tasks);
-          }
-        })
-        .catch((caught) => {
-          if (!cancelled) {
-            setMultiBoardTasks(null);
-            setBoardError(errorMessage(caught));
-          }
-        })
-        .finally(() => {
-          if (!cancelled) {
-            setBoardLoading(false);
-          }
-        });
-      return () => {
-        cancelled = true;
-      };
-    }
-    setMultiBoardTasks(null);
     const params = buildBoardParams(boardGroupBy, boardArchivedFilter);
     api
       .getBoard(project.id, params)
@@ -398,9 +363,6 @@ export function ProjectWorkspace({
     tab,
     boardGroupBy,
     boardArchivedFilter,
-    isMultiBoard,
-    activeViewId,
-    activeViewUpdatedAt,
     permissionsReady,
     localRefresh,
     refreshToken,
@@ -413,14 +375,8 @@ export function ProjectWorkspace({
     let cancelled = false;
     setTableLoading(true);
     setTableError(null);
-    const request =
-      isMultiTable && activeViewId
-        ? api.getViewTasks(activeViewId, buildPaginationParams(tableLimit, tableOffset))
-        : api.listTasks(
-            project.id,
-            buildTaskListParams(tableFilters, tableSort, tableLimit, tableOffset),
-          );
-    request
+    api
+      .listTasks(project.id, buildTaskListParams(tableFilters, tableSort, tableLimit, tableOffset))
       .then((data) => {
         if (!cancelled) {
           setTableResult(data);
@@ -444,9 +400,6 @@ export function ProjectWorkspace({
     project.id,
     tab,
     permissionsReady,
-    isMultiTable,
-    activeViewId,
-    activeViewUpdatedAt,
     tableFilters,
     tableSort,
     tableLimit,
@@ -468,22 +421,17 @@ export function ProjectWorkspace({
     setCalendarLoading(true);
     setCalendarLoaded(false);
     setCalendarError(null);
-    const request = activeCalendarViewId
-      ? fetchAllPaginatedTasks((limit, offset) =>
-          api.getViewTasks(activeCalendarViewId, buildPaginationParams(limit, offset)),
-        )
-      : fetchAllPaginatedTasks((limit, offset) =>
-          api.listTasks(
-            project.id,
-            buildTaskListParams(
-              { archived: "active" },
-              [{ field: "dueDate", direction: "asc" }],
-              limit,
-              offset,
-            ),
-          ),
-        );
-    request
+    fetchAllPaginatedTasks((limit, offset) =>
+      api.listTasks(
+        project.id,
+        buildTaskListParams(
+          { archived: "active" },
+          [{ field: "dueDate", direction: "asc" }],
+          limit,
+          offset,
+        ),
+      ),
+    )
       .then((tasks) => {
         if (!cancelled) {
           setCalendarTasks(tasks);
@@ -506,58 +454,7 @@ export function ProjectWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [
-    project.id,
-    tab,
-    permissionsReady,
-    activeCalendarViewId,
-    activeCalendarScopeKey,
-    localRefresh,
-    refreshToken,
-  ]);
-
-  const applyView = (view: SavedViewDto) => {
-    setActionError(null);
-    if (view.kind === "board") {
-      setActiveView(view);
-      setTab("board");
-      setBoardGroupBy(resolveViewGrouping(view.groupingField));
-      setBoardFilters({ ...view.filters, archived: view.filters.archived ?? "active" });
-      setBoardSort(view.sort.length > 0 ? view.sort : defaultSort());
-      setShowHiddenColumns(false);
-      return;
-    }
-    if (view.kind === "table") {
-      setActiveView(view);
-      setTab("table");
-      setTableFilters({ ...view.filters, archived: view.filters.archived ?? "active" });
-      setTableSort(view.sort.length > 0 ? view.sort : defaultSort());
-      setTableHiddenColumns(view.hiddenColumns);
-      setTableColumnOrder(view.columnOrder);
-      setTableOffset(0);
-      return;
-    }
-    if (view.kind === "calendar") {
-      setActiveView(view);
-      setTab("calendar");
-      return;
-    }
-    setActionError("Неизвестный тип представления.");
-  };
-
-  const clearActiveView = () => {
-    setActiveView(null);
-    setBoardGroupBy(defaultGroupField);
-    setBoardFilters(defaultFilters());
-    setBoardSort(defaultSort());
-    setShowHiddenColumns(false);
-    setTableFilters(defaultFilters());
-    setTableSort(defaultSort());
-    setTableHiddenColumns([]);
-    setTableColumnOrder([]);
-    setTableOffset(0);
-    setActionError(null);
-  };
+  }, [project.id, tab, permissionsReady, activeCalendarScopeKey, localRefresh, refreshToken]);
 
   const switchTab = (nextTab: WorkspaceTab): boolean => {
     if (nextTab === tab) {
@@ -582,84 +479,8 @@ export function ProjectWorkspace({
       }
     }
     setTab(nextTab);
-    if (activeView && activeView.kind !== nextTab) {
-      setActiveView(null);
-    }
     return true;
   };
-
-  const togglePin = async () => {
-    if (!activeView) {
-      return;
-    }
-    setActionError(null);
-    try {
-      const updated = await api.updateView(activeView.id, { pinned: !activeView.pinned });
-      setActiveView(updated);
-      await loadViews();
-    } catch (caught) {
-      setActionError(errorMessage(caught));
-    }
-  };
-
-  const deleteView = async (view: SavedViewDto) => {
-    if (!window.confirm(`Удалить представление «${view.name}»?`)) {
-      return;
-    }
-    setActionError(null);
-    try {
-      await api.deleteView(view.id);
-      if (activeView?.id === view.id) {
-        clearActiveView();
-      }
-      await loadViews();
-    } catch (caught) {
-      setActionError(errorMessage(caught));
-    }
-  };
-
-  const fullColumnsByProject = useMemo<Record<string, readonly ColumnDto[]>>(() => {
-    const next: Record<string, readonly ColumnDto[]> = { ...projectColumns };
-    if (columns.length > 0) {
-      next[project.id] = columns;
-    }
-    return next;
-  }, [projectColumns, project.id, columns]);
-
-  const activeBoard = useMemo(() => {
-    if (isMultiBoard) {
-      return multiBoardTasks
-        ? buildBoardFromTasks({
-            projectId: project.id,
-            groupBy: boardGroupBy,
-            boardSettings: project.boardSettings,
-            columns,
-            columnsByProject: fullColumnsByProject,
-            members,
-            tags,
-            projects: projectList,
-            fieldSettings,
-            fieldValuesByTask,
-            tasks: multiBoardTasks,
-          })
-        : null;
-    }
-    return board;
-  }, [
-    isMultiBoard,
-    multiBoardTasks,
-    project.id,
-    project.boardSettings,
-    boardGroupBy,
-    columns,
-    fullColumnsByProject,
-    members,
-    tags,
-    projectList,
-    fieldSettings,
-    fieldValuesByTask,
-    board,
-  ]);
 
   const trackedFieldIdsKey = useMemo(() => {
     const ids = fieldSettings
@@ -677,7 +498,7 @@ export function ProjectWorkspace({
     }
     return ids.join("|");
   }, [fieldSettings, boardGroupBy]);
-  const cardTaskIds = useMemo(() => collectBoardTaskIds(activeBoard), [activeBoard]);
+  const cardTaskIds = useMemo(() => collectBoardTaskIds(board), [board]);
   const cardTaskIdsKey = cardTaskIds.join("|");
 
   useEffect(() => {
@@ -705,128 +526,31 @@ export function ProjectWorkspace({
     fieldsVersion,
   ]);
 
-  const handleDialogSubmit = async (data: SavedViewDialogData) => {
-    const editingView = dialogMode === "edit" ? activeView : null;
-    const base = buildSavedViewPayload({
-      ...data,
-      columnOrder:
-        data.kind === "table"
-          ? tableColumnOrder
-          : editingView?.kind === "board"
-            ? editingView.columnOrder
-            : [],
-      previousKind: editingView?.kind ?? null,
-      previousGroupingField:
-        editingView?.kind === "board" ? resolveViewGrouping(editingView.groupingField) : null,
-    });
-    if (dialogMode === "edit" && activeView) {
-      const updated = await api.updateView(activeView.id, base);
-      setDialogMode(null);
-      applyView(updated);
-      await loadViews();
-      return;
-    }
-    const created =
-      data.scopeKind === "workspace"
-        ? await api.createWorkspaceView(workspace.id, { ...base, scopeKind: "workspace" })
-        : await api.createProjectView(project.id, { ...base, scopeKind: "project" });
-    setDialogMode(null);
-    applyView(created);
-    await loadViews();
-  };
-
-  const extraProjectIdsKey = useMemo(() => {
-    if (!isMultiBoard || !multiBoardTasks) {
-      return "";
-    }
-    const ids = new Set<string>();
-    for (const task of multiBoardTasks) {
-      if (task.projectId !== project.id) {
-        ids.add(task.projectId);
-      }
-    }
-    return [...ids].sort().join(",");
-  }, [isMultiBoard, multiBoardTasks, project.id]);
-
-  useEffect(() => {
-    setProjectPermissions({});
-    setProjectColumns({});
-  }, [workspace.id, project.id, refreshToken]);
-
-  useEffect(() => {
-    if (!extraProjectIdsKey) {
-      return;
-    }
-    let cancelled = false;
-    const ids = extraProjectIdsKey.split(",");
-    for (const projectId of ids) {
-      api
-        .getPermissions(projectId)
-        .then((value) => {
-          if (!cancelled) {
-            setProjectPermissions((current) => ({ ...current, [projectId]: value }));
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setProjectPermissions((current) => {
-              if (!(projectId in current)) {
-                return current;
-              }
-              const next = { ...current };
-              delete next[projectId];
-              return next;
-            });
-          }
-        });
-      api
-        .listColumns(projectId)
-        .then((value) => {
-          if (!cancelled) {
-            setProjectColumns((current) => ({ ...current, [projectId]: value }));
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setProjectColumns((current) => {
-              if (!(projectId in current)) {
-                return current;
-              }
-              const next = { ...current };
-              delete next[projectId];
-              return next;
-            });
-          }
-        });
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [extraProjectIdsKey, workspace.id, project.id, refreshToken]);
-
   const permissionsByProject = useMemo<Record<string, ProjectPermissionsDto>>(() => {
     if (!permissions) {
-      return projectPermissions;
+      return {};
     }
-    return { ...projectPermissions, [permissions.projectId]: permissions };
-  }, [permissions, projectPermissions]);
+    return { [permissions.projectId]: permissions };
+  }, [permissions]);
 
   const columnsByProject = useMemo<Record<string, readonly Pick<ColumnDto, "id">[]>>(() => {
-    const next: Record<string, readonly Pick<ColumnDto, "id">[]> = { ...projectColumns };
     if (columns.length > 0) {
-      next[project.id] = columns;
-    } else if (board && board.projectId === project.id && board.groupBy === "status") {
-      next[project.id] = board.columns
-        .filter((group) => group.kind === "column")
-        .map((group) => ({ id: group.id }));
+      return { [project.id]: columns };
     }
-    return next;
-  }, [projectColumns, project.id, columns, board]);
+    if (board && board.projectId === project.id && board.groupBy === "status") {
+      return {
+        [project.id]: board.columns
+          .filter((group) => group.kind === "column")
+          .map((group) => ({ id: group.id })),
+      };
+    }
+    return {};
+  }, [project.id, columns, board]);
 
   const currentUserId = permissions?.userId ?? "";
 
   const handleMoveTask = async (task: TaskDto, source: BoardGroupDto, target: BoardGroupDto) => {
-    if (!activeBoard || source.key === target.key) {
+    if (!board || source.key === target.key) {
       return;
     }
     if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
@@ -835,7 +559,7 @@ export function ProjectWorkspace({
     }
     const request = buildBoardMoveRequest(
       task,
-      activeBoard.groupBy,
+      board.groupBy,
       source.key,
       target,
       columnsByProject,
@@ -847,48 +571,26 @@ export function ProjectWorkspace({
     setActionError(null);
     setMovingTaskId(task.id);
     const previousBoard = board;
-    const previousMultiTasks = multiBoardTasks;
-    if (isMultiBoard && multiBoardTasks) {
-      setMultiBoardTasks(
-        multiBoardTasks.map((item) => {
-          if (item.id !== task.id) {
-            return item;
-          }
-          if (request.groupBy === "status" && request.columnId) {
-            return { ...item, columnId: request.columnId };
-          }
-          if (request.groupBy === "priority" && request.priority) {
-            return { ...item, priority: request.priority };
-          }
-          if (request.groupBy === "responsible") {
-            return { ...item, responsible: request.responsibleUserId ?? null };
-          }
-          return item;
-        }),
-      );
-    } else if (board) {
-      setBoard({
-        ...board,
-        columns: board.columns.map((group) => {
-          if (group.key === source.key) {
-            return { ...group, tasks: group.tasks.filter((item) => item.id !== task.id) };
-          }
-          if (group.key === target.key) {
-            return {
-              ...group,
-              tasks: [...group.tasks.filter((item) => item.id !== task.id), task],
-            };
-          }
-          return group;
-        }),
-      });
-    }
+    setBoard({
+      ...board,
+      columns: board.columns.map((group) => {
+        if (group.key === source.key) {
+          return { ...group, tasks: group.tasks.filter((item) => item.id !== task.id) };
+        }
+        if (group.key === target.key) {
+          return {
+            ...group,
+            tasks: [...group.tasks.filter((item) => item.id !== task.id), task],
+          };
+        }
+        return group;
+      }),
+    });
     try {
       await api.moveBoardTask(task.projectId, request);
       setLocalRefresh((value) => value + 1);
     } catch (caught) {
       setBoard(previousBoard);
-      setMultiBoardTasks(previousMultiTasks);
       setActionError(errorMessage(caught));
       setLocalRefresh((value) => value + 1);
     } finally {
@@ -978,10 +680,55 @@ export function ProjectWorkspace({
     }
   };
 
-  const handleCreatedTask = (task: TaskDto) => {
+  const closeNewTaskModal = () => {
     setShowNewTask(false);
+    setNewTaskInitialTitle("");
+    setNewTaskInitialColumnId(undefined);
+  };
+
+  const handleCreatedTask = (task: TaskDto) => {
+    closeNewTaskModal();
     setLocalRefresh((value) => value + 1);
     onOpenTask(task.id);
+  };
+
+  const handleInlineCreateTask = async (group: BoardGroupDto, title: string): Promise<void> => {
+    if (!canCreateTasks) {
+      throw new Error("Недостаточно прав для создания задач.");
+    }
+    setActionError(null);
+    const payload = buildBoardGroupCreatePayload(title, boardGroupBy, group, fieldSettings);
+    const created = await api.createTask(project.id, payload);
+    setBoard((current) => {
+      if (!current) {
+        return current;
+      }
+      return {
+        ...current,
+        columns: current.columns.map((item) => {
+          const matchesTarget =
+            current.groupBy === "status"
+              ? item.kind === "column" && item.id === created.columnId
+              : item.key === group.key;
+          if (!matchesTarget) {
+            return item;
+          }
+          if (item.tasks.some((task) => task.id === created.id)) {
+            return item;
+          }
+          return { ...item, tasks: [...item.tasks, created] };
+        }),
+      };
+    });
+    setLocalRefresh((value) => value + 1);
+  };
+
+  const handleOpenFullCreate = (group?: BoardGroupDto, draftTitle = "") => {
+    setNewTaskInitialTitle(draftTitle);
+    setNewTaskInitialColumnId(
+      group && boardGroupBy === "status" && group.kind === "column" ? group.id : undefined,
+    );
+    setShowNewTask(true);
   };
 
   const knownProjectTasks = useMemo(() => {
@@ -993,11 +740,6 @@ export function ProjectWorkspace({
         }
       }
     }
-    if (multiBoardTasks) {
-      for (const task of multiBoardTasks) {
-        map.set(task.id, task);
-      }
-    }
     if (tableResult) {
       for (const task of tableResult.tasks) {
         map.set(task.id, task);
@@ -1007,45 +749,7 @@ export function ProjectWorkspace({
       map.set(task.id, task);
     }
     return [...map.values()];
-  }, [board, multiBoardTasks, tableResult, calendarTasks]);
-
-  const dialogInitialName = dialogMode === "edit" && activeView ? activeView.name : "";
-  const dialogInitialKind: ViewKind =
-    dialogMode === "edit" && activeView ? activeView.kind : tab === "notes" ? "board" : tab;
-  const dialogInitialScope: "project" | "workspace" =
-    dialogMode === "edit" && activeView && activeView.scopeKind === "workspace"
-      ? "workspace"
-      : "project";
-  const dialogInitialGrouping: BoardGroupingField = boardGroupBy;
-  const dialogInitialFiltersByKind: Record<"board" | "table", ViewFiltersDto> = {
-    board: boardFilters,
-    table: tableFilters,
-  };
-  const dialogInitialSortByKind: Record<"board" | "table", ViewSortDto[]> = {
-    board: boardSort,
-    table: tableSort,
-  };
-  const dialogInitialHidden: string[] =
-    dialogMode === "edit" && activeView
-      ? dialogInitialKind === "calendar"
-        ? []
-        : resolveDialogHiddenColumns({
-            kind: dialogInitialKind === "table" ? "table" : "board",
-            groupingField: dialogInitialGrouping,
-            previousGroupingField: resolveViewGrouping(activeView.groupingField),
-            hiddenColumns: activeView.hiddenColumns,
-            options: buildBoardHiddenColumnOptions({
-              groupBy: dialogInitialGrouping,
-              activeBoard,
-              columns,
-              members,
-              tags,
-            }),
-          })
-      : tab === "table"
-        ? tableHiddenColumns
-        : [];
-  const dialogInitialPinned = dialogMode === "edit" && activeView ? activeView.pinned : false;
+  }, [board, tableResult, calendarTasks]);
 
   const canCreateTasks = permissions?.projectFlags.edit_tasks ?? false;
   const canManageProjectBoard = permissions?.projectFlags.manage_board ?? false;
@@ -1054,10 +758,14 @@ export function ProjectWorkspace({
   const handleFieldsChanged = () => {
     setFieldsVersion((value) => value + 1);
   };
-  const canManageViewItem = (view: SavedViewDto): boolean =>
-    canManageSavedView(view, currentUserId, workspace.role, canManageProjectBoard);
-  const canManageActiveView = activeView ? canManageViewItem(activeView) : false;
   const boardPrimarySort: ViewSortDto = boardSort[0] ?? { field: "position", direction: "asc" };
+  const boardSortActive =
+    boardPrimarySort.field !== "position" || boardPrimarySort.direction !== "asc";
+  const boardGroupActive = boardGroupBy !== defaultGroupField;
+  const groupOptions = useMemo(
+    () => buildBoardGroupingOptions(fieldSettings, boardGroupBy),
+    [fieldSettings, boardGroupBy],
+  );
   const currentWallpaperId = project.background ?? null;
 
   const handleSelectWallpaper = async (background: string | null) => {
@@ -1161,164 +869,52 @@ export function ProjectWorkspace({
     setBoardSort((current) => (current.length > 1 ? [next, ...current.slice(1)] : [next]));
   };
 
-  const activeBoardView = activeView?.kind === "board" ? activeView : null;
-  const boardView =
-    activeBoardView && activeBoard
-      ? {
-          ...activeBoardView,
-          hiddenColumns: resolveDialogHiddenColumns({
-            kind: "board",
-            groupingField: activeBoard.groupBy,
-            previousGroupingField: resolveViewGrouping(activeBoardView.groupingField),
-            hiddenColumns: activeBoardView.hiddenColumns,
-            options: buildBoardHiddenColumnOptions({
-              groupBy: activeBoard.groupBy,
-              activeBoard,
-              columns,
-              members,
-              tags,
-            }),
-          }),
-          columnOrder:
-            resolveViewGrouping(activeBoardView.groupingField) === activeBoard.groupBy
-              ? activeBoardView.columnOrder
-              : [],
-        }
-      : activeBoardView;
-  const displayedGroups = activeBoard
-    ? applyViewToBoard(
-        activeBoard,
-        boardView,
-        showHiddenColumns,
-        isMultiBoard ? undefined : { filters: boardFilters, sort: boardSort },
-      )
+  const displayedGroups = board
+    ? applyViewToBoard(board, null, showHiddenColumns, { filters: boardFilters, sort: boardSort })
     : [];
 
-  const renderViewsBar = () => (
-    <section className="views-bar">
-      <span className="views-label">Представления</span>
-      <div className="view-chips">
-        {views.map((view) => {
-          const canManage = canManageViewItem(view);
-          const chipClass = `view-chip ${activeView?.id === view.id ? "active" : ""}`;
-          return (
-            <div key={view.id} className={chipClass}>
-              <button
-                type="button"
-                className="view-apply"
-                title={`${view.kind} · ${view.scopeKind}`}
-                onClick={() => applyView(view)}
-              >
-                {view.name}
-                <span className="view-kind">
-                  {view.kind === "board"
-                    ? "доска"
-                    : view.kind === "table"
-                      ? "таблица"
-                      : "календарь"}
-                </span>
-                {view.pinned ? <span className="pin-mark">закреплено</span> : null}
-              </button>
-              {canManage ? (
-                <button
-                  type="button"
-                  className="view-delete"
-                  aria-label={`Удалить ${view.name}`}
-                  onClick={() => void deleteView(view)}
-                >
-                  ×
-                </button>
-              ) : null}
-            </div>
-          );
-        })}
-        {views.length === 0 ? (
-          <span className="muted small">Сохранённых представлений пока нет.</span>
-        ) : null}
-      </div>
-      <DetailsMenu className="view-actions toolbar-menu">
-        <summary aria-label="Действия с представлением">⋯</summary>
-        <div className="toolbar-menu-content">
-          <button
-            type="button"
-            className="ghost small"
-            disabled={tab === "notes"}
-            title={tab === "notes" ? "Сохранение представлений недоступно для заметок." : undefined}
-            onClick={() => setDialogMode("create")}
-          >
-            Сохранить представление
-          </button>
-          {activeView && canManageActiveView ? (
-            <button type="button" className="ghost small" onClick={() => setDialogMode("edit")}>
-              Обновить
-            </button>
-          ) : null}
-          {activeView && canManageActiveView ? (
-            <button type="button" className="ghost small" onClick={() => void togglePin()}>
-              {activeView.pinned ? "Открепить" : "Закрепить"}
-            </button>
-          ) : null}
-          {activeView ? (
-            <button type="button" className="ghost small" onClick={clearActiveView}>
-              Закрыть представление
-            </button>
-          ) : null}
-        </div>
-      </DetailsMenu>
-    </section>
-  );
+  const boardGroupTriggerClass =
+    `icon-button toolbar-icon-btn ${boardGroupActive ? "has-active" : ""}`.trim();
+  const boardSortTriggerClass =
+    `icon-button toolbar-icon-btn ${boardSortActive ? "has-active" : ""}`.trim();
 
   const renderBoard = () => (
     <>
-      {isMultiBoard && activeView ? (
-        <div className="banner muted-banner">
-          <span>
-            Область: {scopeLabel(activeView)}. Показаны задачи из всех доступных проектов области по
-            сохранённым фильтрам и сортировке.
-          </span>
-        </div>
-      ) : null}
-      <div className="toolbar">
-        <label className="inline-field">
-          <span>Группировка</span>
-          <select
-            value={boardGroupBy}
-            onChange={(event) => setBoardGroupBy(event.target.value as BoardGroupingField)}
-          >
-            {buildBoardGroupingOptions(fieldSettings, boardGroupBy).map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </label>
+      <div className="toolbar board-toolbar">
         <TaskFilterBar
           filters={boardFilters}
           columns={columns}
           members={members}
           tags={tags}
-          disabled={isMultiBoard}
           onChange={setBoardFilters}
+          sort={boardPrimarySort}
+          sortOptions={SORT_OPTIONS}
+          onSortChange={updateBoardPrimarySort}
+          groupBy={boardGroupBy}
+          groupOptions={groupOptions}
+          defaultGroupBy={defaultGroupField}
+          onGroupByChange={setBoardGroupBy}
         />
         <DetailsMenu className="toolbar-menu">
-          <summary>Ещё</summary>
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={showHiddenColumns}
-              onChange={(event) => setShowHiddenColumns(event.target.checked)}
-            />
-            Показать скрытые колонки
-          </label>
-        </DetailsMenu>
-        <DetailsMenu className="toolbar-menu">
-          <summary>Сортировка</summary>
+          <summary
+            className={boardSortTriggerClass}
+            aria-label="Сортировка"
+            title="Сортировка"
+            data-tooltip="Сортировка"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+              <path
+                d="M7 4v14l-3-3-1.4 1.4L8 21.8l5.4-5.4L12 15l-3 3V4H7Zm10 16V6l3 3 1.4-1.4L16 2.2l-5.4 5.4L12 9l3-3v14h2Z"
+                fill="currentColor"
+              />
+            </svg>
+            {boardSortActive ? <span className="toolbar-active-dot" aria-hidden="true" /> : null}
+          </summary>
           <div className="toolbar-menu-content">
             <label className="inline-field">
               <span>Поле</span>
               <select
                 value={boardPrimarySort.field}
-                disabled={isMultiBoard}
                 onChange={(event) =>
                   updateBoardPrimarySort({
                     field: event.target.value as TaskSortField,
@@ -1336,7 +932,6 @@ export function ProjectWorkspace({
             <select
               aria-label="Направление сортировки на доске"
               value={boardPrimarySort.direction}
-              disabled={isMultiBoard}
               onChange={(event) =>
                 updateBoardPrimarySort({
                   field: boardPrimarySort.field,
@@ -1347,6 +942,75 @@ export function ProjectWorkspace({
               <option value="asc">По возрастанию</option>
               <option value="desc">По убыванию</option>
             </select>
+          </div>
+        </DetailsMenu>
+        <DetailsMenu className="toolbar-menu">
+          <summary
+            className={boardGroupTriggerClass}
+            aria-label="Группировка"
+            title="Группировка"
+            data-tooltip="Группировка"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+              <path
+                d="M4 5h6v6H4V5Zm10 0h6v6h-6V5ZM4 13h6v6H4v-6Zm10 0h6v6h-6v-6Z"
+                fill="currentColor"
+              />
+            </svg>
+            {boardGroupActive ? <span className="toolbar-active-dot" aria-hidden="true" /> : null}
+          </summary>
+          <div className="toolbar-menu-content toolbar-group-options" role="menu">
+            {groupOptions.map((option) => {
+              const active = option.value === boardGroupBy;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={active}
+                  className={`ghost small toolbar-menu-option ${active ? "active" : ""}`.trim()}
+                  onClick={() => setBoardGroupBy(option.value)}
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+        </DetailsMenu>
+        <DetailsMenu className="toolbar-menu">
+          <summary
+            className="icon-button toolbar-icon-btn"
+            aria-label="Дополнительные действия"
+            title="Дополнительные действия"
+            data-tooltip="Дополнительные действия"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+              <path
+                d="M6 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z"
+                fill="currentColor"
+              />
+            </svg>
+          </summary>
+          <div className="toolbar-menu-content">
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={showHiddenColumns}
+                onChange={(event) => setShowHiddenColumns(event.target.checked)}
+              />
+              Показать скрытые колонки
+            </label>
+            <button
+              type="button"
+              className="ghost small toolbar-menu-option"
+              disabled={!canCreateTasks}
+              title={
+                permissions && !canCreateTasks ? "Недостаточно прав для создания задач." : undefined
+              }
+              onClick={() => handleOpenFullCreate()}
+            >
+              Новая задача (полная форма)
+            </button>
           </div>
         </DetailsMenu>
       </div>
@@ -1368,15 +1032,15 @@ export function ProjectWorkspace({
           </button>
         </div>
       ) : null}
-      {boardLoading && activeBoard ? <p className="muted small">Обновление доски…</p> : null}
-      {boardLoading && !activeBoard ? (
+      {boardLoading && board ? <p className="muted small">Обновление доски…</p> : null}
+      {boardLoading && !board ? (
         <div className="state-wrap">
           <div className="state-card">Загрузка доски…</div>
         </div>
-      ) : activeBoard ? (
+      ) : board ? (
         <BoardView
           groups={displayedGroups}
-          groupBy={activeBoard.groupBy}
+          groupBy={board.groupBy}
           members={members}
           permissionsByProject={permissionsByProject}
           columnsByProject={columnsByProject}
@@ -1385,12 +1049,15 @@ export function ProjectWorkspace({
           fieldSettings={fieldSettings}
           fieldValuesByTask={fieldValuesByTask}
           columns={columns}
-          canManageColumns={canManageProjectBoard && !isMultiBoard && boardGroupBy === "status"}
+          canManageColumns={canManageProjectBoard && boardGroupBy === "status"}
           columnBusy={columnBusy}
+          canCreateTasks={canCreateTasks}
           onCreateColumn={handleCreateColumn}
           onUpdateColumn={handleUpdateColumn}
           onDeleteColumn={handleDeleteColumn}
           onReorderColumns={handleReorderColumns}
+          onCreateTask={handleInlineCreateTask}
+          onOpenFullCreate={handleOpenFullCreate}
           onOpenTask={onOpenTask}
           onMove={(task, source, target) => {
             void handleMoveTask(task, source, target);
@@ -1401,46 +1068,36 @@ export function ProjectWorkspace({
   );
 
   const renderTable = () => (
-    <>
-      {isMultiTable && activeView ? (
-        <div className="banner muted-banner">
-          <span>
-            Область: {scopeLabel(activeView)}. Показаны задачи из всех доступных проектов области по
-            сохранённым фильтрам и сортировке.
-          </span>
-        </div>
-      ) : null}
-      <TableView
-        result={tableResult}
-        loading={tableLoading}
-        error={tableError}
-        filters={tableFilters}
-        sort={tableSort}
-        limit={tableLimit}
-        offset={tableOffset}
-        hiddenColumns={tableHiddenColumns}
-        columnOrder={tableColumnOrder}
-        columns={columns}
-        projects={projectList}
-        multiProject={isMultiTable}
-        members={members}
-        tags={tags}
-        onFiltersChange={(filtersValue) => {
-          setTableFilters(filtersValue);
-          setTableOffset(0);
-        }}
-        onSortChange={(sortValue) => {
-          setTableSort(sortValue);
-          setTableOffset(0);
-        }}
-        onPageChange={(offsetValue, limitValue) => {
-          setTableOffset(offsetValue);
-          setTableLimit(limitValue);
-        }}
-        onOpenTask={onOpenTask}
-        onRetry={() => setLocalRefresh((value) => value + 1)}
-      />
-    </>
+    <TableView
+      result={tableResult}
+      loading={tableLoading}
+      error={tableError}
+      filters={tableFilters}
+      sort={tableSort}
+      limit={tableLimit}
+      offset={tableOffset}
+      hiddenColumns={[]}
+      columnOrder={[]}
+      columns={columns}
+      projects={projectList}
+      multiProject={false}
+      members={members}
+      tags={tags}
+      onFiltersChange={(filtersValue) => {
+        setTableFilters(filtersValue);
+        setTableOffset(0);
+      }}
+      onSortChange={(sortValue) => {
+        setTableSort(sortValue);
+        setTableOffset(0);
+      }}
+      onPageChange={(offsetValue, limitValue) => {
+        setTableOffset(offsetValue);
+        setTableLimit(limitValue);
+      }}
+      onOpenTask={onOpenTask}
+      onRetry={() => setLocalRefresh((value) => value + 1)}
+    />
   );
 
   const renderNotes = () => (
@@ -1461,26 +1118,15 @@ export function ProjectWorkspace({
   const calendarMatchesScope = calendarTasksScopeKey === activeCalendarScopeKey;
 
   const renderCalendar = () => (
-    <>
-      {multiProject && activeView ? (
-        <div className="banner muted-banner">
-          <span>
-            Область: {scopeLabel(activeView)}. Показаны задачи со сроками из всех доступных проектов
-            области.
-          </span>
-        </div>
-      ) : null}
-      <CalendarView
-        tasks={calendarMatchesScope ? calendarTasks : []}
-        loading={calendarLoading || !calendarLoaded || !calendarMatchesScope}
-        error={calendarMatchesScope ? calendarError : null}
-        projects={projectList}
-        multiProject={multiProject}
-        savedViewName={activeView?.kind === "calendar" ? activeView.name : null}
-        onOpenTask={onOpenTask}
-        onRetry={() => setLocalRefresh((value) => value + 1)}
-      />
-    </>
+    <CalendarView
+      tasks={calendarMatchesScope ? calendarTasks : []}
+      loading={calendarLoading || !calendarLoaded || !calendarMatchesScope}
+      error={calendarMatchesScope ? calendarError : null}
+      projects={projectList}
+      multiProject={false}
+      onOpenTask={onOpenTask}
+      onRetry={() => setLocalRefresh((value) => value + 1)}
+    />
   );
 
   return (
@@ -1502,7 +1148,9 @@ export function ProjectWorkspace({
         </div>
         <div className="topbar-actions">
           <DetailsMenu className="project-actions-menu">
-            <summary aria-label="Настройки проекта">⋯</summary>
+            <summary aria-label="Настройки проекта" title="Настройки проекта">
+              ⋯
+            </summary>
             <div className="project-actions-list">
               <button
                 type="button"
@@ -1564,29 +1212,21 @@ export function ProjectWorkspace({
                   role="tab"
                   id={`workspace-tab-${item.value}`}
                   data-tab={item.value}
+                  data-tooltip={item.label}
+                  aria-label={item.label}
                   aria-selected={active}
                   aria-controls="workspace-tabpanel"
+                  title={item.label}
                   tabIndex={active ? 0 : -1}
-                  className={`tab ${active ? "active" : ""}`}
+                  className={`tab tab-icon-btn ${active ? "active" : ""}`}
                   onClick={() => switchTab(item.value)}
                   onKeyDown={(event) => handleTabKeyDown(event, item.value)}
                 >
-                  {item.label}
+                  {renderTabIcon(item.value)}
                 </button>
               );
             })}
           </div>
-          <button
-            type="button"
-            className="primary"
-            disabled={!canCreateTasks}
-            title={
-              permissions && !canCreateTasks ? "Недостаточно прав для создания задач." : undefined
-            }
-            onClick={() => setShowNewTask(true)}
-          >
-            Новая задача
-          </button>
         </div>
       </header>
 
@@ -1631,15 +1271,6 @@ export function ProjectWorkspace({
               </button>
             </div>
           ) : null}
-          {viewsError ? (
-            <div className="banner error">
-              <span>{viewsError}</span>
-              <button type="button" className="ghost small" onClick={() => void loadViews()}>
-                Повторить
-              </button>
-            </div>
-          ) : null}
-          {tab !== "notes" ? renderViewsBar() : null}
           <div
             role="tabpanel"
             id="workspace-tabpanel"
@@ -1659,9 +1290,12 @@ export function ProjectWorkspace({
 
       {showNewTask ? (
         <NewTaskModal
+          key={`${project.id}:${newTaskInitialColumnId ?? ""}:${newTaskInitialTitle}`}
           projectId={project.id}
           columns={columns}
-          onClose={() => setShowNewTask(false)}
+          initialTitle={newTaskInitialTitle}
+          initialColumnId={newTaskInitialColumnId}
+          onClose={closeNewTaskModal}
           onCreated={handleCreatedTask}
         />
       ) : null}
@@ -1694,27 +1328,6 @@ export function ProjectWorkspace({
           fieldSettings={fieldSettings}
           members={members}
           onClose={() => setAutomationOpen(false)}
-        />
-      ) : null}
-      {dialogMode ? (
-        <SavedViewDialog
-          key={`${dialogMode}:${activeView?.id ?? "new"}:${tab}:${boardGroupBy}`}
-          mode={dialogMode}
-          initialName={dialogInitialName}
-          initialKind={dialogInitialKind}
-          initialScopeKind={dialogInitialScope}
-          initialGroupingField={dialogInitialGrouping}
-          initialFiltersByKind={dialogInitialFiltersByKind}
-          initialSortByKind={dialogInitialSortByKind}
-          initialHiddenColumns={dialogInitialHidden}
-          initialPinned={dialogInitialPinned}
-          activeBoard={activeBoard}
-          columns={columns}
-          members={members}
-          tags={tags}
-          fieldSettings={fieldSettings}
-          onSubmit={handleDialogSubmit}
-          onClose={() => setDialogMode(null)}
         />
       ) : null}
     </section>

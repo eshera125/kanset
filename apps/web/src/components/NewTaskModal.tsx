@@ -9,15 +9,24 @@ import { PRIORITY_LABELS } from "../lib/view-utils";
 interface NewTaskModalProps {
   projectId: string;
   columns: ColumnDto[];
+  initialTitle?: string;
+  initialColumnId?: string;
   onClose: () => void;
   onCreated: (task: TaskDto) => void;
 }
 
-export function NewTaskModal({ projectId, columns, onClose, onCreated }: NewTaskModalProps) {
-  const [title, setTitle] = useState("");
+export function NewTaskModal({
+  projectId,
+  columns,
+  initialTitle = "",
+  initialColumnId,
+  onClose,
+  onCreated,
+}: NewTaskModalProps) {
+  const [title, setTitle] = useState(initialTitle);
   const [description, setDescription] = useState("");
   const [priority, setPriority] = useState<TaskPriority>("none");
-  const [columnId, setColumnId] = useState(columns[0]?.id ?? "");
+  const [columnId, setColumnId] = useState(initialColumnId ?? columns[0]?.id ?? "");
   const [dueDate, setDueDate] = useState("");
   const [dueTime, setDueTime] = useState("");
   const [submitting, setSubmitting] = useState(false);
