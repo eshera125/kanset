@@ -3,6 +3,7 @@ import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { api } from "./api";
 import { AuthScreen } from "./components/AuthScreen";
 import { AccountSettingsDialog } from "./components/AccountSettingsDialog";
+import { GlobalSearchDialog } from "./components/GlobalSearchDialog";
 import { InviteAcceptScreen } from "./components/InviteAcceptScreen";
 import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
 import { WorkspaceMembersDialog } from "./components/WorkspaceMembersDialog";
@@ -21,7 +22,9 @@ import { WorkspaceCalendar } from "./components/WorkspaceCalendar";
 import { errorMessage } from "./lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "./lib/escape-stack";
 import { attachFocusTrap } from "./lib/focus-trap";
+import { resolveGlobalSearchNavigationAction, type GlobalSearchResult } from "./lib/global-search";
 import {
+  createNoteFocusRequest,
   decideNoteNavigationGuard,
   resolveCreateWorkspaceTransition,
   resolveOpenNoteFromTaskTransition,
@@ -114,6 +117,7 @@ export function App() {
   const [workspaceSettingsFocusDelete, setWorkspaceSettingsFocusDelete] = useState(false);
   const [sidebarProjectSettingsId, setSidebarProjectSettingsId] = useState<string | null>(null);
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [booting, setBooting] = useState(true);
   const [bootAttempt, setBootAttempt] = useState(0);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -347,6 +351,36 @@ export function App() {
       detachTrap();
     };
   }, [sidebarOpen]);
+
+  useEffect(() => {
+    if (!user || inviteToken) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.repeat ||
+        event.altKey ||
+        event.shiftKey
+      ) {
+        return;
+      }
+      if (!(event.metaKey || event.ctrlKey)) {
+        return;
+      }
+      if (event.code !== "KeyK" && event.key.toLowerCase() !== "k") {
+        return;
+      }
+      event.preventDefault();
+      setSidebarOpen(false);
+      setSearchOpen((current) => !current);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [user, inviteToken]);
 
   const handleThemeChange = (preference: ThemePreference) => {
     setThemePreference(preference);
@@ -674,6 +708,7 @@ export function App() {
     setWorkspaceSettingsFocusDelete(false);
     setSidebarProjectSettingsId(null);
     setAccountSettingsOpen(false);
+    setSearchOpen(false);
     setNotificationsOpen(false);
     setNotificationUnreadCount(0);
     setNotificationNotice(null);
@@ -988,6 +1023,66 @@ export function App() {
         setNotesFocus(null);
       }
       setSelectedTaskId(action.taskId);
+      setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null && action.taskId !== selectedTaskId) {
+      runWithTaskGuard(applyNav);
+      return;
+    }
+    applyNav();
+  };
+
+  const handleSelectGlobalSearchResult = (result: GlobalSearchResult) => {
+    const action = resolveGlobalSearchNavigationAction({
+      result,
+      workspaces,
+      selectedWorkspaceId,
+      projects,
+      selectedProjectId,
+      navMode,
+    });
+    if (action.kind === "ignore") {
+      setSearchOpen(false);
+      return;
+    }
+    if (action.kind === "unavailable") {
+      setSearchOpen(false);
+      setNotificationNotice(action.message);
+      setSidebarOpen(false);
+      return;
+    }
+    if (action.switchesHost && !confirmLeaveNotes(true, action.confirmMessage)) {
+      return;
+    }
+    setSearchOpen(false);
+    const applyNav = () => {
+      setNotificationNotice(null);
+      pendingStartupViewRef.current = null;
+      if (action.nextWorkspaceId !== null) {
+        pendingProjectRef.current = action.pendingProjectId;
+        setSelectedWorkspaceId(action.nextWorkspaceId);
+      } else if (action.nextProjectId !== null) {
+        pendingProjectRef.current = null;
+        setSelectedProjectId(action.nextProjectId);
+      }
+      if (action.nextNavMode !== null) {
+        setNavMode(action.nextNavMode);
+      }
+      if (action.noteId !== null) {
+        const focus = createNoteFocusRequest(
+          action.noteId,
+          notesFocusNonceRef.current,
+          action.switchesHost,
+        );
+        notesFocusNonceRef.current = focus.nonce;
+        setNotesFocus(focus);
+        setSelectedTaskId(null);
+      } else {
+        if (action.nextNavMode !== null) {
+          setNotesFocus(null);
+        }
+        setSelectedTaskId(action.taskId);
+      }
       setSidebarOpen(false);
     };
     if (selectedTaskId !== null && action.taskId !== selectedTaskId) {
@@ -1357,12 +1452,37 @@ export function App() {
           ☰
         </button>
         <strong>KanSet</strong>
-        <NotificationBell
-          className="mobile-topbar-bell"
-          unreadCount={notificationUnreadCount}
-          open={notificationsOpen}
-          onClick={() => setNotificationsOpen((current) => !current)}
-        />
+        <div className="mobile-topbar-actions">
+          <button
+            type="button"
+            className="icon-button mobile-topbar-search"
+            aria-label="Поиск"
+            aria-haspopup="dialog"
+            aria-expanded={searchOpen}
+            aria-controls={searchOpen ? "global-search-dialog" : undefined}
+            onClick={() => setSearchOpen(true)}
+          >
+            <svg
+              className="search-trigger-icon"
+              viewBox="0 0 24 24"
+              width="18"
+              height="18"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <path
+                d="M11 4a7 7 0 1 0 4.47 12.39l4.07 4.07a1 1 0 0 0 1.41-1.41l-4.07-4.07A7 7 0 0 0 11 4Zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z"
+                fill="currentColor"
+              />
+            </svg>
+          </button>
+          <NotificationBell
+            className="mobile-topbar-bell"
+            unreadCount={notificationUnreadCount}
+            open={notificationsOpen}
+            onClick={() => setNotificationsOpen((current) => !current)}
+          />
+        </div>
       </header>
       {sidebarOpen ? (
         <button
@@ -1413,6 +1533,11 @@ export function App() {
         notificationUnreadCount={notificationUnreadCount}
         notificationsOpen={notificationsOpen}
         onToggleNotifications={() => setNotificationsOpen((current) => !current)}
+        searchOpen={searchOpen}
+        onOpenSearch={() => {
+          setSidebarOpen(false);
+          setSearchOpen(true);
+        }}
         onOpenAccountSettings={() => {
           setSidebarOpen(false);
           setAccountSettingsOpen(true);
@@ -1543,6 +1668,19 @@ export function App() {
         ) : null}
         {renderMain()}
       </main>
+      {searchOpen ? (
+        <GlobalSearchDialog
+          workspaces={workspaces}
+          selectedWorkspaceId={selectedWorkspaceId}
+          currentProjects={
+            selectedWorkspace?.kind === "team" && !projectsLoading && !projectsError
+              ? projects
+              : undefined
+          }
+          onClose={() => setSearchOpen(false)}
+          onSelect={handleSelectGlobalSearchResult}
+        />
+      ) : null}
       <NotificationCenter
         showBell={false}
         open={notificationsOpen}

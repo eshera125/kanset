@@ -149,6 +149,7 @@ interface RequestOptions {
   readonly method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
   readonly body?: unknown;
   readonly query?: URLSearchParams;
+  readonly signal?: AbortSignal;
 }
 
 const parseResponse = async <T>(response: Response): Promise<T> => {
@@ -181,6 +182,7 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
     method: options.method ?? "GET",
     credentials: "include",
     headers,
+    ...(options.signal ? { signal: options.signal } : {}),
   };
   if (options.body !== undefined) {
     headers["content-type"] = "application/json";
@@ -189,7 +191,10 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
   let response: Response;
   try {
     response = await fetch(url, init);
-  } catch {
+  } catch (caught) {
+    if (options.signal?.aborted) {
+      throw caught;
+    }
     throw new ApiError(0, "network_error");
   }
   return parseResponse<T>(response);
@@ -289,10 +294,14 @@ export const api = {
       (res) => res.tags,
     ),
 
-  listProjects: (workspaceId: string): Promise<ProjectDto[]> =>
-    request<ProjectListResponse>(`/api/workspaces/${segment(workspaceId)}/projects`).then(
-      (res) => res.projects,
-    ),
+  listProjects: (
+    workspaceId: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ProjectDto[]> =>
+    request<ProjectListResponse>(
+      `/api/workspaces/${segment(workspaceId)}/projects`,
+      options?.signal ? { signal: options.signal } : {},
+    ).then((res) => res.projects),
   createProject: (workspaceId: string, input: CreateProjectRequest): Promise<ProjectDto> =>
     ok<ProjectResponse>(`/api/workspaces/${segment(workspaceId)}/projects`, input).then(
       (res) => res.project,
@@ -419,6 +428,15 @@ export const api = {
       (res) => res.task,
     ),
 
+  listWorkspaceTasks: (
+    workspaceId: string,
+    query: URLSearchParams,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<TaskListResponse> =>
+    request<TaskListResponse>(`/api/workspaces/${segment(workspaceId)}/tasks`, {
+      query,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    }),
   listTasks: (projectId: string, query: URLSearchParams): Promise<TaskListResponse> =>
     request<TaskListResponse>(`/api/projects/${segment(projectId)}/tasks`, { query }),
   getTask: (taskId: string): Promise<TaskDto> =>
@@ -655,11 +673,15 @@ export const api = {
       query,
     }),
 
-  listWorkspaceNotes: (workspaceId: string, query?: URLSearchParams): Promise<NoteListResponse> =>
-    request<NoteListResponse>(
-      `/api/workspaces/${segment(workspaceId)}/notes`,
-      query && query.toString().length > 0 ? { query } : {},
-    ),
+  listWorkspaceNotes: (
+    workspaceId: string,
+    query?: URLSearchParams,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<NoteListResponse> =>
+    request<NoteListResponse>(`/api/workspaces/${segment(workspaceId)}/notes`, {
+      ...(query && query.toString().length > 0 ? { query } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    }),
   createWorkspaceNote: (workspaceId: string, input: CreateNoteRequest): Promise<NoteDto> =>
     ok<NoteResponse>(`/api/workspaces/${segment(workspaceId)}/notes`, input).then(
       (res) => res.note,

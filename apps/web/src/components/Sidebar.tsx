@@ -44,6 +44,8 @@ interface SidebarProps {
   notificationUnreadCount: number;
   notificationsOpen: boolean;
   onToggleNotifications: () => void;
+  searchOpen?: boolean;
+  onOpenSearch?: () => void;
   onOpenAccountSettings?: () => void;
   onLogout: () => void;
   open?: boolean;
@@ -84,6 +86,8 @@ export function Sidebar({
   notificationUnreadCount,
   notificationsOpen,
   onToggleNotifications,
+  searchOpen = false,
+  onOpenSearch,
   onOpenAccountSettings,
   onLogout,
   open = false,
@@ -183,6 +187,35 @@ export function Sidebar({
         <span className="sync-dot" aria-hidden="true" />
         {SYNC_STATUS_LABELS[syncStatus]}
       </div>
+      {onOpenSearch ? (
+        <button
+          type="button"
+          className="ghost sidebar-search-trigger"
+          aria-label="Открыть поиск"
+          aria-haspopup="dialog"
+          aria-expanded={searchOpen}
+          aria-controls={searchOpen ? "global-search-dialog" : undefined}
+          onClick={onOpenSearch}
+        >
+          <svg
+            className="search-trigger-icon"
+            viewBox="0 0 24 24"
+            width="16"
+            height="16"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <path
+              d="M11 4a7 7 0 1 0 4.47 12.39l4.07 4.07a1 1 0 0 0 1.41-1.41l-4.07-4.07A7 7 0 0 0 11 4Zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z"
+              fill="currentColor"
+            />
+          </svg>
+          <span className="sidebar-search-label">Поиск</span>
+          <kbd className="search-shortcut-hint" aria-hidden="true">
+            Ctrl+K
+          </kbd>
+        </button>
+      ) : null}
 
       <section className="sidebar-section">
         <div className="section-head">
