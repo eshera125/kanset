@@ -1,15 +1,18 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { DatabaseSync } from "node:sqlite";
 import { APP_NAME, APP_VERSION, type HealthResponse } from "@kanset/shared";
 import { AuthService, registerAuthRoutes } from "./auth";
 import { AutomationsService, registerAutomationRoutes } from "./automations";
 import { CalendarService, registerCalendarRoutes, type CalendarFetchOptions } from "./calendar";
 import {
+  loadEditionConfig,
   loadMapsConfig,
   loadMcpConfig,
   loadWallpapersDir,
+  loadWebDistDir,
   type MapsConfig,
   type McpConfig,
+  type ServerEdition,
 } from "./config";
 import { E2eeService, registerE2eeRoutes } from "./e2ee";
 import { FieldsService, registerFieldRoutes } from "./fields";
@@ -25,6 +28,7 @@ import {
 import { GeocoderService, PlacesService, registerPlaceRoutes } from "./places";
 import { ProjectService, registerProjectRoutes } from "./projects";
 import { ReseedService, registerReseedRoutes } from "./reseed";
+import { registerStaticAssetRoutes } from "./static";
 import { TaskService, registerTaskRoutes } from "./tasks";
 import type { SyncAccessRevoker } from "./sync/registry";
 import { ViewsService, registerViewRoutes } from "./views";
@@ -43,6 +47,9 @@ export interface CreateAppOptions {
   readonly notifications?: NotificationService;
   readonly wallpapersDir?: string;
   readonly reseedMaxBodyBytes?: number;
+  readonly webDistDir?: string | null;
+  readonly edition?: ServerEdition;
+  readonly tenantId?: string | null;
 }
 
 export const createApp = (options: CreateAppOptions = {}): Hono => {
@@ -178,6 +185,26 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         })
       : null;
 
+  const resolveEdition = (): { edition: ServerEdition; tenantId: string | null } => {
+    if (options.edition === undefined && options.tenantId === undefined) {
+      return loadEditionConfig(process.env);
+    }
+    if (options.edition === undefined) {
+      return {
+        edition: loadEditionConfig(process.env).edition,
+        tenantId: options.tenantId ?? null,
+      };
+    }
+    if (options.tenantId !== undefined) {
+      return { edition: options.edition, tenantId: options.tenantId };
+    }
+    if (options.edition === "self_hosted") {
+      return { edition: "self_hosted", tenantId: null };
+    }
+    return { edition: "cloud", tenantId: loadEditionConfig(process.env).tenantId };
+  };
+  const { edition, tenantId } = resolveEdition();
+
   app.get("/api/health", (c) => {
     const body: HealthResponse = {
       name: APP_NAME,
@@ -185,6 +212,18 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
       status: "ok",
     };
     return c.json(body);
+  });
+
+  app.get("/api/ready", (c) => {
+    try {
+      if (!options.db) {
+        return c.json({ status: "unavailable" }, 503);
+      }
+      options.db.prepare("SELECT 1").get();
+      return c.json({ status: "ready", edition, tenantId }, 200);
+    } catch {
+      return c.json({ status: "unavailable" }, 503);
+    }
   });
 
   registerAuthRoutes(app, {
@@ -209,7 +248,16 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
   registerNotificationRoutes(app, { authService: service, notificationsService });
   registerMcpRoutes(app, { authService: service, mcpService });
 
-  app.get("/", (c) => c.text(`${APP_NAME} server — pre-alpha`));
+  const notFoundApi = (c: Context) => c.json({ error: "not_found" }, 404);
+  app.all("/api", notFoundApi);
+  app.all("/api/*", notFoundApi);
+
+  const webDistDir =
+    options.webDistDir !== undefined ? options.webDistDir : loadWebDistDir(process.env);
+  const staticEnabled = webDistDir !== null && registerStaticAssetRoutes(app, webDistDir);
+  if (!staticEnabled) {
+    app.get("/", (c) => c.text(`${APP_NAME} server — pre-alpha`));
+  }
 
   return app;
 };

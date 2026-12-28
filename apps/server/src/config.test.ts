@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { loadMapsConfig, loadMcpConfig, loadServerConfig } from "./config";
+import { createApp } from "./app";
+import { loadEditionConfig, loadMapsConfig, loadMcpConfig, loadServerConfig } from "./config";
+import { openDatabase, runMigrations } from "./db";
 
 const defaultMaps = {
   enabled: false,
@@ -27,6 +29,9 @@ describe("server config", () => {
     expect(config.port).toBe(3000);
     expect(config.databasePath.endsWith("/data/kanset.db")).toBe(true);
     expect(config.wallpapersDir.endsWith("/data/wallpapers")).toBe(true);
+    expect(config.webDistDir).toBeNull();
+    expect(config.edition).toBe("self_hosted");
+    expect(config.tenantId).toBeNull();
     expect(config.maps).toEqual(defaultMaps);
     expect(config.mcp).toEqual(defaultMcp);
   });
@@ -37,9 +42,122 @@ describe("server config", () => {
       port: 4000,
       databasePath: "/tmp/x.db",
       wallpapersDir: "/tmp/wallpapers",
+      webDistDir: null,
+      edition: "self_hosted",
+      tenantId: null,
       maps: defaultMaps,
       mcp: defaultMcp,
     });
+  });
+
+  it("reads KANSET_WEB_DIST_DIR and resolves it when present", () => {
+    const relative = loadServerConfig({ KANSET_WEB_DIST_DIR: "apps/web/dist" });
+    expect(relative.webDistDir).toBe(`${process.cwd()}/apps/web/dist`);
+    const explicit = loadServerConfig({ KANSET_WEB_DIST_DIR: "/srv/kanset/web" });
+    expect(explicit.webDistDir).toBe("/srv/kanset/web");
+    expect(loadServerConfig({ KANSET_WEB_DIST_DIR: "   " }).webDistDir).toBeNull();
+  });
+
+  it("loads edition and tenant configuration with strict validation", () => {
+    expect(loadEditionConfig({})).toEqual({ edition: "self_hosted", tenantId: null });
+    expect(loadEditionConfig({ KANSET_EDITION: "self_hosted" })).toEqual({
+      edition: "self_hosted",
+      tenantId: null,
+    });
+    expect(
+      loadEditionConfig({ KANSET_EDITION: "self_hosted", KANSET_TENANT_ID: "acme-team-1" }),
+    ).toEqual({
+      edition: "self_hosted",
+      tenantId: "acme-team-1",
+    });
+    expect(loadEditionConfig({ KANSET_EDITION: "cloud", KANSET_TENANT_ID: "acme" })).toEqual({
+      edition: "cloud",
+      tenantId: "acme",
+    });
+
+    const cloudConfig = loadServerConfig({
+      KANSET_EDITION: "cloud",
+      KANSET_TENANT_ID: "acme",
+      KANSET_WEB_DIST_DIR: "/srv/web",
+    });
+    expect(cloudConfig.edition).toBe("cloud");
+    expect(cloudConfig.tenantId).toBe("acme");
+    expect(cloudConfig.webDistDir).toBe("/srv/web");
+
+    expect(() => loadEditionConfig({ KANSET_EDITION: "cloud" })).toThrow("KANSET_TENANT_ID");
+    expect(() => loadEditionConfig({ KANSET_EDITION: "multi_tenant" })).toThrow("KANSET_EDITION");
+    for (const invalidTenantId of [
+      "ab",
+      "Upper",
+      "-acme",
+      "acme-",
+      "acme_team",
+      "acme team",
+      `a${"b".repeat(64)}`,
+    ]) {
+      expect(() =>
+        loadEditionConfig({ KANSET_EDITION: "cloud", KANSET_TENANT_ID: invalidTenantId }),
+      ).toThrow("KANSET_TENANT_ID");
+      expect(() =>
+        loadEditionConfig({
+          KANSET_EDITION: "self_hosted",
+          KANSET_TENANT_ID: invalidTenantId,
+        }),
+      ).toThrow("KANSET_TENANT_ID");
+    }
+  });
+
+  it("reports readiness from SQLite state", async () => {
+    const healthyDb = openDatabase(":memory:");
+    runMigrations(healthyDb);
+    try {
+      const healthy = createApp({
+        db: healthyDb,
+        edition: "cloud",
+        tenantId: "acme",
+      });
+      const ready = await healthy.request("/api/ready");
+      expect(ready.status).toBe(200);
+      expect(await ready.json()).toEqual({
+        status: "ready",
+        edition: "cloud",
+        tenantId: "acme",
+      });
+      const health = await healthy.request("/api/health");
+      expect(health.status).toBe(200);
+      expect(await health.json()).toEqual({
+        name: "KanSet",
+        version: "0.0.0",
+        status: "ok",
+      });
+      const selfHosted = createApp({
+        db: healthyDb,
+        edition: "self_hosted",
+        tenantId: null,
+      });
+      const selfHostedReady = await selfHosted.request("/api/ready");
+      expect(selfHostedReady.status).toBe(200);
+      expect(await selfHostedReady.json()).toEqual({
+        status: "ready",
+        edition: "self_hosted",
+        tenantId: null,
+      });
+    } finally {
+      healthyDb.close();
+    }
+
+    const missingDb = createApp();
+    const missing = await missingDb.request("/api/ready");
+    expect(missing.status).toBe(503);
+    expect(await missing.json()).toEqual({ status: "unavailable" });
+
+    const closedDb = openDatabase(":memory:");
+    runMigrations(closedDb);
+    const failing = createApp({ db: closedDb });
+    closedDb.close();
+    const unavailable = await failing.request("/api/ready");
+    expect(unavailable.status).toBe(503);
+    expect(await unavailable.json()).toEqual({ status: "unavailable" });
   });
 
   it("reads KANSET_WALLPAPERS_DIR and resolves it", () => {

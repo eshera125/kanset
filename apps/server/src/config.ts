@@ -2,6 +2,15 @@ import { dirname, join, resolve } from "node:path";
 import { loadDatabaseConfig } from "./db/config";
 
 export type GeocoderProvider = "photon" | "nominatim";
+export type ServerEdition = "self_hosted" | "cloud";
+
+export const DEFAULT_SERVER_EDITION: ServerEdition = "self_hosted";
+export const TENANT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/;
+
+export interface EditionConfig {
+  readonly edition: ServerEdition;
+  readonly tenantId: string | null;
+}
 
 export interface MapsConfig {
   readonly enabled: boolean;
@@ -27,6 +36,9 @@ export interface ServerConfig {
   readonly port: number;
   readonly databasePath: string;
   readonly wallpapersDir: string;
+  readonly webDistDir: string | null;
+  readonly edition: ServerEdition;
+  readonly tenantId: string | null;
   readonly maps: MapsConfig;
   readonly mcp: McpConfig;
 }
@@ -229,6 +241,45 @@ export const loadMcpConfig = (env: NodeJS.ProcessEnv = process.env): McpConfig =
   };
 };
 
+export const loadWebDistDir = (env: NodeJS.ProcessEnv = process.env): string | null => {
+  const configured = env.KANSET_WEB_DIST_DIR?.trim();
+  if (!configured) {
+    return null;
+  }
+  return resolve(configured);
+};
+
+const parseEditionEnv = (raw: string | undefined): ServerEdition => {
+  if (raw === undefined || raw.trim().length === 0) {
+    return DEFAULT_SERVER_EDITION;
+  }
+  const normalized = raw.trim();
+  if (normalized === "self_hosted" || normalized === "cloud") {
+    return normalized;
+  }
+  throw new Error(`Invalid KANSET_EDITION: ${raw}`);
+};
+
+const parseTenantIdEnv = (raw: string | undefined): string | null => {
+  if (raw === undefined || raw.trim().length === 0) {
+    return null;
+  }
+  const value = raw.trim();
+  if (!TENANT_ID_PATTERN.test(value)) {
+    throw new Error(`Invalid KANSET_TENANT_ID: ${raw}`);
+  }
+  return value;
+};
+
+export const loadEditionConfig = (env: NodeJS.ProcessEnv = process.env): EditionConfig => {
+  const edition = parseEditionEnv(env.KANSET_EDITION);
+  const tenantId = parseTenantIdEnv(env.KANSET_TENANT_ID);
+  if (edition === "cloud" && tenantId === null) {
+    throw new Error("Invalid KANSET_TENANT_ID: required when KANSET_EDITION=cloud");
+  }
+  return { edition, tenantId };
+};
+
 export const loadWallpapersDir = (env: NodeJS.ProcessEnv = process.env): string => {
   const configured = env.KANSET_WALLPAPERS_DIR?.trim();
   if (configured) {
@@ -243,10 +294,14 @@ export const loadServerConfig = (env: NodeJS.ProcessEnv = process.env): ServerCo
     throw new Error(`Invalid PORT: ${env.PORT}`);
   }
   const databasePath = loadDatabaseConfig(env).path;
+  const editionConfig = loadEditionConfig(env);
   return {
     port,
     databasePath,
     wallpapersDir: loadWallpapersDir(env),
+    webDistDir: loadWebDistDir(env),
+    edition: editionConfig.edition,
+    tenantId: editionConfig.tenantId,
     maps: loadMapsConfig(env),
     mcp: loadMcpConfig(env),
   };

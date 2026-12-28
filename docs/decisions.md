@@ -1555,3 +1555,59 @@ entityKind, externalId)` and reuses existing workspace tags by case-insensitive 
   `SyncMaterializer.syncDocumentFromReadModel` so REST, sync, and `rebuildAll()` stay consistent.
 - **Docs**: workflow, format, limits, and security rules live in
   [opentodo-migration.md](opentodo-migration.md).
+
+## D49: Phase 4.1 — Single-tenant Cloud deployment, static web serving and provisioning CLI
+
+- **Server edition config**: `loadServerConfig()` adds optional `webDistDir`
+  (`KANSET_WEB_DIST_DIR`, resolved when non-empty), `edition` (`KANSET_EDITION`,
+  default `self_hosted` or `cloud`) and `tenantId` (`KANSET_TENANT_ID`). Tenant ids are
+  strictly validated against `^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$`; a tenant id is
+  optional for `self_hosted` but required for `cloud`. Invalid values fail at startup.
+- **Readiness**: `GET /api/ready` runs `SELECT 1` against SQLite and returns
+  `200 { status: "ready", edition, tenantId }`, or `503 { status: "unavailable" }`
+  when the database is missing or fails. `GET /api/health` keeps its existing
+  `{ name, version, status: "ok" }` contract for liveness checks.
+- **Static PWA serving (`static.ts`)**: when `webDistDir` contains `index.html` (and a
+  realpath-contained index), `GET`/`HEAD` requests serve built assets with strict path
+  canonicalization: `path.resolve` plus `realpathSync` containment blocks `..`, encoded
+  traversal, null bytes, backslashes and symlinks escaping the dist directory. MIME
+  types cover html/js/css/svg/png/webmanifest/json/ico/woff2/map; all responses send
+  `X-Content-Type-Options: nosniff`. `/assets/*` is cached
+  `public, max-age=31536000, immutable`; `index.html`, `sw.js` and
+  `manifest.webmanifest` are `no-cache`. Missing non-file frontend routes fall back to
+  `index.html`; missing asset/file requests return 404. `/api/*` and `/sync` are never
+  intercepted; unknown `/api/*` routes return `404 { error: "not_found" }`. When
+  `webDistDir` is unset (or has no `index.html`), `GET /` keeps the legacy text response.
+- **Graceful shutdown**: `index.ts` handles `SIGTERM`/`SIGINT` behind an idempotent
+  guard, clears automation/notification/backup sweep timers, stops the HTTP server,
+  awaits `gateway.destroy()` and closes SQLite. Container `stop_grace_period` allows the
+  shutdown to finish.
+- **Container packaging**: multi-stage `Dockerfile` (`node:22-slim`) runs `npm ci` and
+  builds server + web, then copies production dependencies and build output into a lean
+  runtime running as non-root `node` with `NODE_ENV=production`,
+  `KANSET_WEB_DIST_DIR=/app/apps/web/dist`, `/var/lib/kanset` paths, `EXPOSE 3000` and a
+  healthcheck against `http://127.0.0.1:3000/api/health`. `docker-compose.yml` is the
+  self-hosted single service with persistent `kanset-data` volume, `.env`, healthcheck,
+  `no-new-privileges:true` and single-process note per D46. `.dockerignore` excludes
+  dependencies, Git metadata, builds, data, secrets and local artifacts; `.env.example`
+  documents the new variables.
+- **Cloud provisioning (`cloud/provision.ts`, `cloud/cli.ts`)**: pure local deterministic
+  bundle generator/validator with no network calls and no hardcoded secrets.
+  `provisionSingleTenantInstance()` validates strict tenant id and strict lowercase
+  hostname, port/image/backup schedule, refuses an existing output directory unless
+  `overwrite: true`, and writes `tenant-manifest.json` (deterministic unique
+  `backupInstanceId`, `edition: "cloud"`, tenant/domain, volume paths, image, port,
+  `createdAt`), `.env.template` (mode `0600`, `KANSET_EDITION=cloud`, tenant and backup
+  ids, container paths, empty secret placeholders) and an isolated
+  `docker-compose.yml` (`kanset-<tenantId>`, isolated named volume,
+  `no-new-privileges:true`, healthcheck). `validateTenantBundle()` checks
+  manifest/env/compose consistency, single-service/volume isolation and rejects
+  non-empty secret values or mismatched tenant/backup ids. The CLI entrypoint
+  (`dist/cloud/cli.js`) exposes `provision --tenant <id> --domain <host> --out <dir> [--port N] [--image IMG] [--overwrite] [--json]` and `validate <dir> [--json]`.
+- **Tests and docs**: `config.test.ts` covers edition/tenant validation and `/api/ready`;
+  `static.test.ts` covers MIME/cache headers, SPA fallback, `/api/*`/`/sync` exclusion,
+  traversal and symlink escapes; `cloud.test.ts` covers bundle creation/validation,
+  invalid inputs, overwrite protection, secret-leak rejection and CLI parsing/execution.
+  [deployment.md](deployment.md) documents Compose, static serving, readiness, shutdown
+  and the provisioning workflow. No web UI, billing layer or multi-tenant SaaS
+  infrastructure is added in this stage.
