@@ -619,7 +619,12 @@ const filterAndRedactTaskActivityForToken = (
 ): ActivityEventDto[] => {
   const result: ActivityEventDto[] = [];
   for (const eventWithOrigin of events) {
-    const { sourceProjectId, ...event } = eventWithOrigin;
+    const {
+      sourceProjectId: _sourceProjectId,
+      bodySourceProjectId,
+      mentionsSourceProjectId,
+      ...event
+    } = eventWithOrigin;
     if (!canTokenAccessProject(service, token, event.projectId, taskAssignedToUser)) {
       continue;
     }
@@ -682,22 +687,23 @@ const filterAndRedactTaskActivityForToken = (
       }
     }
     if (event.type === "comment_updated" || event.type === "comment_deleted") {
-      const priorSourceAccessible =
-        sourceProjectId !== null &&
-        canTokenAccessProject(service, token, sourceProjectId, taskAssignedToUser);
-      if (!priorSourceAccessible) {
-        if (
-          changes.body !== undefined &&
-          changes.body !== null &&
-          typeof changes.body === "object"
-        ) {
+      if (changes.body !== undefined && changes.body !== null && typeof changes.body === "object") {
+        const bodySourceAccessible =
+          bodySourceProjectId !== null &&
+          canTokenAccessProject(service, token, bodySourceProjectId, taskAssignedToUser);
+        if (!bodySourceAccessible) {
           changes.body = { from: null, to: changes.body.to };
         }
-        if (
-          changes.mentions !== undefined &&
-          changes.mentions !== null &&
-          typeof changes.mentions === "object"
-        ) {
+      }
+      if (
+        changes.mentions !== undefined &&
+        changes.mentions !== null &&
+        typeof changes.mentions === "object"
+      ) {
+        const mentionsSourceAccessible =
+          mentionsSourceProjectId !== null &&
+          canTokenAccessProject(service, token, mentionsSourceProjectId, taskAssignedToUser);
+        if (!mentionsSourceAccessible) {
           changes.mentions = { from: [], to: changes.mentions.to };
         }
       }
@@ -731,9 +737,11 @@ const filterTaskCommentsForToken = (
   for (const comment of commentsWithOrigin) {
     if (
       comment.projectId === null ||
-      comment.contentProjectId === null ||
+      comment.bodyProjectId === null ||
+      comment.mentionsProjectId === null ||
       !canTokenAccessProject(service, token, comment.projectId, taskAssignedToUser) ||
-      !canTokenAccessProject(service, token, comment.contentProjectId, taskAssignedToUser)
+      !canTokenAccessProject(service, token, comment.bodyProjectId, taskAssignedToUser) ||
+      !canTokenAccessProject(service, token, comment.mentionsProjectId, taskAssignedToUser)
     ) {
       continue;
     }

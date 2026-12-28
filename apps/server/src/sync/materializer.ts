@@ -484,6 +484,8 @@ interface CommentRow {
   task_id: string;
   project_id?: string | null;
   content_project_id?: string | null;
+  body_project_id?: string | null;
+  mentions_project_id?: string | null;
   author_id: string;
   body: string;
   mentions: string;
@@ -495,7 +497,8 @@ type ServerOriginTag = "user" | "mcp" | "unknown";
 
 interface CommentOriginRecord {
   readonly projectId: string | null;
-  readonly contentProjectId: string | null;
+  readonly bodyProjectId: string | null;
+  readonly mentionsProjectId: string | null;
 }
 
 interface TaskServerOriginSnapshot {
@@ -564,11 +567,15 @@ const readTaskServerOrigin = (doc: Y.Doc): TaskServerOriginSnapshot => {
       if (rec) {
         const projectId =
           typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : null;
-        const contentProjectId =
-          typeof rec.contentProjectId === "string" && rec.contentProjectId.length > 0
-            ? rec.contentProjectId
+        const bodyProjectId =
+          typeof rec.bodyProjectId === "string" && rec.bodyProjectId.length > 0
+            ? rec.bodyProjectId
             : null;
-        commentOrigins[commentId] = { projectId, contentProjectId };
+        const mentionsProjectId =
+          typeof rec.mentionsProjectId === "string" && rec.mentionsProjectId.length > 0
+            ? rec.mentionsProjectId
+            : null;
+        commentOrigins[commentId] = { projectId, bodyProjectId, mentionsProjectId };
       }
     }
   }
@@ -2416,8 +2423,9 @@ export class SyncMaterializer {
         : [];
     const commentRows = this.db
       .prepare(
-        "SELECT id, task_id, project_id, content_project_id, author_id, body, mentions, " +
-          "created_at, edited_at FROM comments WHERE task_id = ? ORDER BY created_at, id",
+        "SELECT id, task_id, project_id, content_project_id, body_project_id, mentions_project_id, " +
+          "author_id, body, mentions, created_at, edited_at FROM comments WHERE task_id = ? " +
+          "ORDER BY created_at, id",
       )
       .all(taskId) as unknown as CommentRow[];
 
@@ -2439,7 +2447,8 @@ export class SyncMaterializer {
     for (const row of commentRows) {
       commentOrigins[row.id] = {
         projectId: row.project_id ?? null,
-        contentProjectId: row.content_project_id ?? null,
+        bodyProjectId: row.body_project_id ?? null,
+        mentionsProjectId: row.mentions_project_id ?? null,
       };
     }
 
@@ -2834,11 +2843,62 @@ export class SyncMaterializer {
               originMap.set(key, value);
             }
           }
+          for (const existingKey of [...originMap.keys()]) {
+            if (!Object.prototype.hasOwnProperty.call(nextServerOrigin, existingKey)) {
+              originMap.delete(existingKey);
+            }
+          }
         }
       }
     }, "hydrate");
 
     return true;
+  }
+
+  syncTaskServerOriginFromReadModel(taskId: string, doc: Y.Doc): boolean {
+    const task = this.getTask(taskId);
+    if (!task) {
+      return false;
+    }
+    const workspace = this.getWorkspace(task.workspace_id);
+    if (!workspace || workspace.kind !== "team") {
+      return false;
+    }
+    const children = this.readTaskChildren(taskId);
+    const nextServerOrigin: Record<string, unknown> = {
+      dueEmailOrigin: toOriginTag(task.due_email_origin, task.due_email_origin_known),
+      responsibleOrigin: toOriginTag(task.responsible_origin, task.responsible_origin_known),
+      assigneeOrigins: children.assigneeOrigins,
+      commentOrigins: children.commentOrigins,
+    };
+    let changed = false;
+    doc.transact(() => {
+      if (!doc.share.has("serverOrigin")) {
+        const originMap = doc.getMap("serverOrigin");
+        for (const [key, value] of Object.entries(nextServerOrigin)) {
+          originMap.set(key, value);
+        }
+        changed = true;
+        return;
+      }
+      const originMap = sharedMap(doc, "serverOrigin");
+      if (!originMap) {
+        return;
+      }
+      for (const [key, value] of Object.entries(nextServerOrigin)) {
+        if (!valuesEqual(toPlain(originMap.get(key)), value)) {
+          originMap.set(key, value);
+          changed = true;
+        }
+      }
+      for (const existingKey of [...originMap.keys()]) {
+        if (!Object.prototype.hasOwnProperty.call(nextServerOrigin, existingKey)) {
+          originMap.delete(existingKey);
+          changed = true;
+        }
+      }
+    }, "hydrate");
+    return changed;
   }
 
   mergeRestCommentsIntoDoc(
@@ -3054,6 +3114,15 @@ export class SyncMaterializer {
       const base = readField(baseRec, key, aliases);
       const curr = readField(currRec, key, aliases);
       if (!base.present && !curr.present) {
+        if (
+          baseRec !== null &&
+          currRec !== null &&
+          sqliteValue !== null &&
+          sqliteValue !== undefined
+        ) {
+          targetMap.set(key, sqliteValue);
+          return true;
+        }
         return false;
       }
       if (base.present !== curr.present) {
@@ -5244,8 +5313,9 @@ export class SyncMaterializer {
       }
       const existing = this.db
         .prepare(
-          "SELECT id, task_id, project_id, content_project_id, author_id, body, mentions, " +
-            "created_at, edited_at FROM comments WHERE id = ?",
+          "SELECT id, task_id, project_id, content_project_id, body_project_id, " +
+            "mentions_project_id, author_id, body, mentions, created_at, edited_at " +
+            "FROM comments WHERE id = ?",
         )
         .get(id) as unknown as CommentRow | undefined;
       if (existing && existing.task_id !== task.id) {
@@ -5271,18 +5341,30 @@ export class SyncMaterializer {
       if (existing) {
         const existingMentionsNorm = normalizeMentionsText(existing.mentions);
         const nextMentionsNorm = normalizeMentionsText(mentions);
+        const bodyChanged = existing.body !== body;
+        const mentionsChanged = existingMentionsNorm !== nextMentionsNorm;
         const unchanged =
-          existing.body === body &&
-          existingMentionsNorm === nextMentionsNorm &&
-          (existing.edited_at ?? null) === editedAt;
+          !bodyChanged && !mentionsChanged && (existing.edited_at ?? null) === editedAt;
         if (unchanged) {
           if (isRebuild && storedOrigin) {
+            const restoredContentProjectId =
+              storedOrigin.bodyProjectId !== null &&
+              storedOrigin.bodyProjectId === storedOrigin.mentionsProjectId
+                ? storedOrigin.bodyProjectId
+                : null;
             this.db
               .prepare(
-                "UPDATE comments SET project_id = ?, content_project_id = ? " +
-                  "WHERE id = ? AND task_id = ?",
+                "UPDATE comments SET project_id = ?, content_project_id = ?, " +
+                  "body_project_id = ?, mentions_project_id = ? WHERE id = ? AND task_id = ?",
               )
-              .run(storedOrigin.projectId, storedOrigin.contentProjectId, id, task.id);
+              .run(
+                storedOrigin.projectId,
+                restoredContentProjectId,
+                storedOrigin.bodyProjectId,
+                storedOrigin.mentionsProjectId,
+                id,
+                task.id,
+              );
           }
           seen.add(id);
           continue;
@@ -5298,36 +5380,67 @@ export class SyncMaterializer {
         }
         const nextProjectId =
           isRebuild && storedOrigin ? storedOrigin.projectId : (existing.project_id ?? null);
-        const nextContentProjectId =
+        const nextBodyProjectId =
           isRebuild && storedOrigin
-            ? storedOrigin.contentProjectId
+            ? storedOrigin.bodyProjectId
             : isRebuild
-              ? (existing.content_project_id ?? null)
-              : task.project_id;
+              ? (existing.body_project_id ?? null)
+              : bodyChanged
+                ? task.project_id
+                : (existing.body_project_id ?? null);
+        const nextMentionsProjectId =
+          isRebuild && storedOrigin
+            ? storedOrigin.mentionsProjectId
+            : isRebuild
+              ? (existing.mentions_project_id ?? null)
+              : mentionsChanged
+                ? task.project_id
+                : (existing.mentions_project_id ?? null);
+        const nextContentProjectId =
+          nextBodyProjectId !== null && nextBodyProjectId === nextMentionsProjectId
+            ? nextBodyProjectId
+            : null;
         this.db
           .prepare(
-            "UPDATE comments SET project_id = ?, content_project_id = ?, body = ?, mentions = ?, " +
-              "edited_at = ? WHERE id = ? AND task_id = ?",
+            "UPDATE comments SET project_id = ?, content_project_id = ?, body_project_id = ?, " +
+              "mentions_project_id = ?, body = ?, mentions = ?, edited_at = ? " +
+              "WHERE id = ? AND task_id = ?",
           )
-          .run(nextProjectId, nextContentProjectId, body, mentions, editedAt, id, task.id);
+          .run(
+            nextProjectId,
+            nextContentProjectId,
+            nextBodyProjectId,
+            nextMentionsProjectId,
+            body,
+            mentions,
+            editedAt,
+            id,
+            task.id,
+          );
       } else {
         if (actor && (!actor.canComment || authorId !== actor.userId)) {
           continue;
         }
         const projectId = isRebuild ? (storedOrigin?.projectId ?? null) : task.project_id;
-        const contentProjectId = isRebuild
-          ? (storedOrigin?.contentProjectId ?? null)
+        const bodyProjectId = isRebuild ? (storedOrigin?.bodyProjectId ?? null) : task.project_id;
+        const mentionsProjectId = isRebuild
+          ? (storedOrigin?.mentionsProjectId ?? null)
           : task.project_id;
+        const contentProjectId =
+          bodyProjectId !== null && bodyProjectId === mentionsProjectId ? bodyProjectId : null;
         this.db
           .prepare(
-            "INSERT INTO comments (id, task_id, project_id, content_project_id, author_id, " +
-              "body, mentions, created_at, edited_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO comments (id, task_id, project_id, content_project_id, " +
+              "body_project_id, mentions_project_id, author_id, body, mentions, created_at, " +
+              "edited_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           )
           .run(
             id,
             task.id,
             projectId,
             contentProjectId,
+            bodyProjectId,
+            mentionsProjectId,
             authorId,
             body,
             mentions,

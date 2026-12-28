@@ -1247,6 +1247,7 @@ export class SyncGateway {
 
       const materialized: { result?: MaterializeDocumentResult } = {};
       let automationChanged = false;
+      let taskServerOriginSynced = false;
       let noteSynced = false;
       if (this.persistence instanceof SqliteSyncPersistence) {
         try {
@@ -1267,6 +1268,14 @@ export class SyncGateway {
               });
               automationChanged = true;
               return Y.encodeStateAsUpdate(mergedDoc);
+            }
+            if (access.kind === "task") {
+              if (
+                this.materializer.syncTaskServerOriginFromReadModel(access.documentId, mergedDoc)
+              ) {
+                taskServerOriginSynced = true;
+                return Y.encodeStateAsUpdate(mergedDoc);
+              }
             }
             if (access.kind === "note") {
               this.materializer.hydrateDocument(documentName, mergedDoc, {
@@ -1296,7 +1305,14 @@ export class SyncGateway {
           return;
         }
         if (result.automationsApplied) {
+          this.materializer.hydrateDocument(documentName, mergedDoc, {
+            syncFromReadModel: true,
+          });
           automationChanged = true;
+        } else if (access.kind === "task") {
+          if (this.materializer.syncTaskServerOriginFromReadModel(access.documentId, mergedDoc)) {
+            taskServerOriginSynced = true;
+          }
         }
         if (access.kind === "note") {
           this.materializer.hydrateDocument(documentName, mergedDoc, {
@@ -1319,7 +1335,8 @@ export class SyncGateway {
         noteSynced ||
         projectFieldSettingsNormalized ||
         projectBackgroundNormalized ||
-        automationChanged
+        automationChanged ||
+        taskServerOriginSynced
       ) {
         const diffUpdate = Y.encodeStateAsUpdate(mergedDoc, Y.encodeStateVector(document));
         if (diffUpdate.byteLength > 0) {

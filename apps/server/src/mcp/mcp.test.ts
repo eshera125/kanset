@@ -1,8 +1,12 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { HocuspocusProvider, HocuspocusProviderWebsocket } from "@hocuspocus/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
 import * as Y from "yjs";
 import {
   MCP_BATCH_MAX_SIZE,
@@ -25,7 +29,7 @@ import { hashToken } from "../auth/crypto";
 import type { McpConfig } from "../config";
 import { migrations, openDatabase, runMigrations } from "../db";
 import { NotificationService, type Mailer, type NotificationEmailMessage } from "../notifications";
-import { SyncMaterializer } from "../sync";
+import { ConnectionRegistry, SyncGateway, SyncMaterializer } from "../sync";
 import { McpRateLimiter } from "./rate-limit";
 
 const tempDirs: string[] = [];
@@ -4127,6 +4131,1054 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
       expect(getLastUsed()).toBe(usedAfterWrite);
     } finally {
       h.db.close();
+    }
+  });
+
+  it("B2a: tracks body and mentions provenance independently on round-trip tasks (both edit orders, clean v20, v16->v19->v20, Yjs partial edits, and P1+P2 control)", async () => {
+    // Part 1: Clean v20 — both edit orders (P2 -> P1 -> P2) + Yjs partial edit + P1+P2 control
+    const h = await setupHarness({ mcpConfig: { writeEnabled: false } });
+    try {
+      const p1Cols = (
+        await authedJson<{ columns: ColumnDto[] }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p1.id}/columns`,
+        )
+      ).body.columns;
+      const p2Cols = (
+        await authedJson<{ columns: ColumnDto[] }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p2.id}/columns`,
+        )
+      ).body.columns;
+
+      // Bidirectional transfer rules: P2 col[1] -> P1 col[0], P1 col[1] -> P2 col[0]
+      expect(
+        (
+          await authedJson(
+            h.app,
+            h.alice.cookie,
+            `/api/projects/${h.p2.id}/automations/transfer-rules`,
+            {
+              method: "POST",
+              body: {
+                sourceColumnIds: [p2Cols[1]!.id],
+                targetProjectId: h.p1.id,
+                targetColumnId: p1Cols[0]!.id,
+              },
+            },
+          )
+        ).status,
+      ).toBe(201);
+      expect(
+        (
+          await authedJson(
+            h.app,
+            h.alice.cookie,
+            `/api/projects/${h.p1.id}/automations/transfer-rules`,
+            {
+              method: "POST",
+              body: {
+                sourceColumnIds: [p1Cols[1]!.id],
+                targetProjectId: h.p2.id,
+                targetColumnId: p2Cols[0]!.id,
+              },
+            },
+          )
+        ).status,
+      ).toBe(201);
+
+      const task = (
+        await authedJson<{ task: TaskDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p2.id}/tasks`,
+          { method: "POST", body: { title: "Round-trip B2a task" } },
+        )
+      ).body.task;
+
+      // Create 3 comments in P2: cOrder1 (body edited in P1, mentions edited in P2),
+      // cOrder2 (mentions edited in P1, body edited in P2), cYjs (body edited in P1, mentions edited in P2 via Yjs)
+      const cOrder1 = (
+        await authedJson<{ comment: CommentDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          { method: "POST", body: { body: "P2 initial 1", mentions: [h.bob.id] } },
+        )
+      ).body.comment;
+      const cOrder2 = (
+        await authedJson<{ comment: CommentDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          { method: "POST", body: { body: "P2 initial 2", mentions: [] } },
+        )
+      ).body.comment;
+      const cYjs = (
+        await authedJson<{ comment: CommentDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          { method: "POST", body: { body: "P2 initial yjs", mentions: [h.bob.id] } },
+        )
+      ).body.comment;
+
+      // Move P2 -> P1
+      const moveToP1 = await authedJson<{ task: TaskDto }>(
+        h.app,
+        h.alice.cookie,
+        `/api/tasks/${task.id}`,
+        { method: "PATCH", body: { columnId: p2Cols[1]!.id } },
+      );
+      expect(moveToP1.status).toBe(200);
+      expect(moveToP1.body.task.projectId).toBe(h.p1.id);
+
+      // In P1:
+      // - cOrder1: edit ONLY body (keep mentions=[bob])
+      // - cOrder2: edit ONLY mentions (keep body="P2 initial 2")
+      // - cYjs: edit ONLY body
+      expect(
+        (
+          await authedJson(h.app, h.alice.cookie, `/api/tasks/${task.id}/comments/${cOrder1.id}`, {
+            method: "PATCH",
+            body: { body: "SECRET-P1-INTERMEDIATE-BODY", mentions: [h.bob.id] },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await authedJson(h.app, h.alice.cookie, `/api/tasks/${task.id}/comments/${cOrder2.id}`, {
+            method: "PATCH",
+            body: { body: "P2 initial 2", mentions: [h.bob.id] },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await authedJson(h.app, h.alice.cookie, `/api/tasks/${task.id}/comments/${cYjs.id}`, {
+            method: "PATCH",
+            body: { body: "SECRET-P1-YJS-BODY", mentions: [h.bob.id] },
+          })
+        ).status,
+      ).toBe(200);
+
+      // Move back P1 -> P2
+      const moveBackP2 = await authedJson<{ task: TaskDto }>(
+        h.app,
+        h.alice.cookie,
+        `/api/tasks/${task.id}`,
+        { method: "PATCH", body: { columnId: p1Cols[1]!.id } },
+      );
+      expect(moveBackP2.status).toBe(200);
+      expect(moveBackP2.body.task.projectId).toBe(h.p2.id);
+
+      // In P2:
+      // - cOrder1: remove mention, leaving P1 body unchanged
+      // - cOrder2: edit ONLY body, leaving P1 mention unchanged
+      // - cYjs: remove mention via Yjs materializer, leaving P1 body unchanged
+      expect(
+        (
+          await authedJson(h.app, h.alice.cookie, `/api/tasks/${task.id}/comments/${cOrder1.id}`, {
+            method: "PATCH",
+            body: { body: "SECRET-P1-INTERMEDIATE-BODY", mentions: [] },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await authedJson(h.app, h.alice.cookie, `/api/tasks/${task.id}/comments/${cOrder2.id}`, {
+            method: "PATCH",
+            body: { body: "P2-EDITED-BODY-ORDER2", mentions: [h.bob.id] },
+          })
+        ).status,
+      ).toBe(200);
+
+      // Apply Yjs partial edit on cYjs (change only mentions from [bob] -> [])
+      const materializer = new SyncMaterializer({ db: h.db, now: h.now });
+      const yjsRow = h.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(`task:${task.id}`) as { state: Uint8Array };
+      const yDoc = new Y.Doc();
+      Y.applyUpdate(yDoc, yjsRow.state);
+      const yComments = yDoc.getArray<Y.Map<unknown>>("comments");
+      yDoc.transact(() => {
+        for (const entry of yComments.toArray()) {
+          if (entry.get("id") === cYjs.id) {
+            entry.set("mentions", []);
+            entry.set("editedAt", "2026-06-01T10:15:00.000Z");
+          }
+        }
+      });
+      materializer.applyDocument(`task:${task.id}`, yDoc, h.now().toISOString());
+      yDoc.destroy();
+
+      // Add one clean P2-only native comment as control
+      const cNative = (
+        await authedJson<{ comment: CommentDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          { method: "POST", body: { body: "NATIVE-P2-SAFE" } },
+        )
+      ).body.comment;
+
+      const p2Token = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "B2a P2 only", scope: "read", projectIds: [h.p2.id] },
+        })
+      ).body.plaintext;
+      const bothToken = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "B2a P1+P2", scope: "read", projectIds: [h.p1.id, h.p2.id] },
+        })
+      ).body.plaintext;
+
+      // P2-only read token with includeActivity=false AND includeActivity=true: ZERO P1 text or mention leaks!
+      for (const includeActivity of [false, true]) {
+        const res = await callTool(h.app, p2Token, "get_task", {
+          taskId: task.id,
+          includeComments: true,
+          includeActivity,
+        });
+        expect(res.status).toBe(200);
+        const payload = res.json?.result as {
+          isError: boolean;
+          structuredContent: {
+            task: TaskDto;
+            comments: CommentDto[];
+            activity?: ActivityEventDto[];
+          };
+        };
+        expect(payload.isError).toBe(false);
+        expect(payload.structuredContent.comments.map((c) => c.id)).toEqual([cNative.id]);
+        const serializedComments = JSON.stringify(payload.structuredContent.comments);
+        expect(serializedComments).not.toContain("P2-EDITED-BODY-ORDER2");
+        expect(serializedComments).not.toContain(h.bob.id);
+        const serialized = JSON.stringify(payload);
+        expect(serialized).not.toContain("SECRET-P1-INTERMEDIATE-BODY");
+        expect(serialized).not.toContain("SECRET-P1-YJS-BODY");
+      }
+
+      // Control: P1+P2 authorized token sees ALL 4 comments including P1-edited body/mentions
+      const bothRes = await callTool(h.app, bothToken, "get_task", {
+        taskId: task.id,
+        includeComments: true,
+        includeActivity: false,
+      });
+      expect(bothRes.status).toBe(200);
+      const bothPayload = bothRes.json?.result as {
+        isError: boolean;
+        structuredContent: { comments: CommentDto[] };
+      };
+      expect(bothPayload.isError).toBe(false);
+      expect(bothPayload.structuredContent.comments.map((c) => c.id).sort()).toEqual(
+        [cOrder1.id, cOrder2.id, cYjs.id, cNative.id].sort(),
+      );
+    } finally {
+      h.db.close();
+    }
+
+    // Part 2: Legacy v16 -> v19 -> v20 upgrade repair (both edit orders)
+    const dir = mkdtempSync(join(tmpdir(), "kanset-mcp-b2a-v16-"));
+    tempDirs.push(dir);
+    const db = openDatabase(join(dir, "legacy-b2a.db"));
+    try {
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 16),
+      );
+      db.exec(`
+        INSERT INTO users (id, email, password_hash, display_name) VALUES
+          ('u-alice', 'alice@example.com', 'hash', 'Alice'),
+          ('u-bob', 'bob@example.com', 'hash', 'Bob');
+        INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('ws-1', 'Team', 'team', 'u-alice');
+        INSERT INTO workspace_members (workspace_id, user_id, role) VALUES
+          ('ws-1', 'u-alice', 'owner'),
+          ('ws-1', 'u-bob', 'member');
+        INSERT INTO projects (id, workspace_id, name, prefix) VALUES
+          ('p1', 'ws-1', 'Secret P1', 'SEC'),
+          ('p2', 'ws-1', 'Public P2', 'PUB');
+        INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) VALUES
+          ('t-rt', 'ws-1', 'p2', 'PUB-1', 'Legacy RoundTrip', 'u-alice');
+        INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, edited_at) VALUES
+          ('c-o1', 't-rt', 'u-alice', 'LEGACY-P1-SECRET-BODY', '[]', '2026-01-01T10:00:00.000Z', '2026-01-01T10:04:00.000Z'),
+          ('c-o2', 't-rt', 'u-alice', 'LEGACY-P2-BODY-WITH-P1-MENTION', '["u-bob"]', '2026-01-01T10:00:30.000Z', '2026-01-01T10:05:00.000Z'),
+          ('c-ok', 't-rt', 'u-alice', 'LEGACY-P2-SAFE', '[]', '2026-01-01T10:06:00.000Z', NULL);
+        INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) VALUES
+          ('e1', 'ws-1', 'p2', 't-rt', 't-rt', 'u-alice', 'comment_created', '{"body":{"from":null,"to":"init1"},"mentions":{"from":[],"to":["u-bob"]}}', '2026-01-01T10:00:00.000Z'),
+          ('e2', 'ws-1', 'p2', 't-rt', 't-rt', 'u-alice', 'comment_created', '{"body":{"from":null,"to":"init2"},"mentions":{"from":[],"to":[]}}', '2026-01-01T10:00:30.000Z'),
+          ('e3', 'ws-1', 'p1', 't-rt', 't-rt', 'u-alice', 'task_updated', '{"projectId":{"from":"p2","to":"p1"}}', '2026-01-01T10:01:00.000Z'),
+          ('e4', 'ws-1', 'p1', 't-rt', 't-rt', 'u-alice', 'comment_updated', '{"body":{"from":"init1","to":"LEGACY-P1-SECRET-BODY"}}', '2026-01-01T10:02:00.000Z'),
+          ('e5', 'ws-1', 'p1', 't-rt', 't-rt', 'u-alice', 'comment_updated', '{"mentions":{"from":[],"to":["u-bob"]}}', '2026-01-01T10:02:30.000Z'),
+          ('e6', 'ws-1', 'p2', 't-rt', 't-rt', 'u-alice', 'task_updated', '{"projectId":{"from":"p1","to":"p2"}}', '2026-01-01T10:03:00.000Z'),
+          ('e7', 'ws-1', 'p2', 't-rt', 't-rt', 'u-alice', 'comment_updated', '{"mentions":{"from":["u-bob"],"to":[]}}', '2026-01-01T10:04:00.000Z'),
+          ('e8', 'ws-1', 'p2', 't-rt', 't-rt', 'u-alice', 'comment_updated', '{"body":{"from":"init2","to":"LEGACY-P2-BODY-WITH-P1-MENTION"}}', '2026-01-01T10:05:00.000Z'),
+          ('e9', 'ws-1', 'p2', 't-rt', 't-rt', 'u-alice', 'comment_created', '{"body":{"from":null,"to":"LEGACY-P2-SAFE"},"mentions":{"from":[],"to":[]}}', '2026-01-01T10:06:00.000Z');
+      `);
+
+      // First upgrade to v19 (simulating already-upgraded v19 DB), then to v20
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 19),
+      );
+      runMigrations(db, migrations);
+
+      const app = createApp({
+        db,
+        now: () => new Date("2026-06-01T10:00:00.000Z"),
+        wallpapersDir: join(dir, "wallpapers"),
+        mcpConfig: { writeEnabled: false },
+      });
+
+      const p2Plain = `${MCP_TOKEN_PREFIX}b2a_v19_v20_p2`;
+      const bothPlain = `${MCP_TOKEN_PREFIX}b2a_v19_v20_both`;
+      db.prepare(
+        "INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, project_ids) VALUES (?, ?, ?, ?, 'read', ?)",
+      ).run("tok-p2", "u-alice", "P2", hashToken(p2Plain), JSON.stringify(["p2"]));
+      db.prepare(
+        "INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, project_ids) VALUES (?, ?, ?, ?, 'read', ?)",
+      ).run("tok-both", "u-alice", "Both", hashToken(bothPlain), JSON.stringify(["p1", "p2"]));
+
+      // P2-only token sees ONLY c-ok (never c-o1 or c-o2)
+      const p2Res = await callTool(app, p2Plain, "get_task", {
+        taskId: "t-rt",
+        includeComments: true,
+        includeActivity: false,
+      });
+      expect(p2Res.status).toBe(200);
+      const p2Body = p2Res.json?.result as {
+        isError: boolean;
+        structuredContent: { comments: CommentDto[] };
+      };
+      expect(p2Body.isError).toBe(false);
+      expect(p2Body.structuredContent.comments.map((c) => c.id)).toEqual(["c-ok"]);
+      expect(JSON.stringify(p2Body)).not.toContain("LEGACY-P1-SECRET-BODY");
+      expect(JSON.stringify(p2Body)).not.toContain("LEGACY-P2-BODY-WITH-P1-MENTION");
+
+      // P1+P2 control token sees all 3 comments
+      const bothRes = await callTool(app, bothPlain, "get_task", {
+        taskId: "t-rt",
+        includeComments: true,
+        includeActivity: false,
+      });
+      expect(bothRes.status).toBe(200);
+      const bothBody = bothRes.json?.result as {
+        isError: boolean;
+        structuredContent: { comments: CommentDto[] };
+      };
+      expect(bothBody.isError).toBe(false);
+      expect(bothBody.structuredContent.comments.map((c) => c.id).sort()).toEqual([
+        "c-o1",
+        "c-o2",
+        "c-ok",
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("B2b: partial edits in P2 on P1-transferred comments never leak prior P1 body on delete or prior P1 mentions on update (clean v20, v16->v19->v20, and P1+P2 control)", async () => {
+    // Part 1: Clean v20
+    const h = await setupHarness({ mcpConfig: { writeEnabled: false } });
+    try {
+      const task = (
+        await authedJson<{ task: TaskDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p1.id}/tasks`,
+          { method: "POST", body: { title: "B2b partial edit leak check" } },
+        )
+      ).body.task;
+
+      // In P1: create c1 and c2 both with P1 body and P1 mention [bob]
+      const c1 = (
+        await authedJson<{ comment: CommentDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          { method: "POST", body: { body: "P1-SECRET-BODY-FOR-DELETE", mentions: [h.bob.id] } },
+        )
+      ).body.comment;
+      const c2 = (
+        await authedJson<{ comment: CommentDto }>(
+          h.app,
+          h.alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          { method: "POST", body: { body: "P1-SECRET-BODY-FOR-MENTION", mentions: [h.bob.id] } },
+        )
+      ).body.comment;
+
+      // Transfer task P1 -> P2
+      const p1Cols = (
+        await authedJson<{ columns: ColumnDto[] }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p1.id}/columns`,
+        )
+      ).body.columns;
+      const p2Cols = (
+        await authedJson<{ columns: ColumnDto[] }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p2.id}/columns`,
+        )
+      ).body.columns;
+      expect(
+        (
+          await authedJson(
+            h.app,
+            h.alice.cookie,
+            `/api/projects/${h.p1.id}/automations/transfer-rules`,
+            {
+              method: "POST",
+              body: {
+                sourceColumnIds: [p1Cols[1]!.id],
+                targetProjectId: h.p2.id,
+                targetColumnId: p2Cols[0]!.id,
+              },
+            },
+          )
+        ).status,
+      ).toBe(201);
+      const moved = await authedJson<{ task: TaskDto }>(
+        h.app,
+        h.alice.cookie,
+        `/api/tasks/${task.id}`,
+        { method: "PATCH", body: { columnId: p1Cols[1]!.id } },
+      );
+      expect(moved.status).toBe(200);
+      expect(moved.body.task.projectId).toBe(h.p2.id);
+
+      // In P2:
+      // 1) Partial edit c1: change ONLY mentions ([bob] -> []), keeping P1 body unchanged
+      expect(
+        (
+          await authedJson(h.app, h.alice.cookie, `/api/tasks/${task.id}/comments/${c1.id}`, {
+            method: "PATCH",
+            body: { body: "P1-SECRET-BODY-FOR-DELETE", mentions: [] },
+          })
+        ).status,
+      ).toBe(200);
+      // 2) Partial edit c2: change ONLY body, keeping P1 mention [bob] unchanged
+      expect(
+        (
+          await authedJson(h.app, h.alice.cookie, `/api/tasks/${task.id}/comments/${c2.id}`, {
+            method: "PATCH",
+            body: { body: "P2-NEW-BODY-FOR-C2", mentions: [h.bob.id] },
+          })
+        ).status,
+      ).toBe(200);
+
+      // 3) In P2: delete c1 (body still originates from P1!) and clear mentions on c2 (mentions still originate from P1!)
+      expect(
+        (
+          await authedJson(h.app, h.alice.cookie, `/api/tasks/${task.id}/comments/${c1.id}`, {
+            method: "DELETE",
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await authedJson(h.app, h.alice.cookie, `/api/tasks/${task.id}/comments/${c2.id}`, {
+            method: "PATCH",
+            body: { body: "P2-NEW-BODY-FOR-C2", mentions: [] },
+          })
+        ).status,
+      ).toBe(200);
+
+      const p2Token = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "B2b P2 only", scope: "read", projectIds: [h.p2.id] },
+        })
+      ).body.plaintext;
+      const bothToken = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "B2b P1+P2", scope: "read", projectIds: [h.p1.id, h.p2.id] },
+        })
+      ).body.plaintext;
+
+      // P2-only token: zero leak of prior P1 body on comment_deleted or prior P1 mentions on comment_updated
+      const p2Get = await callTool(h.app, p2Token, "get_task", {
+        taskId: task.id,
+        includeComments: true,
+        includeActivity: true,
+      });
+      expect(p2Get.status).toBe(200);
+      const p2Payload = p2Get.json?.result as {
+        isError: boolean;
+        structuredContent: {
+          comments: CommentDto[];
+          activity: ActivityEventDto[];
+        };
+      };
+      expect(p2Payload.isError).toBe(false);
+      // c2 was created in P1 so P2-only token does not see c2 in comments either
+      expect(p2Payload.structuredContent.comments).toEqual([]);
+
+      const p2Del = p2Payload.structuredContent.activity.find(
+        (ev) => ev.type === "comment_deleted",
+      );
+      expect(p2Del).toBeDefined();
+      expect(p2Del?.changes.body).toEqual({ from: null, to: null });
+
+      const p2MentionUpdates = p2Payload.structuredContent.activity.filter(
+        (ev) => ev.type === "comment_updated" && "mentions" in ev.changes,
+      );
+      expect(p2MentionUpdates.length).toBe(2);
+      for (const ev of p2MentionUpdates) {
+        expect(ev.changes.mentions).toEqual({ from: [], to: [] });
+      }
+      const p2Serialized = JSON.stringify(p2Payload);
+      expect(p2Serialized).not.toContain("P1-SECRET-BODY-FOR-DELETE");
+      expect(p2Serialized).not.toContain("P1-SECRET-BODY-FOR-MENTION");
+      expect(p2Serialized).not.toContain(h.bob.id);
+
+      // Control: P1+P2 authorized token sees full unredacted prior P1 body and [bob.id] mentions
+      const bothGet = await callTool(h.app, bothToken, "get_task", {
+        taskId: task.id,
+        includeComments: true,
+        includeActivity: true,
+      });
+      expect(bothGet.status).toBe(200);
+      const bothPayload = bothGet.json?.result as {
+        isError: boolean;
+        structuredContent: {
+          comments: CommentDto[];
+          activity: ActivityEventDto[];
+        };
+      };
+      expect(bothPayload.isError).toBe(false);
+      expect(bothPayload.structuredContent.comments.map((c) => c.id)).toEqual([c2.id]);
+      const bothDel = bothPayload.structuredContent.activity.find(
+        (ev) => ev.type === "comment_deleted",
+      );
+      expect(bothDel?.changes.body).toEqual({ from: "P1-SECRET-BODY-FOR-DELETE", to: null });
+      const bothMentionUpdates = bothPayload.structuredContent.activity.filter(
+        (ev) => ev.type === "comment_updated" && "mentions" in ev.changes,
+      );
+      expect(bothMentionUpdates.length).toBe(2);
+      for (const ev of bothMentionUpdates) {
+        expect(ev.changes.mentions).toEqual({ from: [h.bob.id], to: [] });
+      }
+    } finally {
+      h.db.close();
+    }
+
+    // Part 2: Already-upgraded v19 DB where v19 misattributed source_project_id='p2' -> v20 repairs and redacts
+    const dir = mkdtempSync(join(tmpdir(), "kanset-mcp-b2b-v19-"));
+    tempDirs.push(dir);
+    const db = openDatabase(join(dir, "legacy-b2b.db"));
+    try {
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 19),
+      );
+      db.exec(`
+        INSERT INTO users (id, email, password_hash, display_name) VALUES
+          ('u-alice', 'alice@example.com', 'hash', 'Alice'),
+          ('u-bob', 'bob@example.com', 'hash', 'Bob');
+        INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('ws-1', 'Team', 'team', 'u-alice');
+        INSERT INTO workspace_members (workspace_id, user_id, role) VALUES
+          ('ws-1', 'u-alice', 'owner'),
+          ('ws-1', 'u-bob', 'member');
+        INSERT INTO projects (id, workspace_id, name, prefix) VALUES
+          ('p1', 'ws-1', 'Secret P1', 'SEC'),
+          ('p2', 'ws-1', 'Public P2', 'PUB');
+        INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) VALUES
+          ('t-b2b', 'ws-1', 'p2', 'PUB-9', 'Transferred v19', 'u-alice');
+        INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, source_project_id, created_at) VALUES
+          ('e-mv', 'ws-1', 'p2', 't-b2b', 't-b2b', 'u-alice', 'task_updated', '{"projectId":{"from":"p1","to":"p2"}}', NULL, '2026-01-01T10:01:00.000Z'),
+          ('e-del', 'ws-1', 'p2', 't-b2b', 't-b2b', 'u-alice', 'comment_deleted', '{"body":{"from":"V19-LEAKED-P1-BODY","to":null}}', 'p2', '2026-01-01T10:02:00.000Z'),
+          ('e-upd', 'ws-1', 'p2', 't-b2b', 't-b2b', 'u-alice', 'comment_updated', '{"mentions":{"from":["u-bob"],"to":[]}}', 'p2', '2026-01-01T10:03:00.000Z');
+      `);
+
+      // Upgrade v19 -> v20
+      expect(runMigrations(db, migrations).applied).toEqual([20]);
+
+      const app = createApp({
+        db,
+        now: () => new Date("2026-06-01T10:00:00.000Z"),
+        wallpapersDir: join(dir, "wallpapers"),
+        mcpConfig: { writeEnabled: false },
+      });
+      const p2Plain = `${MCP_TOKEN_PREFIX}b2b_v19_v20_p2`;
+      db.prepare(
+        "INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, project_ids) VALUES (?, ?, ?, ?, 'read', ?)",
+      ).run("tok-p2", "u-alice", "P2", hashToken(p2Plain), JSON.stringify(["p2"]));
+
+      const res = await callTool(app, p2Plain, "get_task", {
+        taskId: "t-b2b",
+        includeComments: true,
+        includeActivity: true,
+      });
+      expect(res.status).toBe(200);
+      const payload = res.json?.result as {
+        isError: boolean;
+        structuredContent: { activity: ActivityEventDto[] };
+      };
+      expect(payload.isError).toBe(false);
+      const delEv = payload.structuredContent.activity.find((e) => e.type === "comment_deleted");
+      const updEv = payload.structuredContent.activity.find((e) => e.type === "comment_updated");
+      expect(delEv?.changes.body).toEqual({ from: null, to: null });
+      expect(updEv?.changes.mentions).toEqual({ from: [], to: [] });
+      expect(JSON.stringify(payload)).not.toContain("V19-LEAKED-P1-BODY");
+      expect(JSON.stringify(payload)).not.toContain("u-bob");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("M1: live 2-client Hocuspocus WS edits after MCP writes atomically sync serverOrigin into yjs_documents and live docs so rebuildDocument/rebuildAll never send due emails", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "kanset-mcp-m1-ws-"));
+    tempDirs.push(dir);
+    const db = openDatabase(join(dir, "sync-m1.db"));
+    runMigrations(db);
+
+    let currentTime = new Date("2026-06-01T10:00:00.000Z");
+    const now = () => new Date(currentTime.getTime());
+
+    const sentEmails: NotificationEmailMessage[] = [];
+    const spyMailer: Mailer = {
+      enabled: true,
+      send: vi.fn(async (msg: NotificationEmailMessage) => {
+        sentEmails.push(msg);
+      }),
+    };
+
+    const registry = new ConnectionRegistry();
+    const materializer = new SyncMaterializer({ db, now });
+    const gateway = new SyncGateway({
+      db,
+      now,
+      registry,
+      debounce: 25,
+      materializer,
+    });
+    const app = createApp({
+      db,
+      now,
+      wallpapersDir: join(dir, "wallpapers"),
+      syncAccessRevoker: registry,
+      onTaskPlaceChanged: (documentName) => gateway.refreshTaskPlace(documentName),
+      mcpConfig: { writeEnabled: true },
+      mailer: spyMailer,
+    });
+
+    const server = createServer();
+    server.on("upgrade", (request, socket, head) => gateway.handleUpgrade(request, socket, head));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    const wsUrl = `ws://127.0.0.1:${port}/sync`;
+
+    const providers: HocuspocusProvider[] = [];
+    const sockets: HocuspocusProviderWebsocket[] = [];
+    const docs: Y.Doc[] = [];
+
+    const waitFor = async (predicate: () => boolean, timeoutMs = 4000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() > deadline) {
+          throw new Error("Timed out waiting for condition");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    };
+
+    const connectClient = async (token: string, documentName: string): Promise<Y.Doc> => {
+      const doc = new Y.Doc();
+      const socket = new HocuspocusProviderWebsocket({
+        url: wsUrl,
+        WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
+      });
+      const provider = new HocuspocusProvider({
+        websocketProvider: socket,
+        name: documentName,
+        document: doc,
+        token,
+      });
+      docs.push(doc);
+      sockets.push(socket);
+      providers.push(provider);
+      provider.attach();
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("WS sync timeout")), 5000);
+        const finish = (fn: () => void) => {
+          clearTimeout(timer);
+          fn();
+        };
+        if ((provider as unknown as { isSynced?: boolean }).isSynced === true) {
+          finish(resolve);
+          return;
+        }
+        (provider as unknown as { on(e: string, cb: () => void): void }).on("synced", () =>
+          finish(resolve),
+        );
+        (provider as unknown as { on(e: string, cb: () => void): void }).on(
+          "authenticationFailed",
+          () => finish(() => reject(new Error("WS auth failed"))),
+        );
+      });
+      return doc;
+    };
+
+    try {
+      const regWithToken = async (email: string, displayName: string) => {
+        const res = await app.request("/api/auth/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email, displayName, password: "Password123!" }),
+        });
+        expect(res.status).toBe(201);
+        const cookie = extractSessionCookie(res);
+        const body = (await res.json()) as { user: { id: string }; token: string };
+        return { id: body.user.id, cookie, token: body.token };
+      };
+
+      const alice = await regWithToken("alice-ws@example.com", "Alice");
+      const bob = await regWithToken("bob-ws@example.com", "Bob");
+      const carol = await regWithToken("carol-ws@example.com", "Carol");
+
+      const ws = (
+        await authedJson<{ workspace: WorkspaceDto }>(app, alice.cookie, "/api/workspaces", {
+          method: "POST",
+          body: { name: "Sync Team" },
+        })
+      ).body.workspace;
+
+      for (const userId of [bob.id, carol.id]) {
+        expect(
+          (
+            await authedJson(app, alice.cookie, `/api/workspaces/${ws.id}/members`, {
+              method: "POST",
+              body: { userId, role: "member" },
+            })
+          ).status,
+        ).toBe(201);
+      }
+
+      const project = (
+        await authedJson<{ project: ProjectDto }>(
+          app,
+          alice.cookie,
+          `/api/workspaces/${ws.id}/projects`,
+          { method: "POST", body: { name: "Live Board", prefix: "LIVE" } },
+        )
+      ).body.project;
+
+      const roles = (
+        await authedJson<{ roles: { id: string; preset: string | null }[] }>(
+          app,
+          alice.cookie,
+          `/api/projects/${project.id}/roles`,
+        )
+      ).body.roles;
+      const memberRole = roles.find((r) => r.preset === "member")!;
+      for (const userId of [bob.id, carol.id]) {
+        expect(
+          (
+            await authedJson(app, alice.cookie, `/api/projects/${project.id}/members`, {
+              method: "POST",
+              body: { userId, roleId: memberRole.id },
+            })
+          ).status,
+        ).toBe(201);
+      }
+
+      // Enable due-reminder email preferences for Alice, Bob, and Carol
+      for (const u of [alice, bob, carol]) {
+        expect(
+          (
+            await authedJson(app, u.cookie, "/api/me/notifications/preferences", {
+              method: "PATCH",
+              body: { emailDueReminder: true, inAppDueReminder: true, emailAssignment: false },
+            })
+          ).status,
+        ).toBe(200);
+      }
+
+      // Human creates a task with a future dueDate and Alice as initial assignee (user origin)
+      const task = (
+        await authedJson<{ task: TaskDto }>(
+          app,
+          alice.cookie,
+          `/api/projects/${project.id}/tasks`,
+          {
+            method: "POST",
+            body: {
+              title: "Initial title",
+              description: "Initial desc",
+              dueDate: "2026-06-20",
+              dueTime: "12:00",
+              assignees: [alice.id],
+            },
+          },
+        )
+      ).body.task;
+
+      const docName = `task:${task.id}`;
+
+      // Connect BOTH Hocuspocus WS clients BEFORE any MCP writes
+      const client1Doc = await connectClient(alice.token, docName);
+      const client2Doc = await connectClient(bob.token, docName);
+      expect(client1Doc.getMap("fields").get("title")).toBe("Initial title");
+      expect(client2Doc.getMap("fields").get("dueDate")).toBe("2026-06-20");
+
+      // Enable MCP write mode for Alice and issue an agent token scoped to project
+      await authedJson(app, alice.cookie, "/api/mcp/settings", {
+        method: "PATCH",
+        body: { writeEnabled: true },
+      });
+      const agentToken = (
+        await authedJson<CreateMcpTokenResponse>(app, alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "M1 Live WS Agent", scope: "agent", projectIds: [project.id] },
+        })
+      ).body.plaintext;
+
+      // MCP writes while BOTH WS clients already have the document open:
+      // 1) Moves dueDate to past/now (would fire due reminder if origin regresses to 'user'),
+      //    sets responsible=bob, assignees=[alice, bob, carol]
+      const mcpUpdate = await callTool(app, agentToken, "update_task", {
+        taskId: task.id,
+        dueDate: "2026-06-01",
+        dueTime: "09:00",
+        responsible: bob.id,
+        assignees: [alice.id, bob.id, carol.id],
+      });
+      expect(mcpUpdate.status).toBe(200);
+      expect((mcpUpdate.json?.result as { isError: boolean }).isError).toBe(false);
+
+      // 2) MCP adds a comment
+      const mcpComment = await callTool(app, agentToken, "add_comment", {
+        taskId: task.id,
+        body: "MCP live comment body",
+        mentions: [bob.id],
+      });
+      expect(mcpComment.status).toBe(200);
+      const commentPayload = mcpComment.json?.result as {
+        isError: boolean;
+        structuredContent: { comment: CommentDto };
+      };
+      expect(commentPayload.isError).toBe(false);
+      const mcpCommentId = commentPayload.structuredContent.comment.id;
+
+      // Client 1 edits ONLY title over live WebSocket (triggers SyncGateway.persistDocument)
+      client1Doc.transact(() => {
+        client1Doc.getMap("fields").set("title", "Client1 live title");
+      });
+
+      await waitFor(() => {
+        const row = db.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id) as {
+          title: string;
+        };
+        return row.title === "Client1 live title";
+      });
+
+      // Verify Client 2's live Yjs doc received BOTH Client 1's title AND MCP's dueDate + serverOrigin!
+      await waitFor(
+        () =>
+          client2Doc.getMap("fields").get("title") === "Client1 live title" &&
+          client2Doc.getMap("fields").get("dueDate") === "2026-06-01" &&
+          client2Doc.getMap("serverOrigin").get("dueEmailOrigin") === "mcp",
+      );
+
+      // Client 2 now edits ONLY description over live WebSocket (proves open doc & acceptedDocumentStates stayed in sync)
+      client2Doc.transact(() => {
+        client2Doc.getMap("fields").set("description", "Client2 live desc");
+      });
+
+      await waitFor(() => {
+        const row = db.prepare("SELECT description FROM tasks WHERE id = ?").get(task.id) as {
+          description: string;
+        };
+        return row.description === "Client2 live desc";
+      });
+
+      // 1) Inspect SQLite read model
+      const taskRow = db
+        .prepare(
+          "SELECT title, description, due_date, due_email_origin, due_email_origin_known, responsible_user_id, responsible_origin, responsible_origin_known FROM tasks WHERE id = ?",
+        )
+        .get(task.id) as {
+        title: string;
+        description: string;
+        due_date: string;
+        due_email_origin: string;
+        due_email_origin_known: number;
+        responsible_user_id: string;
+        responsible_origin: string;
+        responsible_origin_known: number;
+      };
+      expect(taskRow).toEqual({
+        title: "Client1 live title",
+        description: "Client2 live desc",
+        due_date: "2026-06-01",
+        due_email_origin: "mcp",
+        due_email_origin_known: 1,
+        responsible_user_id: bob.id,
+        responsible_origin: "mcp",
+        responsible_origin_known: 1,
+      });
+
+      const assigneeRows = db
+        .prepare(
+          "SELECT user_id, origin, origin_known FROM task_assignees WHERE task_id = ? ORDER BY user_id",
+        )
+        .all(task.id) as { user_id: string; origin: string; origin_known: number }[];
+      const assigneeByUser = Object.fromEntries(
+        assigneeRows.map((r) => [r.user_id, { origin: r.origin, known: r.origin_known }]),
+      );
+      expect(assigneeByUser[alice.id]).toEqual({ origin: "user", known: 1 });
+      expect(assigneeByUser[bob.id]).toEqual({ origin: "mcp", known: 1 });
+      expect(assigneeByUser[carol.id]).toEqual({ origin: "mcp", known: 1 });
+
+      const commentRow = db
+        .prepare(
+          "SELECT body, project_id, body_project_id, mentions_project_id FROM comments WHERE id = ?",
+        )
+        .get(mcpCommentId) as {
+        body: string;
+        project_id: string | null;
+        body_project_id: string | null;
+        mentions_project_id: string | null;
+      };
+      expect(commentRow).toEqual({
+        body: "MCP live comment body",
+        project_id: project.id,
+        body_project_id: project.id,
+        mentions_project_id: project.id,
+      });
+
+      // 2) Inspect decoded persisted Yjs snapshot in yjs_documents
+      const persisted = db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(docName) as { state: Uint8Array } | undefined;
+      expect(persisted).toBeDefined();
+      const decoded = new Y.Doc();
+      Y.applyUpdate(decoded, persisted!.state);
+      expect(decoded.getMap("fields").get("title")).toBe("Client1 live title");
+      expect(decoded.getMap("fields").get("description")).toBe("Client2 live desc");
+      expect(decoded.getMap("fields").get("dueDate")).toBe("2026-06-01");
+      expect(decoded.getMap("fields").get("responsible")).toBe(bob.id);
+      expect(decoded.getArray<string>("assignees").toArray().sort()).toEqual(
+        [alice.id, bob.id, carol.id].sort(),
+      );
+      const originMap = decoded.getMap("serverOrigin");
+      expect(originMap.get("dueEmailOrigin")).toBe("mcp");
+      expect(originMap.get("responsibleOrigin")).toBe("mcp");
+      expect(originMap.get("assigneeOrigins")).toEqual({
+        [alice.id]: "user",
+        [bob.id]: "mcp",
+        [carol.id]: "mcp",
+      });
+      expect(originMap.get("commentOrigins")).toEqual({
+        [mcpCommentId]: {
+          projectId: project.id,
+          bodyProjectId: project.id,
+          mentionsProjectId: project.id,
+        },
+      });
+      decoded.destroy();
+
+      // Disconnect live WS clients before running rebuilds
+      for (const provider of providers) {
+        provider.destroy();
+      }
+      providers.length = 0;
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      sockets.length = 0;
+
+      const notifSvc = new NotificationService({ db, now, mailer: spyMailer });
+
+      // 3) rebuildDocument -> preserves MCP origins and sends 0 due emails
+      const rebuiltOne = materializer.rebuildDocument(docName);
+      expect(rebuiltOne.applied).toBe(true);
+      expect(
+        db
+          .prepare(
+            "SELECT due_email_origin, due_email_origin_known, responsible_origin, responsible_origin_known FROM tasks WHERE id = ?",
+          )
+          .get(task.id),
+      ).toEqual({
+        due_email_origin: "mcp",
+        due_email_origin_known: 1,
+        responsible_origin: "mcp",
+        responsible_origin_known: 1,
+      });
+      notifSvc.runScheduledNotifications();
+      await notifSvc.flushPendingEmails();
+      expect(sentEmails).toHaveLength(0);
+
+      // 4) Full SQLite wipe of task rows + rebuildAll -> restores MCP origins & comment provenance and sends 0 due emails
+      db.prepare("DELETE FROM comments WHERE task_id = ?").run(task.id);
+      db.prepare("DELETE FROM task_assignees WHERE task_id = ?").run(task.id);
+      db.prepare("DELETE FROM tasks WHERE id = ?").run(task.id);
+
+      const rebuiltAll = materializer.rebuildAll();
+      expect(rebuiltAll.applied).toBeGreaterThanOrEqual(1);
+      expect(
+        db
+          .prepare(
+            "SELECT title, description, due_date, due_email_origin, due_email_origin_known, responsible_user_id, responsible_origin, responsible_origin_known FROM tasks WHERE id = ?",
+          )
+          .get(task.id),
+      ).toEqual({
+        title: "Client1 live title",
+        description: "Client2 live desc",
+        due_date: "2026-06-01",
+        due_email_origin: "mcp",
+        due_email_origin_known: 1,
+        responsible_user_id: bob.id,
+        responsible_origin: "mcp",
+        responsible_origin_known: 1,
+      });
+      const rebuiltComment = db
+        .prepare(
+          "SELECT project_id, body_project_id, mentions_project_id FROM comments WHERE id = ?",
+        )
+        .get(mcpCommentId);
+      expect(rebuiltComment).toEqual({
+        project_id: project.id,
+        body_project_id: project.id,
+        mentions_project_id: project.id,
+      });
+
+      currentTime = new Date("2026-06-01T10:05:00.000Z");
+      notifSvc.runScheduledNotifications();
+      await notifSvc.flushPendingEmails();
+      expect(sentEmails).toHaveLength(0);
+    } finally {
+      for (const provider of providers) {
+        try {
+          provider.destroy();
+        } catch {
+          // already closed
+        }
+      }
+      for (const socket of sockets) {
+        try {
+          socket.destroy();
+        } catch {
+          // already closed
+        }
+      }
+      for (const doc of docs) {
+        doc.destroy();
+      }
+      await gateway.destroy();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+      db.close();
     }
   });
 });

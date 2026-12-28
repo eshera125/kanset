@@ -53,14 +53,17 @@ encrypted on the client.
 - `RecurrenceRule`: task_id, rule, next_occurrence; occurrences spawn tasks.
 - `TaskTemplate`: workspace/project scoped defaults.
 - `Comment`: task_id, project_id (originating project at creation; `NULL` when unproven on
-  legacy transferred tasks), content_project_id (project of last body edit; `NULL` when
-  unproven), author_id, body, mentions, created_at, edited_at.
+  legacy transferred tasks), body_project_id (project of last body edit; `NULL` when
+  unproven), mentions_project_id (project of last mentions edit; `NULL` when unproven),
+  content_project_id (legacy aligned provenance column), author_id, body, mentions,
+  created_at, edited_at.
 - `Attachment`: task/comment id, name, mime, size, sha256, storage key, encrypted flag.
 - `ActivityEvent`: task/project id, actor, field changes (including prior/deleted custom
   field values on transfer rules), source (`user` | `mcp`), operation_id, mcp_token_id,
-  source_project_id (originating project of the prior comment version on `comment_updated`/
-  `comment_deleted`, `NULL` when unproven), timestamp; powers history, MCP write correlation,
-  redaction, and undo.
+  body_source_project_id / mentions_source_project_id (independent originating projects of
+  prior comment body and mentions on `comment_updated`/`comment_deleted`, `NULL` when
+  unproven), source_project_id (legacy aligned source column), timestamp; powers history,
+  MCP write correlation, redaction, and undo.
 - `Place`: workspace_id, name, address, lat, lon, created_by.
 - `Reminder`: task_id, user_id, offset/at, dismissed_at (personal per user).
 - `Notification`: user_id, kind, task/comment reference, read_at (personal).

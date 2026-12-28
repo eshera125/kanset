@@ -1703,4 +1703,276 @@ export const migrations: readonly Migration[] = [
         );
     `,
   },
+  {
+    version: 20,
+    name: "mcp_comment_field_origin_hardening",
+    sql: `
+      ALTER TABLE comments
+        ADD COLUMN body_project_id TEXT REFERENCES projects (id) ON DELETE SET NULL;
+
+      ALTER TABLE comments
+        ADD COLUMN mentions_project_id TEXT REFERENCES projects (id) ON DELETE SET NULL;
+
+      CREATE INDEX idx_comments_field_projects
+        ON comments (task_id, project_id, body_project_id, mentions_project_id);
+
+      ALTER TABLE activity_events
+        ADD COLUMN body_source_project_id TEXT REFERENCES projects (id) ON DELETE SET NULL;
+
+      ALTER TABLE activity_events
+        ADD COLUMN mentions_source_project_id TEXT REFERENCES projects (id) ON DELETE SET NULL;
+
+      CREATE INDEX idx_activity_events_field_sources
+        ON activity_events (task_ref_id, body_source_project_id, mentions_source_project_id);
+
+      -- For tasks that have never moved across projects, all comment fields reliably belong
+      -- to the task's single project.
+      UPDATE comments
+      SET project_id = COALESCE(
+            project_id,
+            (SELECT t.project_id FROM tasks t WHERE t.id = comments.task_id)
+          ),
+          body_project_id = COALESCE(
+            project_id,
+            (SELECT t.project_id FROM tasks t WHERE t.id = comments.task_id)
+          ),
+          mentions_project_id = COALESCE(
+            project_id,
+            (SELECT t.project_id FROM tasks t WHERE t.id = comments.task_id)
+          ),
+          content_project_id = COALESCE(
+            project_id,
+            (SELECT t.project_id FROM tasks t WHERE t.id = comments.task_id)
+          )
+      WHERE NOT EXISTS (
+        SELECT 1 FROM activity_events ae
+        WHERE ae.task_ref_id = comments.task_id
+          AND (
+            ae.project_id != (SELECT t.project_id FROM tasks t WHERE t.id = comments.task_id)
+            OR (
+              json_valid(ae.changes) = 1
+              AND json_extract(ae.changes, '$.projectId') IS NOT NULL
+            )
+          )
+      ) AND NOT EXISTS (
+        SELECT 1 FROM automation_runs ar
+        WHERE ar.task_id = comments.task_id
+          AND ar.rule_kind = 'transfer_rule'
+          AND ar.status = 'applied'
+      );
+
+      -- For tasks with transfer or multi-project history, discard v19's single content_project_id
+      -- so body and mentions provenance are reconstructed independently without cross-contamination.
+      UPDATE comments
+      SET body_project_id = NULL,
+          mentions_project_id = NULL,
+          content_project_id = NULL
+      WHERE EXISTS (
+        SELECT 1 FROM activity_events ae
+        WHERE ae.task_ref_id = comments.task_id
+          AND (
+            ae.project_id != (SELECT t.project_id FROM tasks t WHERE t.id = comments.task_id)
+            OR (
+              json_valid(ae.changes) = 1
+              AND json_extract(ae.changes, '$.projectId') IS NOT NULL
+            )
+          )
+      ) OR EXISTS (
+        SELECT 1 FROM automation_runs ar
+        WHERE ar.task_id = comments.task_id
+          AND ar.rule_kind = 'transfer_rule'
+          AND ar.status = 'applied'
+      );
+
+      -- Unedited comments on transferred tasks inherit their proven creation project (or NULL).
+      UPDATE comments
+      SET body_project_id = project_id,
+          mentions_project_id = project_id
+      WHERE edited_at IS NULL
+        AND body_project_id IS NULL
+        AND mentions_project_id IS NULL;
+
+      -- Edited comments on transferred tasks: reconstruct body_project_id ONLY from events that
+      -- actually wrote $.body (first the edit at edited_at, otherwise uniquely provable prior
+      -- body-writing events when edited_at was a mentions-only edit).
+      UPDATE comments
+      SET body_project_id = (
+        SELECT CASE
+          WHEN COUNT(DISTINCT ae.project_id) = 1 THEN MIN(ae.project_id)
+          ELSE NULL
+        END
+        FROM activity_events ae
+        WHERE ae.task_ref_id = comments.task_id
+          AND ae.type = 'comment_updated'
+          AND ae.actor_id = comments.author_id
+          AND ae.created_at = comments.edited_at
+          AND json_valid(ae.changes) = 1
+          AND json_extract(ae.changes, '$.body') IS NOT NULL
+          AND json_extract(ae.changes, '$.body.to') = comments.body
+      )
+      WHERE edited_at IS NOT NULL
+        AND body_project_id IS NULL;
+
+      UPDATE comments
+      SET body_project_id = (
+        SELECT CASE
+          WHEN COUNT(DISTINCT ae.project_id) = 1
+            AND SUM(
+              CASE
+                WHEN ae.actor_id = comments.author_id THEN 1
+                ELSE 0
+              END
+            ) >= 1
+            THEN MIN(ae.project_id)
+          ELSE NULL
+        END
+        FROM activity_events ae
+        WHERE ae.task_ref_id = comments.task_id
+          AND ae.type IN ('comment_created', 'comment_updated')
+          AND ae.created_at >= comments.created_at
+          AND ae.created_at <= comments.edited_at
+          AND json_valid(ae.changes) = 1
+          AND json_extract(ae.changes, '$.body') IS NOT NULL
+          AND json_extract(ae.changes, '$.body.to') = comments.body
+      )
+      WHERE edited_at IS NOT NULL
+        AND body_project_id IS NULL
+        AND EXISTS (
+          SELECT 1 FROM activity_events ev
+          WHERE ev.task_ref_id = comments.task_id
+            AND ev.type = 'comment_updated'
+            AND ev.actor_id = comments.author_id
+            AND ev.created_at = comments.edited_at
+            AND json_valid(ev.changes) = 1
+            AND json_extract(ev.changes, '$.body') IS NULL
+        );
+
+      -- Edited comments on transferred tasks: reconstruct mentions_project_id ONLY from events that
+      -- actually wrote $.mentions (first the edit at edited_at, otherwise uniquely provable prior
+      -- mentions-writing events when edited_at was a body-only edit).
+      UPDATE comments
+      SET mentions_project_id = (
+        SELECT CASE
+          WHEN COUNT(DISTINCT ae.project_id) = 1 THEN MIN(ae.project_id)
+          ELSE NULL
+        END
+        FROM activity_events ae
+        WHERE ae.task_ref_id = comments.task_id
+          AND ae.type = 'comment_updated'
+          AND ae.actor_id = comments.author_id
+          AND ae.created_at = comments.edited_at
+          AND json_valid(ae.changes) = 1
+          AND json_extract(ae.changes, '$.mentions') IS NOT NULL
+          AND json_valid(comments.mentions) = 1
+          AND json(json_extract(ae.changes, '$.mentions.to')) = json(comments.mentions)
+      )
+      WHERE edited_at IS NOT NULL
+        AND mentions_project_id IS NULL;
+
+      UPDATE comments
+      SET mentions_project_id = (
+        SELECT CASE
+          WHEN COUNT(DISTINCT ae.project_id) = 1
+            AND SUM(
+              CASE
+                WHEN ae.actor_id = comments.author_id THEN 1
+                ELSE 0
+              END
+            ) >= 1
+            THEN MIN(ae.project_id)
+          ELSE NULL
+        END
+        FROM activity_events ae
+        WHERE ae.task_ref_id = comments.task_id
+          AND ae.type IN ('comment_created', 'comment_updated')
+          AND ae.created_at >= comments.created_at
+          AND ae.created_at <= comments.edited_at
+          AND json_valid(ae.changes) = 1
+          AND json_extract(ae.changes, '$.mentions') IS NOT NULL
+          AND json_valid(comments.mentions) = 1
+          AND json(json_extract(ae.changes, '$.mentions.to')) = json(comments.mentions)
+      )
+      WHERE edited_at IS NOT NULL
+        AND mentions_project_id IS NULL
+        AND EXISTS (
+          SELECT 1 FROM activity_events ev
+          WHERE ev.task_ref_id = comments.task_id
+            AND ev.type = 'comment_updated'
+            AND ev.actor_id = comments.author_id
+            AND ev.created_at = comments.edited_at
+            AND json_valid(ev.changes) = 1
+            AND json_extract(ev.changes, '$.mentions') IS NULL
+        );
+
+      -- Keep legacy content_project_id aligned only when both fields share a proven project.
+      UPDATE comments
+      SET content_project_id = CASE
+        WHEN body_project_id IS NOT NULL AND body_project_id = mentions_project_id
+          THEN body_project_id
+        ELSE NULL
+      END
+      WHERE content_project_id IS NULL;
+
+      -- Creation events always originate in their own project for both body and mentions.
+      UPDATE activity_events
+      SET body_source_project_id = project_id,
+          mentions_source_project_id = project_id,
+          source_project_id = project_id
+      WHERE type = 'comment_created';
+
+      -- For comment_updated / comment_deleted on tasks that never moved across projects,
+      -- both prior body and prior mentions reliably originated in the same project.
+      UPDATE activity_events
+      SET body_source_project_id = project_id,
+          mentions_source_project_id = project_id,
+          source_project_id = project_id
+      WHERE type IN ('comment_updated', 'comment_deleted')
+        AND task_ref_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM activity_events other
+          WHERE other.task_ref_id = activity_events.task_ref_id
+            AND (
+              other.project_id != activity_events.project_id
+              OR (
+                json_valid(other.changes) = 1
+                AND json_extract(other.changes, '$.projectId') IS NOT NULL
+              )
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM automation_runs ar
+          WHERE ar.task_id = activity_events.task_ref_id
+            AND ar.rule_kind = 'transfer_rule'
+            AND ar.status = 'applied'
+        );
+
+      -- For transferred tasks, clear legacy v19 single source_project_id on comment_updated /
+      -- comment_deleted so unproven prior body/mentions values fail closed in MCP.
+      UPDATE activity_events
+      SET source_project_id = NULL,
+          body_source_project_id = NULL,
+          mentions_source_project_id = NULL
+      WHERE type IN ('comment_updated', 'comment_deleted')
+        AND task_ref_id IS NOT NULL
+        AND (
+          EXISTS (
+            SELECT 1 FROM activity_events other
+            WHERE other.task_ref_id = activity_events.task_ref_id
+              AND (
+                other.project_id != activity_events.project_id
+                OR (
+                  json_valid(other.changes) = 1
+                  AND json_extract(other.changes, '$.projectId') IS NOT NULL
+                )
+              )
+          )
+          OR EXISTS (
+            SELECT 1 FROM automation_runs ar
+            WHERE ar.task_id = activity_events.task_ref_id
+              AND ar.rule_kind = 'transfer_rule'
+              AND ar.status = 'applied'
+          )
+        );
+    `,
+  },
 ];

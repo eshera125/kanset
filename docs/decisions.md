@@ -1318,7 +1318,7 @@ e2ee_document_limit_reached` for new-document updates); uncompacted updates per 
 
 ## D45: Phase 3.2 — Remote HTTP MCP server, scoped tokens, opt-in writes, audit and rate limiting
 
-- **Schema (migrations v17, v18 & v19, forward-only)**:
+- **Schema (migrations v17, v18, v19 & v20, forward-only)**:
   - `mcp_user_settings` (`user_id` PK FK users `ON DELETE CASCADE`, `write_enabled` 0/1
     default `0`, `updated_at`). Stores per-user opt-in for MCP write mode.
   - `mcp_tokens` (`id` PK, `user_id` FK users `ON DELETE CASCADE`, `label` <=120 chars,
@@ -1336,20 +1336,24 @@ e2ee_document_limit_reached` for new-document updates); uncompacted updates per 
     (v18), sanitized `metadata` JSON default `{}`, `created_at`; indexes on
     `(user_id, created_at DESC, id DESC)`, `(token_id, created_at DESC, id DESC)`,
     `(created_at DESC)`, and `(operation_id)`).
-  - Origin & history attribution columns (v18 & v19):
+  - Origin & history attribution columns (v18, v19 & v20):
     - `tasks.due_email_origin` / `tasks.due_email_origin_known` (`0 | 1`),
       `tasks.responsible_origin` / `tasks.responsible_origin_known` (`0 | 1`), and
       `task_assignees.origin` / `task_assignees.origin_known` (`0 | 1`).
-    - `activity_events.{source, operation_id, mcp_token_id, source_project_id}` (where
-      `source_project_id` records the originating project of the prior comment version on
-      `comment_updated`/`comment_deleted`).
-    - `comments.{project_id, content_project_id}` (creation project and last-content-edit
-      project). Migration v19 repairs transferred tasks from both `v16 -> v19` and already-
-      upgraded `v18 -> v19` databases: it discards v18's blind backfill for any task with
-      transfer or multi-project history and reconstructs `comments.project_id` /
-      `comments.content_project_id` ONLY when uniquely provable from `comment_created` /
-      `comment_updated` events; otherwise it sets them to `NULL` (unknown origin) so MCP
-      excludes unproven comments fail-closed.
+    - `activity_events.{source, operation_id, mcp_token_id, source_project_id,
+body_source_project_id, mentions_source_project_id}` (where v20 tracks prior-version
+      origin independently for `body` and `mentions` on `comment_updated`/`comment_deleted`
+      without ever falling back to the creation project when unknown).
+    - `comments.{project_id, content_project_id, body_project_id, mentions_project_id}`
+      (creation project plus independent last-body-edit and last-mentions-edit provenance).
+      Migration v20 repairs both `v16 -> v20` and already-upgraded `v19 -> v20` databases:
+      for tasks with transfer or multi-project history it discards v19's single
+      `content_project_id` and `source_project_id`, reconstructs `body_project_id` and
+      `mentions_project_id` independently ONLY from events that actually wrote `$.body` /
+      `$.mentions` within `[comments.created_at, comments.edited_at]` (leaving unproven fields
+      `NULL`), and clears `activity_events.{source_project_id, body_source_project_id,
+mentions_source_project_id}` to `NULL` on transferred-task `comment_updated` /
+      `comment_deleted` rows so MCP fails closed.
 - **Token management & settings REST API** (strictly session-cookie authenticated via
   `requireCookieUser`; Bearer tokens — both session and MCP — are rejected with `401` on all
   `/api/mcp/*` management routes, never falling back to `Authorization`, and responses send
@@ -1426,10 +1430,16 @@ effectiveWriteEnabled, updatedAt } }`.
     `task_assignees.origin`, suppressing due-reminder emails for MCP-driven tasks/assignees AND
     for tasks with unknown origin (such as legacy Yjs snapshots rebuilt from scratch).
   - `SyncMaterializer` persists server-managed origin metadata (`dueEmailOrigin`,
-    `responsibleOrigin`, `assigneeOrigins`, `commentOrigins`) inside a client-immutable
-    `serverOrigin` Y.Map on `task:<id>` snapshots, preserving origins across live WS sync,
-    `rebuildDocument`, and full wipe + `rebuildAll` (and failing closed to `*_origin_known = 0`
-    / `comments.project_id = NULL` for legacy snapshots lacking `serverOrigin`).
+    `responsibleOrigin`, `assigneeOrigins`, `commentOrigins` with `{ projectId, bodyProjectId,
+mentionsProjectId }`) inside a client-immutable `serverOrigin` Y.Map on `task:<id>`
+    snapshots, preserving origins across live WS sync, `rebuildDocument`, and full wipe +
+    `rebuildAll` (failing closed to `*_origin_known = 0` / `NULL` comment provenance for
+    legacy snapshots lacking those fields). In `SyncGateway.persistDocument`, right after
+    `applyDocument` inside the same `saveWithCallback` SQLite transaction,
+    `syncTaskServerOriginFromReadModel` synchronizes `serverOrigin` from SQLite into the
+    merged Y.Doc before writing `yjs_documents` and pushes the resulting diff back to the open
+    Hocuspocus `document` and `acceptedDocumentStates`, so concurrent live WS edits across
+    multiple open clients never overwrite MCP origins with stale pre-MCP `serverOrigin` state.
 - **ACL, automation scope, transferred-task history, and personal E2EE isolation**:
   - User workspace/project roles and `own_only` rules are evaluated dynamically on every tool
     call; foreign or `own_only`-hidden entities return `*_not_found` (anti-enumeration), while
@@ -1443,15 +1453,21 @@ effectiveWriteEnabled, updatedAt } }`.
     runs/history. When a transfer rule drops source-only custom field values, `AutomationEngine`
     records their previous values in `changes.fieldValues.from` (with `null` in `to`) so
     authorized users can restore them from history.
-  - **Transferred-task history & comments**: `get_task` filters `comments` against both
-    `comments.project_id` and `comments.content_project_id` (excluding any comment whose origin
-    is `NULL`/unknown or outside current user ACL / token scope), filters `activity` to
-    authorized projects, redacts prior-project source values on cross-project transfers
-    (`projectId.from`, `humanId.from`, `status.from`, `parentId.from`, `description.from`,
-    `title.from`, `fieldValues.from`, `null` tombstones in `fieldValues.to`, `assignees.from`,
-    `tags.from`, prior `automation.to.ruleId`), and redacts `changes.body.from` /
-    `changes.mentions.from` on `comment_updated`/`comment_deleted` whenever
-    `activity_events.source_project_id` is `NULL` or inaccessible.
+  - **Transferred-task history & comments**: `TaskService` and `SyncMaterializer` update
+    `comments.body_project_id` ONLY when `body` actually changes and
+    `comments.mentions_project_id` ONLY when `mentions` actually changes, and record prior
+    `body_source_project_id` / `mentions_source_project_id` independently on `comment_updated`
+    / `comment_deleted` (never falling back to `comments.project_id` when unknown). `get_task`
+    filters `comments` against all three columns (`project_id`, `body_project_id`,
+    `mentions_project_id`, excluding any comment with a `NULL` or inaccessible project),
+    filters `activity` to authorized projects, redacts prior-project source values on
+    cross-project transfers (`projectId.from`, `humanId.from`, `status.from`, `parentId.from`,
+    `description.from`, `title.from`, `fieldValues.from`, `null` tombstones in
+    `fieldValues.to`, `assignees.from`, `tags.from`, prior `automation.to.ruleId`), and
+    independently redacts `changes.body.from` (against `body_source_project_id`) and
+    `changes.mentions.from` (against `mentions_source_project_id`) on `comment_updated` /
+    `comment_deleted` whenever the corresponding field source project is `NULL` or
+    inaccessible.
   - **Personal E2EE & audit hygiene**: personal workspaces (`kind='personal'`) are excluded
     from `list_workspaces`, rejected with `workspace_not_team` for owners and
     `workspace_not_found` for other users/admins, and never accessed or written by MCP.
