@@ -2,6 +2,26 @@ export const APP_NAME = "KanSet";
 export const APP_VERSION = "0.0.0";
 export const APP_TAGLINE = "Local-first team task management";
 
+export type {
+  PersonalE2eeReseedBundle,
+  TeamReseedAuditListResponse,
+  TeamReseedAuditRecord,
+  TeamReseedDocument,
+  TeamReseedRequest,
+  TeamReseedResponse,
+} from "./reseed";
+export {
+  RESEED_IDEMPOTENCY_KEY_MAX_LENGTH,
+  RESEED_MAX_DOCUMENT_BYTES,
+  RESEED_MAX_DOCUMENTS,
+  RESEED_MAX_TOTAL_BYTES,
+  RESEED_REASON_MAX_LENGTH,
+  validateTeamReseedAuditListResponse,
+  validateTeamReseedAuditRecord,
+  validateTeamReseedRequest,
+  validateTeamReseedResponse,
+} from "./reseed";
+
 export type WorkspaceKind = "personal" | "team";
 export type WorkspaceRole = "owner" | "admin" | "member";
 export type TaskPriority = "none" | "low" | "medium" | "high" | "urgent";

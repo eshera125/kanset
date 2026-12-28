@@ -4742,8 +4742,8 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
           ('e-upd', 'ws-1', 'p2', 't-b2b', 't-b2b', 'u-alice', 'comment_updated', '{"mentions":{"from":["u-bob"],"to":[]}}', 'p2', '2026-01-01T10:03:00.000Z');
       `);
 
-      // Upgrade v19 -> v21
-      expect(runMigrations(db, migrations).applied).toEqual([20, 21, 22, 23, 24]);
+      // Upgrade v19 -> latest
+      expect(runMigrations(db, migrations).applied).toEqual([20, 21, 22, 23, 24, 25]);
 
       const app = createApp({
         db,
@@ -5768,14 +5768,14 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
           "INSERT INTO yjs_documents (document_name, state, version, checksum, updated_at) VALUES (?, ?, 1, ?, '2026-01-01T10:05:30.000Z')",
         ).run("task:t-m", snapshot, syncStateChecksum(snapshot));
 
-        // Upgrade to latest (v21)
+        // Upgrade to latest
         const applied = runMigrations(db, migrations).applied;
         if (scenario === "v16") {
-          expect(applied).toEqual([17, 18, 19, 20, 21, 22, 23, 24]);
+          expect(applied).toEqual([17, 18, 19, 20, 21, 22, 23, 24, 25]);
         } else if (scenario === "v19") {
-          expect(applied).toEqual([20, 21, 22, 23, 24]);
+          expect(applied).toEqual([20, 21, 22, 23, 24, 25]);
         } else {
-          expect(applied).toEqual([21, 22, 23, 24]);
+          expect(applied).toEqual([21, 22, 23, 24, 25]);
         }
 
         // Minor R1: in-place rebuildDocument (without deleting rows) must preserve c-p2-ctrl

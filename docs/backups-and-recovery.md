@@ -40,8 +40,24 @@ destroy the current state.
 
 If backups are older than the latest offline edits, a client that still holds a full
 local copy of a team workspace can upload its documents as a fresh server state. This is
-an explicit, audited admin action. Personal E2EE content can only be restored from an
-unlocked device or an encrypted backup.
+an explicit, audited owner action. On an unlocked client, collect the workspace and its
+locally available project, task, note and view documents, then submit them to
+`POST /api/workspaces/:workspaceId/reseed` with `confirm: true`, a reason and a unique
+idempotency key. Only the owner of a team workspace may perform this operation. The
+server checks ownership and references, replaces submitted document states rather than
+merging them, strips untrusted task `serverOrigin` provenance, and revokes active sync
+connections after commit. Retry the identical request with the same key; reusing the
+key for different data is rejected. Review completed operations with
+`GET /api/workspaces/:workspaceId/reseed/audit`.
+
+Personal E2EE content requires an unlocked device or an encrypted backup and uses only
+the existing E2EE key and ciphertext relay routes, never the team re-seed endpoint.
+Restore the wrapped key, then encrypted updates and snapshots; no plaintext is sent.
+An existing key is rejected unless explicitly allowed. A snapshot needs at least one
+update to create its relay document. Sequence numbers are server-specific, so the
+client retains uploaded updates by setting the restored snapshot's covered sequence to
+zero; an existing newer snapshot can cause the relay to reject this operation. Relay
+uploads are not atomic and failures may require manual recovery.
 
 ## Not in v1
 

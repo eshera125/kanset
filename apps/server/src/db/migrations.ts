@@ -2330,4 +2330,25 @@ export const migrations: readonly Migration[] = [
       ALTER TABLE backup_job ADD COLUMN lease_expires_at TEXT;
     `,
   },
+  {
+    version: 25,
+    name: "reseed_operations",
+    sql: `
+      CREATE TABLE reseed_operations (
+        operation_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        actor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+        idempotency_key TEXT NOT NULL,
+        request_digest TEXT NOT NULL CHECK(length(request_digest) = 64),
+        reason TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK(outcome IN ('completed')),
+        document_count INTEGER NOT NULL CHECK(document_count >= 1),
+        created_at TEXT NOT NULL,
+        completed_at TEXT NOT NULL,
+        UNIQUE(workspace_id, idempotency_key)
+      );
+      CREATE INDEX idx_reseed_operations_workspace_created
+        ON reseed_operations (workspace_id, created_at DESC, operation_id DESC);
+    `,
+  },
 ];
