@@ -110,6 +110,8 @@ export interface ApplyDocumentOptions {
   readonly skipNotifications?: boolean;
   readonly skipNoteLinks?: boolean;
   readonly noteActorId?: string;
+  readonly untrustedReseed?: boolean;
+  readonly expectedWorkspaceId?: string;
 }
 
 export interface MaterializeDocumentResult {
@@ -1304,6 +1306,100 @@ export const isTaskImmutableFieldsTransitionAllowed = (
     return false;
   }
   return true;
+};
+
+const TASK_MAP_KEYS = new Set(["fields", "fieldValues"]);
+const TASK_ARRAY_KEYS = new Set(["assignees", "tagIds", "tags", "checklists", "comments"]);
+
+const clonePlainValue = (value: unknown): unknown => {
+  if (value instanceof Uint8Array) {
+    return new Uint8Array(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map(clonePlainValue);
+  }
+  if (isRecord(value)) {
+    const result: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      result[k] = clonePlainValue(v);
+    }
+    return result;
+  }
+  return value;
+};
+
+const cloneYValue = (value: unknown): unknown => {
+  if (value instanceof Y.Map) {
+    const copy = new Y.Map<unknown>();
+    for (const [k, v] of value.entries()) {
+      copy.set(k, cloneYValue(v));
+    }
+    return copy;
+  }
+  if (value instanceof Y.Array) {
+    const copy = new Y.Array<unknown>();
+    copy.push(value.toArray().map(cloneYValue));
+    return copy;
+  }
+  if (value instanceof Y.Text) {
+    const copy = new Y.Text();
+    copy.applyDelta(value.toDelta());
+    return copy;
+  }
+  return clonePlainValue(value);
+};
+
+export interface StripServerOriginResult {
+  readonly doc: Y.Doc;
+  readonly stripped: boolean;
+  readonly ownsDoc: boolean;
+}
+
+/**
+ * Clones a task Y.Doc without its top-level `serverOrigin` map so untrusted
+ * snapshots cannot smuggle forged provenance.
+ */
+export const stripTaskServerOrigin = (source: Y.Doc): StripServerOriginResult => {
+  if (!source.share.has("serverOrigin")) {
+    return { doc: source, stripped: false, ownsDoc: false };
+  }
+  const clean = new Y.Doc();
+  clean.transact(() => {
+    for (const key of source.share.keys()) {
+      if (key === "serverOrigin") {
+        continue;
+      }
+      if (TASK_MAP_KEYS.has(key)) {
+        const srcMap = sharedMap(source, key);
+        if (srcMap) {
+          const destMap = clean.getMap(key);
+          for (const [k, v] of srcMap.entries()) {
+            destMap.set(k, cloneYValue(v));
+          }
+        }
+        continue;
+      }
+      if (TASK_ARRAY_KEYS.has(key)) {
+        const srcArray = sharedArray(source, key);
+        if (srcArray) {
+          clean.getArray(key).push(srcArray.toArray().map(cloneYValue));
+        }
+        continue;
+      }
+      const rawType = source.share.get(key);
+      if (rawType instanceof Y.Map) {
+        const destMap = clean.getMap(key);
+        for (const [k, v] of rawType.entries()) {
+          destMap.set(k, cloneYValue(v));
+        }
+      } else if (rawType instanceof Y.Array) {
+        clean.getArray(key).push(rawType.toArray().map(cloneYValue));
+      } else if (rawType instanceof Y.Text) {
+        clean.getText(key).applyDelta(rawType.toDelta());
+      }
+    }
+  }, "reseed_strip_origin");
+  return { doc: clean, stripped: true, ownsDoc: true };
 };
 
 const readConsistentImmutableString = (
@@ -3649,29 +3745,33 @@ export class SyncMaterializer {
       noteArchived?: string;
     } = {};
     const automationState = { applied: false };
+    const effectiveOptions =
+      options?.untrustedReseed === true
+        ? { ...options, skipAutomations: true, skipNotifications: true }
+        : options;
     let reason: string | null = null;
     switch (parsed.kind) {
       case "workspace":
-        reason = this.applyWorkspace(parsed.id, document);
+        reason = this.applyWorkspace(parsed.id, document, effectiveOptions);
         break;
       case "project":
-        reason = this.applyProject(parsed.id, document, timestamp, options, revocations);
+        reason = this.applyProject(parsed.id, document, timestamp, effectiveOptions, revocations);
         break;
       case "task":
         reason = this.applyTask(
           parsed.id,
           document,
           timestamp,
-          options,
+          effectiveOptions,
           revocations,
           automationState,
         );
         break;
       case "view":
-        reason = this.applyView(parsed.id, document, timestamp);
+        reason = this.applyView(parsed.id, document, timestamp, effectiveOptions);
         break;
       case "note":
-        reason = this.applyNote(parsed.id, document, timestamp, options, revocations);
+        reason = this.applyNote(parsed.id, document, timestamp, effectiveOptions, revocations);
         break;
     }
     if (reason !== null) {
@@ -3910,7 +4010,14 @@ export class SyncMaterializer {
     return { ok: true, document };
   }
 
-  private applyWorkspace(workspaceId: string, doc: Y.Doc): string | null {
+  private applyWorkspace(
+    workspaceId: string,
+    doc: Y.Doc,
+    options?: ApplyDocumentOptions,
+  ): string | null {
+    if (options?.expectedWorkspaceId !== undefined && workspaceId !== options.expectedWorkspaceId) {
+      return "workspace_mismatch";
+    }
     const row = this.getWorkspace(workspaceId);
     if (!row) {
       return "missing_entity";
@@ -3977,7 +4084,18 @@ export class SyncMaterializer {
     let project = this.getProject(projectId);
     const wasArchived = project ? project.archived_at !== null : false;
     if (!project) {
-      const workspaceId = nonEmptyString(pick(meta, "workspaceId", "workspace_id"));
+      const declaredWorkspace = readConsistentImmutableString(meta, "workspaceId", "workspace_id");
+      if (!declaredWorkspace.ok) {
+        return "invalid_data";
+      }
+      if (
+        options?.expectedWorkspaceId !== undefined &&
+        declaredWorkspace.value !== undefined &&
+        declaredWorkspace.value !== options.expectedWorkspaceId
+      ) {
+        return "workspace_mismatch";
+      }
+      const workspaceId = declaredWorkspace.value ?? options?.expectedWorkspaceId;
       if (!workspaceId) {
         return "missing_entity";
       }
@@ -4035,6 +4153,26 @@ export class SyncMaterializer {
         return "missing_entity";
       }
     } else {
+      if (
+        options?.expectedWorkspaceId !== undefined &&
+        project.workspace_id !== options.expectedWorkspaceId
+      ) {
+        return "workspace_mismatch";
+      }
+      if (options?.expectedWorkspaceId !== undefined || options?.untrustedReseed === true) {
+        const declaredWorkspace = readConsistentImmutableString(
+          meta,
+          "workspaceId",
+          "workspace_id",
+        );
+        if (
+          !declaredWorkspace.ok ||
+          (declaredWorkspace.value !== undefined &&
+            declaredWorkspace.value !== project.workspace_id)
+        ) {
+          return "workspace_mismatch";
+        }
+      }
       const workspace = this.getWorkspace(project.workspace_id);
       if (!workspace) {
         return "missing_entity";
@@ -4608,6 +4746,12 @@ export class SyncMaterializer {
       ) {
         return "invalid_data";
       }
+      if (
+        options?.expectedWorkspaceId !== undefined &&
+        project.workspace_id !== options.expectedWorkspaceId
+      ) {
+        return "workspace_mismatch";
+      }
       const workspace = this.getWorkspace(project.workspace_id);
       if (!workspace) {
         return "missing_entity";
@@ -4678,15 +4822,19 @@ export class SyncMaterializer {
       const longitude = coordinateResult.ok ? coordinateResult.value.longitude : null;
       const createdAt = timestampValue(pick(fields, "createdAt", "created_at")) ?? timestamp;
       const isRebuild = options?.skipAutomations === true;
-      const serverOrigin = readTaskServerOrigin(doc);
+      const isUntrustedReseed = options?.untrustedReseed === true;
+      const serverOrigin = isUntrustedReseed ? null : readTaskServerOrigin(doc);
       const trustedOrigin =
+        serverOrigin !== null &&
         serverOrigin.notificationOriginsVersion === NOTIFICATION_ORIGINS_SNAPSHOT_VERSION;
-      const dueOrigin =
-        isRebuild && trustedOrigin
+      const dueOrigin = isUntrustedReseed
+        ? { origin: "user" as const, known: 0 }
+        : isRebuild && trustedOrigin
           ? toDbOrigin(serverOrigin.dueEmailOrigin)
           : { origin: "user" as const, known: isRebuild ? 0 : 1 };
-      const responsibleOrigin =
-        isRebuild && trustedOrigin
+      const responsibleOrigin = isUntrustedReseed
+        ? { origin: "user" as const, known: 0 }
+        : isRebuild && trustedOrigin
           ? toDbOrigin(serverOrigin.responsibleOrigin)
           : { origin: "user" as const, known: isRebuild ? 0 : 1 };
       this.db
@@ -4741,13 +4889,44 @@ export class SyncMaterializer {
         return "missing_entity";
       }
       if (options?.skipAutomations) {
-        this.db
-          .prepare(
-            "UPDATE activity_events SET task_id = ? WHERE task_ref_id = ? AND task_id IS NULL",
-          )
-          .run(taskId, taskId);
+        if (isUntrustedReseed) {
+          this.db
+            .prepare(
+              "UPDATE activity_events SET task_id = ? " +
+                "WHERE task_ref_id = ? AND workspace_id = ? AND task_id IS NULL",
+            )
+            .run(taskId, taskId, project.workspace_id);
+        } else {
+          this.db
+            .prepare(
+              "UPDATE activity_events SET task_id = ? WHERE task_ref_id = ? AND task_id IS NULL",
+            )
+            .run(taskId, taskId);
+        }
       }
     } else {
+      if (
+        options?.expectedWorkspaceId !== undefined &&
+        task.workspace_id !== options.expectedWorkspaceId
+      ) {
+        return "workspace_mismatch";
+      }
+      if (options?.untrustedReseed === true) {
+        const declaredProject = readConsistentImmutableString(fields, "projectId", "project_id");
+        const declaredWorkspace = readConsistentImmutableString(
+          fields,
+          "workspaceId",
+          "workspace_id",
+        );
+        if (
+          !declaredProject.ok ||
+          (declaredProject.value !== undefined && declaredProject.value !== task.project_id) ||
+          !declaredWorkspace.ok ||
+          (declaredWorkspace.value !== undefined && declaredWorkspace.value !== task.workspace_id)
+        ) {
+          return "workspace_mismatch";
+        }
+      }
       const workspace = this.getWorkspace(task.workspace_id);
       if (!workspace) {
         return "missing_entity";
@@ -4866,7 +5045,15 @@ export class SyncMaterializer {
         values.push(responsible);
       }
       const isRebuild = options?.skipAutomations === true;
-      if (isRebuild) {
+      const isUntrustedReseed = options?.untrustedReseed === true;
+      if (isUntrustedReseed) {
+        sets.push(
+          "due_email_origin = 'user'",
+          "due_email_origin_known = 0",
+          "responsible_origin = 'user'",
+          "responsible_origin_known = 0",
+        );
+      } else if (isRebuild) {
         const serverOrigin = readTaskServerOrigin(doc);
         if (serverOrigin.notificationOriginsVersion === NOTIFICATION_ORIGINS_SNAPSHOT_VERSION) {
           const restoredDue = toDbOrigin(serverOrigin.dueEmailOrigin);
@@ -4965,6 +5152,13 @@ export class SyncMaterializer {
         values.push(timestamp);
         this.db.prepare(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`).run(...values, taskId);
       }
+    } else if (options?.untrustedReseed === true) {
+      this.db
+        .prepare(
+          "UPDATE tasks SET due_email_origin = 'user', due_email_origin_known = 0, " +
+            "responsible_origin = 'user', responsible_origin_known = 0, updated_at = ? WHERE id = ?",
+        )
+        .run(timestamp, taskId);
     }
 
     this.syncTaskAssignees(task, doc, timestamp, options);
@@ -5175,7 +5369,8 @@ export class SyncMaterializer {
       ]),
     );
     const isRebuild = options?.skipAutomations === true;
-    const serverOrigin = readTaskServerOrigin(doc);
+    const isUntrustedReseed = options?.untrustedReseed === true;
+    const serverOrigin = isUntrustedReseed ? null : readTaskServerOrigin(doc);
     this.db.prepare("DELETE FROM task_assignees WHERE task_id = ?").run(task.id);
     const insert = this.db.prepare(
       "INSERT OR IGNORE INTO task_assignees (task_id, user_id, origin, origin_known, created_at) " +
@@ -5186,8 +5381,11 @@ export class SyncMaterializer {
         continue;
       }
       let resolved: { origin: "user" | "mcp"; known: number };
-      if (isRebuild) {
+      if (isUntrustedReseed) {
+        resolved = { origin: "user", known: 0 };
+      } else if (isRebuild) {
         if (
+          serverOrigin !== null &&
           serverOrigin.notificationOriginsVersion === NOTIFICATION_ORIGINS_SNAPSHOT_VERSION &&
           has(serverOrigin.assigneeOrigins, userId)
         ) {
@@ -5347,7 +5545,8 @@ export class SyncMaterializer {
       return [];
     }
     const isRebuild = options?.skipAutomations === true;
-    const serverOrigin = readTaskServerOrigin(doc);
+    const isUntrustedReseed = options?.untrustedReseed === true;
+    const serverOrigin = isUntrustedReseed ? null : readTaskServerOrigin(doc);
     const pendingNotifications: NotifyCommentCreatedInput[] = [];
     const actorFor = (commentId: string): TaskCommentActor | undefined =>
       options?.commentWriters?.get(commentId) ?? options?.commentActor;
@@ -5387,12 +5586,15 @@ export class SyncMaterializer {
           ? (nullableString(pick(record, "editedAt", "edited_at")) ?? null)
           : (existing?.edited_at ?? null);
       const actor = actorFor(id);
-      const storedOrigin = has(serverOrigin.commentOrigins, id)
-        ? serverOrigin.commentOrigins[id]
-        : undefined;
+      const storedOrigin =
+        serverOrigin !== null && has(serverOrigin.commentOrigins, id)
+          ? serverOrigin.commentOrigins[id]
+          : undefined;
       const trustedStoredOrigin =
+        !isUntrustedReseed &&
         isRebuild &&
         storedOrigin &&
+        serverOrigin !== null &&
         serverOrigin.commentOriginsVersion === COMMENT_ORIGINS_SNAPSHOT_VERSION
           ? storedOrigin
           : undefined;
@@ -5404,7 +5606,14 @@ export class SyncMaterializer {
         const unchanged =
           !bodyChanged && !mentionsChanged && (existing.edited_at ?? null) === editedAt;
         if (unchanged) {
-          if (trustedStoredOrigin) {
+          if (isUntrustedReseed) {
+            this.db
+              .prepare(
+                "UPDATE comments SET project_id = NULL, content_project_id = NULL, " +
+                  "body_project_id = NULL, mentions_project_id = NULL WHERE id = ? AND task_id = ?",
+              )
+              .run(id, task.id);
+          } else if (trustedStoredOrigin) {
             const restoredProjectId = trustedStoredOrigin.hasProjectId
               ? trustedStoredOrigin.projectId
               : (existing.project_id ?? null);
@@ -5444,27 +5653,33 @@ export class SyncMaterializer {
           seen.add(id);
           continue;
         }
-        const nextProjectId = trustedStoredOrigin?.hasProjectId
-          ? trustedStoredOrigin.projectId
-          : (existing.project_id ?? null);
-        const nextBodyProjectId = trustedStoredOrigin?.hasBodyProjectId
-          ? trustedStoredOrigin.bodyProjectId
-          : isRebuild
-            ? bodyChanged
-              ? null
-              : (existing.body_project_id ?? null)
-            : bodyChanged
-              ? task.project_id
-              : (existing.body_project_id ?? null);
-        const nextMentionsProjectId = trustedStoredOrigin?.hasMentionsProjectId
-          ? trustedStoredOrigin.mentionsProjectId
-          : isRebuild
-            ? mentionsChanged
-              ? null
-              : (existing.mentions_project_id ?? null)
-            : mentionsChanged
-              ? task.project_id
-              : (existing.mentions_project_id ?? null);
+        const nextProjectId = isUntrustedReseed
+          ? null
+          : trustedStoredOrigin?.hasProjectId
+            ? trustedStoredOrigin.projectId
+            : (existing.project_id ?? null);
+        const nextBodyProjectId = isUntrustedReseed
+          ? null
+          : trustedStoredOrigin?.hasBodyProjectId
+            ? trustedStoredOrigin.bodyProjectId
+            : isRebuild
+              ? bodyChanged
+                ? null
+                : (existing.body_project_id ?? null)
+              : bodyChanged
+                ? task.project_id
+                : (existing.body_project_id ?? null);
+        const nextMentionsProjectId = isUntrustedReseed
+          ? null
+          : trustedStoredOrigin?.hasMentionsProjectId
+            ? trustedStoredOrigin.mentionsProjectId
+            : isRebuild
+              ? mentionsChanged
+                ? null
+                : (existing.mentions_project_id ?? null)
+              : mentionsChanged
+                ? task.project_id
+                : (existing.mentions_project_id ?? null);
         const nextContentProjectId =
           nextBodyProjectId !== null && nextBodyProjectId === nextMentionsProjectId
             ? nextBodyProjectId
@@ -5627,7 +5842,12 @@ export class SyncMaterializer {
     }
   }
 
-  private applyView(viewId: string, doc: Y.Doc, timestamp: string): string | null {
+  private applyView(
+    viewId: string,
+    doc: Y.Doc,
+    timestamp: string,
+    options?: ApplyDocumentOptions,
+  ): string | null {
     const metaType = sharedMap(doc, "meta");
     if (!metaType) {
       return null;
@@ -5643,8 +5863,36 @@ export class SyncMaterializer {
           "updated_at FROM saved_views WHERE id = ?",
       )
       .get(viewId) as unknown as SavedViewRow | undefined;
+    const declaredWorkspace = readConsistentImmutableString(meta, "workspaceId", "workspace_id");
+    if (options?.expectedWorkspaceId !== undefined || options?.untrustedReseed === true) {
+      if (!declaredWorkspace.ok) {
+        return "workspace_mismatch";
+      }
+      if (existing) {
+        if (
+          options?.expectedWorkspaceId !== undefined &&
+          existing.workspace_id !== options.expectedWorkspaceId
+        ) {
+          return "workspace_mismatch";
+        }
+        if (
+          declaredWorkspace.value !== undefined &&
+          declaredWorkspace.value !== existing.workspace_id
+        ) {
+          return "workspace_mismatch";
+        }
+      } else if (
+        options?.expectedWorkspaceId !== undefined &&
+        declaredWorkspace.value !== undefined &&
+        declaredWorkspace.value !== options.expectedWorkspaceId
+      ) {
+        return "workspace_mismatch";
+      }
+    }
     const workspaceId =
-      existing?.workspace_id ?? nonEmptyString(pick(meta, "workspaceId", "workspace_id"));
+      existing?.workspace_id ??
+      (declaredWorkspace.ok ? declaredWorkspace.value : undefined) ??
+      options?.expectedWorkspaceId;
     if (!workspaceId) {
       return "missing_entity";
     }
@@ -5707,7 +5955,11 @@ export class SyncMaterializer {
 
     const sets: string[] = [];
     const values: SqlValue[] = [];
-    if (has(meta, "workspaceId") || has(meta, "workspace_id")) {
+    if (
+      options?.untrustedReseed !== true &&
+      options?.expectedWorkspaceId === undefined &&
+      (has(meta, "workspaceId") || has(meta, "workspace_id"))
+    ) {
       const nextWorkspaceId = nonEmptyString(pick(meta, "workspaceId", "workspace_id"));
       if (nextWorkspaceId && this.getWorkspace(nextWorkspaceId)?.kind === "team") {
         sets.push("workspace_id = ?");
@@ -5800,7 +6052,18 @@ export class SyncMaterializer {
     const wasExisting = note !== undefined;
     let workspaceIdForLinks: string;
     if (!note) {
-      const workspaceId = nonEmptyString(pick(meta, "workspaceId", "workspace_id"));
+      const declaredWorkspace = readConsistentImmutableString(meta, "workspaceId", "workspace_id");
+      if (!declaredWorkspace.ok) {
+        return "invalid_data";
+      }
+      if (
+        options?.expectedWorkspaceId !== undefined &&
+        declaredWorkspace.value !== undefined &&
+        declaredWorkspace.value !== options.expectedWorkspaceId
+      ) {
+        return "workspace_mismatch";
+      }
+      const workspaceId = declaredWorkspace.value ?? options?.expectedWorkspaceId;
       if (!workspaceId) {
         return "missing_entity";
       }
@@ -5881,6 +6144,25 @@ export class SyncMaterializer {
       }
       workspaceIdForLinks = workspaceId;
     } else {
+      if (
+        options?.expectedWorkspaceId !== undefined &&
+        note.workspace_id !== options.expectedWorkspaceId
+      ) {
+        return "workspace_mismatch";
+      }
+      if (options?.expectedWorkspaceId !== undefined || options?.untrustedReseed === true) {
+        const declaredWorkspace = readConsistentImmutableString(
+          meta,
+          "workspaceId",
+          "workspace_id",
+        );
+        if (
+          !declaredWorkspace.ok ||
+          (declaredWorkspace.value !== undefined && declaredWorkspace.value !== note.workspace_id)
+        ) {
+          return "workspace_mismatch";
+        }
+      }
       const workspace = this.getWorkspace(note.workspace_id);
       if (!workspace) {
         return "missing_entity";

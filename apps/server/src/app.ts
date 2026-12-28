@@ -24,6 +24,7 @@ import {
 } from "./notifications";
 import { GeocoderService, PlacesService, registerPlaceRoutes } from "./places";
 import { ProjectService, registerProjectRoutes } from "./projects";
+import { ReseedService, registerReseedRoutes } from "./reseed";
 import { TaskService, registerTaskRoutes } from "./tasks";
 import type { SyncAccessRevoker } from "./sync/registry";
 import { ViewsService, registerViewRoutes } from "./views";
@@ -41,6 +42,7 @@ export interface CreateAppOptions {
   readonly mailer?: Mailer;
   readonly notifications?: NotificationService;
   readonly wallpapersDir?: string;
+  readonly reseedMaxBodyBytes?: number;
 }
 
 export const createApp = (options: CreateAppOptions = {}): Hono => {
@@ -136,6 +138,13 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         now: options.now,
       })
     : null;
+  const reseedService = options.db
+    ? new ReseedService({
+        db: options.db,
+        now: options.now,
+        revoker: options.syncAccessRevoker,
+      })
+    : null;
   const mcpConfig: McpConfig = {
     ...loadMcpConfig(process.env),
     ...(options.mcpConfig ?? {}),
@@ -184,6 +193,11 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
   });
   registerWorkspaceRoutes(app, { authService: service, workspaceService });
   registerE2eeRoutes(app, { authService: service, e2eeService });
+  registerReseedRoutes(app, {
+    authService: service,
+    reseedService,
+    maxBodyBytes: options.reseedMaxBodyBytes,
+  });
   registerProjectRoutes(app, { authService: service, projectService });
   registerTaskRoutes(app, { authService: service, taskService });
   registerViewRoutes(app, { authService: service, viewsService });
