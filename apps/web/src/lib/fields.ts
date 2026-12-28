@@ -78,7 +78,7 @@ export interface FieldChip {
   readonly href: string | null;
 }
 
-const formatFieldDate = (value: string): string => {
+export const formatFieldDate = (value: string): string => {
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
   const year = match?.[1];
   const month = match?.[2];
@@ -115,7 +115,7 @@ const optionChips = (
   const options = new Map(setting.field.options.map((option) => [option.id, option]));
   return optionIds.map((optionId) => {
     const option = options.get(optionId);
-    return makeChip(setting, optionId, option?.label ?? optionId, option ?? null);
+    return makeChip(setting, optionId, option?.label ?? "Опция недоступна", option ?? null);
   });
 };
 
@@ -181,7 +181,7 @@ export const buildFieldChips = (
       }
       const userId = value.trim();
       const member = context.members?.find((item) => item.userId === userId);
-      return [makeChip(setting, "value", member?.displayName ?? userId)];
+      return [makeChip(setting, "value", member?.displayName ?? "Неизвестный участник")];
     }
   }
 };
@@ -491,11 +491,10 @@ export const buildBoardGroupingOptions = (
     isCustomFieldGroupField(current) &&
     !options.some((option) => option.value === current)
   ) {
-    const fieldId = customFieldIdFromGroupField(current) ?? "";
-    const setting = settings.find((item) => item.fieldId === fieldId);
+    const setting = settings.find((item) => item.fieldId === customFieldIdFromGroupField(current));
     options.push({
       value: current,
-      label: setting ? resolveFieldLabel(setting) : fieldId || "Пользовательское поле",
+      label: setting ? resolveFieldLabel(setting) : "Недоступное поле",
       isCustomField: true,
     });
   }

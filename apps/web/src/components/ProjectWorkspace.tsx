@@ -1463,6 +1463,7 @@ export function ProjectWorkspace({
       projectPermissions={permissions}
       projects={projectList}
       tasks={knownProjectTasks}
+      refreshToken={refreshToken}
       currentUserId={permissions?.userId ?? ""}
       onOpenTask={onOpenTask}
       onOpenProject={onOpenProject}

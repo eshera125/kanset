@@ -56,7 +56,6 @@ export function PlacesPanel({
   const [searchDraft, setSearchDraft] = useState("");
   const [search, setSearch] = useState("");
   const [selectedPlace, setSelectedPlace] = useState<PlaceDto | null>(null);
-  const [explicitPlaceId, setExplicitPlaceId] = useState<string | null>(null);
   const [editor, setEditor] = useState<EditorState>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -87,7 +86,7 @@ export function PlacesPanel({
   const activePlace =
     hasSearch && !searchReady ? null : resolveSelectedPlace(selectedPlace, visiblePlaces);
   const activePlaceId = activePlace?.id ?? null;
-  const tasksPlaceId = shouldLoadPlaceTasks(activePlaceId, explicitPlaceId) ? activePlaceId : null;
+  const tasksPlaceId = shouldLoadPlaceTasks(activePlaceId) ? activePlaceId : null;
   const canEditSelected =
     activePlace !== null && canEditPlace(activePlace, currentUserId, workspace.role);
   selectedPlaceIdRef.current = activePlace?.id ?? null;
@@ -294,7 +293,6 @@ export function PlacesPanel({
     setSearch("");
     setOffset(nextOffset);
     setSelectedPlace(saved);
-    setExplicitPlaceId(saved.id);
     setAllPlacesCache(null);
     setReloadVersion((value) => value + 1);
   };
@@ -303,14 +301,12 @@ export function PlacesPanel({
     setActionError(null);
     if (editor?.mode === "create") {
       setSelectedPlace(saved);
-      setExplicitPlaceId(saved.id);
       setEditor(null);
       void openCreatedPlace(saved);
       return;
     }
     setPlaces((current) => current.map((place) => (place.id === saved.id ? saved : place)));
     setSelectedPlace((current) => (current?.id === saved.id ? saved : current));
-    setExplicitPlaceId(saved.id);
     setReloadVersion((value) => value + 1);
     setEditor(null);
   };
@@ -331,7 +327,6 @@ export function PlacesPanel({
       setPlaces((current) => current.filter((item) => item.id !== place.id));
       setTotal((current) => Math.max(0, current - 1));
       setSelectedPlace((current) => (current?.id === place.id ? null : current));
-      setExplicitPlaceId((current) => (current === place.id ? null : current));
       setReloadVersion((value) => value + 1);
     } catch (caught) {
       setActionError(errorMessage(caught));
@@ -463,7 +458,6 @@ export function PlacesPanel({
                     aria-current={activePlace?.id === place.id ? "true" : undefined}
                     onClick={() => {
                       setSelectedPlace(place);
-                      setExplicitPlaceId(place.id);
                       setActionError(null);
                     }}
                   >
@@ -565,11 +559,7 @@ export function PlacesPanel({
                 {tasksPlaceId !== null && tasksError ? (
                   <p className="banner warning">{tasksError}</p>
                 ) : null}
-                {tasksPlaceId === null ? (
-                  <p className="muted small">
-                    Нажмите на место в списке, чтобы загрузить связанные задачи.
-                  </p>
-                ) : tasksLoading ? (
+                {tasksLoading ? (
                   <p className="muted small">Загрузка задач…</p>
                 ) : tasks.length === 0 ? (
                   <p className="muted small">Связанных задач нет.</p>

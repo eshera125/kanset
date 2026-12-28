@@ -108,8 +108,11 @@ describe("field presentation helpers", () => {
       "Анна",
     );
     expect(buildFieldChips(makeSetting({}, { type: "person" }), "u-9")).toMatchObject([
-      { text: "u-9" },
+      { text: "Неизвестный участник" },
     ]);
+    expect(buildFieldChips(makeSetting({}, { type: "person" }), "u-9", { members })[0]?.text).toBe(
+      "Неизвестный участник",
+    );
   });
 
   it("formats select and multi select chips with option colors and fallback overrides", () => {
@@ -143,7 +146,7 @@ describe("field presentation helpers", () => {
       { key: "f-1:a", text: "Высокий" },
       { key: "f-1:b", text: "Низкий", color: "#abcabc", icon: "◆" },
     ]);
-    expect(buildFieldChips(setting, "missing")).toMatchObject([{ text: "missing" }]);
+    expect(buildFieldChips(setting, "missing")).toMatchObject([{ text: "Опция недоступна" }]);
   });
 
   it("filters visible and showOnCard settings for card chips", () => {
@@ -348,6 +351,11 @@ describe("field definition and project settings helpers", () => {
     expect(buildBoardGroupingOptions([hidden], "field:f-2").at(-1)).toEqual({
       value: "field:f-2",
       label: "Скрытое",
+      isCustomField: true,
+    });
+    expect(buildBoardGroupingOptions([hidden], "field:missing").at(-1)).toEqual({
+      value: "field:missing",
+      label: "Недоступное поле",
       isCustomField: true,
     });
     expect(groupingFieldLabel("status", [stage])).toBe("Статус");

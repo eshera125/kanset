@@ -26,7 +26,35 @@ import {
   type WorkspaceRole,
 } from "@kanset/shared";
 
+import { formatFieldDate } from "./fields";
+
 export { PRIORITY_LABELS };
+
+export const localizeBoardGroupTitle = (
+  group: BoardGroupDto,
+  groupBy: BoardGroupingField,
+  members: readonly Pick<WorkspaceMemberDto, "userId">[] = [],
+): string => {
+  if (group.key === "none") {
+    if (groupBy === "assignee" || groupBy === "responsible") return "Не назначен";
+    if (groupBy === "tag") return "Без тега";
+    if (groupBy === "status") return "Без статуса";
+    if (isCustomFieldGroupField(groupBy)) return "Без значения";
+  }
+  if (groupBy === "assignee" || groupBy === "responsible") {
+    if (!members.some((member) => member.userId === group.key)) return "Неизвестный участник";
+  }
+  if (
+    group.title === group.key &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(group.key)
+  ) {
+    if (groupBy === "status") return "Неизвестная колонка";
+    if (groupBy === "tag") return "Тег недоступен";
+    if (isCustomFieldGroupField(groupBy)) return "Опция недоступна";
+    if (groupBy === "assignee" || groupBy === "responsible") return "Неизвестный участник";
+  }
+  return group.title;
+};
 
 export const ARCHIVED_LABELS: Record<"active" | "archived" | "all", string> = {
   active: "Активные",
@@ -442,7 +470,7 @@ export const buildBoardFromTasks = (input: BuildBoardFromTasksInput): BoardDto =
           byOption.get(option.id) ?? [],
         ),
       );
-      groups.push(makeValueGroup("none", "No value", null, groups.length, noneTasks));
+      groups.push(makeValueGroup("none", "Без значения", null, groups.length, noneTasks));
     } else {
       const distinct = new Map<string, TaskDto[]>();
       for (const task of tasks) {
@@ -474,18 +502,33 @@ export const buildBoardFromTasks = (input: BuildBoardFromTasksInput): BoardDto =
         }
         keys = [...distinct.keys()];
       }
-      keys.sort(compareText);
       const names = new Map(members.map((member) => [member.userId, member.displayName]));
+      const titleFor = (key: string): string => {
+        if (fieldType === "person") {
+          return names.get(key) ?? "Неизвестный участник";
+        }
+        if (fieldType === "date") {
+          return formatFieldDate(key);
+        }
+        if (fieldType === "checkbox") {
+          if (key === "true") return "Да";
+          if (key === "false") return "Нет";
+        }
+        return key;
+      };
+      keys.sort(
+        (left, right) => compareText(titleFor(left), titleFor(right)) || compareText(left, right),
+      );
       groups = keys.map((key, index) =>
         makeValueGroup(
           customFieldValueGroupKey(key),
-          fieldType === "person" ? (names.get(key) ?? key) : key,
+          titleFor(key),
           null,
           index,
           distinct.get(key) ?? [],
         ),
       );
-      groups.push(makeValueGroup("none", "No value", null, groups.length, noneTasks));
+      groups.push(makeValueGroup("none", "Без значения", null, groups.length, noneTasks));
     }
   } else if (groupBy === "status") {
     const columnProjectById = new Map<string, string>();
@@ -544,7 +587,7 @@ export const buildBoardFromTasks = (input: BuildBoardFromTasksInput): BoardDto =
       }
       const key = task.columnId ? `${task.projectId}:${task.columnId}` : "none";
       const proj = projectMap.get(task.projectId);
-      const label = task.status || "No status";
+      const label = "Колонка недоступна";
       const title = proj ? `${proj.prefix}: ${label}` : label;
       const bucket = extra.get(key);
       if (bucket) {
@@ -602,14 +645,20 @@ export const buildBoardFromTasks = (input: BuildBoardFromTasksInput): BoardDto =
     }
     const names = new Map(members.map((member) => [member.userId, member.displayName]));
     const orderedIds = [...byUser.keys()].sort((left, right) => {
-      const leftTitle = names.get(left) ?? left;
-      const rightTitle = names.get(right) ?? right;
+      const leftTitle = names.get(left) ?? "Неизвестный участник";
+      const rightTitle = names.get(right) ?? "Неизвестный участник";
       return compareText(leftTitle, rightTitle) || compareText(left, right);
     });
     groups = orderedIds.map((userId, index) =>
-      makeValueGroup(userId, names.get(userId) ?? userId, null, index, byUser.get(userId) ?? []),
+      makeValueGroup(
+        userId,
+        names.get(userId) ?? "Неизвестный участник",
+        null,
+        index,
+        byUser.get(userId) ?? [],
+      ),
     );
-    groups.push(makeValueGroup("none", "Unassigned", null, groups.length, unassigned));
+    groups.push(makeValueGroup("none", "Не назначен", null, groups.length, unassigned));
   } else {
     const byTag = new Map<string, TaskDto[]>();
     const untagged: TaskDto[] = [];
@@ -639,19 +688,20 @@ export const buildBoardFromTasks = (input: BuildBoardFromTasksInput): BoardDto =
       const leftTag = tagMap.get(left);
       const rightTag = tagMap.get(right);
       return (
-        compareText(leftTag?.name ?? left, rightTag?.name ?? right) || compareText(left, right)
+        compareText(leftTag?.name ?? "Тег недоступен", rightTag?.name ?? "Тег недоступен") ||
+        compareText(left, right)
       );
     });
     groups = orderedTagIds.map((tagId, index) =>
       makeValueGroup(
         tagId,
-        tagMap.get(tagId)?.name ?? tagId,
+        tagMap.get(tagId)?.name ?? "Тег недоступен",
         tagMap.get(tagId)?.color ?? null,
         index,
         byTag.get(tagId) ?? [],
       ),
     );
-    groups.push(makeValueGroup("none", "No tag", null, groups.length, untagged));
+    groups.push(makeValueGroup("none", "Без тега", null, groups.length, untagged));
   }
 
   return { projectId, groupBy, boardSettings, columns: groups };
@@ -775,7 +825,7 @@ export const buildBoardHiddenColumnOptions = (
   };
   if (activeBoard && activeBoard.groupBy === groupBy) {
     for (const group of activeBoard.columns) {
-      add(group.key, group.title);
+      add(group.key, localizeBoardGroupTitle(group, groupBy, members));
     }
   }
   if (isCustomFieldGroupField(groupBy)) {
@@ -797,7 +847,7 @@ export const buildBoardHiddenColumnOptions = (
     for (const member of sortedMembers) {
       add(member.userId, member.displayName);
     }
-    add("none", "Unassigned");
+    add("none", "Не назначен");
   } else {
     const sortedTags = [...tags].sort(
       (left, right) => compareText(left.name, right.name) || compareText(left.id, right.id),
@@ -805,7 +855,7 @@ export const buildBoardHiddenColumnOptions = (
     for (const tag of sortedTags) {
       add(tag.id, tag.name);
     }
-    add("none", "No tag");
+    add("none", "Без тега");
   }
   return options;
 };

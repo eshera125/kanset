@@ -1094,6 +1094,16 @@ describe("startup view and manifest shortcuts", () => {
     expect(manifest.display).toBe("standalone");
     expect(manifest.display_override).toEqual(["standalone", "minimal-ui"]);
     expect(manifest.prefer_related_applications).toBe(false);
+    expect(manifest.name).toBe("KanSet — задачи команды");
+    expect(manifest.short_name).toBe("KanSet");
+    expect(String(manifest.description)).toContain("Канбан");
+    const indexHtml = readFileSync(
+      fileURLToPath(new URL("../../index.html", import.meta.url)),
+      "utf8",
+    );
+    expect(indexHtml).toContain("<title>KanSet — задачи команды</title>");
+    expect(indexHtml).toMatch(/<meta name="description" content="[^"]*KanSet[^"]*"/);
+    expect(indexHtml).toMatch(/<meta name="description" content="[^"]*[А-Яа-я][^"]*"/);
     expect(validateManifestShortcuts(manifest.shortcuts)).toBe(true);
     expect(manifest.shortcuts).toEqual(MANIFEST_SHORTCUTS);
     const icons = manifest.icons as Array<{ src: string; sizes: string }>;

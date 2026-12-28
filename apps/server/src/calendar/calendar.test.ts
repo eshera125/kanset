@@ -1417,6 +1417,10 @@ describe("calendar events API", () => {
       title: "Other project task",
       dueDate: "2026-05-12",
     });
+    db.prepare("UPDATE tasks SET completed_at = ? WHERE id = ?").run(
+      "2026-05-12T00:00:00.000Z",
+      timedTask.id,
+    );
     const outOfRange = await createTask(app, owner.token, project.id, {
       title: "Out of range",
       dueDate: "2026-07-10",
@@ -1498,6 +1502,9 @@ describe("calendar events API", () => {
     );
 
     const allDayEvent = body.events.find((event) => event.taskId === allDayTask.id);
+    expect(body.events.find((event) => event.taskId === timedTask.id)?.completedAt).toBe(
+      "2026-05-12T00:00:00.000Z",
+    );
     expect(allDayEvent).toMatchObject({
       id: `task:${allDayTask.id}`,
       kind: "task",
@@ -1508,6 +1515,7 @@ describe("calendar events API", () => {
       description: "Task description",
       location: "Office",
       taskId: allDayTask.id,
+      completedAt: null,
       projectId: project.id,
       workspaceId: team.id,
       subscriptionId: null,

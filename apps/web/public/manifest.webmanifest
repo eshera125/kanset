@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "KanSet — local-first team task management",
+  "name": "KanSet — задачи команды",
   "short_name": "KanSet",
-  "description": "Local-first, offline-first team task management: boards, tables, calendar and sync.",
+  "description": "Канбан, таблица, календарь и заметки для командной работы. Локальный и офлайн-режим.",
   "lang": "ru",
   "start_url": "/",
   "scope": "/",

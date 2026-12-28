@@ -18,6 +18,7 @@ import {
   formatCalendarEventTime,
   formatMonthLabel,
   groupCalendarEventsByDay,
+  isCalendarTaskOverdue,
   monthGridRange,
   monthOfDate,
   safeCalendarColor,
@@ -27,6 +28,7 @@ import {
   type CalendarMonth,
 } from "../lib/calendar";
 import { errorMessage } from "../lib/errors";
+import { formatDueDate } from "../lib/format";
 import { CalendarSettingsDialog } from "./CalendarSettingsDialog";
 
 interface WorkspaceCalendarProps {
@@ -178,6 +180,7 @@ export function WorkspaceCalendar({
       `kind-${event.kind}`,
       event.allDay ? "all-day" : "",
       accent ? "has-color" : "",
+      isCalendarTaskOverdue(event) ? "calendar-task-overdue" : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -246,7 +249,10 @@ export function WorkspaceCalendar({
       </>
     );
     return (
-      <li key={event.id} className={`calendar-event-row kind-${event.kind}`}>
+      <li
+        key={event.id}
+        className={`calendar-event-row kind-${event.kind}${isCalendarTaskOverdue(event) ? " calendar-task-overdue" : ""}`}
+      >
         <span
           className="calendar-color-dot"
           style={accent ? { backgroundColor: accent } : undefined}
@@ -437,14 +443,14 @@ export function WorkspaceCalendar({
             className="calendar-agenda calendar-mobile-agenda"
             aria-label="События календаря"
           >
-            <h3>{selectedDate ?? "События месяца"}</h3>
+            <h3>{selectedDate ? formatDueDate(selectedDate, null) : "События месяца"}</h3>
             {agendaGroups.length === 0 ? (
               <p className="muted small">Событий за этот период нет.</p>
             ) : (
               <ul className="calendar-event-list">
                 {agendaGroups.map((group) => (
                   <li key={group.date} className="calendar-event-group">
-                    <h4 className="calendar-event-group-date">{group.date}</h4>
+                    <h4 className="calendar-event-group-date">{formatDueDate(group.date, null)}</h4>
                     <ul className="calendar-event-list">{group.events.map(renderAgendaRow)}</ul>
                   </li>
                 ))}
@@ -460,7 +466,7 @@ export function WorkspaceCalendar({
               <ul className="calendar-event-list">
                 {dayGroups.map((group) => (
                   <li key={group.date} className="calendar-event-group">
-                    <h4 className="calendar-event-group-date">{group.date}</h4>
+                    <h4 className="calendar-event-group-date">{formatDueDate(group.date, null)}</h4>
                     <ul className="calendar-event-list">
                       {group.events.map((event) => renderAgendaRow(event))}
                     </ul>

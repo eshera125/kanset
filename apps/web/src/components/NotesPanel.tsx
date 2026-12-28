@@ -21,9 +21,9 @@ import {
 } from "@kanset/shared";
 import { api } from "../api";
 import { ApiError, errorMessage } from "../lib/errors";
+import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import {
   applyNoteToolbarAction,
-  backlinkLabel,
   buildNoteListQuery,
   canActivateInitialNoteFromAsyncResult,
   canActivateNoteFromAsyncResult,
@@ -41,15 +41,20 @@ import {
   isNoteDraftDirty,
   isNoteDraftValid,
   isNoteEditorLocked,
+  isNoteLinkTasksCacheValid,
   isNoteMutationBlocked,
   matchScopedNoteByTitle,
+  mergeNoteLinkTasks,
   mergeNotePages,
   NOTE_SEARCH_DEBOUNCE_MS,
   NOTE_TOOLBAR_ACTIONS,
   noteDraftFromNote,
+  type NoteLinkEntities,
+  type NoteLinkTasksCacheKey,
   noteExcerpt,
   noteFocusKey,
   noteMatchesSearch,
+  notesHaveTaskLinks,
   projectNotesWritable,
   reconcileNotesAfterSave,
   renderNoteMarkdown,
@@ -72,6 +77,7 @@ interface NotesPanelProps {
   projectPermissions?: ProjectPermissionsDto | null;
   projects?: readonly ProjectDto[];
   tasks?: readonly TaskDto[];
+  refreshToken?: number;
   currentUserId: string;
   initialNoteFocus?: NoteFocusRequest | null;
   onManualNoteSelect?: () => void;
@@ -88,6 +94,12 @@ interface ListErrorState {
 
 const makeScopeKey = (workspaceId: string, projectId: string | null): string =>
   `${workspaceId}:${projectId ?? "workspace"}`;
+
+const buildLinkTaskQuery = (limit: number, offset: number): URLSearchParams => {
+  const params = buildPaginationParams(limit, offset);
+  params.set("archived", "all");
+  return params;
+};
 
 const withoutNoteFlag = (
   current: Readonly<Record<string, boolean>>,
@@ -107,6 +119,7 @@ export function NotesPanel({
   projectPermissions = null,
   projects,
   tasks,
+  refreshToken = 0,
   currentUserId,
   initialNoteFocus = null,
   onManualNoteSelect,
@@ -147,6 +160,8 @@ export function NotesPanel({
   const [relationsLoading, setRelationsLoading] = useState(false);
   const [relationsError, setRelationsError] = useState<string | null>(null);
   const [sourceNotes, setSourceNotes] = useState<Record<string, NoteDto | null>>({});
+  const [linkTasks, setLinkTasks] = useState<TaskDto[]>([]);
+  const linkTasksCacheRef = useRef<NoteLinkTasksCacheKey | null>(null);
   const [selectedProjectPermissions, setSelectedProjectPermissions] =
     useState<ProjectPermissionsDto | null>(null);
   const [pendingSelection, setPendingSelection] = useState<{
@@ -274,6 +289,8 @@ export function NotesPanel({
     setBacklinks([]);
     setRelationsError(null);
     setSourceNotes({});
+    setLinkTasks([]);
+    linkTasksCacheRef.current = null;
     setSelectedProjectPermissions(null);
     initialNoteHandledRef.current = null;
   }, [scopeKey]);
@@ -577,6 +594,47 @@ export function NotesPanel({
     };
   }, [backlinks, notes, sourceNotes]);
 
+  const tasksForLinks = useMemo(() => mergeNoteLinkTasks(tasks, linkTasks), [tasks, linkTasks]);
+
+  const tasksForLinksRef = useRef(tasksForLinks);
+  tasksForLinksRef.current = tasksForLinks;
+
+  const draftHasTaskLink = notesHaveTaskLinks([{ body: draft?.body ?? "" }]);
+  const linksNeedTasks = useMemo(() => {
+    const knownTaskIds = new Set(tasksForLinksRef.current.map((task) => task.id));
+    const hasMissingTaskLink = [...noteLinks, ...backlinks].some(
+      (link) => link.targetKind === "task" && !knownTaskIds.has(link.targetId),
+    );
+    return hasMissingTaskLink || draftHasTaskLink || notesHaveTaskLinks(notes);
+  }, [noteLinks, backlinks, draftHasTaskLink, notes]);
+
+  useEffect(() => {
+    if (!linksNeedTasks) {
+      return;
+    }
+    const cacheKey: NoteLinkTasksCacheKey = { scopeKey, tasks, refreshToken };
+    if (isNoteLinkTasksCacheValid(linkTasksCacheRef.current, cacheKey)) {
+      return;
+    }
+    let cancelled = false;
+    const request = fetchAllPaginatedTasks((limit, offset) =>
+      api.listWorkspaceTasks(workspace.id, buildLinkTaskQuery(limit, offset)),
+    );
+    request
+      .then((loaded) => {
+        if (!cancelled) {
+          setLinkTasks(loaded);
+          linkTasksCacheRef.current = cacheKey;
+        }
+      })
+      .catch(() => {
+        // A later change may retry the request.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [linksNeedTasks, scopeKey, tasks, refreshToken, workspace.id]);
+
   useEffect(() => {
     if (!pendingSelection) {
       return;
@@ -613,7 +671,29 @@ export function NotesPanel({
       onDirtyChangeRef.current?.(false, null, 0);
     };
   }, []);
-  const previewHtml = useMemo(() => renderNoteMarkdown(draft?.body ?? ""), [draft?.body]);
+  const noteLinkEntities = useMemo<NoteLinkEntities>(() => {
+    const mergedNotes = new Map<string, Pick<NoteDto, "id" | "title">>();
+    for (const note of notes) {
+      mergedNotes.set(note.id, note);
+    }
+    if (selectedNote) {
+      mergedNotes.set(selectedNote.id, selectedNote);
+    }
+    for (const note of Object.values(sourceNotes)) {
+      if (note) {
+        mergedNotes.set(note.id, note);
+      }
+    }
+    return {
+      projects: projects ?? [],
+      tasks: tasksForLinks,
+      notes: [...mergedNotes.values()],
+    };
+  }, [projects, tasksForLinks, notes, selectedNote, sourceNotes]);
+  const previewHtml = useMemo(
+    () => renderNoteMarkdown(draft?.body ?? "", noteLinkEntities),
+    [draft?.body, noteLinkEntities],
+  );
   const visibleNotes = useMemo(() => filterAndSortNotes(notes, ""), [notes]);
   const pinnedNotes = visibleNotes.filter((note) => note.pinned);
   const regularNotes = visibleNotes.filter((note) => !note.pinned);
@@ -782,29 +862,27 @@ export function NotesPanel({
   };
 
   const resolveTaskReference = async (target: string): Promise<void> => {
-    const localTaskId = tasks ? findTaskIdByHumanId(tasks, target) : null;
+    const localTaskId = findTaskIdByHumanId(tasksForLinksRef.current, target);
     if (localTaskId) {
       onOpenTask(localTaskId);
       return;
     }
-    if (scopeProjectId) {
-      const requestScope = scopeKey;
-      try {
-        const query = new URLSearchParams();
-        query.set("limit", "500");
-        query.set("offset", "0");
-        const result = await api.listTasks(scopeProjectId, query);
-        if (scopeKeyRef.current !== requestScope) {
-          return;
-        }
-        const remoteTaskId = findTaskIdByHumanId(result.tasks, target);
-        if (remoteTaskId) {
-          onOpenTask(remoteTaskId);
-          return;
-        }
-      } catch {
-        // fall through to the informational message
+    const requestScope = scopeKey;
+    try {
+      const query = new URLSearchParams();
+      query.set("limit", "500");
+      query.set("offset", "0");
+      const result = await api.listWorkspaceTasks(workspace.id, query);
+      if (scopeKeyRef.current !== requestScope) {
+        return;
       }
+      const remoteTaskId = findTaskIdByHumanId(result.tasks, target);
+      if (remoteTaskId) {
+        onOpenTask(remoteTaskId);
+        return;
+      }
+    } catch {
+      // fall through to the informational message
     }
     if (dirty) {
       setInfoMessage(`Сохраните заметку, чтобы перейти к задаче ${target}.`);
@@ -1208,7 +1286,9 @@ export function NotesPanel({
           <span className="note-card-title">{note.title}</span>
           {note.pinned ? <span className="note-pin">Закреплена</span> : null}
         </span>
-        <span className="note-card-excerpt">{noteExcerpt(note.body) || "Пустой текст"}</span>
+        <span className="note-card-excerpt">
+          {noteExcerpt(note.body, undefined, noteLinkEntities) || "Пустой текст"}
+        </span>
         <span className="note-card-meta muted small">{formatNoteMeta(note)}</span>
       </button>
     </li>
@@ -1242,7 +1322,6 @@ export function NotesPanel({
     <section className="notes-panel" aria-label="Заметки">
       <header className="notes-header">
         <div className="notes-header-title">
-          <h2>Заметки</h2>
           <span className="muted small">
             {scopeProjectId ? "Заметки проекта" : "Заметки пространства"} ·{" "}
             {listTotal > notes.length ? `${notes.length} из ${listTotal}` : listTotal}
@@ -1493,9 +1572,8 @@ export function NotesPanel({
                           className="link-button"
                           onClick={() => navigateLink(link)}
                         >
-                          {backlinkLabel(link)}
+                          {formatBacklinkTarget(link, noteLinkEntities)}
                         </button>
-                        <span className="muted small">{formatBacklinkTarget(link)}</span>
                       </li>
                     ))}
                   </ul>
@@ -1519,7 +1597,9 @@ export function NotesPanel({
                           {sourceTitle(group.sourceNoteId)}
                         </button>
                         <span className="muted small">
-                          {group.links.map((link) => backlinkLabel(link)).join(", ")}
+                          {group.links
+                            .map((link) => formatBacklinkTarget(link, noteLinkEntities))
+                            .join(", ")}
                         </span>
                       </li>
                     ))}

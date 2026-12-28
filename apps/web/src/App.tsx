@@ -21,6 +21,7 @@ import { ThemeSwitcher } from "./components/ThemeSwitcher";
 import { WorkspaceCalendar } from "./components/WorkspaceCalendar";
 import { errorMessage } from "./lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "./lib/escape-stack";
+import { APP_DOCUMENT_TITLE, projectDocumentTitle, sectionDocumentTitle } from "./lib/format";
 import { attachFocusTrap } from "./lib/focus-trap";
 import { resolveGlobalSearchNavigationAction, type GlobalSearchResult } from "./lib/global-search";
 import {
@@ -566,6 +567,23 @@ export function App() {
 
   const selectedWorkspace = workspaces.find((item) => item.id === selectedWorkspaceId) ?? null;
   const selectedProject = projects.find((item) => item.id === selectedProjectId) ?? null;
+  useEffect(() => {
+    let title = APP_DOCUMENT_TITLE;
+    if (user && !inviteToken) {
+      if (navMode === "calendar") {
+        title = sectionDocumentTitle("Календарь");
+      } else if (navMode === "notes") {
+        title = sectionDocumentTitle("Заметки");
+      } else if (navMode === "my-tasks") {
+        title = sectionDocumentTitle("Мои задачи");
+      } else if (navMode === "places") {
+        title = sectionDocumentTitle("Места");
+      } else if (selectedWorkspace?.kind === "team" && selectedProject) {
+        title = projectDocumentTitle(selectedProject.name);
+      }
+    }
+    document.title = title;
+  }, [user, inviteToken, navMode, selectedWorkspace?.kind, selectedProject?.name]);
   const uploadWallpaperUrl = resolveActiveUploadWallpaperUrl({
     projectId: selectedProject?.id,
     background: selectedProject?.background,
@@ -1299,6 +1317,7 @@ export function App() {
           <NotesPanel
             workspace={selectedWorkspace}
             projects={projects}
+            refreshToken={refreshToken}
             currentUserId={user.id}
             initialNoteFocus={notesFocus}
             onManualNoteSelect={() => setNotesFocus(null)}

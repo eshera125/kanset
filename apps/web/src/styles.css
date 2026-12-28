@@ -1301,6 +1301,16 @@ ul {
   border-color: rgba(147, 197, 253, 0.4);
 }
 
+.chip.due-overdue,
+.due-overdue {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.chip.due.due-overdue {
+  border-color: rgba(248, 113, 113, 0.55);
+}
+
 .chip.assignee {
   border-color: rgba(96, 165, 250, 0.4);
 }
@@ -2405,8 +2415,14 @@ tbody tr:last-child td {
 }
 
 .wallpaper-upload-input {
+  display: none;
+}
+
+.wallpaper-upload-filename {
   max-width: 100%;
-  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .calendar-view {
@@ -2552,6 +2568,23 @@ tbody tr:last-child td {
 
 .calendar-task.priority-low {
   border-left: 3px solid var(--success);
+}
+
+.calendar-task.calendar-task-overdue {
+  border-color: rgba(248, 113, 113, 0.55);
+}
+
+.calendar-task.calendar-task-overdue .calendar-task-title {
+  color: var(--danger);
+}
+
+.calendar-event.calendar-task-overdue .calendar-event-title,
+.calendar-event-row.calendar-task-overdue .calendar-event-title {
+  color: var(--danger);
+}
+
+.calendar-event-row.calendar-task-overdue {
+  border-color: rgba(248, 113, 113, 0.55);
 }
 
 .calendar-task-time {
@@ -3122,9 +3155,23 @@ tbody tr:last-child td {
     overflow-y: auto;
   }
 
+  .note-editor-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
   .note-title-row {
+    flex: 1 1 100%;
     width: 100%;
     min-width: 0;
+  }
+
+  .note-title-input {
+    width: 100%;
+  }
+
+  .note-editor-actions {
+    justify-content: flex-start;
   }
 
   .calendar-weekdays,
@@ -3152,7 +3199,7 @@ tbody tr:last-child td {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .wallpaper-upload-input {
+  .wallpaper-upload-filename {
     width: 100%;
   }
 }

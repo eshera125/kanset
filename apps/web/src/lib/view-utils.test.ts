@@ -21,6 +21,7 @@ import {
   isMultiProjectView,
   isTaskAssignedTo,
   isTaskSortField,
+  localizeBoardGroupTitle,
   mobileTableColumns,
   mobileTableProjectOrder,
   matchesTaskFilters,
@@ -92,6 +93,31 @@ const makeView = (overrides: Partial<SavedViewDto> = {}): SavedViewDto => ({
 });
 
 describe("view utils", () => {
+  it("localizes ordinary board groups and hides unavailable identifiers", () => {
+    const none = (title: string) => makeGroup({ key: "none", kind: "value", title });
+    expect(localizeBoardGroupTitle(none("Unassigned"), "assignee")).toBe("Не назначен");
+    expect(localizeBoardGroupTitle(none("Unassigned"), "responsible")).toBe("Не назначен");
+    expect(localizeBoardGroupTitle(none("No tag"), "tag")).toBe("Без тега");
+    expect(localizeBoardGroupTitle(none("No status"), "status")).toBe("Без статуса");
+    expect(localizeBoardGroupTitle(none("No value"), "field:stage")).toBe("Без значения");
+    const id = "11111111-1111-4111-8111-111111111111";
+    const missing = makeGroup({ key: id, title: id });
+    expect(localizeBoardGroupTitle(missing, "status")).toBe("Неизвестная колонка");
+    expect(localizeBoardGroupTitle(missing, "tag")).toBe("Тег недоступен");
+    expect(localizeBoardGroupTitle(missing, "field:stage")).toBe("Опция недоступна");
+    expect(localizeBoardGroupTitle(missing, "assignee", [{ userId: id }])).toBe(
+      "Неизвестный участник",
+    );
+    expect(
+      localizeBoardGroupTitle(makeGroup({ key: "missing", title: "Имя" }), "responsible"),
+    ).toBe("Неизвестный участник");
+    expect(
+      localizeBoardGroupTitle(makeGroup({ key: "u-1", title: "Анна" }), "assignee", [
+        { userId: "u-1" },
+      ]),
+    ).toBe("Анна");
+  });
+
   it("resolves visible and ordered table columns", () => {
     const columns = resolveTableColumns(["updatedAt", "tags"], ["title", "humanId"]);
     expect(columns.map((column) => column.key)).toEqual([
@@ -391,6 +417,7 @@ describe("view utils", () => {
       tags,
     });
     expect(assigneeOptions.map((option) => option.key)).toEqual(["u-1", "u-2", "none"]);
+    expect(assigneeOptions.find((option) => option.key === "none")?.label).toBe("Не назначен");
 
     const tagOptions = buildBoardHiddenColumnOptions({
       groupBy: "tag",
@@ -400,6 +427,7 @@ describe("view utils", () => {
       tags,
     });
     expect(tagOptions.map((option) => option.key)).toEqual(["tag-a", "tag-b", "none"]);
+    expect(tagOptions.find((option) => option.key === "none")?.label).toBe("Без тега");
 
     const customBoard: BoardDto = {
       projectId: "p-1",
@@ -644,7 +672,7 @@ describe("view utils", () => {
     expect(statusBoard.columns).toHaveLength(2);
     expect(statusBoard.columns[0]?.kind).toBe("column");
     expect(statusBoard.columns[0]?.tasks.map((task) => task.id)).toEqual(["t-p1"]);
-    expect(statusBoard.columns[1]?.title).toBe("BET: Review");
+    expect(statusBoard.columns[1]?.title).toBe("BET: Колонка недоступна");
     expect(statusBoard.columns[1]?.kind).toBe("value");
     expect(statusBoard.columns[1]?.tasks.map((task) => task.id)).toEqual(["t-p2"]);
     expect(buildBoardMoveRequest(taskP1, "status", "col-todo", statusBoard.columns[1]!)).toBeNull();
@@ -675,7 +703,7 @@ describe("view utils", () => {
       tags: [],
       tasks: [taskP1, taskP2],
     });
-    expect(assigneeBoard.columns.map((group) => group.title)).toEqual(["Alice", "Unassigned"]);
+    expect(assigneeBoard.columns.map((group) => group.title)).toEqual(["Alice", "Не назначен"]);
 
     const tagBoard = buildBoardFromTasks({
       projectId: "p-1",
@@ -686,7 +714,73 @@ describe("view utils", () => {
       tags: [],
       tasks: [taskP1, taskP2],
     });
-    expect(tagBoard.columns.map((group) => group.title)).toEqual(["Bug", "No tag"]);
+    expect(tagBoard.columns.map((group) => group.title)).toEqual(["Bug", "Без тега"]);
+  });
+
+  it("hides unavailable member and tag identifiers in board group labels", () => {
+    const task = makeTask({ assignees: ["missing-user"], tagIds: ["missing-tag"] });
+    const common = {
+      projectId: "p-1",
+      boardSettings: { defaultGroupField: "status" as const, doneColumnId: null },
+      columns: [],
+      members: [],
+      tags: [],
+      tasks: [task],
+    };
+    const assignees = buildBoardFromTasks({ ...common, groupBy: "assignee" });
+    const tags = buildBoardFromTasks({ ...common, groupBy: "tag" });
+    expect(assignees.columns.map((group) => group.title)).toEqual([
+      "Неизвестный участник",
+      "Не назначен",
+    ]);
+    expect(tags.columns.map((group) => group.title)).toEqual(["Тег недоступен", "Без тега"]);
+  });
+
+  it("hides unavailable column UUIDs and localizes missing status labels", () => {
+    const columnId = "11111111-1111-4111-8111-111111111111";
+    const taskWithUuid = makeTask({
+      id: "t-uuid",
+      projectId: "p-2",
+      columnId,
+      status: columnId,
+    });
+    const taskWithoutStatus = makeTask({
+      id: "t-empty",
+      projectId: "p-1",
+      columnId: "",
+      status: "",
+    });
+    const board = buildBoardFromTasks({
+      projectId: "p-1",
+      groupBy: "status",
+      boardSettings: { defaultGroupField: "status", doneColumnId: null },
+      columns: [],
+      members: [],
+      tags: [],
+      projects: [
+        {
+          id: "p-2",
+          workspaceId: "ws-1",
+          name: "Beta",
+          color: null,
+          icon: null,
+          prefix: "BET",
+          description: null,
+          background: null,
+          archivedAt: null,
+          boardSettings: { defaultGroupField: "status", doneColumnId: null },
+          createdAt: "2026-12-01T10:00:00.000Z",
+          updatedAt: "2026-12-01T10:00:00.000Z",
+        },
+      ],
+      tasks: [taskWithUuid, taskWithoutStatus],
+    });
+    expect(board.columns.map((group) => group.title)).toEqual([
+      "BET: Колонка недоступна",
+      "Колонка недоступна",
+    ]);
+    expect(board.columns.map((group) => group.title).join(" ")).not.toContain(columnId);
+    expect(board.columns.map((group) => group.title).join(" ")).not.toContain("No status");
   });
 
   it("validates multi-project status columns against task.projectId", () => {
@@ -1253,7 +1347,7 @@ describe("view utils", () => {
     expect(selectBoard.columns.map((group) => [group.key, group.title])).toEqual([
       ["o-1", "High"],
       ["value:none", "None option"],
-      ["none", "No value"],
+      ["none", "Без значения"],
     ]);
     expect(selectBoard.columns[0]?.tasks.map((task) => task.id)).toEqual(["t-1"]);
     expect(selectBoard.columns[1]?.tasks.map((task) => task.id)).toEqual(["t-2"]);
@@ -1266,8 +1360,75 @@ describe("view utils", () => {
     const personBoard = buildBoardFromTasks({ ...base, groupBy: "field:f-person" });
     expect(personBoard.columns.map((group) => [group.key, group.title])).toEqual([
       ["u-1", "Alice"],
-      ["none", "No value"],
+      ["none", "Без значения"],
     ]);
     expect(personBoard.columns[1]?.tasks.map((task) => task.id)).toEqual(["t-2"]);
+  });
+
+  it("localizes date and checkbox custom field board group titles", () => {
+    const makeField = (id: string, type: FieldDefinitionDto["type"]): FieldDefinitionDto => ({
+      id,
+      workspaceId: "ws-1",
+      name: id,
+      type,
+      options: [],
+      createdBy: "u-1",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+      archivedAt: null,
+    });
+    const makeSetting = (field: FieldDefinitionDto, position: number): ProjectFieldSettingDto => ({
+      projectId: "p-1",
+      workspaceId: "ws-1",
+      fieldId: field.id,
+      field,
+      position,
+      visible: true,
+      label: null,
+      color: null,
+      icon: null,
+      required: false,
+      showOnCard: true,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    const dateSetting = makeSetting(makeField("f-date", "date"), 0);
+    const checkSetting = makeSetting(makeField("f-check", "checkbox"), 1);
+    const base = {
+      projectId: "p-1",
+      boardSettings: { defaultGroupField: "status" as const, doneColumnId: null },
+      columns: [],
+      members: [],
+      tags: [],
+      tasks: [makeTask({ id: "t-1" }), makeTask({ id: "t-2" }), makeTask({ id: "t-3" })],
+      fieldSettings: [dateSetting, checkSetting],
+    };
+    const dateBoard = buildBoardFromTasks({
+      ...base,
+      groupBy: "field:f-date",
+      fieldValuesByTask: {
+        "t-1": { "f-date": "2026-12-30" },
+        "t-2": { "f-date": "2026-12-30" },
+        "t-3": { "f-date": "2026-01-05" },
+      },
+    });
+    expect(dateBoard.columns.map((group) => [group.key, group.title])).toEqual([
+      ["2026-01-05", "05.01.2026"],
+      ["2026-12-30", "30.12.2026"],
+      ["none", "Без значения"],
+    ]);
+    const checkBoard = buildBoardFromTasks({
+      ...base,
+      groupBy: "field:f-check",
+      fieldValuesByTask: {
+        "t-1": { "f-check": true },
+        "t-2": { "f-check": false },
+      },
+    });
+    expect(checkBoard.columns.map((group) => [group.key, group.title])).toEqual([
+      ["true", "Да"],
+      ["false", "Нет"],
+      ["none", "Без значения"],
+    ]);
   });
 });

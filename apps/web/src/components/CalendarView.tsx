@@ -11,7 +11,7 @@ import {
   WEEKDAY_LABELS_MONDAY,
   type CalendarMonth,
 } from "../lib/calendar";
-import { formatDueDate } from "../lib/format";
+import { formatDueDate, formatDueTime, isDueDateOverdue } from "../lib/format";
 
 interface CalendarViewProps {
   tasks: TaskDto[];
@@ -189,15 +189,19 @@ export function CalendarView({
               </button>
               <div className="calendar-day-tasks">
                 {dayTasks.map((task) => {
-                  const time = task.dueTime ? task.dueTime.slice(0, 5) : "";
+                  const time = formatDueTime(task.dueTime);
                   const projectName = multiProject
-                    ? (projectNames.get(task.projectId) ?? task.projectId)
+                    ? (projectNames.get(task.projectId) ?? "Проект недоступен")
                     : "";
                   return (
                     <button
                       key={task.id}
                       type="button"
-                      className={`calendar-task priority-${task.priority}`}
+                      className={`calendar-task priority-${task.priority}${
+                        !task.completedAt && isDueDateOverdue(task.dueDate, task.dueTime)
+                          ? " calendar-task-overdue"
+                          : ""
+                      }`}
                       title={`${task.humanId} ${task.title} · ${formatDueDate(task.dueDate, task.dueTime)}`}
                       onClick={() => onOpenTask(task.id)}
                     >
@@ -216,23 +220,27 @@ export function CalendarView({
       </div>
 
       <section className="calendar-agenda calendar-mobile-agenda" aria-label="Задачи календаря">
-        <h3>{selectedDate ?? "Задачи месяца"}</h3>
+        <h3>{selectedDate ? formatDueDate(selectedDate, null) : "Задачи месяца"}</h3>
         {agendaGroups.length === 0 ? (
           <p className="muted small">Задач за этот период нет.</p>
         ) : (
           <ul className="calendar-event-list">
             {agendaGroups.map((group) => (
               <li key={group.date} className="calendar-event-group">
-                <h4 className="calendar-event-group-date">{group.date}</h4>
+                <h4 className="calendar-event-group-date">{formatDueDate(group.date, null)}</h4>
                 {group.tasks.map((task) => (
                   <button
                     key={task.id}
                     type="button"
-                    className="calendar-task calendar-agenda-task"
+                    className={`calendar-task calendar-agenda-task${
+                      !task.completedAt && isDueDateOverdue(task.dueDate, task.dueTime)
+                        ? " calendar-task-overdue"
+                        : ""
+                    }`}
                     onClick={() => onOpenTask(task.id)}
                   >
                     <span className="calendar-task-time">
-                      {task.dueTime ? task.dueTime.slice(0, 5) : "Весь день"}
+                      {formatDueTime(task.dueTime) || "Весь день"}
                     </span>
                     <span className="calendar-task-title">{task.title}</span>
                   </button>
@@ -253,7 +261,9 @@ export function CalendarView({
               <li key={task.id}>
                 <button type="button" className="link-button" onClick={() => onOpenTask(task.id)}>
                   {task.humanId} — {task.title}
-                  {multiProject ? ` · ${projectNames.get(task.projectId) ?? task.projectId}` : ""}
+                  {multiProject
+                    ? ` · ${projectNames.get(task.projectId) ?? "Проект недоступен"}`
+                    : ""}
                 </button>
               </li>
             ))}

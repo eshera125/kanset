@@ -17,6 +17,7 @@ import type {
   TaskDto,
   ValidationResult,
 } from "@kanset/shared";
+import { isDueDateOverdue } from "./format";
 
 export type CalendarViewScope = Pick<
   SavedViewDto,
@@ -415,6 +416,22 @@ export const countEventsInMonth = (
 
 const formatUtcTime = (date: Date): string =>
   `${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}`;
+
+export const isCalendarTaskOverdue = (event: CalendarEventDto, now: Date = new Date()): boolean => {
+  if (event.kind !== "task" || event.completedAt) {
+    return false;
+  }
+  const startMs = Date.parse(event.start);
+  if (Number.isNaN(startMs)) {
+    return false;
+  }
+  const startDate = new Date(startMs);
+  const dueDate = utcDateOnly(startDate);
+  if (event.allDay) {
+    return isDueDateOverdue(dueDate, null, now);
+  }
+  return isDueDateOverdue(dueDate, formatUtcTime(startDate), now);
+};
 
 const formatUtcDayMonth = (date: Date): string =>
   `${pad2(date.getUTCDate())}.${pad2(date.getUTCMonth() + 1)}`;

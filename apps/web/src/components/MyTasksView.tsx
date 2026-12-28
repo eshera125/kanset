@@ -18,7 +18,7 @@ import {
 import { api } from "../api";
 import { buildMyTasksParams } from "../lib/query";
 import { errorMessage } from "../lib/errors";
-import { formatDateTime, formatDueDate, TASK_SORT_LABELS } from "../lib/format";
+import { formatDateTime, formatDueDate, isDueDateOverdue, TASK_SORT_LABELS } from "../lib/format";
 import { ARCHIVED_LABELS, PRIORITY_LABELS } from "../lib/view-utils";
 
 interface MyTasksViewProps {
@@ -256,7 +256,7 @@ export function MyTasksView({ workspace, projects, refreshToken, onOpenTask }: M
                   }
                 }}
               >
-                <td>{projectNames.get(task.projectId) ?? task.projectId}</td>
+                <td>{projectNames.get(task.projectId) ?? "Проект недоступен"}</td>
                 <td>
                   <span className="human-id">{task.humanId}</span>
                 </td>
@@ -272,14 +272,32 @@ export function MyTasksView({ workspace, projects, refreshToken, onOpenTask }: M
                     </span>
                   )}
                 </td>
-                <td>{formatDueDate(task.dueDate, task.dueTime)}</td>
+                <td>
+                  {task.dueDate ? (
+                    <span
+                      className={
+                        !task.completedAt && isDueDateOverdue(task.dueDate, task.dueTime)
+                          ? "due-overdue"
+                          : undefined
+                      }
+                    >
+                      {formatDueDate(task.dueDate, task.dueTime)}
+                    </span>
+                  ) : (
+                    "—"
+                  )}
+                </td>
                 <td>
                   {task.assignees.length > 0
-                    ? task.assignees.map((id) => memberNames.get(id) ?? id).join(", ")
+                    ? task.assignees
+                        .map((id) => memberNames.get(id) ?? "Неизвестный участник")
+                        .join(", ")
                     : "—"}
                 </td>
                 <td>
-                  {task.responsible ? (memberNames.get(task.responsible) ?? task.responsible) : "—"}
+                  {task.responsible
+                    ? (memberNames.get(task.responsible) ?? "Неизвестный участник")
+                    : "—"}
                 </td>
                 <td>{renderTags(task)}</td>
                 <td>{formatDateTime(task.updatedAt)}</td>
