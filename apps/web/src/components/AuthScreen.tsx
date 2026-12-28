@@ -11,6 +11,7 @@ import { describeApiError, errorMessage } from "../lib/errors";
 
 interface AuthScreenProps {
   onAuthenticated: (user: UserDto, token?: string) => Promise<void> | void;
+  invitePending?: boolean;
 }
 
 const unwrapValidation = <T,>(result: ValidationResult<T>): T => {
@@ -20,7 +21,7 @@ const unwrapValidation = <T,>(result: ValidationResult<T>): T => {
   return result.value;
 };
 
-export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
+export function AuthScreen({ onAuthenticated, invitePending = false }: AuthScreenProps) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -64,9 +65,11 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
         <p className="eyebrow">KanSet</p>
         <h1 className="auth-title">{mode === "login" ? "Вход" : "Регистрация"}</h1>
         <p className="auth-subtitle">
-          {mode === "login"
-            ? "Войдите, чтобы открыть пространства и задачи."
-            : "Создайте аккаунт — личное пространство появится автоматически."}
+          {invitePending
+            ? "Войдите или зарегистрируйтесь, чтобы принять приглашение."
+            : mode === "login"
+              ? "Войдите, чтобы открыть пространства и задачи."
+              : "Создайте аккаунт — личное пространство появится автоматически."}
         </p>
         <form
           className="form-stack"

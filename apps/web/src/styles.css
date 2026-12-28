@@ -4625,3 +4625,22 @@ summary:focus-visible,
     scroll-behavior: auto !important;
   }
 }
+.members-dialog {
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.members-row {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+  padding: 8px 0;
+}
+
+.members-dialog button,
+.members-dialog select,
+.members-dialog input {
+  min-height: 44px;
+}

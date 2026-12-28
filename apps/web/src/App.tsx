@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { api } from "./api";
 import { AuthScreen } from "./components/AuthScreen";
+import { InviteAcceptScreen } from "./components/InviteAcceptScreen";
+import { WorkspaceMembersDialog } from "./components/WorkspaceMembersDialog";
+import { inviteTokenFromLocation, inviteUrls, locationWithoutInvite } from "./lib/invites";
 import { MyTasksView } from "./components/MyTasksView";
 import { NotesPanel } from "./components/NotesPanel";
 import { NotificationBell, NotificationCenter } from "./components/NotificationCenter";
@@ -96,6 +99,14 @@ const removeStored = (key: string): void => {
 type NavMode = "project" | "my-tasks" | "notes" | "places" | "calendar";
 
 export function App() {
+  const [inviteToken, setInviteToken] = useState<string | null>(() =>
+    typeof window === "undefined"
+      ? null
+      : inviteTokenFromLocation(window.location.pathname, window.location.search),
+  );
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [membersOpen, setMembersOpen] = useState(false);
   const [booting, setBooting] = useState(true);
   const [bootAttempt, setBootAttempt] = useState(0);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -580,7 +591,34 @@ export function App() {
     setBootError(null);
     setOffline(false);
     setBooting(false);
-    await loadWorkspaces();
+    if (inviteToken) {
+      await acceptPendingInvite();
+    } else {
+      await loadWorkspaces();
+    }
+  };
+
+  const acceptPendingInvite = async () => {
+    if (!inviteToken) {
+      return;
+    }
+    setInviteBusy(true);
+    setInviteError(null);
+    try {
+      const result = await api.acceptInvite(inviteToken);
+      window.history.replaceState(
+        window.history.state,
+        "",
+        locationWithoutInvite(window.location.href),
+      );
+      setInviteToken(null);
+      setNavMode("project");
+      await loadWorkspaces(result.workspaceId);
+    } catch (caught) {
+      setInviteError(errorMessage(caught));
+    } finally {
+      setInviteBusy(false);
+    }
   };
 
   const runWithTaskGuard = useCallback((action: () => void, onCancel?: () => void): void => {
@@ -599,6 +637,7 @@ export function App() {
       // local session cleanup still happens
     }
     authTokenRef.current = null;
+    inviteUrls.clear();
     const client = syncClientRef.current;
     if (client) {
       try {
@@ -1020,7 +1059,31 @@ export function App() {
   }
 
   if (!user) {
-    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+    return (
+      <AuthScreen onAuthenticated={handleAuthenticated} invitePending={Boolean(inviteToken)} />
+    );
+  }
+
+  if (inviteToken) {
+    return (
+      <InviteAcceptScreen
+        user={user}
+        busy={inviteBusy}
+        error={inviteError}
+        onAccept={() => void acceptPendingInvite()}
+        onSwitchAccount={() => void performLogout()}
+        onCancel={() => {
+          window.history.replaceState(
+            window.history.state,
+            "",
+            locationWithoutInvite(window.location.href),
+          );
+          setInviteToken(null);
+          setInviteError(null);
+          void loadWorkspaces();
+        }}
+      />
+    );
   }
 
   const renderMain = () => {
@@ -1266,6 +1329,10 @@ export function App() {
         selectedWorkspaceId={selectedWorkspaceId}
         onSelectWorkspace={handleSelectWorkspace}
         onCreateWorkspace={handleCreateWorkspace}
+        onManageMembers={() => {
+          setSidebarOpen(false);
+          setMembersOpen(true);
+        }}
         projects={projects}
         projectsLoading={projectsLoading}
         projectsError={projectsError}
@@ -1294,6 +1361,15 @@ export function App() {
         installAffordance={pwa.installAffordance}
         onInstall={handleInstallApp}
       />
+      {membersOpen && selectedWorkspace ? (
+        <WorkspaceMembersDialog
+          key={selectedWorkspace.id}
+          workspace={selectedWorkspace}
+          userId={user.id}
+          onClose={() => setMembersOpen(false)}
+          onMembershipChange={() => void loadWorkspaces()}
+        />
+      ) : null}
       <main className="app-main">
         {!online ? (
           <div className="banner pwa-banner pwa-offline-banner" role="status" aria-live="polite">

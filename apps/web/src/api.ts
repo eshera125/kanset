@@ -1,4 +1,8 @@
 import type {
+  AcceptInviteResponse,
+  AddWorkspaceMemberRequest,
+  CreateInviteResponse,
+  CreateWorkspaceInviteRequest,
   ActivityEventDto,
   AuthResponse,
   AutomationRunListResponse,
@@ -105,10 +109,15 @@ import type {
   UpdateProjectRequest,
   UpdateSavedViewRequest,
   UpdateTaskRequest,
+  UpdateWorkspaceMemberRoleRequest,
   UserDto,
   WorkspaceDto,
   WorkspaceListResponse,
+  WorkspaceInviteDto,
+  WorkspaceInviteResponse,
+  WorkspaceInvitesResponse,
   WorkspaceMemberDto,
+  WorkspaceMemberResponse,
   WorkspaceMembersResponse,
   WorkspaceResponse,
 } from "@kanset/shared";
@@ -209,6 +218,41 @@ export const api = {
     request<WorkspaceMembersResponse>(`/api/workspaces/${segment(workspaceId)}/members`).then(
       (res) => res.members,
     ),
+  addWorkspaceMember: (
+    workspaceId: string,
+    input: AddWorkspaceMemberRequest,
+  ): Promise<WorkspaceMemberDto> =>
+    ok<WorkspaceMemberResponse>(`/api/workspaces/${segment(workspaceId)}/members`, input).then(
+      (res) => res.member,
+    ),
+  updateWorkspaceMember: (
+    workspaceId: string,
+    userId: string,
+    input: UpdateWorkspaceMemberRoleRequest,
+  ): Promise<WorkspaceMemberDto> =>
+    patch<WorkspaceMemberResponse>(
+      `/api/workspaces/${segment(workspaceId)}/members/${segment(userId)}`,
+      input,
+    ).then((res) => res.member),
+  removeWorkspaceMember: (workspaceId: string, userId: string): Promise<void> =>
+    remove<{ ok: boolean }>(
+      `/api/workspaces/${segment(workspaceId)}/members/${segment(userId)}`,
+    ).then(() => undefined),
+  listWorkspaceInvites: (workspaceId: string): Promise<WorkspaceInviteDto[]> =>
+    request<WorkspaceInvitesResponse>(`/api/workspaces/${segment(workspaceId)}/invites`).then(
+      (res) => res.invites,
+    ),
+  createWorkspaceInvite: (
+    workspaceId: string,
+    input: CreateWorkspaceInviteRequest,
+  ): Promise<CreateInviteResponse> =>
+    ok<CreateInviteResponse>(`/api/workspaces/${segment(workspaceId)}/invites`, input),
+  revokeWorkspaceInvite: (workspaceId: string, inviteId: string): Promise<WorkspaceInviteDto> =>
+    remove<WorkspaceInviteResponse>(
+      `/api/workspaces/${segment(workspaceId)}/invites/${segment(inviteId)}`,
+    ).then((res) => res.invite),
+  acceptInvite: (token: string): Promise<AcceptInviteResponse> =>
+    ok<AcceptInviteResponse>("/api/invites/accept", { token }),
   listTags: (workspaceId: string): Promise<TagDto[]> =>
     request<TagListResponse>(`/api/workspaces/${segment(workspaceId)}/tags`).then(
       (res) => res.tags,

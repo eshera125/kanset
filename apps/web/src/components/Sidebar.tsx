@@ -24,6 +24,7 @@ interface SidebarProps {
   selectedWorkspaceId: string | null;
   onSelectWorkspace: (workspaceId: string) => void;
   onCreateWorkspace: (name: string) => Promise<void>;
+  onManageMembers: () => void;
   projects: ProjectDto[];
   projectsLoading: boolean;
   projectsError: string | null;
@@ -59,6 +60,7 @@ export function Sidebar({
   selectedWorkspaceId,
   onSelectWorkspace,
   onCreateWorkspace,
+  onManageMembers,
   projects,
   projectsLoading,
   projectsError,
@@ -218,6 +220,11 @@ export function Sidebar({
         ) : null}
         {workspacesLoading ? <p className="muted small">Загрузка…</p> : null}
         {workspaceError ? <p className="form-error">{workspaceError}</p> : null}
+        {selectedWorkspace ? (
+          <button type="button" className="ghost" onClick={onManageMembers}>
+            Участники и приглашения
+          </button>
+        ) : null}
         <div className="item-list">
           {workspaces.map((workspace) => (
             <button
