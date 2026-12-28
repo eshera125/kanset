@@ -3,12 +3,15 @@ import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { errorMessage } from "../lib/errors";
 import { displayWorkspaceName } from "../lib/format";
 import type { InstallAffordance } from "../lib/pwa";
+import { canManageWorkspaceFields } from "../lib/fields";
+import type { ProjectMenuAction } from "../lib/project-menu";
 import { canDeleteWorkspace } from "../lib/settings";
 import type { ThemePreference } from "../lib/theme";
 import type { SyncStatus } from "../sync/client";
 import { DetailsMenu } from "./DetailsMenu";
 import { NotificationBell } from "./NotificationCenter";
 import { ThemeSwitcher } from "./ThemeSwitcher";
+import { SidebarProjectMenu } from "./SidebarProjectMenu";
 
 const SYNC_STATUS_LABELS: Record<SyncStatus, string> = {
   offline: "Офлайн",
@@ -27,6 +30,7 @@ interface SidebarProps {
   onSelectWorkspace: (workspaceId: string) => void;
   onCreateWorkspace: (name: string) => Promise<void>;
   onManageMembers: () => void;
+  membersOpen: boolean;
   onOpenWorkspaceSettings?: () => void;
   onOpenWorkspaceDelete?: () => void;
   projects: ProjectDto[];
@@ -35,7 +39,7 @@ interface SidebarProps {
   selectedProjectId: string | null;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
-  onOpenProjectSettings?: (projectId: string) => void;
+  onProjectAction: (projectId: string, action: ProjectMenuAction) => void;
   navMode: "project" | "my-tasks" | "notes" | "places" | "calendar";
   onSelectMyTasks: () => void;
   onSelectNotes: () => void;
@@ -51,6 +55,8 @@ interface SidebarProps {
   open?: boolean;
   onClose?: () => void;
   drawerRef?: RefObject<HTMLElement | null>;
+  collapsed?: boolean;
+  onToggleCollapsed?: () => void;
   themePreference: ThemePreference;
   onThemeChange: (preference: ThemePreference) => void;
   hideWallpaper: boolean;
@@ -69,6 +75,7 @@ export function Sidebar({
   onSelectWorkspace,
   onCreateWorkspace,
   onManageMembers,
+  membersOpen,
   onOpenWorkspaceSettings,
   onOpenWorkspaceDelete,
   projects,
@@ -77,7 +84,7 @@ export function Sidebar({
   selectedProjectId,
   onSelectProject,
   onCreateProject,
-  onOpenProjectSettings,
+  onProjectAction,
   navMode,
   onSelectMyTasks,
   onSelectNotes,
@@ -93,6 +100,8 @@ export function Sidebar({
   open = false,
   onClose,
   drawerRef,
+  collapsed = false,
+  onToggleCollapsed,
   themePreference,
   onThemeChange,
   hideWallpaper,
@@ -156,7 +165,7 @@ export function Sidebar({
     <aside
       ref={drawerRef}
       id="app-sidebar"
-      className={`sidebar ${open ? "open" : ""}`}
+      className={`sidebar ${open ? "open" : ""} ${collapsed ? "collapsed" : ""}`}
       role={open ? "dialog" : undefined}
       aria-modal={open ? "true" : undefined}
       aria-label="Боковая панель"
@@ -172,6 +181,15 @@ export function Sidebar({
           open={notificationsOpen}
           onClick={onToggleNotifications}
         />
+        <button
+          type="button"
+          className="icon-button sidebar-collapse"
+          aria-label={collapsed ? "Развернуть боковую панель" : "Свернуть боковую панель"}
+          title={collapsed ? "Развернуть боковую панель" : "Свернуть боковую панель"}
+          onClick={onToggleCollapsed}
+        >
+          {collapsed ? "›" : "‹"}
+        </button>
         {onClose ? (
           <button
             type="button"
@@ -192,6 +210,7 @@ export function Sidebar({
           type="button"
           className="ghost sidebar-search-trigger"
           aria-label="Открыть поиск"
+          title="Открыть поиск"
           aria-haspopup="dialog"
           aria-expanded={searchOpen}
           aria-controls={searchOpen ? "global-search-dialog" : undefined}
@@ -217,112 +236,82 @@ export function Sidebar({
         </button>
       ) : null}
 
-      <section className="sidebar-section">
-        <div className="section-head">
-          <h2>Пространства</h2>
+      <nav className="sidebar-section" aria-label="Навигация">
+        <button
+          type="button"
+          className={`sidebar-item ${navMode === "my-tasks" ? "active" : ""}`}
+          aria-label="Мои задачи"
+          title="Мои задачи"
+          onClick={onSelectMyTasks}
+        >
+          <span className="sidebar-nav-icon" aria-hidden="true">
+            ☑
+          </span>
+          <span className="item-title">Мои задачи</span>
+        </button>
+        {selectedWorkspace?.kind === "team" ? (
+          <>
+            <button
+              type="button"
+              className={`sidebar-item ${navMode === "notes" ? "active" : ""}`}
+              aria-label="Заметки"
+              title="Заметки"
+              onClick={onSelectNotes}
+            >
+              <span className="sidebar-nav-icon" aria-hidden="true">
+                ▤
+              </span>
+              <span className="item-title">Заметки</span>
+            </button>
+            <button
+              type="button"
+              className={`sidebar-item ${navMode === "places" ? "active" : ""}`}
+              aria-label="Места"
+              title="Места"
+              onClick={onSelectPlaces}
+            >
+              <span className="sidebar-nav-icon" aria-hidden="true">
+                ⌖
+              </span>
+              <span className="item-title">Места</span>
+            </button>
+            <button
+              type="button"
+              className={`sidebar-item ${navMode === "calendar" ? "active" : ""}`}
+              aria-label="Календарь"
+              title="Календарь"
+              onClick={onSelectCalendar}
+            >
+              <span className="sidebar-nav-icon" aria-hidden="true">
+                ▦
+              </span>
+              <span className="item-title">Календарь</span>
+            </button>
+          </>
+        ) : null}
+        {selectedWorkspace ? (
           <button
             type="button"
-            className="ghost small sidebar-create-btn"
-            aria-label="Создать командное пространство"
-            title="Новое пространство"
-            onClick={() => setWorkspaceFormOpen((open) => !open)}
+            className={`sidebar-item ${membersOpen ? "active" : ""}`}
+            aria-label="Участники и приглашения"
+            title="Участники и приглашения"
+            onClick={onManageMembers}
           >
-            + Новое
-          </button>
-        </div>
-        {workspaceFormOpen ? (
-          <form
-            className="compact-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void handleCreateWorkspace();
-            }}
-          >
-            <input
-              type="text"
-              autoFocus
-              value={workspaceName}
-              onChange={(event) => setWorkspaceName(event.target.value)}
-              placeholder="Название команды"
-              aria-label="Название командного пространства"
-            />
-            <div className="form-row">
-              <button type="submit" className="primary small" disabled={workspaceSubmitting}>
-                Создать
-              </button>
-              <button
-                type="button"
-                className="ghost small"
-                onClick={() => setWorkspaceFormOpen(false)}
-              >
-                Отмена
-              </button>
-            </div>
-            {workspaceFormError ? <p className="form-error">{workspaceFormError}</p> : null}
-          </form>
-        ) : null}
-        {workspacesLoading ? <p className="muted small">Загрузка…</p> : null}
-        {workspaceError ? <p className="form-error">{workspaceError}</p> : null}
-        {selectedWorkspace ? (
-          <button type="button" className="ghost" onClick={onManageMembers}>
-            Участники и приглашения
+            <span className="sidebar-nav-icon" aria-hidden="true">
+              ♙
+            </span>
+            <span className="item-title">Участники и приглашения</span>
           </button>
         ) : null}
-        <div className="item-list">
-          {workspaces.map((workspace) => {
-            const isActive = workspace.id === selectedWorkspaceId;
-            return (
-              <div className="sidebar-item-row" key={workspace.id}>
-                <button
-                  type="button"
-                  className={`sidebar-item ${isActive ? "active" : ""}`}
-                  onClick={() => onSelectWorkspace(workspace.id)}
-                >
-                  <span className="item-title">{displayWorkspaceName(workspace)}</span>
-                  <span className={`badge kind-${workspace.kind}`}>
-                    {workspace.kind === "team" ? "команда" : "личное"}
-                  </span>
-                </button>
-                {isActive && (onOpenWorkspaceSettings || onOpenWorkspaceDelete) ? (
-                  <DetailsMenu className="sidebar-more-menu">
-                    <summary
-                      className="icon-button sidebar-more-btn"
-                      aria-label={`Действия с пространством ${displayWorkspaceName(workspace)}`}
-                    >
-                      ⋯
-                    </summary>
-                    <div className="project-actions-list sidebar-more-list">
-                      <button type="button" className="ghost small" onClick={onManageMembers}>
-                        Участники и приглашения
-                      </button>
-                      {onOpenWorkspaceSettings ? (
-                        <button
-                          type="button"
-                          className="ghost small"
-                          onClick={onOpenWorkspaceSettings}
-                        >
-                          Настройки пространства
-                        </button>
-                      ) : null}
-                      {onOpenWorkspaceDelete && canDeleteWorkspace(workspace) ? (
-                        <button
-                          type="button"
-                          className="ghost small danger"
-                          onClick={onOpenWorkspaceDelete}
-                        >
-                          Удалить пространство
-                        </button>
-                      ) : null}
-                    </div>
-                  </DetailsMenu>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      </section>
+        {selectedWorkspace?.kind === "personal" ? (
+          <p className="muted small">
+            Личное пространство не поддерживает доски, задачи, заметки, места и календарь в этом
+            этапе.
+          </p>
+        ) : null}
+      </nav>
 
-      <section className="sidebar-section">
+      <section className="sidebar-section sidebar-projects">
         <div className="section-head">
           <h2>Проекты</h2>
           <button
@@ -333,7 +322,7 @@ export function Sidebar({
             disabled={!selectedWorkspace}
             onClick={() => setProjectFormOpen((open) => !open)}
           >
-            + Новый
+            +
           </button>
         </div>
         {projectFormOpen ? (
@@ -389,6 +378,8 @@ export function Sidebar({
                 <button
                   type="button"
                   className={itemClass}
+                  aria-label={project.name}
+                  title={project.name}
                   onClick={() => onSelectProject(project.id)}
                 >
                   <span
@@ -399,63 +390,117 @@ export function Sidebar({
                   {project.archivedAt ? <span className="badge">архив</span> : null}
                   <span className="item-prefix">{project.prefix}</span>
                 </button>
-                {isSelected && onOpenProjectSettings ? (
-                  <button
-                    type="button"
-                    className="icon-button sidebar-more-btn"
-                    aria-label={`Настройки проекта ${project.name}`}
-                    title="Настройки проекта"
-                    onClick={() => onOpenProjectSettings(project.id)}
-                  >
-                    ⋯
-                  </button>
-                ) : null}
+                <SidebarProjectMenu
+                  projectId={project.id}
+                  projectName={project.name}
+                  canManageWorkspaceFields={canManageWorkspaceFields(selectedWorkspace?.role)}
+                  onAction={onProjectAction}
+                />
               </div>
             );
           })}
         </div>
       </section>
 
-      <nav className="sidebar-section" aria-label="Навигация">
-        <button
-          type="button"
-          className={`sidebar-item ${navMode === "my-tasks" ? "active" : ""}`}
-          onClick={onSelectMyTasks}
-        >
-          <span className="item-title">Мои задачи</span>
-        </button>
-        {selectedWorkspace?.kind === "team" ? (
-          <>
-            <button
-              type="button"
-              className={`sidebar-item ${navMode === "notes" ? "active" : ""}`}
-              onClick={onSelectNotes}
-            >
-              <span className="item-title">Заметки</span>
-            </button>
-            <button
-              type="button"
-              className={`sidebar-item ${navMode === "places" ? "active" : ""}`}
-              onClick={onSelectPlaces}
-            >
-              <span className="item-title">Места</span>
-            </button>
-            <button
-              type="button"
-              className={`sidebar-item ${navMode === "calendar" ? "active" : ""}`}
-              onClick={onSelectCalendar}
-            >
-              <span className="item-title">Календарь</span>
-            </button>
-          </>
+      <section className="sidebar-section sidebar-workspaces">
+        <div className="section-head">
+          <h2>Пространства</h2>
+          <button
+            type="button"
+            className="ghost small sidebar-create-btn"
+            aria-label="Создать командное пространство"
+            title="Новое пространство"
+            onClick={() => setWorkspaceFormOpen((open) => !open)}
+          >
+            +
+          </button>
+        </div>
+        {workspaceFormOpen ? (
+          <form
+            className="compact-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleCreateWorkspace();
+            }}
+          >
+            <input
+              type="text"
+              autoFocus
+              value={workspaceName}
+              onChange={(event) => setWorkspaceName(event.target.value)}
+              placeholder="Название команды"
+              aria-label="Название командного пространства"
+            />
+            <div className="form-row">
+              <button type="submit" className="primary small" disabled={workspaceSubmitting}>
+                Создать
+              </button>
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => setWorkspaceFormOpen(false)}
+              >
+                Отмена
+              </button>
+            </div>
+            {workspaceFormError ? <p className="form-error">{workspaceFormError}</p> : null}
+          </form>
         ) : null}
-        {selectedWorkspace?.kind === "personal" ? (
-          <p className="muted small">
-            Личное пространство не поддерживает доски, задачи, заметки, места и календарь в этом
-            этапе.
-          </p>
-        ) : null}
-      </nav>
+        {workspacesLoading ? <p className="muted small">Загрузка…</p> : null}
+        {workspaceError ? <p className="form-error">{workspaceError}</p> : null}
+        <div className="item-list">
+          {workspaces.map((workspace) => {
+            const isActive = workspace.id === selectedWorkspaceId;
+            return (
+              <div className="sidebar-item-row" key={workspace.id}>
+                <button
+                  type="button"
+                  className={`sidebar-item ${isActive ? "active" : ""}`}
+                  onClick={() => onSelectWorkspace(workspace.id)}
+                >
+                  <span className="item-title">{displayWorkspaceName(workspace)}</span>
+                  <span className={`badge kind-${workspace.kind}`}>
+                    {workspace.kind === "team" ? "команда" : "личное"}
+                  </span>
+                </button>
+                {isActive && (onOpenWorkspaceSettings || onOpenWorkspaceDelete) ? (
+                  <DetailsMenu className="sidebar-more-menu">
+                    <summary
+                      className="icon-button sidebar-more-btn"
+                      aria-label={`Действия с пространством ${displayWorkspaceName(workspace)}`}
+                    >
+                      ⋯
+                    </summary>
+                    <div className="project-actions-list sidebar-more-list">
+                      <button type="button" className="ghost small" onClick={onManageMembers}>
+                        Участники и приглашения
+                      </button>
+                      {onOpenWorkspaceSettings ? (
+                        <button
+                          type="button"
+                          className="ghost small"
+                          onClick={onOpenWorkspaceSettings}
+                        >
+                          Настройки пространства
+                        </button>
+                      ) : null}
+                      {onOpenWorkspaceDelete && canDeleteWorkspace(workspace) ? (
+                        <button
+                          type="button"
+                          className="ghost small danger"
+                          onClick={onOpenWorkspaceDelete}
+                        >
+                          Удалить пространство
+                        </button>
+                      ) : null}
+                    </div>
+                  </DetailsMenu>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      </section>
 
       <section className="sidebar-section">
         <div className="section-head">

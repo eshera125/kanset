@@ -5,7 +5,6 @@ import { AuthScreen } from "./components/AuthScreen";
 import { AccountSettingsDialog } from "./components/AccountSettingsDialog";
 import { GlobalSearchDialog } from "./components/GlobalSearchDialog";
 import { InviteAcceptScreen } from "./components/InviteAcceptScreen";
-import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
 import { WorkspaceMembersDialog } from "./components/WorkspaceMembersDialog";
 import { WorkspaceSettingsDialog } from "./components/WorkspaceSettingsDialog";
 import { inviteTokenFromLocation, inviteUrls, locationWithoutInvite } from "./lib/invites";
@@ -16,6 +15,11 @@ import { EmptyProjectNotice, PersonalNotice } from "./components/PersonalNotice"
 import { PlacesPanel } from "./components/PlacesPanel";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { Sidebar } from "./components/Sidebar";
+import {
+  actionForProject,
+  type PendingProjectAction,
+  type ProjectMenuAction,
+} from "./lib/project-menu";
 import { TaskPanel, type TaskPanelGuardHandle } from "./components/TaskPanel";
 import { ThemeSwitcher } from "./components/ThemeSwitcher";
 import { WorkspaceCalendar } from "./components/WorkspaceCalendar";
@@ -116,7 +120,7 @@ export function App() {
   const [membersOpen, setMembersOpen] = useState(false);
   const [workspaceSettingsOpen, setWorkspaceSettingsOpen] = useState(false);
   const [workspaceSettingsFocusDelete, setWorkspaceSettingsFocusDelete] = useState(false);
-  const [sidebarProjectSettingsId, setSidebarProjectSettingsId] = useState<string | null>(null);
+  const [projectAction, setProjectAction] = useState<PendingProjectAction | null>(null);
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [booting, setBooting] = useState(true);
@@ -151,6 +155,13 @@ export function App() {
   const [columnsVersion, setColumnsVersion] = useState(0);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem("kanset.sidebarCollapsed") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
   const [notificationNotice, setNotificationNotice] = useState<string | null>(null);
@@ -671,6 +682,7 @@ export function App() {
         locationWithoutInvite(window.location.href),
       );
       setInviteToken(null);
+      setProjectAction(null);
       setNavMode("project");
       await loadWorkspaces(result.workspaceId);
     } catch (caught) {
@@ -724,7 +736,7 @@ export function App() {
     setMembersOpen(false);
     setWorkspaceSettingsOpen(false);
     setWorkspaceSettingsFocusDelete(false);
-    setSidebarProjectSettingsId(null);
+    setProjectAction(null);
     setAccountSettingsOpen(false);
     setSearchOpen(false);
     setNotificationsOpen(false);
@@ -760,6 +772,7 @@ export function App() {
     const applySelect = () => {
       pendingProjectRef.current = null;
       pendingStartupViewRef.current = navTransition.nextPendingStartupView;
+      setProjectAction(null);
       setSelectedWorkspaceId(workspaceId);
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -799,6 +812,7 @@ export function App() {
       targetWorkspaceKind: workspace.kind,
     });
     pendingStartupViewRef.current = navTransition.nextPendingStartupView;
+    setProjectAction(null);
     await loadWorkspaces(workspace.id);
     setNavMode(navTransition.nextNavMode);
     setSelectedTaskId(null);
@@ -808,7 +822,7 @@ export function App() {
 
   const handleSelectProject = (
     projectId: string,
-    options?: { readonly discardConfirmed?: boolean },
+    options?: { readonly discardConfirmed?: boolean; readonly action?: ProjectMenuAction },
   ) => {
     const switchesHost = navMode !== "project" || selectedProjectId !== projectId;
     if (
@@ -822,6 +836,11 @@ export function App() {
     const applySelect = () => {
       pendingStartupViewRef.current = null;
       setSelectedProjectId(projectId);
+      setProjectAction(
+        options?.action && selectedWorkspaceId
+          ? { projectId, workspaceId: selectedWorkspaceId, action: options.action }
+          : null,
+      );
       setNavMode("project");
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -858,7 +877,7 @@ export function App() {
   const handleWorkspaceDeleted = (workspaceId: string) => {
     setWorkspaceSettingsOpen(false);
     setWorkspaceSettingsFocusDelete(false);
-    setSidebarProjectSettingsId(null);
+    setProjectAction(null);
     setMembersOpen(false);
     setSelectedTaskId(null);
     setNotesFocus(null);
@@ -917,6 +936,7 @@ export function App() {
     }
     const applySelect = () => {
       pendingStartupViewRef.current = null;
+      setProjectAction(null);
       setNavMode("my-tasks");
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -939,6 +959,7 @@ export function App() {
     }
     const applySelect = () => {
       pendingStartupViewRef.current = null;
+      setProjectAction(null);
       setNavMode("notes");
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -961,6 +982,7 @@ export function App() {
     }
     const applySelect = () => {
       pendingStartupViewRef.current = null;
+      setProjectAction(null);
       setNavMode("places");
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -983,6 +1005,7 @@ export function App() {
     }
     const applySelect = () => {
       pendingStartupViewRef.current = null;
+      setProjectAction(null);
       setNavMode("calendar");
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -1027,6 +1050,7 @@ export function App() {
       return;
     }
     const applyNav = () => {
+      setProjectAction(null);
       setNotificationNotice(null);
       pendingStartupViewRef.current = null;
       if (action.nextWorkspaceId !== null) {
@@ -1074,6 +1098,7 @@ export function App() {
     }
     setSearchOpen(false);
     const applyNav = () => {
+      setProjectAction(null);
       setNotificationNotice(null);
       pendingStartupViewRef.current = null;
       if (action.nextWorkspaceId !== null) {
@@ -1131,6 +1156,7 @@ export function App() {
       }
       notesFocusNonceRef.current = action.focus.nonce;
       pendingStartupViewRef.current = null;
+      setProjectAction(null);
       setNavMode("notes");
       setSelectedTaskId(null);
       setNotesFocus(action.focus);
@@ -1442,6 +1468,8 @@ export function App() {
         theme={resolvedTheme}
         wallpaperChecksum={wallpaperChecksums[selectedProject.id] ?? null}
         onOpenTask={handleOpenTask}
+        action={actionForProject(projectAction, selectedWorkspace.id, selectedProject.id)}
+        onActionHandled={() => setProjectAction(null)}
         onOpenProject={handleSelectProject}
         onNotesDirtyChange={handleNotesDirtyChange}
         onColumnsChanged={handleColumnsChanged}
@@ -1455,7 +1483,7 @@ export function App() {
 
   return (
     <div
-      className={`app-shell ${wallpaperImage ? "has-wallpaper" : ""}`}
+      className={`app-shell ${wallpaperImage ? "has-wallpaper" : ""} ${sidebarCollapsed ? "sidebar-is-collapsed" : ""}`}
       style={wallpaperImage ? { backgroundImage: wallpaperImage } : undefined}
     >
       <header className="mobile-topbar">
@@ -1519,7 +1547,9 @@ export function App() {
         selectedWorkspaceId={selectedWorkspaceId}
         onSelectWorkspace={handleSelectWorkspace}
         onCreateWorkspace={handleCreateWorkspace}
+        membersOpen={membersOpen}
         onManageMembers={() => {
+          setProjectAction(null);
           setSidebarOpen(false);
           setMembersOpen(true);
         }}
@@ -1539,10 +1569,7 @@ export function App() {
         selectedProjectId={selectedProjectId}
         onSelectProject={handleSelectProject}
         onCreateProject={handleCreateProject}
-        onOpenProjectSettings={(projectId) => {
-          setSidebarOpen(false);
-          setSidebarProjectSettingsId(projectId);
-        }}
+        onProjectAction={(projectId, action) => handleSelectProject(projectId, { action })}
         navMode={navMode}
         syncStatus={syncStatus}
         onSelectMyTasks={handleSelectMyTasks}
@@ -1567,6 +1594,16 @@ export function App() {
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
         drawerRef={sidebarRef}
+        collapsed={sidebarCollapsed}
+        onToggleCollapsed={() => {
+          const next = !sidebarCollapsed;
+          setSidebarCollapsed(next);
+          try {
+            localStorage.setItem("kanset.sidebarCollapsed", String(next));
+          } catch {
+            // The sidebar still works when storage is unavailable.
+          }
+        }}
         themePreference={themePreference}
         onThemeChange={handleThemeChange}
         hideWallpaper={hideWallpaper}
@@ -1598,23 +1635,6 @@ export function App() {
           onDeleted={handleWorkspaceDeleted}
         />
       ) : null}
-      {sidebarProjectSettingsId && selectedWorkspace
-        ? (() => {
-            const targetProject = projects.find((item) => item.id === sidebarProjectSettingsId);
-            if (!targetProject) {
-              return null;
-            }
-            return (
-              <ProjectSettingsDialog
-                key={targetProject.id}
-                project={targetProject}
-                workspace={selectedWorkspace}
-                onClose={() => setSidebarProjectSettingsId(null)}
-                onProjectUpdated={(updated) => handleProjectUpdated(updated)}
-              />
-            );
-          })()
-        : null}
       {accountSettingsOpen ? (
         <AccountSettingsDialog
           user={user}

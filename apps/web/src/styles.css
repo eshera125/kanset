@@ -5151,6 +5151,105 @@ summary:focus-visible,
   top: calc(100% + 4px);
 }
 
+.sidebar-create-btn {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.sidebar-nav-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  flex: none;
+}
+
+@media (min-width: 901px) {
+  .app-shell.sidebar-is-collapsed {
+    grid-template-columns: 64px minmax(0, 1fr);
+  }
+
+  .sidebar.collapsed {
+    padding-inline: 8px;
+    align-items: center;
+  }
+
+  .sidebar.collapsed .brand {
+    flex-direction: column;
+    padding: 0;
+  }
+
+  .sidebar.collapsed .brand-text,
+  .sidebar.collapsed .notification-bell,
+  .sidebar.collapsed .sync-pill,
+  .sidebar.collapsed .sidebar-search-label,
+  .sidebar.collapsed .search-shortcut-hint,
+  .sidebar.collapsed .section-head,
+  .sidebar.collapsed .sidebar-workspaces,
+  .sidebar.collapsed .sidebar-section:not(.sidebar-projects):not(nav),
+  .sidebar.collapsed .sidebar-footer,
+  .sidebar.collapsed .item-title,
+  .sidebar.collapsed .item-prefix,
+  .sidebar.collapsed .badge,
+  .sidebar.collapsed .compact-form,
+  .sidebar.collapsed p {
+    display: none;
+  }
+
+  .sidebar.collapsed .sidebar-section,
+  .sidebar.collapsed .item-list {
+    width: 100%;
+  }
+
+  .sidebar.collapsed .sidebar-item-row {
+    flex-direction: column;
+  }
+
+  .sidebar.collapsed .sidebar-more-btn {
+    width: 44px;
+    height: 24px;
+  }
+
+  .sidebar.collapsed .sidebar-search-trigger {
+    justify-content: center;
+    padding-inline: 0;
+  }
+
+  .sidebar.collapsed .sidebar-item {
+    justify-content: center;
+    min-height: 44px;
+    padding: 0;
+  }
+}
+
+@media (max-width: 900px) {
+  .sidebar-collapse {
+    display: none;
+  }
+
+  .board-scroll {
+    scroll-snap-type: x mandatory;
+  }
+
+  .board-column {
+    flex: 0 0 100%;
+    max-width: 100%;
+    scroll-snap-align: start;
+  }
+
+  .board-add-column {
+    scroll-snap-align: start;
+  }
+
+  .board-toolbar > .active-filter-chips {
+    display: none;
+  }
+
+  .board-toolbar > .board-sort-menu,
+  .board-toolbar > .board-group-menu {
+    display: none;
+  }
+}
+
 .sidebar-profile-trigger {
   flex: 1;
   min-width: 0;
@@ -5557,4 +5656,23 @@ summary:focus-visible,
   .global-search-input {
     flex-basis: 180px;
   }
+}
+
+.sidebar-project-menu {
+  position: fixed;
+  z-index: 80;
+  display: grid;
+  gap: 4px;
+  width: 210px;
+  max-width: calc(100vw - 24px);
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--bg-card-strong);
+  box-shadow: var(--shadow);
+}
+
+.sidebar-project-menu button {
+  min-height: 44px;
+  text-align: left;
 }

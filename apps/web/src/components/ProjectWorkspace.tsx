@@ -66,6 +66,7 @@ import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import { TableView } from "./TableView";
 import { TaskFilterBar } from "./TaskFilterBar";
 import { WallpaperPanel } from "./WallpaperPanel";
+import { canOpenProjectAction, type ProjectMenuAction } from "../lib/project-menu";
 
 type WorkspaceTab = "board" | "table" | "calendar" | "notes";
 
@@ -127,6 +128,8 @@ interface ProjectWorkspaceProps {
   projects?: ProjectDto[];
   workspace: WorkspaceDto;
   refreshToken: number;
+  action: { projectId: string; action: ProjectMenuAction } | null;
+  onActionHandled: () => void;
   theme?: ResolvedTheme;
   wallpaperChecksum?: string | null;
   onOpenTask: (taskId: string) => void;
@@ -147,6 +150,8 @@ export function ProjectWorkspace({
   projects,
   workspace,
   refreshToken,
+  action,
+  onActionHandled,
   theme = "dark",
   wallpaperChecksum = null,
   onOpenTask,
@@ -755,6 +760,24 @@ export function ProjectWorkspace({
   const canManageProjectBoard = permissions?.projectFlags.manage_board ?? false;
   const canManageProjectFields = hasManageFieldsPermission(permissions);
   const canManageWorkspaceFieldsRole = canManageWorkspaceFields(workspace.role);
+  useEffect(() => {
+    if (!action || action.projectId !== project.id || (!permissions && metaLoading)) return;
+    if (permissions && permissions.projectId !== project.id) return;
+    if (canOpenProjectAction(action.action, permissions, canManageWorkspaceFieldsRole)) {
+      if (action.action === "settings") {
+        setSettingsOpen(true);
+      } else if (action.action === "fields") {
+        setFieldsOpen(true);
+      } else if (action.action === "automations") {
+        setActionError(null);
+        setAutomationOpen(true);
+      } else {
+        setWallpaperError(null);
+        setWallpaperOpen(true);
+      }
+    }
+    onActionHandled();
+  }, [action, project.id, permissions, metaLoading, canManageWorkspaceFieldsRole, onActionHandled]);
   const handleFieldsChanged = () => {
     setFieldsVersion((value) => value + 1);
   };
@@ -895,7 +918,7 @@ export function ProjectWorkspace({
           defaultGroupBy={defaultGroupField}
           onGroupByChange={setBoardGroupBy}
         />
-        <DetailsMenu className="toolbar-menu">
+        <DetailsMenu className="toolbar-menu board-sort-menu">
           <summary
             className={boardSortTriggerClass}
             aria-label="Сортировка"
@@ -944,7 +967,7 @@ export function ProjectWorkspace({
             </select>
           </div>
         </DetailsMenu>
-        <DetailsMenu className="toolbar-menu">
+        <DetailsMenu className="toolbar-menu board-group-menu">
           <summary
             className={boardGroupTriggerClass}
             aria-label="Группировка"
@@ -1147,61 +1170,6 @@ export function ProjectWorkspace({
           </h1>
         </div>
         <div className="topbar-actions">
-          <DetailsMenu className="project-actions-menu">
-            <summary aria-label="Настройки проекта" title="Настройки проекта">
-              ⋯
-            </summary>
-            <div className="project-actions-list">
-              <button
-                type="button"
-                className="ghost"
-                aria-expanded={settingsOpen}
-                aria-controls="project-settings-dialog"
-                onClick={() => setSettingsOpen(true)}
-              >
-                Настройки проекта
-              </button>
-              <button
-                type="button"
-                className="ghost"
-                aria-expanded={fieldsOpen}
-                aria-controls="project-fields-panel"
-                onClick={() => setFieldsOpen(true)}
-              >
-                Поля
-              </button>
-              {permissions === null || permissions.projectFlags.view_project ? (
-                <button
-                  type="button"
-                  className="ghost"
-                  aria-expanded={automationOpen}
-                  aria-controls="project-automations-panel"
-                  disabled={permissions === null}
-                  title={
-                    permissions === null ? "Проверка прав…" : "Настройки автоматизаций проекта"
-                  }
-                  onClick={() => {
-                    setActionError(null);
-                    setAutomationOpen(true);
-                  }}
-                >
-                  Автоматизации
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="ghost"
-                aria-expanded={wallpaperOpen}
-                aria-controls="project-wallpaper-panel"
-                onClick={() => {
-                  setWallpaperError(null);
-                  setWallpaperOpen((open) => !open);
-                }}
-              >
-                Обои
-              </button>
-            </div>
-          </DetailsMenu>
           <div className="tabs" role="tablist" aria-label="Вид проекта">
             {WORKSPACE_TABS.map((item) => {
               const active = tab === item.value;
