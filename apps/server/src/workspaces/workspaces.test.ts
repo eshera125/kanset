@@ -1476,6 +1476,112 @@ describe("workspace invite flow", () => {
     expect(existingProjectMember).toMatchObject({ roleId: memberRole!.id, rolePreset: "member" });
   });
 
+  it("rejects admin project bindings and clears terminal invite states", async () => {
+    const { app, clock } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const invitee = await register(app, "invitee@example.com", "Invitee");
+    const other = await register(app, "other@example.com", "Other");
+    const team = await createTeam(app, owner.token, "Studio");
+    const project = await createProject(app, owner.token, team.id, "Alpha");
+
+    for (const path of [`/api/workspaces/${team.id}/invites`, "/api/invites"]) {
+      const body =
+        path === "/api/invites"
+          ? { workspaceId: team.id, role: "admin", projectId: project.id }
+          : { role: "admin", projectId: project.id };
+      const rejected = await app.request(path, jsonRequest(body, owner.token));
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toEqual({ error: "invalid_input" });
+    }
+
+    const adminInviteResponse = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "admin" }, owner.token),
+    );
+    expect(adminInviteResponse.status).toBe(201);
+    const adminInvite = (await adminInviteResponse.json()) as CreateInviteResponse;
+    expect(adminInvite).toMatchObject({ role: "admin", projectId: null });
+    const adminPreview = await app.request(
+      "/api/invites/preview",
+      jsonRequest({ token: adminInvite.token }),
+    );
+    expect(adminPreview.status).toBe(200);
+    expect(await adminPreview.json()).toMatchObject({ role: "admin", projectId: null });
+
+    const revokedResponse = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "member", projectId: project.id }, owner.token),
+    );
+    expect(revokedResponse.status).toBe(201);
+    const revokedInvite = (await revokedResponse.json()) as CreateInviteResponse;
+    const revoke = await app.request(
+      `/api/workspaces/${team.id}/invites/${revokedInvite.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(revoke.status).toBe(200);
+    const revokedPreview = await app.request(
+      "/api/invites/preview",
+      jsonRequest({ token: revokedInvite.token }),
+    );
+    expect(revokedPreview.status).toBe(410);
+    expect(await revokedPreview.json()).toEqual({ error: "invite_revoked" });
+    const revokedAccept = await app.request(
+      "/api/invites/accept",
+      jsonRequest({ token: revokedInvite.token }, invitee.token),
+    );
+    expect(revokedAccept.status).toBe(410);
+    expect(await revokedAccept.json()).toEqual({ error: "invite_revoked" });
+
+    const expiringResponse = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "member", projectId: project.id, expiresInHours: 1 }, owner.token),
+    );
+    expect(expiringResponse.status).toBe(201);
+    const expiring = (await expiringResponse.json()) as CreateInviteResponse;
+    clock.current = new Date("2026-01-01T02:00:00.000Z");
+    const expiredPreview = await app.request(
+      "/api/invites/preview",
+      jsonRequest({ token: expiring.token }),
+    );
+    expect(expiredPreview.status).toBe(410);
+    expect(await expiredPreview.json()).toEqual({ error: "invite_expired" });
+    const expiredAccept = await app.request(
+      "/api/invites/accept",
+      jsonRequest({ token: expiring.token }, invitee.token),
+    );
+    expect(expiredAccept.status).toBe(410);
+    expect(await expiredAccept.json()).toEqual({ error: "invite_expired" });
+
+    const activeResponse = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "member", projectId: project.id, expiresInHours: 24 }, owner.token),
+    );
+    expect(activeResponse.status).toBe(201);
+    const active = (await activeResponse.json()) as CreateInviteResponse;
+    const accepted = await app.request(
+      "/api/invites/accept",
+      jsonRequest({ token: active.token }, invitee.token),
+    );
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({
+      workspaceId: team.id,
+      role: "member",
+      projectId: project.id,
+    });
+    const usedPreview = await app.request(
+      "/api/invites/preview",
+      jsonRequest({ token: active.token }),
+    );
+    expect(usedPreview.status).toBe(410);
+    expect(await usedPreview.json()).toEqual({ error: "invite_used" });
+    const usedAccept = await app.request(
+      "/api/invites/accept",
+      jsonRequest({ token: active.token }, other.token),
+    );
+    expect(usedAccept.status).toBe(410);
+    expect(await usedAccept.json()).toEqual({ error: "invite_used" });
+  });
+
   it("keeps the legacy /api/invites create and accept endpoints working", async () => {
     const { app } = setup();
     const owner = await register(app, "owner@example.com", "Owner");

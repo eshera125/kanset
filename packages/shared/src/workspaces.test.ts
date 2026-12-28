@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { validateInviteProjectBinding } from "./auth";
+import { inviteRoleAllowsProjectBinding, validateInviteProjectBinding } from "./auth";
 import {
   GROUP_NAME_MAX_LENGTH,
   isWorkspaceMemberStatus,
@@ -123,6 +123,20 @@ describe("workspace validators", () => {
       ok: false,
       error: "invite_project_role_invalid",
     });
+    expect(validateInviteProjectBinding("p1", null, "member")).toEqual({
+      ok: true,
+      value: { projectId: "p1", projectRoleId: null },
+    });
+    expect(validateInviteProjectBinding("p1", null, "admin")).toEqual({
+      ok: false,
+      error: "invite_project_invalid",
+    });
+    expect(validateInviteProjectBinding(null, null, "admin")).toEqual({
+      ok: true,
+      value: { projectId: null, projectRoleId: null },
+    });
+    expect(inviteRoleAllowsProjectBinding("member")).toBe(true);
+    expect(inviteRoleAllowsProjectBinding("admin")).toBe(false);
   });
 
   it("validates workspace backgrounds and wallpaper markers", () => {

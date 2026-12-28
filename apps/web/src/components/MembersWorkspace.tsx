@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import type {
-  AccessMatrixEntryDto,
-  AccessMatrixMemberDto,
-  AccessMatrixProjectDto,
-  InviteRole,
-  WorkspaceAccessMatrixResponse,
-  WorkspaceDto,
-  WorkspaceInviteDto,
-  WorkspaceRole,
+import {
+  inviteRoleAllowsProjectBinding,
+  type AccessMatrixEntryDto,
+  type AccessMatrixMemberDto,
+  type AccessMatrixProjectDto,
+  type InviteRole,
+  type WorkspaceAccessMatrixResponse,
+  type WorkspaceDto,
+  type WorkspaceInviteDto,
+  type WorkspaceRole,
 } from "@kanset/shared";
 import { api } from "../api";
 import {
@@ -168,9 +169,13 @@ export function MembersWorkspace({
     [matrix, projectFilter],
   );
   const busy = busyKey !== null;
+  const projectBindingAllowed = inviteRoleAllowsProjectBinding(inviteRole);
   const selectedInviteProject = useMemo(
-    () => matrix?.projects.find((project) => project.id === inviteProjectId) ?? null,
-    [inviteProjectId, matrix],
+    () =>
+      projectBindingAllowed
+        ? (matrix?.projects.find((project) => project.id === inviteProjectId) ?? null)
+        : null,
+    [inviteProjectId, matrix, projectBindingAllowed],
   );
   const filteredInvites = useMemo(
     () => filterInvitesByStatus(invites, inviteStatusFilter),
@@ -185,7 +190,7 @@ export function MembersWorkspace({
         const created = await api.createWorkspaceInvite(workspace.id, {
           role: inviteRole,
           expiresInHours: inviteHours,
-          ...(selectedInviteProject
+          ...(projectBindingAllowed && selectedInviteProject
             ? {
                 projectId: selectedInviteProject.id,
                 projectRoleId: inviteProjectRoleId || undefined,
@@ -616,46 +621,57 @@ export function MembersWorkspace({
               <span>Роль в пространстве</span>
               <select
                 value={inviteRole}
-                onChange={(event) => setInviteRole(event.target.value as InviteRole)}
+                onChange={(event) => {
+                  const nextRole = event.target.value as InviteRole;
+                  setInviteRole(nextRole);
+                  if (!inviteRoleAllowsProjectBinding(nextRole)) {
+                    setInviteProjectId("");
+                    setInviteProjectRoleId("");
+                  }
+                }}
               >
                 <option value="member">Участник</option>
                 {workspace.role === "owner" ? <option value="admin">Администратор</option> : null}
               </select>
             </label>
-            <label className="field">
-              <span>Проект</span>
-              <select
-                value={inviteProjectId}
-                onChange={(event) => {
-                  const nextProjectId = event.target.value;
-                  setInviteProjectId(nextProjectId);
-                  const nextProject =
-                    matrix?.projects.find((project) => project.id === nextProjectId) ?? null;
-                  setInviteProjectRoleId(nextProject ? defaultProjectRoleId(nextProject) : "");
-                }}
-              >
-                <option value="">Только пространство</option>
-                {(matrix?.projects ?? []).map((project) => (
-                  <option key={project.id} value={project.id}>
-                    {project.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {selectedInviteProject ? (
-              <label className="field">
-                <span>Роль в проекте</span>
-                <select
-                  value={inviteProjectRoleId}
-                  onChange={(event) => setInviteProjectRoleId(event.target.value)}
-                >
-                  {selectedInviteProject.roles.map((role) => (
-                    <option key={role.id} value={role.id}>
-                      {projectRoleDisplayNameByPreset(role.name, role.preset)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+            {projectBindingAllowed ? (
+              <>
+                <label className="field">
+                  <span>Проект</span>
+                  <select
+                    value={inviteProjectId}
+                    onChange={(event) => {
+                      const nextProjectId = event.target.value;
+                      setInviteProjectId(nextProjectId);
+                      const nextProject =
+                        matrix?.projects.find((project) => project.id === nextProjectId) ?? null;
+                      setInviteProjectRoleId(nextProject ? defaultProjectRoleId(nextProject) : "");
+                    }}
+                  >
+                    <option value="">Только пространство</option>
+                    {(matrix?.projects ?? []).map((project) => (
+                      <option key={project.id} value={project.id}>
+                        {project.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {selectedInviteProject ? (
+                  <label className="field">
+                    <span>Роль в проекте</span>
+                    <select
+                      value={inviteProjectRoleId}
+                      onChange={(event) => setInviteProjectRoleId(event.target.value)}
+                    >
+                      {selectedInviteProject.roles.map((role) => (
+                        <option key={role.id} value={role.id}>
+                          {projectRoleDisplayNameByPreset(role.name, role.preset)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+              </>
             ) : null}
             <label className="field">
               <span>Срок действия, часов</span>

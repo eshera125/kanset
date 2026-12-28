@@ -5478,9 +5478,22 @@ summary:focus-visible,
   min-height: 44px;
 }
 
+.members-workspace-page {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .members-workspace {
   display: grid;
   gap: 14px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.members-workspace input,
+.members-workspace select,
+.members-workspace textarea,
+.members-workspace button {
   min-width: 0;
   max-width: 100%;
 }
@@ -6342,6 +6355,16 @@ summary:focus-visible,
 
   .member-project-row {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .member-project-name,
+  .member-access-chip,
+  .member-access-control,
+  .member-access-control > *,
+  .members-invite-info,
+  .members-invite-info > * {
+    min-width: 0;
+    max-width: 100%;
   }
 
   .member-avatar {

@@ -236,7 +236,6 @@ export interface ExecuteGlobalSearchParams {
   readonly query: string;
   readonly signal?: AbortSignal;
   readonly limit?: number;
-  readonly currentProjects?: readonly ProjectDto[];
 }
 
 export const executeGlobalSearch = async ({
@@ -247,7 +246,6 @@ export const executeGlobalSearch = async ({
   query,
   signal,
   limit = GLOBAL_SEARCH_PER_KIND_LIMIT,
-  currentProjects,
 }: ExecuteGlobalSearchParams): Promise<GlobalSearchResponse> => {
   const normalized = normalizeGlobalSearchQuery(query);
   if (normalized.length === 0) {
@@ -271,13 +269,8 @@ export const executeGlobalSearch = async ({
 
   const perWorkspace = await Promise.all(
     targets.map(async (workspace) => {
-      const useCurrentProjects =
-        workspace.id === selectedWorkspaceId && currentProjects !== undefined;
-      const projectsPromise = useCurrentProjects
-        ? Promise.resolve([...currentProjects])
-        : client.listProjects(workspace.id, requestOptions);
       const [projectsResult, tasksResult, notesResult] = await Promise.allSettled([
-        projectsPromise,
+        client.listProjects(workspace.id, requestOptions),
         client.listWorkspaceTasks(workspace.id, taskQuery, requestOptions),
         client.listWorkspaceNotes(workspace.id, noteQuery, requestOptions),
       ]);

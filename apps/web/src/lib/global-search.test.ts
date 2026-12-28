@@ -247,11 +247,11 @@ describe("executeGlobalSearch", () => {
     expect(result.partialError).toBeNull();
   });
 
-  it("uses currentProjects for selected workspace and keeps partial results on error", async () => {
+  it("loads accessible projects for the selected workspace and keeps partial results", async () => {
     const client: GlobalSearchApi = {
-      listProjects: vi.fn(),
+      listProjects: vi.fn(async () => [makeProject({ id: "proj-allowed", name: "Поиск ядра" })]),
       listWorkspaceTasks: vi.fn(async () => ({
-        tasks: [makeTask()],
+        tasks: [makeTask({ id: "task-allowed", projectId: "proj-allowed" })],
         total: 1,
         limit: 20,
         offset: 0,
@@ -267,12 +267,13 @@ describe("executeGlobalSearch", () => {
       selectedWorkspaceId: "ws-team-1",
       scope: "current",
       query: "поиск",
-      currentProjects: [makeProject({ name: "Поиск ядра" })],
     });
 
-    expect(client.listProjects).not.toHaveBeenCalled();
-    expect(result.projects).toHaveLength(1);
-    expect(result.tasks).toHaveLength(1);
+    expect(client.listProjects).toHaveBeenCalledWith("ws-team-1", undefined);
+    expect(client.listProjects).toHaveBeenCalledTimes(1);
+    expect(result.projects.map((item) => item.id)).toEqual(["proj-allowed"]);
+    expect(result.tasks.map((item) => item.id)).toEqual(["task-allowed"]);
+    expect(result.tasks[0]?.subtitle).toBe("Поиск ядра");
     expect(result.notes).toHaveLength(0);
     expect(result.failedCount).toBe(1);
     expect(result.partialError).toContain("Часть результатов недоступна");

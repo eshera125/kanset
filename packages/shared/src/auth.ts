@@ -176,10 +176,23 @@ export interface InviteProjectBinding {
   projectRoleId: string | null;
 }
 
+export function inviteRoleAllowsProjectBinding(role: InviteRole): boolean {
+  return role === "member";
+}
+
 export function validateInviteProjectBinding(
   projectId: unknown,
   projectRoleId: unknown,
+  role?: InviteRole,
 ): ValidationResult<InviteProjectBinding> {
+  if (
+    role !== undefined &&
+    !inviteRoleAllowsProjectBinding(role) &&
+    projectId !== undefined &&
+    projectId !== null
+  ) {
+    return { ok: false, error: "invite_project_invalid" };
+  }
   const emptyRole =
     projectRoleId === undefined ||
     projectRoleId === null ||

@@ -136,6 +136,7 @@ export {
   INVITE_MAX_TTL_HOURS,
   INVITE_MIN_TTL_HOURS,
   INVITE_ROLES,
+  inviteRoleAllowsProjectBinding,
   normalizeEmail,
   PASSWORD_MAX_LENGTH,
   PASSWORD_MIN_LENGTH,

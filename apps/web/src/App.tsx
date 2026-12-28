@@ -6,7 +6,12 @@ import { AccountSettingsDialog } from "./components/AccountSettingsDialog";
 import { GlobalSearchDialog } from "./components/GlobalSearchDialog";
 import { InviteAcceptScreen } from "./components/InviteAcceptScreen";
 import { WorkspaceSettingsDialog } from "./components/WorkspaceSettingsDialog";
-import { inviteTokenFromLocation, inviteUrls, locationWithoutInvite } from "./lib/invites";
+import {
+  inviteTokenFromLocation,
+  inviteUrls,
+  isTerminalInviteError,
+  locationWithoutInvite,
+} from "./lib/invites";
 import { MyTasksView } from "./components/MyTasksView";
 import { MembersWorkspace } from "./components/MembersWorkspace";
 import { NotesPanel } from "./components/NotesPanel";
@@ -417,6 +422,7 @@ export function App() {
     setInvitePreview(null);
     setInvitePreviewLoading(true);
     setInvitePreviewError(null);
+    setInviteError(null);
     api
       .previewInvite(inviteToken)
       .then((preview) => {
@@ -734,11 +740,17 @@ export function App() {
       pendingProjectRef.current = result.projectId ?? null;
       setNavMode("project");
       await loadWorkspaces(result.workspaceId);
-      if (result.projectId && sameWorkspace) {
+      if (sameWorkspace) {
         setProjectsReloadToken((value) => value + 1);
       }
     } catch (caught) {
-      setInviteError(errorMessage(caught));
+      if (isTerminalInviteError(caught)) {
+        setInvitePreview(null);
+        setInvitePreviewError(errorMessage(caught));
+        setInviteError(null);
+      } else {
+        setInviteError(errorMessage(caught));
+      }
     } finally {
       setInviteBusy(false);
     }
@@ -1603,7 +1615,10 @@ export function App() {
             key={selectedWorkspace.id}
             workspace={selectedWorkspace}
             currentUserId={user.id}
-            onMembershipChange={() => void loadWorkspaces()}
+            onMembershipChange={() => {
+              void loadWorkspaces();
+              setProjectsReloadToken((value) => value + 1);
+            }}
           />
         </section>
       );
@@ -1903,11 +1918,6 @@ export function App() {
         <GlobalSearchDialog
           workspaces={workspaces}
           selectedWorkspaceId={selectedWorkspaceId}
-          currentProjects={
-            selectedWorkspace?.kind === "team" && !projectsLoading && !projectsError
-              ? projects
-              : undefined
-          }
           onClose={() => setSearchOpen(false)}
           onSelect={handleSelectGlobalSearchResult}
         />

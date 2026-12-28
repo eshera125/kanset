@@ -1926,3 +1926,143 @@ describe("workspace summary board", () => {
     expect(await personalRes.json()).toEqual({ error: "workspace_not_team" });
   });
 });
+
+describe("participant project isolation", () => {
+  it("shows 5 and 3 projects to scoped members and all to owner/admin", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const admin = await register(app, "admin@example.com", "Admin");
+    const five = await register(app, "five@example.com", "Five");
+    const three = await register(app, "three@example.com", "Three");
+    const team = await createTeam(app, owner.token);
+    await addWorkspaceMember(app, owner.token, team.id, admin.id, "admin");
+    await addWorkspaceMember(app, owner.token, team.id, five.id);
+    await addWorkspaceMember(app, owner.token, team.id, three.id);
+
+    const projects: ProjectDto[] = [];
+    for (let index = 1; index <= 7; index += 1) {
+      projects.push(
+        await createProject(app, owner.token, team.id, {
+          name: `Project ${index}`,
+          prefix: `P${index}`,
+        }),
+      );
+    }
+    for (const [index, project] of projects.entries()) {
+      const roles = await listRoles(app, owner.token, project.id);
+      const viewerRoleId = roleByPreset(roles, "viewer").id;
+      if (index < 5) {
+        await addProjectMember(app, owner.token, project.id, five.id, viewerRoleId);
+      }
+      if (index >= 4) {
+        await addProjectMember(app, owner.token, project.id, three.id, viewerRoleId);
+      }
+    }
+    for (const project of projects) {
+      await createTask(app, owner.token, project.id, { title: `Task ${project.prefix}` });
+      const noteResponse = await app.request(
+        `/api/projects/${project.id}/notes`,
+        jsonRequest(
+          { title: `Note ${project.prefix}`, body: `Body ${project.prefix}` },
+          owner.token,
+        ),
+      );
+      expect(noteResponse.status).toBe(201);
+    }
+
+    const allProjectIds = projects.map((project) => project.id).sort();
+    const fiveProjectIds = projects
+      .slice(0, 5)
+      .map((project) => project.id)
+      .sort();
+    const threeProjectIds = projects
+      .slice(4, 7)
+      .map((project) => project.id)
+      .sort();
+
+    const listUserProjects = async (token: string): Promise<string[]> => {
+      const body = await getJson<{ projects: ProjectDto[] }>(
+        app,
+        `/api/workspaces/${team.id}/projects`,
+        token,
+      );
+      return body.projects.map((project) => project.id).sort();
+    };
+
+    const assertIsolation = async (token: string, expectedProjectIds: string[]) => {
+      expect(await listUserProjects(token)).toEqual(expectedProjectIds);
+
+      const summary = await getSummaryBoard(app, token, team.id);
+      expect(summary.projects.map((project) => project.id).sort()).toEqual(expectedProjectIds);
+      for (const column of summary.columns) {
+        for (const task of column.tasks) {
+          expect(expectedProjectIds).toContain(task.projectId);
+        }
+      }
+
+      for (const query of ["", "?search=Task"]) {
+        const tasks = await getJson<TaskListResponse>(
+          app,
+          `/api/workspaces/${team.id}/tasks?limit=100${query ? `&${query.slice(1)}` : ""}`,
+          token,
+        );
+        expect(tasks.total).toBe(expectedProjectIds.length);
+        expect(tasks.tasks.every((task) => expectedProjectIds.includes(task.projectId))).toBe(true);
+      }
+
+      for (const query of ["", "?q=Note"]) {
+        const notes = await getJson<{ notes: { projectId: string | null }[]; total: number }>(
+          app,
+          `/api/workspaces/${team.id}/notes?limit=100${query ? `&${query.slice(1)}` : ""}`,
+          token,
+        );
+        expect(notes.total).toBe(expectedProjectIds.length);
+        expect(
+          notes.notes.every(
+            (note) => note.projectId !== null && expectedProjectIds.includes(note.projectId),
+          ),
+        ).toBe(true);
+      }
+    };
+
+    await assertIsolation(five.token, fiveProjectIds);
+    await assertIsolation(three.token, threeProjectIds);
+    await assertIsolation(owner.token, allProjectIds);
+    await assertIsolation(admin.token, allProjectIds);
+
+    const hiddenFromFive = await app.request(`/api/projects/${projects[5]!.id}/tasks`, {
+      headers: authHeaders(five.token),
+    });
+    expect(hiddenFromFive.status).toBe(404);
+    const hiddenNotesFromFive = await app.request(`/api/projects/${projects[5]!.id}/notes`, {
+      headers: authHeaders(five.token),
+    });
+    expect(hiddenNotesFromFive.status).toBe(404);
+
+    const membersResponse = await app.request(`/api/projects/${projects[4]!.id}/members`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(membersResponse.status).toBe(200);
+    const membersBody = (await membersResponse.json()) as {
+      members: { id: string; userId: string | null }[];
+    };
+    const projectMembers = membersBody.members;
+    const fiveMembership = projectMembers.find((member) => member.userId === five.id);
+    expect(fiveMembership).toBeDefined();
+    const revoke = await app.request(
+      `/api/projects/${projects[4]!.id}/members/${fiveMembership!.id}`,
+      methodRequest("DELETE", owner.token),
+    );
+    expect(revoke.status).toBe(200);
+    const remainingProjectIds = projects
+      .slice(0, 4)
+      .map((project) => project.id)
+      .sort();
+    await assertIsolation(five.token, remainingProjectIds);
+    const revokedProject = await app.request(`/api/projects/${projects[4]!.id}`, {
+      headers: authHeaders(five.token),
+    });
+    expect(revokedProject.status).toBe(404);
+    expect(await listUserProjects(three.token)).toEqual(threeProjectIds);
+  });
+});

@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { WorkspaceInviteDto } from "@kanset/shared";
+import { ApiError } from "./errors";
 import {
   canManageInvites,
   canRemoveMember,
   invitePreviewProjectLabel,
   inviteTokenFromLocation,
   isActiveInvite,
+  isTerminalInviteError,
   locationWithoutInvite,
   workspaceRoleLabels,
 } from "./invites";
@@ -87,5 +89,14 @@ describe("invites", () => {
     expect(isActiveInvite({ ...invite, expiresAt: "2026-12-01" }, now)).toBe(false);
     expect(isActiveInvite({ ...invite, usedAt: "2026-01-02" }, now)).toBe(false);
     expect(isActiveInvite({ ...invite, revokedAt: "2026-01-02" }, now)).toBe(false);
+  });
+  it("detects terminal invite errors so stale previews are cleared", () => {
+    expect(isTerminalInviteError(new ApiError(410, "invite_expired"))).toBe(true);
+    expect(isTerminalInviteError(new ApiError(410, "invite_used"))).toBe(true);
+    expect(isTerminalInviteError(new ApiError(410, "invite_revoked"))).toBe(true);
+    expect(isTerminalInviteError(new ApiError(404, "invite_invalid"))).toBe(true);
+    expect(isTerminalInviteError(new ApiError(500, "internal_error"))).toBe(false);
+    expect(isTerminalInviteError(new ApiError(0, "network_error"))).toBe(false);
+    expect(isTerminalInviteError(new Error("network"))).toBe(false);
   });
 });

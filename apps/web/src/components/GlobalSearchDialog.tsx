@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import type { ProjectDto, WorkspaceDto } from "@kanset/shared";
+import type { WorkspaceDto } from "@kanset/shared";
 import { api } from "../api";
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
@@ -21,7 +21,6 @@ import {
 interface GlobalSearchDialogProps {
   workspaces: readonly WorkspaceDto[];
   selectedWorkspaceId: string | null;
-  currentProjects?: readonly ProjectDto[];
   onClose: () => void;
   onSelect: (result: GlobalSearchResult) => void;
 }
@@ -29,7 +28,6 @@ interface GlobalSearchDialogProps {
 export function GlobalSearchDialog({
   workspaces,
   selectedWorkspaceId,
-  currentProjects,
   onClose,
   onSelect,
 }: GlobalSearchDialogProps) {
@@ -108,7 +106,6 @@ export function GlobalSearchDialog({
         scope,
         query: normalizedQuery,
         signal: controller.signal,
-        currentProjects,
       })
         .then((next) => {
           if (requestSeqRef.current !== requestSeq || controller.signal.aborted) {
@@ -150,7 +147,6 @@ export function GlobalSearchDialog({
     personalCurrentScope,
     workspaces,
     selectedWorkspaceId,
-    currentProjects,
   ]);
 
   const totalCount = response.projects.length + response.tasks.length + response.notes.length;

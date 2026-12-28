@@ -405,13 +405,13 @@ export class AuthService {
     if (!ttlResult.ok) {
       throw new AuthError("invalid_input", 400);
     }
-    const binding = validateInviteProjectBinding(input.projectId, input.projectRoleId);
+    const invitedRole: InviteRole = roleResult.value;
+    const binding = validateInviteProjectBinding(input.projectId, input.projectRoleId, invitedRole);
     if (!binding.ok) {
       throw new AuthError("invalid_input", 400);
     }
 
     const manager = this.requireInviteManager(input.userId, input.workspaceId);
-    const invitedRole: InviteRole = roleResult.value;
     if (manager.role === "admin" && invitedRole !== "member") {
       throw new AuthError("forbidden", 403);
     }
