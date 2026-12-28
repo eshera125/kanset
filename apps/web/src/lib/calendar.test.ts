@@ -14,6 +14,7 @@ import {
   beginSubscriptionOperation,
   buildCalendarEventsQuery,
   buildMonthGrid,
+  calendarAgendaGroups,
   calendarEventKindLabel,
   calendarScopeKey,
   calendarWarningMessage,
@@ -28,12 +29,14 @@ import {
   finishCalendarFeedTokenOperation,
   finishSubscriptionEditorSave,
   finishSubscriptionOperation,
+  formatCalendarEventShortTime,
   formatCalendarEventTime,
   formatMonthLabel,
   groupCalendarEventsByDay,
   groupTasksByDueDate,
   isCalendarFeedTokenBusy,
   isCalendarFeedTokenIdBusy,
+  isCalendarTaskOverdue,
   isSubscriptionBusy,
   isSubscriptionIdBusy,
   monthGridRange,
@@ -54,6 +57,7 @@ import {
   validateCalendarSubscriptionForm,
   type CalendarSubscriptionEditorSnapshot,
 } from "./calendar";
+import { isDueDateOverdue } from "./format";
 
 const makeTask = (overrides: Partial<TaskDto> = {}): TaskDto => ({
   id: "t-1",
@@ -81,6 +85,18 @@ const makeTask = (overrides: Partial<TaskDto> = {}): TaskDto => ({
   ...overrides,
 });
 
+describe("calendarAgendaGroups", () => {
+  it("filters by month and selected day, including empty and stale selections", () => {
+    const groups = [{ date: "2026-11-30" }, { date: "2026-12-01" }, { date: "2026-12-02" }];
+    const month = { year: 2026, month: 12 };
+    expect(calendarAgendaGroups(groups, month, null)).toEqual(groups.slice(1));
+    expect(calendarAgendaGroups(groups, month, "2026-12-02")).toEqual([groups[2]]);
+    expect(calendarAgendaGroups(groups, month, "2026-12-03")).toEqual([]);
+    expect(calendarAgendaGroups(groups, month, "2026-11-30")).toEqual(groups.slice(1));
+    expect(calendarAgendaGroups(groups, month, "invalid")).toEqual(groups.slice(1));
+  });
+});
+
 const makeEvent = (overrides: Partial<CalendarEventDto> = {}): CalendarEventDto => ({
   id: "e-1",
   kind: "task",
@@ -100,6 +116,73 @@ const makeEvent = (overrides: Partial<CalendarEventDto> = {}): CalendarEventDto 
 });
 
 describe("calendar helpers", () => {
+  it("marks overdue task events in the workspace calendar", () => {
+    const now = new Date(2026, 11, 28, 12, 0);
+    expect(isCalendarTaskOverdue(makeEvent({ completedAt: "2026-12-27T12:00:00.000Z" }), now)).toBe(
+      false,
+    );
+    expect(
+      isCalendarTaskOverdue(
+        makeEvent({ kind: "task", allDay: true, start: "2026-12-27T00:00:00.000Z" }),
+        now,
+      ),
+    ).toBe(true);
+    expect(
+      isCalendarTaskOverdue(
+        makeEvent({ kind: "task", allDay: true, start: "2026-12-28T00:00:00.000Z" }),
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isCalendarTaskOverdue(
+        makeEvent({
+          kind: "task",
+          allDay: false,
+          start: "2026-12-28T11:00:00.000Z",
+        }),
+        now,
+      ),
+    ).toBe(true);
+    expect(
+      isCalendarTaskOverdue(
+        makeEvent({ kind: "external", allDay: true, start: "2026-12-27T00:00:00.000Z" }),
+        now,
+      ),
+    ).toBe(false);
+  });
+
+  it("matches isDueDateOverdue for timed task events in the local wall-clock basis", () => {
+    const timedEvent = makeEvent({
+      kind: "task",
+      allDay: false,
+      start: "2026-12-28T10:00:00.000Z",
+    });
+    const beforeDue = new Date(2026, 11, 28, 9, 59, 0);
+    const atDue = new Date(2026, 11, 28, 10, 0, 0);
+    const afterDue = new Date(2026, 11, 28, 10, 30, 0);
+    expect(isCalendarTaskOverdue(timedEvent, beforeDue)).toBe(
+      isDueDateOverdue("2026-12-28", "10:00", beforeDue),
+    );
+    expect(isCalendarTaskOverdue(timedEvent, beforeDue)).toBe(false);
+    expect(isCalendarTaskOverdue(timedEvent, atDue)).toBe(false);
+    expect(isCalendarTaskOverdue(timedEvent, afterDue)).toBe(
+      isDueDateOverdue("2026-12-28", "10:00", afterDue),
+    );
+    expect(isCalendarTaskOverdue(timedEvent, afterDue)).toBe(true);
+    expect(
+      isCalendarTaskOverdue(makeEvent({ kind: "task", allDay: false, start: "invalid" }), afterDue),
+    ).toBe(false);
+
+    const offsetEvent = makeEvent({
+      kind: "task",
+      allDay: false,
+      start: "2026-12-28T10:00:00+03:00",
+    });
+    expect(isCalendarTaskOverdue(offsetEvent, beforeDue)).toBe(
+      isDueDateOverdue("2026-12-28", "07:00", beforeDue),
+    );
+    expect(isCalendarTaskOverdue(offsetEvent, beforeDue)).toBe(true);
+  });
   it("formats and parses local date-only values without UTC shifts", () => {
     expect(todayIsoDate(new Date(2026, 11, 26, 23, 30))).toBe("2026-12-26");
     expect(todayIsoDate(new Date(2026, 0, 5, 0, 5))).toBe("2026-01-05");
@@ -443,6 +526,9 @@ describe("calendar helpers", () => {
   });
 
   it("formats event times, kind labels and safe colors/urls", () => {
+    expect(formatCalendarEventShortTime(makeEvent())).toBe("09:00");
+    expect(formatCalendarEventShortTime(makeEvent({ allDay: true }))).toBe("Весь день");
+    expect(formatCalendarEventShortTime(makeEvent({ start: "bad" }))).toBe("");
     expect(formatCalendarEventTime(makeEvent({ allDay: true }))).toBe("Весь день");
     expect(formatCalendarEventTime(makeEvent())).toBe("09:00–10:00");
     expect(

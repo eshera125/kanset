@@ -30,13 +30,16 @@ import {
   isNoteDraftDirty,
   isNoteDraftValid,
   isNoteEditorLocked,
+  isNoteLinkTasksCacheValid,
   isNoteMutationBlocked,
   matchScopedNoteByTitle,
+  mergeNoteLinkTasks,
   mergeNotePages,
   noteDraftFromNote,
   noteExcerpt,
   noteFocusKey,
   noteMatchesSearch,
+  notesHaveTaskLinks,
   noteNavigationFromLink,
   projectNotesWritable,
   reconcileNotesAfterSave,
@@ -199,6 +202,92 @@ describe("wiki links rendering and navigation", () => {
     expect(html).toContain('data-wiki-target="proj-1"');
     expect(html).toContain(">Проект</a>");
     expect(html).toContain(escapeHtml(wikiLinkHref("note", "note-1")));
+  });
+
+  it("resolves cross-project task links from a workspace task dictionary", () => {
+    const projectTasks = [{ id: "task-a", humanId: "KAN-1", title: "Задача проекта" }];
+    const workspaceTasks = [
+      { id: "task-a", humanId: "KAN-1", title: "Старое название" },
+      { id: "task-b", humanId: "KAN-2", title: "Задача другого проекта" },
+    ];
+    const tasks = mergeNoteLinkTasks(projectTasks, workspaceTasks);
+    const entities = { tasks, projects: [{ id: "proj-2", name: "Другой проект" }] };
+    const html = renderNoteMarkdown("См. [[task:task-b]] и [[KAN-2]].", entities);
+    expect(tasks).toHaveLength(2);
+    expect(tasks.find((task) => task.id === "task-a")?.title).toBe("Задача проекта");
+    expect(html).toContain(">KAN-2 — Задача другого проекта</a>");
+    expect(html).not.toContain(">task-b</a>");
+    expect(notesHaveTaskLinks([{ body: "Без ссылок" }, { body: "[[task:task-b]]" }])).toBe(true);
+    expect(notesHaveTaskLinks([{ body: "[[KAN-2]]" }])).toBe(true);
+    expect(notesHaveTaskLinks([{ body: "Без ссылок" }, { body: "[[  KAN_TEST-2  ]]" }])).toBe(true);
+    expect(notesHaveTaskLinks([{ body: "[[  task:task-b  ]]" }])).toBe(true);
+    expect(notesHaveTaskLinks([{ body: "\\[[KAN-2]]" }])).toBe(false);
+    expect(notesHaveTaskLinks([{ body: "[[project:proj-2]]" }])).toBe(false);
+  });
+
+  it("invalidates the note link tasks cache when refreshToken changes", () => {
+    const scopeKey = "ws-1:workspace";
+    expect(isNoteLinkTasksCacheValid(null, { scopeKey, tasks: undefined, refreshToken: 0 })).toBe(
+      false,
+    );
+    expect(
+      isNoteLinkTasksCacheValid(
+        { scopeKey, tasks: undefined, refreshToken: 0 },
+        { scopeKey, tasks: undefined, refreshToken: 0 },
+      ),
+    ).toBe(true);
+    // General notes pass tasks === undefined, so refreshToken must invalidate the cache.
+    expect(
+      isNoteLinkTasksCacheValid(
+        { scopeKey, tasks: undefined, refreshToken: 0 },
+        { scopeKey, tasks: undefined, refreshToken: 1 },
+      ),
+    ).toBe(false);
+
+    const projectTasks = [{ id: "task-a", humanId: "KAN-1", title: "Задача проекта" }];
+    const nextProjectTasks = [{ id: "task-a", humanId: "KAN-1", title: "Новое название" }];
+    expect(
+      isNoteLinkTasksCacheValid(
+        { scopeKey: "ws-1:proj-1", tasks: projectTasks, refreshToken: 2 },
+        { scopeKey: "ws-1:proj-1", tasks: projectTasks, refreshToken: 2 },
+      ),
+    ).toBe(true);
+    expect(
+      isNoteLinkTasksCacheValid(
+        { scopeKey: "ws-1:proj-1", tasks: projectTasks, refreshToken: 2 },
+        { scopeKey: "ws-1:proj-1", tasks: projectTasks, refreshToken: 3 },
+      ),
+    ).toBe(false);
+    expect(
+      isNoteLinkTasksCacheValid(
+        { scopeKey: "ws-1:proj-1", tasks: projectTasks, refreshToken: 2 },
+        { scopeKey: "ws-1:proj-1", tasks: nextProjectTasks, refreshToken: 2 },
+      ),
+    ).toBe(false);
+    expect(
+      isNoteLinkTasksCacheValid(
+        { scopeKey: "ws-1:proj-1", tasks: projectTasks, refreshToken: 2 },
+        { scopeKey: "ws-1:proj-2", tasks: projectTasks, refreshToken: 2 },
+      ),
+    ).toBe(false);
+  });
+
+  it("renders readable project and task labels from entity dictionaries", () => {
+    const entities = {
+      projects: [{ id: "proj-1", name: "Офис" }],
+      tasks: [{ id: "task-1", humanId: "KAN-1", title: "Сделать отчёт" }],
+    };
+    const html = renderNoteMarkdown(
+      "См. [[project:proj-1]] и [[task:task-1]], а также [[KAN-1]].",
+      entities,
+    );
+    expect(html).toContain(">Проект: Офис</a>");
+    expect(html).toContain(">KAN-1 — Сделать отчёт</a>");
+    expect(html).not.toContain(">proj-1</a>");
+    expect(html).not.toContain(">task-1</a>");
+    const fallback = renderNoteMarkdown("[[project:missing]] [[task:missing-task]]");
+    expect(fallback).toContain(">missing</a>");
+    expect(fallback).toContain(">missing-task</a>");
   });
 
   it("resolves task_ref and note_title wiki links", () => {
@@ -366,6 +455,14 @@ describe("list filtering, excerpts and drafts", () => {
     expect(noteExcerpt("# Заголовок\n\n**жирный** [[task:t-1|Задача]] и `код`")).toBe(
       "Заголовок жирный Задача и код",
     );
+    expect(noteExcerpt("Связи [[task:task-1]] и [[project:proj-1]]")).toBe("Связи task-1 и proj-1");
+    const entities = {
+      tasks: [{ id: "task-1", humanId: "KAN-1", title: "Отчёт" }],
+      projects: [{ id: "proj-1", name: "Офис" }],
+    };
+    expect(noteExcerpt("Связи [[task:task-1]] и [[project:proj-1]]", 140, entities)).toBe(
+      "Связи KAN-1 — Отчёт и Проект: Офис",
+    );
     expect(noteExcerpt("```js\nconst a = 1;\n```\nтекст")).toBe("текст");
     const long = "а".repeat(200);
     const excerpt = noteExcerpt(long, 20);
@@ -374,9 +471,23 @@ describe("list filtering, excerpts and drafts", () => {
   });
 
   it("formats note metadata and tracks dirty/valid drafts", () => {
-    const note = makeNote({ id: "n", title: "Заметка", body: "текст", pinned: false });
+    const updatedAt = new Date(2026, 11, 1, 10, 5).toISOString();
+    const note = makeNote({
+      id: "n",
+      title: "Заметка",
+      body: "текст",
+      pinned: false,
+      updatedAt,
+    });
     const draft = noteDraftFromNote(note);
-    expect(formatNoteMeta(note)).toMatch(/^Обновлена /);
+    expect(formatNoteMeta(note, new Date(2026, 11, 28))).toBe("Обновлена 1 дек 10:05");
+    expect(
+      formatNoteMeta(
+        { updatedAt: new Date(2025, 11, 29, 9, 0).toISOString() },
+        new Date(2026, 11, 28),
+      ),
+    ).toBe("Обновлена 29.12.2025 09:00");
+    expect(formatNoteMeta({ updatedAt: "not-a-date" })).toBe("Обновлена not-a-date");
     expect(isNoteDraftDirty(note, draft)).toBe(false);
     expect(isNoteDraftDirty(note, { ...draft, body: "изменено" })).toBe(true);
     expect(isNoteDraftDirty(note, { ...draft, pinned: true })).toBe(true);
@@ -433,7 +544,37 @@ describe("note permissions and backlinks", () => {
     expect(grouped[0]?.links).toHaveLength(2);
     expect(backlinkLabel(links[0]!)).toBe("[[task:t-1]]");
     expect(backlinkLabel(links[1]!)).toBe("Задача");
-    expect(formatBacklinkTarget(links[2]!)).toBe("задача t-3");
+    expect(formatBacklinkTarget(links[2]!)).toBe("t-3");
+    const entities = {
+      projects: [{ id: "proj-1", name: "Офис" }],
+      tasks: [{ id: "t-3", humanId: "KAN-3", title: "Проверить отчёт" }],
+      notes: [{ id: "note-1", title: "Заметка" }],
+    };
+    expect(formatBacklinkTarget(links[2]!, entities)).toBe("KAN-3 — Проверить отчёт");
+    expect(
+      formatBacklinkTarget(
+        { ...makeLink({ targetKind: "project", targetId: "proj-1" }) },
+        entities,
+      ),
+    ).toBe("Проект: Офис");
+    expect(
+      formatBacklinkTarget(
+        { ...makeLink({ targetKind: "project", targetId: "missing" }) },
+        entities,
+      ),
+    ).toBe("missing");
+    expect(
+      formatBacklinkTarget(
+        makeLink({ targetKind: "note", targetId: "note-1", raw: "[[note:note-1]]" }),
+        entities,
+      ),
+    ).toBe("Заметка: Заметка");
+    expect(
+      formatBacklinkTarget(
+        makeLink({ targetKind: "note", targetId: "missing-note", raw: "[[note:missing-note]]" }),
+        entities,
+      ),
+    ).toBe("missing-note");
     expect(NOTE_LINK_TARGET_LABELS).toEqual({
       note: "заметка",
       task: "задача",

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   parseArchivedFilterValues,
+  TASK_FIELDS_BATCH_MAX_IDS,
   validateFieldId,
   validateFieldName,
   validateFieldOptions,
@@ -861,6 +862,30 @@ export class FieldsService {
         }
       }
       values[row.field_id] = validated.value;
+    }
+    return values;
+  }
+
+  getTaskFieldValuesBatch(
+    userId: string,
+    taskIds: unknown,
+  ): Record<string, Record<string, unknown>> {
+    if (
+      !Array.isArray(taskIds) ||
+      taskIds.length > TASK_FIELDS_BATCH_MAX_IDS ||
+      taskIds.some((id: unknown) => typeof id !== "string" || id.trim().length === 0)
+    ) {
+      return invalidInput();
+    }
+    const values: Record<string, Record<string, unknown>> = {};
+    for (const id of new Set(taskIds as string[])) {
+      try {
+        values[id] = this.getTaskFieldValues(userId, id);
+      } catch (error) {
+        if (!(error instanceof FieldError) || error.code !== "task_not_found") {
+          throw error;
+        }
+      }
     }
     return values;
   }

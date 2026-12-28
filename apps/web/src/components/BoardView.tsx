@@ -25,9 +25,10 @@ import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { buildCardFieldChips } from "../lib/fields";
 import { cardChipLimits } from "../lib/filters";
-import { formatDueDate } from "../lib/format";
+import { formatDueDate, isDueDateOverdue } from "../lib/format";
 import {
   buildBoardMoveRequest,
+  localizeBoardGroupTitle,
   PRIORITY_LABELS,
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
@@ -101,7 +102,7 @@ export function BoardView({
   const newColumnInputRef = useRef<HTMLInputElement | null>(null);
 
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
-  const nameFor = (id: string): string => memberNames.get(id) ?? id;
+  const nameFor = (id: string): string => memberNames.get(id) ?? "Неизвестный участник";
   const fieldGrouping = isCustomFieldGroupField(groupBy);
   const manageColumnsEnabled =
     canManageColumns &&
@@ -412,7 +413,7 @@ export function BoardView({
                     style={{ background: group.color ?? undefined }}
                     aria-hidden="true"
                   />
-                  <h3>{group.title}</h3>
+                  <h3>{localizeBoardGroupTitle(group, groupBy, members)}</h3>
                   <span className="count">{group.tasks.length}</span>
                   {group.isDone ? <span className="chip done">готовая</span> : null}
                   {group.hidden ? <span className="chip muted-chip">скрыта</span> : null}
@@ -664,7 +665,7 @@ export function BoardView({
                                     type="button"
                                     onClick={() => onMove(task, group, target)}
                                   >
-                                    {target.title}
+                                    {localizeBoardGroupTitle(target, groupBy, members)}
                                   </button>
                                 ))}
                               </div>
@@ -677,7 +678,13 @@ export function BoardView({
                         fieldChips.length > 0 ? (
                           <div className="card-meta">
                             {task.dueDate ? (
-                              <span className="chip due">
+                              <span
+                                className={`chip due ${
+                                  !task.completedAt && isDueDateOverdue(task.dueDate, task.dueTime)
+                                    ? "due-overdue"
+                                    : ""
+                                }`}
+                              >
                                 Срок: {formatDueDate(task.dueDate, task.dueTime)}
                               </span>
                             ) : null}

@@ -1010,8 +1010,8 @@ export const applyPlaceSearchDraft = (draft: string): PlaceSearchSubmission => (
 
 export const shouldLoadPlaceTasks = (
   activePlaceId: string | null,
-  explicitPlaceId: string | null,
-): boolean => activePlaceId !== null && activePlaceId === explicitPlaceId;
+  _explicitPlaceId?: string | null,
+): boolean => activePlaceId !== null;
 
 export const findPlacePageOffset = (
   places: readonly Pick<PlaceDto, "id">[],

@@ -126,6 +126,7 @@ interface CalendarTaskRow {
   description: string;
   due_date: string;
   due_time: string | null;
+  completed_at: string | null;
   archived_at: string | null;
   responsible_user_id: string | null;
   address: string | null;
@@ -154,7 +155,7 @@ const SUBSCRIPTION_SELECT =
 
 const TASK_SELECT =
   "SELECT t.id, t.workspace_id, t.project_id, t.human_id, t.title, t.description, " +
-  "t.due_date, t.due_time, t.archived_at, t.responsible_user_id, t.address, " +
+  "t.due_date, t.due_time, t.completed_at, t.archived_at, t.responsible_user_id, t.address, " +
   "p.name AS project_name, p.color AS project_color " +
   "FROM tasks t " +
   "JOIN projects p ON p.id = t.project_id " +
@@ -789,6 +790,7 @@ export class CalendarService {
         description: description.length > 0 ? description : null,
         location: row.address,
         taskId: row.id,
+        completedAt: row.completed_at,
         projectId: row.project_id,
         workspaceId: row.workspace_id,
         subscriptionId: null,

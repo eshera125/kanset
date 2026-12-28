@@ -24,6 +24,7 @@ export const FIELD_OPTION_LABEL_MAX_LENGTH = 100;
 export const FIELD_OPTIONS_MAX_COUNT = 200;
 export const FIELD_ID_MAX_LENGTH = 100;
 export const FIELD_VALUES_MAX_ENTRIES = 200;
+export const TASK_FIELDS_BATCH_MAX_IDS = 100;
 
 export interface FieldOptionDto {
   id: string;

@@ -10,12 +10,15 @@ import {
   addMonths,
   buildCalendarEventsQuery,
   buildMonthGrid,
+  calendarAgendaGroups,
   calendarEventKindLabel,
   calendarWarningMessage,
   countEventsInMonth,
+  formatCalendarEventShortTime,
   formatCalendarEventTime,
   formatMonthLabel,
   groupCalendarEventsByDay,
+  isCalendarTaskOverdue,
   monthGridRange,
   monthOfDate,
   safeCalendarColor,
@@ -25,6 +28,7 @@ import {
   type CalendarMonth,
 } from "../lib/calendar";
 import { errorMessage } from "../lib/errors";
+import { formatDueDate } from "../lib/format";
 import { CalendarSettingsDialog } from "./CalendarSettingsDialog";
 
 interface WorkspaceCalendarProps {
@@ -39,6 +43,7 @@ export function WorkspaceCalendar({
   onOpenTask,
 }: WorkspaceCalendarProps) {
   const [month, setMonth] = useState<CalendarMonth>(() => monthOfDate(null));
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [events, setEvents] = useState<CalendarEventDto[]>([]);
   const [warnings, setWarnings] = useState<CalendarSubscriptionWarningDto[]>([]);
   const [eventsKey, setEventsKey] = useState<string | null>(null);
@@ -140,6 +145,7 @@ export function WorkspaceCalendar({
   const visibleEvents = eventsLoaded ? events : [];
   const visibleWarnings = eventsLoaded ? warnings : [];
   const dayGroups = groupCalendarEventsByDay(visibleEvents, range);
+  const agendaGroups = calendarAgendaGroups(dayGroups, month, selectedDate);
   const eventsByDate = new Map(dayGroups.map((group) => [group.date, group.events]));
   const monthEventCount = countEventsInMonth(dayGroups, month);
   const subscriptionNames = new Map(
@@ -174,6 +180,7 @@ export function WorkspaceCalendar({
       `kind-${event.kind}`,
       event.allDay ? "all-day" : "",
       accent ? "has-color" : "",
+      isCalendarTaskOverdue(event) ? "calendar-task-overdue" : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -228,17 +235,24 @@ export function WorkspaceCalendar({
     const accent = safeCalendarColor(event.color);
     const url = event.kind === "external" ? safeCalendarEventUrl(event.url) : null;
     const time = formatCalendarEventTime(event);
+    const shortTime = formatCalendarEventShortTime(event);
     const details = [event.location?.trim(), event.description?.trim()].filter(
       (part): part is string => Boolean(part),
     );
     const titleContent = (
       <>
-        {time ? <span className="calendar-event-time">{time}</span> : null}
+        {time ? <span className="calendar-event-time calendar-full-time">{time}</span> : null}
+        {shortTime ? (
+          <span className="calendar-event-time calendar-short-time">{shortTime}</span>
+        ) : null}
         <span className="calendar-event-title">{event.title}</span>
       </>
     );
     return (
-      <li key={event.id} className={`calendar-event-row kind-${event.kind}`}>
+      <li
+        key={event.id}
+        className={`calendar-event-row kind-${event.kind}${isCalendarTaskOverdue(event) ? " calendar-task-overdue" : ""}`}
+      >
         <span
           className="calendar-color-dot"
           style={accent ? { backgroundColor: accent } : undefined}
@@ -299,7 +313,10 @@ export function WorkspaceCalendar({
             type="button"
             className="icon-button"
             aria-label="Предыдущий месяц"
-            onClick={() => setMonth((current) => addMonths(current, -1))}
+            onClick={() => {
+              setSelectedDate(null);
+              setMonth((current) => addMonths(current, -1));
+            }}
           >
             ‹
           </button>
@@ -310,14 +327,20 @@ export function WorkspaceCalendar({
             type="button"
             className="icon-button"
             aria-label="Следующий месяц"
-            onClick={() => setMonth((current) => addMonths(current, 1))}
+            onClick={() => {
+              setSelectedDate(null);
+              setMonth((current) => addMonths(current, 1));
+            }}
           >
             ›
           </button>
           <button
             type="button"
             className="ghost small"
-            onClick={() => setMonth(monthOfDate(today))}
+            onClick={() => {
+              setSelectedDate(null);
+              setMonth(monthOfDate(today));
+            }}
           >
             Сегодня
           </button>
@@ -391,6 +414,23 @@ export function WorkspaceCalendar({
                   <span className="calendar-day-number" aria-label={cell.date}>
                     {cell.day}
                   </span>
+                  <button
+                    type="button"
+                    className="calendar-day-select"
+                    aria-label={`${cell.date}, событий: ${dayEvents.length}`}
+                    aria-pressed={selectedDate === cell.date}
+                    onClick={() => {
+                      setSelectedDate((current) => (current === cell.date ? null : cell.date));
+                      if (!cell.inMonth) {
+                        setMonth({ year: cell.year, month: cell.month });
+                      }
+                    }}
+                  >
+                    <span>{cell.day}</span>
+                    {dayEvents.length > 0 ? (
+                      <span className="calendar-day-count">{dayEvents.length}</span>
+                    ) : null}
+                  </button>
                   <div className="calendar-day-tasks">
                     {dayEvents.map((event) => renderEventCard(event))}
                   </div>
@@ -399,7 +439,26 @@ export function WorkspaceCalendar({
             })}
           </div>
 
-          <section className="calendar-agenda" aria-label="Список событий">
+          <section
+            className="calendar-agenda calendar-mobile-agenda"
+            aria-label="События календаря"
+          >
+            <h3>{selectedDate ? formatDueDate(selectedDate, null) : "События месяца"}</h3>
+            {agendaGroups.length === 0 ? (
+              <p className="muted small">Событий за этот период нет.</p>
+            ) : (
+              <ul className="calendar-event-list">
+                {agendaGroups.map((group) => (
+                  <li key={group.date} className="calendar-event-group">
+                    <h4 className="calendar-event-group-date">{formatDueDate(group.date, null)}</h4>
+                    <ul className="calendar-event-list">{group.events.map(renderAgendaRow)}</ul>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="calendar-agenda calendar-desktop-agenda" aria-label="Список событий">
             <h3>События на экране</h3>
             {dayGroups.length === 0 ? (
               <p className="muted small">В выбранном диапазоне событий нет.</p>
@@ -407,7 +466,7 @@ export function WorkspaceCalendar({
               <ul className="calendar-event-list">
                 {dayGroups.map((group) => (
                   <li key={group.date} className="calendar-event-group">
-                    <h4 className="calendar-event-group-date">{group.date}</h4>
+                    <h4 className="calendar-event-group-date">{formatDueDate(group.date, null)}</h4>
                     <ul className="calendar-event-list">
                       {group.events.map((event) => renderAgendaRow(event))}
                     </ul>

@@ -12,6 +12,7 @@ import {
   type NoteDto,
   type NoteLinkDto,
   type PlaceDto,
+  type ProjectDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
   type TagDto,
@@ -34,8 +35,17 @@ import {
   type FieldEditorValue,
 } from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
-import { activityLabel, formatDateTime, summarizeActivityChanges } from "../lib/format";
-import { backlinkLabel, groupBacklinks } from "../lib/notes";
+import {
+  activityLabel,
+  formatDateTime,
+  formatDueDate,
+  formatDueTime,
+  isDueDateOverdue,
+  summarizeActivityChanges,
+  taskDocumentTitle,
+  type ActivityLookup,
+} from "../lib/format";
+import { formatBacklinkTarget, groupBacklinks } from "../lib/notes";
 import {
   applyGeocodeResultToTaskLocationDraft,
   buildPlacesQuery,
@@ -66,6 +76,7 @@ import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/
 import { FieldChips } from "./FieldChips";
 import { MultiSelectPicker } from "./MultiSelectPicker";
 import { PlaceLocationPicker } from "./PlaceLocationPicker";
+import { TaskChecklistsSection, TaskSubtasksSection } from "./TaskPanelSections";
 
 export interface TaskPanelGuardHandle {
   readonly requestLeave: (afterLeave: () => void, onCancel?: () => void) => void;
@@ -92,6 +103,8 @@ interface TaskPanelSectionsState {
   comments: boolean;
   history: boolean;
 }
+
+const UNAVAILABLE_USER_LABEL = "Недоступный пользователь";
 
 const DEFAULT_OPEN_SECTIONS: TaskPanelSectionsState = {
   location: false,
@@ -124,7 +137,7 @@ const toDraft = (task: TaskDto): TaskDraft => ({
   description: task.description,
   priority: task.priority,
   dueDate: task.dueDate ? task.dueDate.slice(0, 10) : "",
-  dueTime: task.dueTime ? task.dueTime.slice(0, 5) : "",
+  dueTime: formatDueTime(task.dueTime),
   columnId: task.columnId,
   assignees: task.assignees,
   responsible: task.responsible ?? "",
@@ -144,6 +157,16 @@ export function TaskPanel({
   onOpenNote,
 }: TaskPanelProps) {
   const [task, setTask] = useState<TaskDto | null>(null);
+  useEffect(() => {
+    if (!task) {
+      return;
+    }
+    const previousTitle = document.title;
+    document.title = taskDocumentTitle(task.humanId);
+    return () => {
+      document.title = previousTitle;
+    };
+  }, [task]);
   const [draft, setDraft] = useState<TaskDraft>(createEmptyDraft);
   const [baselineDraft, setBaselineDraft] = useState<TaskDraft>(createEmptyDraft);
   const [saveStatus, setSaveStatus] = useState<TaskSaveStatus>("idle");
@@ -162,6 +185,7 @@ export function TaskPanel({
   const [tags, setTags] = useState<TagDto[]>([]);
   const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
   const [places, setPlaces] = useState<PlaceDto[]>([]);
+  const [projects, setProjects] = useState<ProjectDto[]>([]);
   const [placesLoading, setPlacesLoading] = useState(false);
   const [placesError, setPlacesError] = useState<string | null>(null);
   const [locationError, setLocationError] = useState<string | null>(null);
@@ -342,6 +366,7 @@ export function TaskPanel({
     setTags([]);
     setMembers([]);
     setPlaces([]);
+    setProjects([]);
     setPlacesLoading(false);
     setPlacesError(null);
     setLocationError(null);
@@ -512,6 +537,18 @@ export function TaskPanel({
           .catch(() => {
             if (!cancelled) {
               setTags([]);
+            }
+          });
+        api
+          .listProjects(perms.workspaceId)
+          .then((list) => {
+            if (!cancelled) {
+              setProjects(list);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) {
+              setProjects([]);
             }
           });
       })
@@ -779,7 +816,35 @@ export function TaskPanel({
     () => new Map(columns.map((column) => [column.id, column.name])),
     [columns],
   );
-  const nameForUser = useCallback((id: string): string => memberNames.get(id) ?? id, [memberNames]);
+  const tagNames = useMemo(() => new Map(tags.map((tag) => [tag.id, tag.name])), [tags]);
+  const placeNames = useMemo(
+    () => new Map(places.map((place) => [place.id, place.name])),
+    [places],
+  );
+  const projectNames = useMemo(
+    () => new Map(projects.map((project) => [project.id, project.name])),
+    [projects],
+  );
+  const activityLookup = useMemo<ActivityLookup>(
+    () => ({
+      columns: columnNames,
+      users: memberNames,
+      tags: tagNames,
+      places: placeNames,
+      projects: projectNames,
+      tasks: new Map(
+        projectTasks.map((projectTask) => [
+          projectTask.id,
+          { humanId: projectTask.humanId, title: projectTask.title },
+        ]),
+      ),
+    }),
+    [columnNames, memberNames, tagNames, placeNames, projectNames, projectTasks],
+  );
+  const nameForUser = useCallback(
+    (id: string): string => memberNames.get(id) ?? UNAVAILABLE_USER_LABEL,
+    [memberNames],
+  );
   const assigneeOptions = useMemo(
     () =>
       members.map((member) => ({
@@ -2087,7 +2152,7 @@ export function TaskPanel({
                   >
                     {columns.length === 0 ? (
                       <option value={draft.columnId}>
-                        {columnNames.get(draft.columnId) ?? (draft.columnId || "По умолчанию")}
+                        {columnNames.get(draft.columnId) ?? "Колонка недоступна"}
                       </option>
                     ) : (
                       columns.map((column) => (
@@ -2112,6 +2177,17 @@ export function TaskPanel({
                       }
                     }}
                   />
+                  {draft.dueDate ? (
+                    <span
+                      className={
+                        !task?.completedAt && isDueDateOverdue(draft.dueDate, draft.dueTime)
+                          ? "small due-overdue"
+                          : "muted small"
+                      }
+                    >
+                      {formatDueDate(draft.dueDate, draft.dueTime)}
+                    </span>
+                  ) : null}
                 </label>
                 <label className="field">
                   <span>Время</span>
@@ -2152,7 +2228,7 @@ export function TaskPanel({
                     <option value="">Без родительской задачи</option>
                     {task.parentId &&
                     !parentOptions.some((candidate) => candidate.id === task.parentId) ? (
-                      <option value={task.parentId}>{task.parentId}</option>
+                      <option value={task.parentId}>Недоступная задача</option>
                     ) : null}
                     {parentOptions.map((candidate) => (
                       <option key={candidate.id} value={candidate.id}>
@@ -2221,7 +2297,7 @@ export function TaskPanel({
                         <option value="">Не выбрано</option>
                         {draft.placeId && !places.some((place) => place.id === draft.placeId) ? (
                           <option value={draft.placeId}>
-                            {placesLoading ? "Загрузка места…" : draft.placeId}
+                            {placesLoading ? "Загрузка места…" : "Недоступное место"}
                           </option>
                         ) : null}
                         {places.map((place) => (
@@ -2409,51 +2485,18 @@ export function TaskPanel({
                     Родительская задача:{" "}
                     {task.parentId
                       ? (projectTasks.find((candidate) => candidate.id === task.parentId)
-                          ?.humanId ?? task.parentId)
+                          ?.humanId ?? "Родительская задача недоступна")
                       : "нет"}
                   </p>
-                  {subtasks.length > 0 ? (
-                    <ul className="subtask-list">
-                      {subtasks.map((subtask) => (
-                        <li key={subtask.id}>
-                          <button
-                            type="button"
-                            className="link-button"
-                            onClick={() => onOpenTask(subtask.id)}
-                          >
-                            {subtask.humanId} — {subtask.title}
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="muted small">Подзадач пока нет.</p>
-                  )}
-                  {canEdit ? (
-                    <div className="inline-form">
-                      <input
-                        type="text"
-                        value={subtaskTitle}
-                        onChange={(event) => setSubtaskTitle(event.target.value)}
-                        placeholder="Новая подзадача"
-                        aria-label="Название подзадачи"
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault();
-                            void handleAddSubtask();
-                          }
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="ghost small"
-                        disabled={busy || !subtaskTitle.trim()}
-                        onClick={() => void handleAddSubtask()}
-                      >
-                        Добавить
-                      </button>
-                    </div>
-                  ) : null}
+                  <TaskSubtasksSection
+                    subtasks={subtasks}
+                    canEdit={canEdit}
+                    busy={busy}
+                    subtaskTitle={subtaskTitle}
+                    onSubtaskTitleChange={setSubtaskTitle}
+                    onAddSubtask={() => void handleAddSubtask()}
+                    onOpenTask={onOpenTask}
+                  />
                 </div>
               ) : null}
             </section>
@@ -2478,36 +2521,16 @@ export function TaskPanel({
               </button>
               {openSections.checklists ? (
                 <div id="task-section-checklists" className="accordion-content">
-                  {task.checklists.length > 0 ? (
-                    task.checklists.map((checklist) => renderChecklist(checklist))
-                  ) : (
-                    <p className="muted small">Чек-листов пока нет.</p>
-                  )}
-                  {canEdit ? (
-                    <div className="inline-form">
-                      <input
-                        type="text"
-                        value={checklistTitle}
-                        onChange={(event) => setChecklistTitle(event.target.value)}
-                        placeholder="Новый чек-лист"
-                        aria-label="Название чек-листа"
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault();
-                            void handleCreateChecklist();
-                          }
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="ghost small"
-                        disabled={busy || !checklistTitle.trim()}
-                        onClick={() => void handleCreateChecklist()}
-                      >
-                        Создать
-                      </button>
-                    </div>
-                  ) : null}
+                  <TaskChecklistsSection
+                    hasChecklists={task.checklists.length > 0}
+                    canEdit={canEdit}
+                    busy={busy}
+                    checklistTitle={checklistTitle}
+                    onChecklistTitleChange={setChecklistTitle}
+                    onCreateChecklist={() => void handleCreateChecklist()}
+                  >
+                    {task.checklists.map((checklist) => renderChecklist(checklist))}
+                  </TaskChecklistsSection>
                 </div>
               ) : null}
             </section>
@@ -2518,8 +2541,7 @@ export function TaskPanel({
                 <ul className="note-backlink-list">
                   {groupBacklinks(noteBacklinks).map((group) => {
                     const source = backlinkNotes[group.sourceNoteId];
-                    const sourceLabel =
-                      source?.title ?? `Заметка ${group.sourceNoteId.slice(0, 8)}`;
+                    const sourceLabel = source?.title ?? "Заметка недоступна";
                     return (
                       <li key={group.sourceNoteId} className="note-backlink-group">
                         {onOpenNote ? (
@@ -2534,7 +2556,14 @@ export function TaskPanel({
                           <span>{sourceLabel}</span>
                         )}
                         <span className="muted small">
-                          {group.links.map((link) => backlinkLabel(link)).join(", ")}
+                          {group.links
+                            .map((link) =>
+                              formatBacklinkTarget(link, {
+                                tasks: [task, ...projectTasks],
+                                notes: Object.values(backlinkNotes),
+                              }),
+                            )
+                            .join(", ")}
                         </span>
                       </li>
                     );
@@ -2623,7 +2652,7 @@ export function TaskPanel({
                     <>
                       <ul className="activity-list">
                         {visibleActivitySlice.visible.map((event) => {
-                          const changes = summarizeActivityChanges(event.changes);
+                          const changes = summarizeActivityChanges(event.changes, activityLookup);
                           return (
                             <li key={event.id} className="activity-item">
                               <div className="activity-head">

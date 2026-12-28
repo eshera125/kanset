@@ -1,5 +1,8 @@
 import type { FieldDefinitionDto, ProjectFieldSettingDto } from "@kanset/shared";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { TaskChecklistsSection, TaskSubtasksSection } from "../components/TaskPanelSections";
 import {
   DEFAULT_ACTIVITY_LIMIT,
   TASK_AUTOSAVE_DEBOUNCE_MS,
@@ -226,5 +229,104 @@ describe("task-panel helpers", () => {
         "f-hidden": "changed",
       }).map((setting) => setting.fieldId),
     ).toEqual(["f-text", "f-num", "f-date", "f-link", "f-multi"]);
+  });
+
+  it("renders empty subtasks section differently for editor and reader", () => {
+    const noop = () => {};
+    const editorHtml = renderToStaticMarkup(
+      createElement(TaskSubtasksSection, {
+        subtasks: [],
+        canEdit: true,
+        busy: false,
+        subtaskTitle: "",
+        onSubtaskTitleChange: noop,
+        onAddSubtask: noop,
+        onOpenTask: noop,
+      }),
+    );
+    expect(editorHtml).toContain("Новая подзадача");
+    expect(editorHtml).toContain("Добавить");
+    expect(editorHtml).not.toContain("Подзадач пока нет.");
+
+    const readerHtml = renderToStaticMarkup(
+      createElement(TaskSubtasksSection, {
+        subtasks: [],
+        canEdit: false,
+        busy: false,
+        subtaskTitle: "",
+        onSubtaskTitleChange: noop,
+        onAddSubtask: noop,
+        onOpenTask: noop,
+      }),
+    );
+    expect(readerHtml).toContain("Подзадач пока нет.");
+    expect(readerHtml).not.toContain("inline-form");
+    expect(readerHtml).not.toContain("Новая подзадача");
+    expect(readerHtml).not.toContain("Добавить");
+
+    const filledReaderHtml = renderToStaticMarkup(
+      createElement(TaskSubtasksSection, {
+        subtasks: [{ id: "sub-1", humanId: "APP-2", title: "Подзадача" }],
+        canEdit: false,
+        busy: false,
+        subtaskTitle: "",
+        onSubtaskTitleChange: noop,
+        onAddSubtask: noop,
+        onOpenTask: noop,
+      }),
+    );
+    expect(filledReaderHtml).toContain("APP-2 — Подзадача");
+    expect(filledReaderHtml).not.toContain("Подзадач пока нет.");
+    expect(filledReaderHtml).not.toContain("inline-form");
+  });
+
+  it("renders empty checklists section differently for editor and reader", () => {
+    const noop = () => {};
+    const editorHtml = renderToStaticMarkup(
+      createElement(TaskChecklistsSection, {
+        hasChecklists: false,
+        canEdit: true,
+        busy: false,
+        checklistTitle: "",
+        onChecklistTitleChange: noop,
+        onCreateChecklist: noop,
+      }),
+    );
+    expect(editorHtml).toContain("Новый чек-лист");
+    expect(editorHtml).toContain("Создать");
+    expect(editorHtml).not.toContain("Чек-листов пока нет.");
+
+    const readerHtml = renderToStaticMarkup(
+      createElement(TaskChecklistsSection, {
+        hasChecklists: false,
+        canEdit: false,
+        busy: false,
+        checklistTitle: "",
+        onChecklistTitleChange: noop,
+        onCreateChecklist: noop,
+      }),
+    );
+    expect(readerHtml).toContain("Чек-листов пока нет.");
+    expect(readerHtml).not.toContain("inline-form");
+    expect(readerHtml).not.toContain("Новый чек-лист");
+    expect(readerHtml).not.toContain("Создать");
+
+    const filledReaderHtml = renderToStaticMarkup(
+      createElement(
+        TaskChecklistsSection,
+        {
+          hasChecklists: true,
+          canEdit: false,
+          busy: false,
+          checklistTitle: "",
+          onChecklistTitleChange: noop,
+          onCreateChecklist: noop,
+        },
+        createElement("div", { className: "checklist" }, "Список шагов"),
+      ),
+    );
+    expect(filledReaderHtml).toContain("Список шагов");
+    expect(filledReaderHtml).not.toContain("Чек-листов пока нет.");
+    expect(filledReaderHtml).not.toContain("inline-form");
   });
 });

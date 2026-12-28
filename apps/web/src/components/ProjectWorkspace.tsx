@@ -40,6 +40,8 @@ import {
   buildBoardGroupingOptions,
   canManageProjectFields as hasManageFieldsPermission,
   canManageWorkspaceFields,
+  collectBoardTaskIds,
+  loadTaskFieldValuesBatch,
 } from "../lib/fields";
 import { decideNoteNavigationGuard } from "../lib/notes";
 import {
@@ -675,18 +677,7 @@ export function ProjectWorkspace({
     }
     return ids.join("|");
   }, [fieldSettings, boardGroupBy]);
-  const cardTaskIds = useMemo(() => {
-    if (!activeBoard) {
-      return [];
-    }
-    const ids = new Set<string>();
-    for (const group of activeBoard.columns) {
-      for (const task of group.tasks) {
-        ids.add(task.id);
-      }
-    }
-    return [...ids].sort();
-  }, [activeBoard]);
+  const cardTaskIds = useMemo(() => collectBoardTaskIds(activeBoard), [activeBoard]);
   const cardTaskIdsKey = cardTaskIds.join("|");
 
   useEffect(() => {
@@ -695,17 +686,13 @@ export function ProjectWorkspace({
       return;
     }
     let cancelled = false;
-    const requests = cardTaskIdsKey.split("|").map((taskId) =>
-      api
-        .getTaskFieldValues(taskId)
-        .then((response) => [taskId, response.fieldValues] as const)
-        .catch(() => [taskId, {} as Record<string, unknown>] as const),
+    void loadTaskFieldValuesBatch(cardTaskIdsKey.split("|"), api.getTaskFieldValuesBatch).then(
+      (merged) => {
+        if (!cancelled) {
+          setFieldValuesByTask(merged);
+        }
+      },
     );
-    Promise.all(requests).then((entries) => {
-      if (!cancelled) {
-        setFieldValuesByTask(Object.fromEntries(entries));
-      }
-    });
     return () => {
       cancelled = true;
     };
@@ -1463,6 +1450,7 @@ export function ProjectWorkspace({
       projectPermissions={permissions}
       projects={projectList}
       tasks={knownProjectTasks}
+      refreshToken={refreshToken}
       currentUserId={permissions?.userId ?? ""}
       onOpenTask={onOpenTask}
       onOpenProject={onOpenProject}

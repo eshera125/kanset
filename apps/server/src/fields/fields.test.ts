@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  TASK_FIELDS_BATCH_MAX_IDS,
   type BoardDto,
   type FieldDefinitionDto,
   type ProjectDto,
@@ -824,6 +825,51 @@ describe("task field values", () => {
     });
     expect(await getTaskFields(app, member.token, task.id)).toEqual(stored);
 
+    const otherProject = await createProject(app, owner.token, team.id, {
+      name: "Other tasks",
+      prefix: "OTH",
+    });
+    const otherTask = await createTask(app, owner.token, otherProject.id, {
+      title: "Other project task",
+    });
+    const batch = await app.request(
+      "/api/task-fields/batch",
+      jsonRequest({ taskIds: [task.id, task.id, otherTask.id] }, owner.token),
+    );
+    expect(batch.status).toBe(200);
+    expect(await batch.json()).toEqual({
+      fieldValuesByTask: { [task.id]: stored, [otherTask.id]: {} },
+    });
+    const outsiderBatch = await app.request(
+      "/api/task-fields/batch",
+      jsonRequest({ taskIds: [task.id] }, outsider.token),
+    );
+    expect(outsiderBatch.status).toBe(200);
+    expect(await outsiderBatch.json()).toEqual({ fieldValuesByTask: {} });
+    const invalidBatch = await app.request(
+      "/api/task-fields/batch",
+      jsonRequest({ taskIds: [task.id, 1] }, member.token),
+    );
+    expect(invalidBatch.status).toBe(400);
+
+    const maxBatchIds = [
+      task.id,
+      ...Array.from({ length: TASK_FIELDS_BATCH_MAX_IDS - 1 }, (_, index) => `missing-${index}`),
+    ];
+    const maxBatch = await app.request(
+      "/api/task-fields/batch",
+      jsonRequest({ taskIds: maxBatchIds }, owner.token),
+    );
+    expect(maxBatch.status).toBe(200);
+    expect(await maxBatch.json()).toEqual({ fieldValuesByTask: { [task.id]: stored } });
+
+    const oversizedBatch = await app.request(
+      "/api/task-fields/batch",
+      jsonRequest({ taskIds: [...maxBatchIds, "missing-overflow"] }, owner.token),
+    );
+    expect(oversizedBatch.status).toBe(400);
+    expect(await oversizedBatch.json()).toEqual({ error: "invalid_input" });
+
     const patched = await patchTaskFields(app, member.token, task.id, {
       fieldValues: { [numberField.id]: 8, [textField.id]: null },
     });
@@ -884,11 +930,23 @@ describe("task field values", () => {
       title: "Hidden from limited",
       assignees: [owner.id],
     });
+    const hiddenValues = await patchTaskFields(app, owner.token, hiddenTask.id, {
+      [numberField.id]: 9,
+    });
+    expect(hiddenValues).toEqual({ [numberField.id]: 9 });
     const hiddenGet = await app.request(`/api/tasks/${hiddenTask.id}/fields`, {
       headers: authHeaders(limited.token),
     });
     expect(hiddenGet.status).toBe(404);
     expect(await hiddenGet.json()).toEqual({ error: "task_not_found" });
+    const mixedBatch = await app.request(
+      "/api/task-fields/batch",
+      jsonRequest({ taskIds: [hiddenTask.id, assignedTask.id, "missing-task"] }, limited.token),
+    );
+    expect(mixedBatch.status).toBe(200);
+    expect(await mixedBatch.json()).toEqual({
+      fieldValuesByTask: { [assignedTask.id]: { [numberField.id]: 3 } },
+    });
     const limitedHiddenWrite = await app.request(
       `/api/tasks/${hiddenTask.id}/fields`,
       methodRequest("PATCH", limited.token, { [numberField.id]: 4 }),

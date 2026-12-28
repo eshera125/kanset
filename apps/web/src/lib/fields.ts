@@ -1,6 +1,7 @@
 import {
   BOARD_GROUP_FIELDS,
   FIELD_TYPES,
+  TASK_FIELDS_BATCH_MAX_IDS,
   customFieldIdFromGroupField,
   isCustomFieldGroupField,
   validateFieldName,
@@ -78,7 +79,7 @@ export interface FieldChip {
   readonly href: string | null;
 }
 
-const formatFieldDate = (value: string): string => {
+export const formatFieldDate = (value: string): string => {
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
   const year = match?.[1];
   const month = match?.[2];
@@ -115,7 +116,7 @@ const optionChips = (
   const options = new Map(setting.field.options.map((option) => [option.id, option]));
   return optionIds.map((optionId) => {
     const option = options.get(optionId);
-    return makeChip(setting, optionId, option?.label ?? optionId, option ?? null);
+    return makeChip(setting, optionId, option?.label ?? "Опция недоступна", option ?? null);
   });
 };
 
@@ -181,7 +182,7 @@ export const buildFieldChips = (
       }
       const userId = value.trim();
       const member = context.members?.find((item) => item.userId === userId);
-      return [makeChip(setting, "value", member?.displayName ?? userId)];
+      return [makeChip(setting, "value", member?.displayName ?? "Неизвестный участник")];
     }
   }
 };
@@ -491,11 +492,10 @@ export const buildBoardGroupingOptions = (
     isCustomFieldGroupField(current) &&
     !options.some((option) => option.value === current)
   ) {
-    const fieldId = customFieldIdFromGroupField(current) ?? "";
-    const setting = settings.find((item) => item.fieldId === fieldId);
+    const setting = settings.find((item) => item.fieldId === customFieldIdFromGroupField(current));
     options.push({
       value: current,
-      label: setting ? resolveFieldLabel(setting) : fieldId || "Пользовательское поле",
+      label: setting ? resolveFieldLabel(setting) : "Недоступное поле",
       isCustomField: true,
     });
   }
@@ -522,5 +522,55 @@ export const canManageProjectFields = (permissions: ProjectPermissionsDto | null
 
 export const canManageWorkspaceFields = (role: WorkspaceRole | null | undefined): boolean =>
   role === "owner" || role === "admin";
+
+export interface TaskFieldValuesBatchResult {
+  readonly fieldValuesByTask: Record<string, Record<string, unknown>>;
+}
+
+export interface BoardLikeForFieldValues {
+  readonly columns: readonly {
+    readonly tasks: readonly {
+      readonly id: string;
+    }[];
+  }[];
+}
+
+export const collectBoardTaskIds = (board: BoardLikeForFieldValues | null): string[] => {
+  if (!board) {
+    return [];
+  }
+  const ids = new Set<string>();
+  for (const group of board.columns) {
+    for (const task of group.tasks) {
+      ids.add(task.id);
+    }
+  }
+  return [...ids].sort();
+};
+
+export const loadTaskFieldValuesBatch = async (
+  taskIds: readonly string[],
+  fetchBatch: (taskIds: string[]) => Promise<TaskFieldValuesBatchResult>,
+  batchSize = TASK_FIELDS_BATCH_MAX_IDS,
+): Promise<Record<string, Record<string, unknown>>> => {
+  const uniqueIds = [...new Set(taskIds.filter((id) => id.trim().length > 0))];
+  if (uniqueIds.length === 0) {
+    return {};
+  }
+  const safeBatchSize = Math.max(1, Math.floor(batchSize));
+  const chunks: string[][] = [];
+  for (let index = 0; index < uniqueIds.length; index += safeBatchSize) {
+    chunks.push(uniqueIds.slice(index, index + safeBatchSize));
+  }
+  const invoke = async (chunk: string[]): Promise<TaskFieldValuesBatchResult> => fetchBatch(chunk);
+  const results = await Promise.allSettled(chunks.map((chunk) => invoke(chunk)));
+  const merged: Record<string, Record<string, unknown>> = {};
+  for (const result of results) {
+    if (result.status === "fulfilled") {
+      Object.assign(merged, result.value.fieldValuesByTask);
+    }
+  }
+  return merged;
+};
 
 export const FIELD_TYPES_LIST = FIELD_TYPES;

@@ -586,6 +586,10 @@ export const api = {
   },
   getTaskFieldValues: (taskId: string): Promise<TaskFieldValuesDto> =>
     request<TaskFieldValuesDto>(`/api/tasks/${segment(taskId)}/fields`),
+  getTaskFieldValuesBatch: (
+    taskIds: string[],
+  ): Promise<{ fieldValuesByTask: Record<string, Record<string, unknown>> }> =>
+    ok("/api/task-fields/batch", { taskIds }),
   updateTaskFieldValues: (
     taskId: string,
     input: TaskFieldValuesRequest,

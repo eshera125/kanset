@@ -83,6 +83,7 @@ export interface CalendarEventDto {
   description?: string | null;
   location?: string | null;
   taskId?: string | null;
+  completedAt?: string | null;
   projectId?: string | null;
   workspaceId?: string | null;
   subscriptionId?: string | null;

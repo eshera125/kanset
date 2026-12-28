@@ -889,10 +889,10 @@ describe("place list helpers", () => {
     expect(applyPlaceSearchDraft("   ")).toEqual({ search: "", offset: 0 });
   });
 
-  it("loads place tasks only for the explicitly selected place", () => {
+  it("loads place tasks for the active place without waiting for explicit selection", () => {
     expect(shouldLoadPlaceTasks("p-1", "p-1")).toBe(true);
-    expect(shouldLoadPlaceTasks("p-1", null)).toBe(false);
-    expect(shouldLoadPlaceTasks("p-1", "p-2")).toBe(false);
+    expect(shouldLoadPlaceTasks("p-1", null)).toBe(true);
+    expect(shouldLoadPlaceTasks("p-1", "p-2")).toBe(true);
     expect(shouldLoadPlaceTasks(null, null)).toBe(false);
     expect(shouldLoadPlaceTasks(null, "p-1")).toBe(false);
   });

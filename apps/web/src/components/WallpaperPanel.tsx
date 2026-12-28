@@ -50,8 +50,10 @@ export function WallpaperPanel({
   onClose,
 }: WallpaperPanelProps) {
   const onCloseRef = useRef(onClose);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [previewFailed, setPreviewFailed] = useState(false);
+  const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -81,6 +83,7 @@ export function WallpaperPanel({
     if (!file || !onUpload || disabled) {
       return;
     }
+    setSelectedFileName(file.name);
     void onUpload(file);
   };
 
@@ -168,16 +171,31 @@ export function WallpaperPanel({
         )}
         <div className="wallpaper-upload-actions">
           <input
+            ref={fileInputRef}
             type="file"
             className="wallpaper-upload-input"
             accept="image/png,image/jpeg,image/webp"
             aria-label="Выбрать файл обоев"
+            hidden
             disabled={disabled || !onUpload}
             onChange={handleFileChange}
           />
+          <button
+            type="button"
+            className="primary small wallpaper-upload-button"
+            disabled={disabled || !onUpload}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            Загрузить обои
+          </button>
           {uploading ? (
             <span className="muted small" role="status">
               Загрузка…
+            </span>
+          ) : null}
+          {selectedFileName ? (
+            <span className="muted small wallpaper-upload-filename" title={selectedFileName}>
+              Файл: {selectedFileName}
             </span>
           ) : null}
         </div>

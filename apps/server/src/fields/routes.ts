@@ -106,6 +106,17 @@ export const registerFieldRoutes = (app: Hono, options: FieldRoutesOptions): voi
     }
   });
 
+  app.post("/api/task-fields/batch", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const fieldValuesByTask = requireService().getTaskFieldValuesBatch(user.id, body.taskIds);
+      return c.json({ fieldValuesByTask }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
   app.get("/api/tasks/:taskId/fields", (c) => {
     try {
       const { user } = requireUser(c, authService);

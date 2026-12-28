@@ -3,6 +3,7 @@ import type { ProjectDto, TaskDto } from "@kanset/shared";
 import {
   addMonths,
   buildMonthGrid,
+  calendarAgendaGroups,
   formatMonthLabel,
   monthOfDate,
   splitCalendarTasks,
@@ -10,7 +11,7 @@ import {
   WEEKDAY_LABELS_MONDAY,
   type CalendarMonth,
 } from "../lib/calendar";
-import { formatDueDate } from "../lib/format";
+import { formatDueDate, formatDueTime, isDueDateOverdue } from "../lib/format";
 
 interface CalendarViewProps {
   tasks: TaskDto[];
@@ -34,10 +35,12 @@ export function CalendarView({
   onRetry,
 }: CalendarViewProps) {
   const [month, setMonth] = useState<CalendarMonth>(() => monthOfDate(null));
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const today = todayIsoDate();
   const grid = buildMonthGrid(month, { todayIso: today });
   const { scheduled, unscheduled } = splitCalendarTasks(tasks);
   const tasksByDate = new Map(scheduled.map((group) => [group.date, group.tasks]));
+  const agendaGroups = calendarAgendaGroups(scheduled, month, selectedDate);
   const projectNames = new Map(projects.map((project) => [project.id, project.name]));
   const monthTaskCount = scheduled
     .filter((group) =>
@@ -46,6 +49,7 @@ export function CalendarView({
     .reduce((total, group) => total + group.tasks.length, 0);
 
   const goToToday = () => {
+    setSelectedDate(null);
     setMonth(monthOfDate(today));
   };
 
@@ -106,7 +110,10 @@ export function CalendarView({
             type="button"
             className="icon-button"
             aria-label="Предыдущий месяц"
-            onClick={() => setMonth((current) => addMonths(current, -1))}
+            onClick={() => {
+              setSelectedDate(null);
+              setMonth((current) => addMonths(current, -1));
+            }}
           >
             ‹
           </button>
@@ -117,7 +124,10 @@ export function CalendarView({
             type="button"
             className="icon-button"
             aria-label="Следующий месяц"
-            onClick={() => setMonth((current) => addMonths(current, 1))}
+            onClick={() => {
+              setSelectedDate(null);
+              setMonth((current) => addMonths(current, 1));
+            }}
           >
             ›
           </button>
@@ -160,17 +170,38 @@ export function CalendarView({
               <span className="calendar-day-number" aria-label={cell.date}>
                 {cell.day}
               </span>
+              <button
+                type="button"
+                className="calendar-day-select"
+                aria-label={`${cell.date}, задач: ${dayTasks.length}`}
+                aria-pressed={selectedDate === cell.date}
+                onClick={() => {
+                  setSelectedDate((current) => (current === cell.date ? null : cell.date));
+                  if (!cell.inMonth) {
+                    setMonth({ year: cell.year, month: cell.month });
+                  }
+                }}
+              >
+                <span>{cell.day}</span>
+                {dayTasks.length > 0 ? (
+                  <span className="calendar-day-count">{dayTasks.length}</span>
+                ) : null}
+              </button>
               <div className="calendar-day-tasks">
                 {dayTasks.map((task) => {
-                  const time = task.dueTime ? task.dueTime.slice(0, 5) : "";
+                  const time = formatDueTime(task.dueTime);
                   const projectName = multiProject
-                    ? (projectNames.get(task.projectId) ?? task.projectId)
+                    ? (projectNames.get(task.projectId) ?? "Проект недоступен")
                     : "";
                   return (
                     <button
                       key={task.id}
                       type="button"
-                      className={`calendar-task priority-${task.priority}`}
+                      className={`calendar-task priority-${task.priority}${
+                        !task.completedAt && isDueDateOverdue(task.dueDate, task.dueTime)
+                          ? " calendar-task-overdue"
+                          : ""
+                      }`}
                       title={`${task.humanId} ${task.title} · ${formatDueDate(task.dueDate, task.dueTime)}`}
                       onClick={() => onOpenTask(task.id)}
                     >
@@ -188,6 +219,38 @@ export function CalendarView({
         })}
       </div>
 
+      <section className="calendar-agenda calendar-mobile-agenda" aria-label="Задачи календаря">
+        <h3>{selectedDate ? formatDueDate(selectedDate, null) : "Задачи месяца"}</h3>
+        {agendaGroups.length === 0 ? (
+          <p className="muted small">Задач за этот период нет.</p>
+        ) : (
+          <ul className="calendar-event-list">
+            {agendaGroups.map((group) => (
+              <li key={group.date} className="calendar-event-group">
+                <h4 className="calendar-event-group-date">{formatDueDate(group.date, null)}</h4>
+                {group.tasks.map((task) => (
+                  <button
+                    key={task.id}
+                    type="button"
+                    className={`calendar-task calendar-agenda-task${
+                      !task.completedAt && isDueDateOverdue(task.dueDate, task.dueTime)
+                        ? " calendar-task-overdue"
+                        : ""
+                    }`}
+                    onClick={() => onOpenTask(task.id)}
+                  >
+                    <span className="calendar-task-time">
+                      {formatDueTime(task.dueTime) || "Весь день"}
+                    </span>
+                    <span className="calendar-task-title">{task.title}</span>
+                  </button>
+                ))}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
       <section className="calendar-agenda">
         <h3>Задачи без срока</h3>
         {unscheduled.length === 0 ? (
@@ -198,7 +261,9 @@ export function CalendarView({
               <li key={task.id}>
                 <button type="button" className="link-button" onClick={() => onOpenTask(task.id)}>
                   {task.humanId} — {task.title}
-                  {multiProject ? ` · ${projectNames.get(task.projectId) ?? task.projectId}` : ""}
+                  {multiProject
+                    ? ` · ${projectNames.get(task.projectId) ?? "Проект недоступен"}`
+                    : ""}
                 </button>
               </li>
             ))}

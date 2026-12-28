@@ -40,6 +40,7 @@ import {
   validateOnDropRuleDraft,
   validateTransferRuleDraft,
 } from "./automations";
+import { formatDueDate } from "./format";
 
 const makeColumn = (overrides: Partial<ColumnDto> = {}): ColumnDto => ({
   id: "c-1",
@@ -310,7 +311,7 @@ describe("automation selectors and summaries", () => {
         },
       ),
     ).toBe(
-      "При попадании в «Новая»; перенести в «Готово»; срок 2026-12-31 09:30; назначить Борис; полей: 1",
+      `При попадании в «Новая»; перенести в «Готово»; срок ${formatDueDate("2026-12-31", "09:30")}; назначить Борис; полей: 1`,
     );
   });
 });

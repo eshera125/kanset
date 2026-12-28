@@ -6,12 +6,13 @@ import {
   type NoteLinkDto,
   type NoteLinkTargetKind,
   type ParsedNoteWikiLink,
+  type ProjectDto,
   type ProjectPermissionsDto,
   type TaskDto,
   type WikiLinkParsedKind,
   type WorkspaceRole,
 } from "@kanset/shared";
-import { formatDateTime } from "./format";
+import { formatDueDate } from "./format";
 
 const HTML_ESCAPES: Record<string, string> = {
   "&": "&amp;",
@@ -65,15 +66,85 @@ export const wikiLinkHref = (
   target: string,
 ): string => `#kanset-wiki:${encodeURIComponent(kind)}:${encodeURIComponent(target)}`;
 
-const renderWikiLinkHtml = (link: ParsedNoteWikiLink): string =>
-  `<a class="note-wiki-link" href="${escapeHtml(wikiLinkHref(link.kind, link.target))}"` +
-  ` data-wiki-kind="${escapeHtml(link.kind)}"` +
-  ` data-wiki-target="${escapeHtml(link.target)}"` +
-  ` data-wiki-raw="${escapeHtml(link.raw)}">${escapeHtml(wikiLinkLabel(link))}</a>`;
+export interface NoteLinkEntities {
+  readonly projects?: readonly Pick<ProjectDto, "id" | "name">[];
+  readonly tasks?: readonly Pick<TaskDto, "id" | "humanId" | "title">[];
+  readonly notes?: readonly Pick<NoteDto, "id" | "title">[];
+}
+
+const findProjectName = (target: string, entities: NoteLinkEntities): string | null =>
+  entities.projects?.find((project) => project.id === target)?.name ?? null;
+
+const findTaskById = (
+  target: string,
+  entities: NoteLinkEntities,
+): Pick<TaskDto, "id" | "humanId" | "title"> | null =>
+  entities.tasks?.find((task) => task.id === target) ?? null;
+
+const findTaskByHumanId = (
+  target: string,
+  entities: NoteLinkEntities,
+): Pick<TaskDto, "id" | "humanId" | "title"> | null => {
+  const needle = target.trim().toUpperCase();
+  return entities.tasks?.find((task) => task.humanId.trim().toUpperCase() === needle) ?? null;
+};
+
+const formatTaskLinkLabel = (task: Pick<TaskDto, "humanId" | "title">): string =>
+  `${task.humanId} — ${task.title}`;
+
+export const resolveWikiLinkLabel = (
+  link: ParsedNoteWikiLink,
+  entities: NoteLinkEntities = {},
+): string => {
+  const hasExplicitLabel = link.label !== null && link.raw.includes("|");
+  if (hasExplicitLabel && link.label !== null) {
+    return link.label;
+  }
+  if (link.kind === "project") {
+    const name = findProjectName(link.target, entities);
+    if (name) {
+      return `Проект: ${name}`;
+    }
+  }
+  if (link.kind === "task") {
+    const task = findTaskById(link.target, entities);
+    if (task) {
+      return formatTaskLinkLabel(task);
+    }
+  }
+  if (link.kind === "task_ref") {
+    const task = findTaskByHumanId(link.target, entities);
+    if (task) {
+      return formatTaskLinkLabel(task);
+    }
+  }
+  if (link.kind === "note") {
+    const note = entities.notes?.find((item) => item.id === link.target);
+    if (note) {
+      return `Заметка: ${note.title}`;
+    }
+  }
+  return wikiLinkLabel(link);
+};
+
+const renderWikiLinkHtml = (link: ParsedNoteWikiLink, entities: NoteLinkEntities): string => {
+  const label = escapeHtml(resolveWikiLinkLabel(link, entities));
+  return (
+    `<a class="note-wiki-link" href="${escapeHtml(wikiLinkHref(link.kind, link.target))}"` +
+    ` data-wiki-kind="${escapeHtml(link.kind)}"` +
+    ` data-wiki-target="${escapeHtml(link.target)}"` +
+    ` data-wiki-raw="${escapeHtml(link.raw)}">${label}</a>`
+  );
+};
 
 type WikiLinkLookup = ReadonlyMap<number, ParsedNoteWikiLink>;
 
-const renderInline = (text: string, absoluteStart: number, wikiLinks: WikiLinkLookup): string => {
+const renderInline = (
+  text: string,
+  absoluteStart: number,
+  wikiLinks: WikiLinkLookup,
+  entities: NoteLinkEntities,
+): string => {
   let html = "";
   let index = 0;
   while (index < text.length) {
@@ -106,7 +177,7 @@ const renderInline = (text: string, absoluteStart: number, wikiLinks: WikiLinkLo
         const raw = text.slice(index, end + 2);
         const link = wikiLinks.get(absoluteStart + index) ?? parseNoteWikiLinks(raw)[0] ?? null;
         if (link) {
-          html += renderWikiLinkHtml(link);
+          html += renderWikiLinkHtml(link, entities);
           index = end + 2;
           continue;
         }
@@ -145,7 +216,7 @@ const renderInline = (text: string, absoluteStart: number, wikiLinks: WikiLinkLo
       const end = text.indexOf(token, contentStart);
       if (end !== -1 && end > contentStart) {
         const inner = text.slice(contentStart, end);
-        const rendered = renderInline(inner, absoluteStart + contentStart, wikiLinks);
+        const rendered = renderInline(inner, absoluteStart + contentStart, wikiLinks, entities);
         html += double ? `<strong>${rendered}</strong>` : `<em>${rendered}</em>`;
         index = end + token.length;
         continue;
@@ -160,7 +231,7 @@ const renderInline = (text: string, absoluteStart: number, wikiLinks: WikiLinkLo
       const afterIsWord = end === -1 ? false : /[A-Za-z0-9]/.test(text[end + 1] ?? "");
       if (end > index + 1 && !beforeIsWord && !afterIsWord) {
         const inner = text.slice(index + 1, end);
-        html += `<em>${renderInline(inner, absoluteStart + index + 1, wikiLinks)}</em>`;
+        html += `<em>${renderInline(inner, absoluteStart + index + 1, wikiLinks, entities)}</em>`;
         index = end + 1;
         continue;
       }
@@ -201,7 +272,7 @@ const isBlockStart = (line: string): boolean =>
   UNORDERED_LIST_PATTERN.test(line) ||
   ORDERED_LIST_PATTERN.test(line);
 
-export const renderNoteMarkdown = (markdown: string): string => {
+export const renderNoteMarkdown = (markdown: string, entities: NoteLinkEntities = {}): string => {
   if (typeof markdown !== "string" || markdown.length === 0) {
     return "";
   }
@@ -251,7 +322,9 @@ export const renderNoteMarkdown = (markdown: string): string => {
       const content = heading[2] ?? "";
       const level = hashes.length;
       const contentStart = line.start + (text.length - content.length);
-      html.push(`<h${level}>${renderInline(content, contentStart, wikiLinks)}</h${level}>`);
+      html.push(
+        `<h${level}>${renderInline(content, contentStart, wikiLinks, entities)}</h${level}>`,
+      );
       index += 1;
       continue;
     }
@@ -271,7 +344,7 @@ export const renderNoteMarkdown = (markdown: string): string => {
         }
         const content = match[1] ?? "";
         const contentStart = current.start + (current.text.length - content.length);
-        items.push(`<li>${renderInline(content, contentStart, wikiLinks)}</li>`);
+        items.push(`<li>${renderInline(content, contentStart, wikiLinks, entities)}</li>`);
         index += 1;
       }
       const tag = ordered ? "ol" : "ul";
@@ -288,13 +361,13 @@ export const renderNoteMarkdown = (markdown: string): string => {
       if (current.text.trim().length === 0 || isBlockStart(current.text)) {
         break;
       }
-      paragraphLines.push(renderInline(current.text, current.start, wikiLinks));
+      paragraphLines.push(renderInline(current.text, current.start, wikiLinks, entities));
       index += 1;
     }
     if (paragraphLines.length > 0) {
       html.push(`<p>${paragraphLines.join("<br />")}</p>`);
     } else {
-      html.push(`<p>${renderInline(text, line.start, wikiLinks)}</p>`);
+      html.push(`<p>${renderInline(text, line.start, wikiLinks, entities)}</p>`);
       index += 1;
     }
   }
@@ -923,13 +996,17 @@ export const filterAndSortNotes = (
   });
 };
 
-export const noteExcerpt = (body: string, maxLength = 140): string => {
+export const noteExcerpt = (
+  body: string,
+  maxLength = 140,
+  entities: NoteLinkEntities = {},
+): string => {
   const plain = body
     .replace(/```[\s\S]*?```/g, " ")
-    .replace(
-      /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
-      (_match, target: string, label?: string) => label ?? target,
-    )
+    .replace(/\[\[[^\[\]\n]+\]\]/g, (raw) => {
+      const link = parseNoteWikiLinks(raw)[0];
+      return link ? resolveWikiLinkLabel(link, entities) : "";
+    })
     .replace(/`([^`]*)`/g, "$1")
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
@@ -942,8 +1019,23 @@ export const noteExcerpt = (body: string, maxLength = 140): string => {
   return `${plain.slice(0, maxLength - 1).trimEnd()}…`;
 };
 
-export const formatNoteMeta = (note: Pick<NoteDto, "updatedAt">): string =>
-  `Обновлена ${formatDateTime(note.updatedAt)}`;
+const padDatePart = (value: number): string => String(value).padStart(2, "0");
+
+export const formatNoteMeta = (
+  note: Pick<NoteDto, "updatedAt">,
+  now: Date = new Date(),
+): string => {
+  const updatedAt = new Date(note.updatedAt);
+  if (Number.isNaN(updatedAt.getTime())) {
+    return `Обновлена ${note.updatedAt}`;
+  }
+  const year = updatedAt.getFullYear();
+  const month = padDatePart(updatedAt.getMonth() + 1);
+  const day = padDatePart(updatedAt.getDate());
+  const dueDate = `${year}-${month}-${day}`;
+  const dueTime = `${padDatePart(updatedAt.getHours())}:${padDatePart(updatedAt.getMinutes())}`;
+  return `Обновлена ${formatDueDate(dueDate, dueTime, now)}`;
+};
 
 export const projectNotesWritable = (permissions: ProjectPermissionsDto | null): boolean => {
   if (!permissions || permissions.ownOnly) {
@@ -1110,8 +1202,55 @@ export const NOTE_LINK_TARGET_LABELS: Record<NoteLinkTargetKind, string> = {
 
 export const backlinkLabel = (link: NoteLinkDto): string => link.label ?? link.raw;
 
-export const formatBacklinkTarget = (link: NoteLinkDto): string =>
-  `${NOTE_LINK_TARGET_LABELS[link.targetKind]} ${link.targetId}`;
+export const mergeNoteLinkTasks = <T extends Pick<TaskDto, "id" | "humanId" | "title">>(
+  projectTasks: readonly T[] | undefined,
+  workspaceTasks: readonly T[],
+): T[] => {
+  const merged = new Map<string, T>();
+  for (const task of workspaceTasks) {
+    merged.set(task.id, task);
+  }
+  for (const task of projectTasks ?? []) {
+    merged.set(task.id, task);
+  }
+  return [...merged.values()];
+};
+
+export const notesHaveTaskLinks = (notes: readonly Pick<NoteDto, "body">[]): boolean =>
+  notes.some((note) =>
+    parseNoteWikiLinks(note.body).some((link) => link.kind === "task" || link.kind === "task_ref"),
+  );
+
+export interface NoteLinkTasksCacheKey {
+  readonly scopeKey: string;
+  readonly tasks: readonly Pick<TaskDto, "id" | "humanId" | "title">[] | undefined;
+  readonly refreshToken: number;
+}
+
+export const isNoteLinkTasksCacheValid = (
+  cached: NoteLinkTasksCacheKey | null,
+  current: NoteLinkTasksCacheKey,
+): boolean =>
+  cached !== null &&
+  cached.scopeKey === current.scopeKey &&
+  cached.tasks === current.tasks &&
+  cached.refreshToken === current.refreshToken;
+
+export const formatBacklinkTarget = (
+  link: NoteLinkDto,
+  entities: NoteLinkEntities = {},
+): string => {
+  if (link.targetKind === "project") {
+    const name = findProjectName(link.targetId, entities);
+    return name ? `Проект: ${name}` : link.targetId;
+  }
+  if (link.targetKind === "task") {
+    const task = findTaskById(link.targetId, entities);
+    return task ? formatTaskLinkLabel(task) : link.targetId;
+  }
+  const note = entities.notes?.find((item) => item.id === link.targetId);
+  return note ? `Заметка: ${note.title}` : link.targetId;
+};
 
 export interface NoteBacklinkGroup {
   readonly sourceNoteId: string;
