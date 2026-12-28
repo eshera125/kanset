@@ -37,3 +37,8 @@ Status: target deployment model; container packaging will be added during phase 
 ## Not in v1
 
 - Kubernetes/Helm charts, multi-tenant SaaS infrastructure, multi-region replication.
+
+The optional Google Drive backup scheduler and administrator-only restore CLI are
+configured as described in [Backups and Recovery](backups-and-recovery.md). Run only one
+server process per SQLite database and file volume; protect OAuth credentials and the
+separate recovery passphrase file.

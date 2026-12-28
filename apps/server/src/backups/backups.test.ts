@@ -1,0 +1,266 @@
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createCipheriv, randomBytes, scryptSync } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import { openDatabase, runMigrations } from "../db";
+import { createEncryptedArchive, restoreEncryptedArchive } from "./archive";
+import { GoogleDrive, type BackupDrive, type DriveFile } from "./drive";
+import { BackupService } from "./service";
+import { restoreRemote } from "./restore";
+
+const dirs: string[] = [];
+function temp(): string {
+  const dir = mkdtempSync(join(tmpdir(), "kanset-backup-test-"));
+  dirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+class MockDrive implements BackupDrive {
+  files: DriveFile[] = [];
+  contents = new Map<string, Buffer>();
+  failUpload = false;
+  gate?: Promise<void>;
+  deleted: string[] = [];
+  lastSpool: string | undefined;
+  async upload(path: string, name: string): Promise<DriveFile> {
+    this.lastSpool = path;
+    await this.gate;
+    if (this.failUpload) throw new Error("upload failed");
+    const file = { id: `id${this.files.length + 1}`, name, createdTime: new Date().toISOString() };
+    this.contents.set(file.id, readFileSync(path));
+    this.files.push(file);
+    return file;
+  }
+  async list(): Promise<DriveFile[]> {
+    return [...this.files];
+  }
+  async download(id: string): Promise<Response> {
+    return new Response(this.contents.get(id));
+  }
+  async delete(id: string): Promise<void> {
+    this.deleted.push(id);
+    this.files = this.files.filter((file) => file.id !== id);
+  }
+}
+
+describe("encrypted remote backups", () => {
+  it("rejects authenticated archive entries that escape the destination", () => {
+    const dir = temp();
+    const archive = join(dir, "malicious");
+    const header = Buffer.concat([Buffer.from("KANSETB1"), randomBytes(16), randomBytes(12)]);
+    const cipher = createCipheriv(
+      "aes-256-gcm",
+      scryptSync("phrase", header.subarray(8, 24), 32),
+      header.subarray(24),
+    );
+    cipher.setAAD(header);
+    const record = (value: unknown) => {
+      const body = Buffer.from(JSON.stringify(value));
+      const size = Buffer.alloc(4);
+      size.writeUInt32BE(body.length);
+      return Buffer.concat([size, body]);
+    };
+    const payload = Buffer.concat([
+      record({ format: 1, schemaVersion: 22 }),
+      record({ path: "attachments/../../escape", size: 4 }),
+      Buffer.from("evil"),
+      Buffer.alloc(4),
+    ]);
+    writeFileSync(
+      archive,
+      Buffer.concat([header, cipher.update(payload), cipher.final(), cipher.getAuthTag()]),
+    );
+    expect(() => restoreEncryptedArchive(archive, join(dir, "target"), "phrase")).toThrow(
+      "Invalid backup entry",
+    );
+    expect(existsSync(join(dir, "escape"))).toBe(false);
+    expect(existsSync(join(dir, "target"))).toBe(false);
+  });
+  it("captures WAL data and files, authenticates before restore, and refuses overwrite", () => {
+    const dir = temp();
+    const db = openDatabase(join(dir, "live.db"));
+    runMigrations(db);
+    const attachments = join(dir, "attachments");
+    const wallpapers = join(dir, "wallpapers");
+    mkdirSync(attachments);
+    mkdirSync(wallpapers);
+    writeFileSync(join(attachments, "note.txt"), "private attachment");
+    writeFileSync(join(wallpapers, "wall.png"), "wallpaper");
+    db.prepare(
+      "INSERT INTO users (id,email,display_name,password_hash) VALUES ('u', 'a@example.test', 'A', 'hash')",
+    ).run();
+    const archive = join(dir, "archive");
+    createEncryptedArchive(db, { attachments, wallpapers }, archive, "example recovery phrase");
+    expect(readFileSync(archive).includes(Buffer.from("private attachment"))).toBe(false);
+    const destination = join(dir, "restored");
+    expect(() => restoreEncryptedArchive(archive, destination, "wrong passphrase")).toThrow();
+    expect(readdirSync(dir).filter((name) => name.startsWith(".kanset-restore-"))).toEqual([]);
+    restoreEncryptedArchive(archive, destination, "example recovery phrase");
+    expect(readFileSync(join(destination, "attachments", "note.txt"), "utf8")).toBe(
+      "private attachment",
+    );
+    const restored = openDatabase(join(destination, "database.sqlite"));
+    expect(restored.prepare("SELECT email FROM users WHERE id='u'").get()).toEqual({
+      email: "a@example.test",
+    });
+    restored.close();
+    expect(() =>
+      restoreEncryptedArchive(archive, destination, "example recovery phrase"),
+    ).toThrow();
+    const bytes = readFileSync(archive);
+    bytes[50] = bytes[50]! ^ 1;
+    writeFileSync(archive, bytes);
+    expect(() =>
+      restoreEncryptedArchive(archive, join(dir, "tampered"), "example recovery phrase"),
+    ).toThrow();
+    db.close();
+  });
+  it("keeps retention after successful upload only and rejects concurrent runs", async () => {
+    const dir = temp();
+    const db = openDatabase(join(dir, "live.db"));
+    runMigrations(db);
+    const drive = new MockDrive();
+    mkdirSync(join(dir, "attachments"));
+    mkdirSync(join(dir, "wallpapers"));
+    drive.files = [
+      { id: "old1", name: "old", createdTime: "2020-01-01T00:00:00Z" },
+      { id: "old2", name: "old", createdTime: "2021-01-01T00:00:00Z" },
+    ];
+    const service = new BackupService({
+      db,
+      drive,
+      attachments: join(dir, "attachments"),
+      wallpapers: join(dir, "wallpapers"),
+      passphrase: "phrase",
+      retention: 2,
+    });
+    drive.failUpload = true;
+    await expect(service.run()).rejects.toThrow();
+    expect(drive.deleted).toEqual([]);
+    expect(existsSync(drive.lastSpool!)).toBe(false);
+    drive.failUpload = false;
+    let release!: () => void;
+    drive.gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const running = service.run();
+    await expect(service.run()).rejects.toThrow("already running");
+    const another = new BackupService({
+      db,
+      drive,
+      attachments: join(dir, "attachments"),
+      wallpapers: join(dir, "wallpapers"),
+      passphrase: "phrase",
+      retention: 2,
+    });
+    await expect(another.run()).rejects.toThrow("already running");
+    release();
+    await running;
+    expect(drive.deleted).toEqual(["old1"]);
+    expect(db.prepare("SELECT last_status FROM backup_job").get()).toEqual({
+      last_status: "success",
+    });
+    expect([...drive.contents.values()][0]!.includes(Buffer.from("SQLite format 3"))).toBe(false);
+    expect(existsSync(drive.lastSpool!)).toBe(false);
+    const target = join(dir, "remote-restore");
+    await restoreRemote(
+      drive,
+      drive.files.find((file) => file.id.startsWith("id"))!.id,
+      target,
+      "phrase",
+    );
+    const restored = openDatabase(join(target, "database.sqlite"));
+    expect(restored.prepare("SELECT last_status FROM backup_job").get()).toEqual({
+      last_status: "failed",
+    });
+    restored.close();
+    await expect(restoreRemote(drive, "unknown", join(dir, "nope"), "phrase")).rejects.toThrow();
+    db.close();
+  });
+  it("rejects symbolic links in a volume", () => {
+    const dir = temp();
+    const db = openDatabase(join(dir, "live.db"));
+    runMigrations(db);
+    const attachments = join(dir, "attachments");
+    mkdirSync(attachments);
+    symlinkSync(join(dir, "live.db"), join(attachments, "link"));
+    expect(() =>
+      createEncryptedArchive(
+        db,
+        { attachments, wallpapers: join(dir, "wallpapers") },
+        join(dir, "archive"),
+        "phrase",
+      ),
+    ).toThrow("Symbolic links");
+    db.close();
+  });
+  it("fails closed when a volume is missing", async () => {
+    const dir = temp();
+    const db = openDatabase(join(dir, "live.db"));
+    runMigrations(db);
+    const drive = new MockDrive();
+    drive.files = [{ id: "old", name: "old", createdTime: "2020-01-01T00:00:00Z" }];
+    const service = new BackupService({
+      db,
+      drive,
+      attachments: join(dir, "missing"),
+      wallpapers: join(dir, "also-missing"),
+      passphrase: "phrase",
+      retention: 1,
+    });
+    await expect(service.run()).rejects.toThrow("volume is missing");
+    expect(drive.deleted).toEqual([]);
+    expect(drive.contents.size).toBe(0);
+    db.close();
+  });
+  it("uploads chunks and resumes after an interrupted request", async () => {
+    const dir = temp();
+    const path = join(dir, "data");
+    writeFileSync(path, Buffer.alloc(300000, 7));
+    const ranges: string[] = [];
+    let fail = true;
+    const request: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url.includes("oauth2.googleapis.com")) return Response.json({ access_token: "token" });
+      if (init?.method === "POST")
+        return new Response(null, {
+          status: 200,
+          headers: { location: "https://www.googleapis.com/upload/session" },
+        });
+      const range = headers.get("content-range")!;
+      ranges.push(range);
+      if (fail && range.startsWith("bytes 0-")) {
+        fail = false;
+        throw new Error("network");
+      }
+      if (range.startsWith("bytes */"))
+        return new Response(null, { status: 308, headers: { range: "bytes=0-262143" } });
+      return Response.json({ id: "new", name: "backup", createdTime: "2026-01-01T00:00:00Z" });
+    };
+    const drive = new GoogleDrive(
+      { clientId: "id", clientSecret: "secret", refreshToken: "refresh" },
+      "test",
+      request,
+    );
+    expect((await drive.upload(path, "backup")).id).toBe("new");
+    expect(ranges).toEqual([
+      "bytes 0-262143/300000",
+      "bytes */300000",
+      "bytes 262144-299999/300000",
+    ]);
+  });
+});

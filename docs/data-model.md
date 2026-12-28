@@ -114,3 +114,7 @@ documents); tasks carry `placeId`, `address`, `latitude` and `longitude` in `tas
 
 Personal workspace documents use the same Yjs shapes but are stored as ciphertext only;
 no server read models exist for them.
+
+Phase 3.3 migration v22 stores a single `backup_job` status record. The schedule and
+retention are instance configuration; OAuth credentials and the backup passphrase are
+not stored in SQLite. Retention is applied only after a successful Drive upload.

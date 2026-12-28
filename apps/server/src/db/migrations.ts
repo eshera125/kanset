@@ -2302,4 +2302,19 @@ export const migrations: readonly Migration[] = [
         );
     `,
   },
+  {
+    version: 22,
+    name: "backup_job",
+    sql: `
+      CREATE TABLE backup_job (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_status TEXT NOT NULL DEFAULT 'never' CHECK (last_status IN ('never', 'running', 'success', 'failed')),
+        last_started_at TEXT,
+        last_finished_at TEXT,
+        last_backup_id TEXT,
+        last_error TEXT
+      );
+      INSERT INTO backup_job (id) VALUES (1);
+    `,
+  },
 ];
