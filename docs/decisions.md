@@ -1318,7 +1318,7 @@ e2ee_document_limit_reached` for new-document updates); uncompacted updates per 
 
 ## D45: Phase 3.2 — Remote HTTP MCP server, scoped tokens, opt-in writes, audit and rate limiting
 
-- **Schema (migrations v17, v18, v19 & v20, forward-only)**:
+- **Schema (migrations v17, v18, v19, v20 & v21, forward-only)**:
   - `mcp_user_settings` (`user_id` PK FK users `ON DELETE CASCADE`, `write_enabled` 0/1
     default `0`, `updated_at`). Stores per-user opt-in for MCP write mode.
   - `mcp_tokens` (`id` PK, `user_id` FK users `ON DELETE CASCADE`, `label` <=120 chars,
@@ -1336,7 +1336,7 @@ e2ee_document_limit_reached` for new-document updates); uncompacted updates per 
     (v18), sanitized `metadata` JSON default `{}`, `created_at`; indexes on
     `(user_id, created_at DESC, id DESC)`, `(token_id, created_at DESC, id DESC)`,
     `(created_at DESC)`, and `(operation_id)`).
-  - Origin & history attribution columns (v18, v19 & v20):
+  - Origin & history attribution columns (v18, v19, v20 & v21):
     - `tasks.due_email_origin` / `tasks.due_email_origin_known` (`0 | 1`),
       `tasks.responsible_origin` / `tasks.responsible_origin_known` (`0 | 1`), and
       `task_assignees.origin` / `task_assignees.origin_known` (`0 | 1`).
@@ -1346,14 +1346,20 @@ body_source_project_id, mentions_source_project_id}` (where v20 tracks prior-ver
       without ever falling back to the creation project when unknown).
     - `comments.{project_id, content_project_id, body_project_id, mentions_project_id}`
       (creation project plus independent last-body-edit and last-mentions-edit provenance).
-      Migration v20 repairs both `v16 -> v20` and already-upgraded `v19 -> v20` databases:
-      for tasks with transfer or multi-project history it discards v19's single
-      `content_project_id` and `source_project_id`, reconstructs `body_project_id` and
-      `mentions_project_id` independently ONLY from events that actually wrote `$.body` /
-      `$.mentions` within `[comments.created_at, comments.edited_at]` (leaving unproven fields
-      `NULL`), and clears `activity_events.{source_project_id, body_source_project_id,
+      Because WebSocket/Yjs clients can partially edit ONLY `body` or ONLY `mentions` while
+      leaving `edited_at IS NULL`, migrations never treat `edited_at IS NULL` as proof of both
+      fields or copy `comments.project_id` blindly. Instead, for tasks with transfer or
+      multi-project history, migrations verify `body_project_id` and `mentions_project_id`
+      **separately** against `activity_events` (`$.body.to` for `body`, `$.mentions.to` for
+      `mentions`) both when `edited_at IS NULL` (matching `comment_created`) and when
+      `edited_at IS NOT NULL` (matching `comment_updated` / prior events in
+      `[comments.created_at, comments.edited_at]`), leaving any unproven field `NULL`
+      (**fail-closed**). Forward-only corrective migration v21 (`mcp_comment_field_origin_repair`)
+      repairs already-upgraded v20 databases by re-proving transferred-task `comments`
+      independently and clearing `activity_events.{source_project_id, body_source_project_id,
 mentions_source_project_id}` to `NULL` on transferred-task `comment_updated` /
-      `comment_deleted` rows so MCP fails closed.
+      `comment_deleted` rows (including events written after upgrading to v20) so MCP fails
+      closed without leaking prior-project text or mentions.
 - **Token management & settings REST API** (strictly session-cookie authenticated via
   `requireCookieUser`; Bearer tokens — both session and MCP — are rejected with `401` on all
   `/api/mcp/*` management routes, never falling back to `Authorization`, and responses send
@@ -1431,15 +1437,20 @@ effectiveWriteEnabled, updatedAt } }`.
     for tasks with unknown origin (such as legacy Yjs snapshots rebuilt from scratch).
   - `SyncMaterializer` persists server-managed origin metadata (`dueEmailOrigin`,
     `responsibleOrigin`, `assigneeOrigins`, `commentOrigins` with `{ projectId, bodyProjectId,
-mentionsProjectId }`) inside a client-immutable `serverOrigin` Y.Map on `task:<id>`
-    snapshots, preserving origins across live WS sync, `rebuildDocument`, and full wipe +
-    `rebuildAll` (failing closed to `*_origin_known = 0` / `NULL` comment provenance for
-    legacy snapshots lacking those fields). In `SyncGateway.persistDocument`, right after
-    `applyDocument` inside the same `saveWithCallback` SQLite transaction,
-    `syncTaskServerOriginFromReadModel` synchronizes `serverOrigin` from SQLite into the
-    merged Y.Doc before writing `yjs_documents` and pushes the resulting diff back to the open
-    Hocuspocus `document` and `acceptedDocumentStates`, so concurrent live WS edits across
-    multiple open clients never overwrite MCP origins with stale pre-MCP `serverOrigin` state.
+mentionsProjectId }`, and `commentOriginsVersion: 2`) inside a client-immutable
+    `serverOrigin` Y.Map on `task:<id>` snapshots, preserving origins across live WS sync,
+    `rebuildDocument`, and full wipe + `rebuildAll`. During in-place `rebuildDocument`
+    (without deleting SQLite rows) on legacy v19 or unversioned pre-v21 snapshots, confirmed
+    SQLite `project_id`/`body_project_id`/`mentions_project_id` labels are preserved whenever
+    comment content matches (never overwritten with synthesized `NULL`s and never falling back
+    to v19's single `contentProjectId`), while full-wipe rebuilds from legacy/unversioned
+    snapshots fail closed to `*_origin_known = 0` / `NULL` comment provenance. In
+    `SyncGateway.persistDocument`, right after `applyDocument` inside the same
+    `saveWithCallback` SQLite transaction, `syncTaskServerOriginFromReadModel` synchronizes
+    `serverOrigin` from SQLite into the merged Y.Doc before writing `yjs_documents` and pushes
+    the resulting diff back to the open Hocuspocus `document` and `acceptedDocumentStates`, so
+    concurrent live WS edits across multiple open clients never overwrite MCP origins with
+    stale pre-MCP `serverOrigin` state.
 - **ACL, automation scope, transferred-task history, and personal E2EE isolation**:
   - User workspace/project roles and `own_only` rules are evaluated dynamically on every tool
     call; foreign or `own_only`-hidden entities return `*_not_found` (anti-enumeration), while

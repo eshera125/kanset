@@ -1504,4 +1504,122 @@ describe("task parent cycles and createdAt protection", () => {
     wsForged.destroy();
     merged.destroy();
   });
+
+  it("preserves confirmed SQLite comment origins on in-place rebuildDocument for legacy v19 and pre-v21 snapshots without falling back to contentProjectId", () => {
+    const db = createDb();
+    seedTeam(db);
+    const persistence = new SqliteSyncPersistence({ db, now: () => FIXED_TIME });
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+
+    db.exec(
+      "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p2', 'w1', 'Two', 'TWO');" +
+        "INSERT INTO columns (id, workspace_id, project_id, name, position) VALUES ('col-r1', 'w1', 'p2', 'To do', 0);" +
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, column_id, created_by) " +
+        "VALUES ('t-r1', 'w1', 'p2', 'TWO-1', 'R1 Task', 'col-r1', 'u1');" +
+        "INSERT INTO comments (id, task_id, project_id, content_project_id, body_project_id, mentions_project_id, author_id, body, mentions, created_at, edited_at) VALUES " +
+        "('c-safe', 't-r1', 'p2', 'p2', 'p2', 'p2', 'u1', 'Accessible P2 comment', '[]', '2026-05-01T10:00:00.000Z', NULL)," +
+        "('c-unproven', 't-r1', 'p2', NULL, NULL, 'p2', 'u1', 'P1 WS edited body', '[]', '2026-05-01T10:01:00.000Z', NULL);",
+    );
+
+    // Build a legacy v19 Yjs snapshot (contains projectId + contentProjectId, lacks bodyProjectId/mentionsProjectId)
+    const v19Doc = new Y.Doc();
+    v19Doc.transact(() => {
+      const fields = v19Doc.getMap("fields");
+      fields.set("projectId", "p2");
+      fields.set("humanId", "TWO-1");
+      fields.set("title", "R1 Task");
+      fields.set("columnId", "col-r1");
+      fields.set("createdBy", "u1");
+      const comments = v19Doc.getArray<Y.Map<unknown>>("comments");
+      const cm1 = new Y.Map<unknown>();
+      cm1.set("id", "c-safe");
+      cm1.set("authorId", "u1");
+      cm1.set("body", "Accessible P2 comment");
+      cm1.set("mentions", []);
+      cm1.set("createdAt", "2026-05-01T10:00:00.000Z");
+      cm1.set("editedAt", null);
+      const cm2 = new Y.Map<unknown>();
+      cm2.set("id", "c-unproven");
+      cm2.set("authorId", "u1");
+      cm2.set("body", "P1 WS edited body");
+      cm2.set("mentions", []);
+      cm2.set("createdAt", "2026-05-01T10:01:00.000Z");
+      cm2.set("editedAt", null);
+      comments.push([cm1, cm2]);
+      const origin = v19Doc.getMap("serverOrigin");
+      origin.set("dueEmailOrigin", "user");
+      origin.set("responsibleOrigin", "user");
+      origin.set("assigneeOrigins", {});
+      origin.set("commentOrigins", {
+        "c-safe": { projectId: "p2", contentProjectId: "p2" },
+        "c-unproven": { projectId: "p2", contentProjectId: "p2" },
+      });
+    });
+    persistence.save("task:t-r1", Y.encodeStateAsUpdate(v19Doc));
+    v19Doc.destroy();
+
+    // 1) In-place rebuildDocument without deleting rows preserves confirmed labels on c-safe
+    //    AND keeps c-unproven.body_project_id NULL (never substituting contentProjectId)
+    expect(materializer.rebuildDocument("task:t-r1").applied).toBe(true);
+    expect(
+      getRow<{
+        project_id: string | null;
+        body_project_id: string | null;
+        mentions_project_id: string | null;
+      }>(
+        db,
+        "SELECT project_id, body_project_id, mentions_project_id FROM comments WHERE id = 'c-safe'",
+      ),
+    ).toEqual({ project_id: "p2", body_project_id: "p2", mentions_project_id: "p2" });
+    expect(
+      getRow<{
+        project_id: string | null;
+        body_project_id: string | null;
+        mentions_project_id: string | null;
+      }>(
+        db,
+        "SELECT project_id, body_project_id, mentions_project_id FROM comments WHERE id = 'c-unproven'",
+      ),
+    ).toEqual({ project_id: "p2", body_project_id: null, mentions_project_id: "p2" });
+
+    // 2) Stale unversioned v20 snapshot (missing commentOriginsVersion: 2) also cannot overwrite
+    //    repaired NULL labels during in-place rebuildDocument
+    const staleV20Doc = new Y.Doc();
+    Y.applyUpdate(staleV20Doc, persistence.load("task:t-r1")!);
+    staleV20Doc.transact(() => {
+      staleV20Doc.getMap("serverOrigin").set("commentOrigins", {
+        "c-safe": { projectId: "p2", bodyProjectId: "p2", mentionsProjectId: "p2" },
+        "c-unproven": { projectId: "p2", bodyProjectId: "p2", mentionsProjectId: "p2" },
+      });
+    });
+    persistence.save("task:t-r1", Y.encodeStateAsUpdate(staleV20Doc));
+    staleV20Doc.destroy();
+
+    expect(materializer.rebuildDocument("task:t-r1").applied).toBe(true);
+    expect(
+      getRow<{
+        project_id: string | null;
+        body_project_id: string | null;
+        mentions_project_id: string | null;
+      }>(
+        db,
+        "SELECT project_id, body_project_id, mentions_project_id FROM comments WHERE id = 'c-unproven'",
+      ),
+    ).toEqual({ project_id: "p2", body_project_id: null, mentions_project_id: "p2" });
+
+    // 3) Full wipe + rebuildDocument on legacy/unversioned snapshot fails closed to NULL
+    //    (never substituting contentProjectId or trusting stale v20 commentOrigins)
+    db.exec("DELETE FROM comments WHERE task_id = 't-r1'");
+    expect(materializer.rebuildDocument("task:t-r1").applied).toBe(true);
+    expect(
+      getRow<{
+        project_id: string | null;
+        body_project_id: string | null;
+        mentions_project_id: string | null;
+      }>(
+        db,
+        "SELECT project_id, body_project_id, mentions_project_id FROM comments WHERE id = 'c-unproven'",
+      ),
+    ).toEqual({ project_id: null, body_project_id: null, mentions_project_id: null });
+  });
 });

@@ -4698,8 +4698,8 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
           ('e-upd', 'ws-1', 'p2', 't-b2b', 't-b2b', 'u-alice', 'comment_updated', '{"mentions":{"from":["u-bob"],"to":[]}}', 'p2', '2026-01-01T10:03:00.000Z');
       `);
 
-      // Upgrade v19 -> v20
-      expect(runMigrations(db, migrations).applied).toEqual([20]);
+      // Upgrade v19 -> v21
+      expect(runMigrations(db, migrations).applied).toEqual([20, 21]);
 
       const app = createApp({
         db,
@@ -5180,5 +5180,676 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
       });
       db.close();
     }
+  });
+
+  it("B2a/B2b clean v21: live WS partial comment edits (body-only and mentions-only with editedAt=null) never leak P1 data to P2 read token in comments or history", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "kanset-mcp-b2-clean-ws-"));
+    tempDirs.push(dir);
+    const db = openDatabase(join(dir, "clean-ws.db"));
+    runMigrations(db);
+
+    const now = () => new Date("2026-06-01T10:00:00.000Z");
+    const registry = new ConnectionRegistry();
+    const materializer = new SyncMaterializer({ db, now });
+    const gateway = new SyncGateway({
+      db,
+      now,
+      registry,
+      debounce: 25,
+      materializer,
+    });
+    const app = createApp({
+      db,
+      now,
+      wallpapersDir: join(dir, "wallpapers"),
+      syncAccessRevoker: registry,
+      mcpConfig: { writeEnabled: false },
+    });
+
+    const server = createServer();
+    server.on("upgrade", (request, socket, head) => gateway.handleUpgrade(request, socket, head));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    const wsUrl = `ws://127.0.0.1:${port}/sync`;
+
+    const providers: HocuspocusProvider[] = [];
+    const sockets: HocuspocusProviderWebsocket[] = [];
+    const docs: Y.Doc[] = [];
+
+    const waitFor = async (predicate: () => boolean, timeoutMs = 4000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() > deadline) {
+          throw new Error("Timed out waiting for WS persistence");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    };
+
+    const connectClient = async (token: string, documentName: string): Promise<Y.Doc> => {
+      const doc = new Y.Doc();
+      const socket = new HocuspocusProviderWebsocket({
+        url: wsUrl,
+        WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
+      });
+      const provider = new HocuspocusProvider({
+        websocketProvider: socket,
+        name: documentName,
+        document: doc,
+        token,
+      });
+      docs.push(doc);
+      sockets.push(socket);
+      providers.push(provider);
+      provider.attach();
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("WS sync timeout")), 5000);
+        const finish = (fn: () => void) => {
+          clearTimeout(timer);
+          fn();
+        };
+        if ((provider as unknown as { isSynced?: boolean }).isSynced === true) {
+          finish(resolve);
+          return;
+        }
+        (provider as unknown as { on(e: string, cb: () => void): void }).on("synced", () =>
+          finish(resolve),
+        );
+        (provider as unknown as { on(e: string, cb: () => void): void }).on(
+          "authenticationFailed",
+          () => finish(() => reject(new Error("WS auth failed"))),
+        );
+      });
+      return doc;
+    };
+
+    try {
+      const regWithToken = async (email: string, displayName: string) => {
+        const res = await app.request("/api/auth/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email, displayName, password: "Password123!" }),
+        });
+        expect(res.status).toBe(201);
+        const cookie = extractSessionCookie(res);
+        const body = (await res.json()) as { user: { id: string }; token: string };
+        return { id: body.user.id, cookie, token: body.token };
+      };
+
+      const alice = await regWithToken("alice-b2ws@example.com", "Alice");
+      const bob = await regWithToken("bob-b2ws@example.com", "Bob");
+
+      const ws = (
+        await authedJson<{ workspace: WorkspaceDto }>(app, alice.cookie, "/api/workspaces", {
+          method: "POST",
+          body: { name: "WS Matrix Team" },
+        })
+      ).body.workspace;
+      expect(
+        (
+          await authedJson(app, alice.cookie, `/api/workspaces/${ws.id}/members`, {
+            method: "POST",
+            body: { userId: bob.id, role: "member" },
+          })
+        ).status,
+      ).toBe(201);
+
+      const p1 = (
+        await authedJson<{ project: ProjectDto }>(
+          app,
+          alice.cookie,
+          `/api/workspaces/${ws.id}/projects`,
+          { method: "POST", body: { name: "Secret P1", prefix: "SEC" } },
+        )
+      ).body.project;
+      const p2 = (
+        await authedJson<{ project: ProjectDto }>(
+          app,
+          alice.cookie,
+          `/api/workspaces/${ws.id}/projects`,
+          { method: "POST", body: { name: "Public P2", prefix: "PUB" } },
+        )
+      ).body.project;
+
+      const p1Cols = (
+        await authedJson<{ columns: ColumnDto[] }>(
+          app,
+          alice.cookie,
+          `/api/projects/${p1.id}/columns`,
+        )
+      ).body.columns;
+      const p2Cols = (
+        await authedJson<{ columns: ColumnDto[] }>(
+          app,
+          alice.cookie,
+          `/api/projects/${p2.id}/columns`,
+        )
+      ).body.columns;
+
+      expect(
+        (
+          await authedJson(app, alice.cookie, `/api/projects/${p2.id}/automations/transfer-rules`, {
+            method: "POST",
+            body: {
+              sourceColumnIds: [p2Cols[1]!.id],
+              targetProjectId: p1.id,
+              targetColumnId: p1Cols[0]!.id,
+            },
+          })
+        ).status,
+      ).toBe(201);
+      expect(
+        (
+          await authedJson(app, alice.cookie, `/api/projects/${p1.id}/automations/transfer-rules`, {
+            method: "POST",
+            body: {
+              sourceColumnIds: [p1Cols[1]!.id],
+              targetProjectId: p2.id,
+              targetColumnId: p2Cols[0]!.id,
+            },
+          })
+        ).status,
+      ).toBe(201);
+
+      const task = (
+        await authedJson<{ task: TaskDto }>(app, alice.cookie, `/api/projects/${p2.id}/tasks`, {
+          method: "POST",
+          body: { title: "WS partial comment edit task" },
+        })
+      ).body.task;
+
+      const cBodyWs = (
+        await authedJson<{ comment: CommentDto }>(
+          app,
+          alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          { method: "POST", body: { body: "P2 initial body 1", mentions: [] } },
+        )
+      ).body.comment;
+      const cMentionsWs = (
+        await authedJson<{ comment: CommentDto }>(
+          app,
+          alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          { method: "POST", body: { body: "P2 initial body 2", mentions: [] } },
+        )
+      ).body.comment;
+      const cDelWs = (
+        await authedJson<{ comment: CommentDto }>(
+          app,
+          alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          { method: "POST", body: { body: "P2 initial body 3", mentions: [] } },
+        )
+      ).body.comment;
+      const cP2Control = (
+        await authedJson<{ comment: CommentDto }>(
+          app,
+          alice.cookie,
+          `/api/tasks/${task.id}/comments`,
+          { method: "POST", body: { body: "P2-CONTROL-VISIBLE", mentions: [] } },
+        )
+      ).body.comment;
+
+      // Move task P2 -> P1
+      const movedToP1 = await authedJson<{ task: TaskDto }>(
+        app,
+        alice.cookie,
+        `/api/tasks/${task.id}`,
+        { method: "PATCH", body: { columnId: p2Cols[1]!.id } },
+      );
+      expect(movedToP1.status).toBe(200);
+      expect(movedToP1.body.task.projectId).toBe(p1.id);
+
+      // Connect live WS client while task is in P1 and perform partial edits leaving editedAt=null
+      const docName = `task:${task.id}`;
+      const wsDoc = await connectClient(alice.token, docName);
+      wsDoc.transact(() => {
+        const yComments = wsDoc.getArray<Y.Map<unknown>>("comments");
+        for (const entry of yComments.toArray()) {
+          if (entry.get("id") === cBodyWs.id) {
+            entry.set("body", "WS-P1-SECRET-BODY-ONLY");
+          } else if (entry.get("id") === cMentionsWs.id) {
+            entry.set("mentions", [bob.id]);
+          } else if (entry.get("id") === cDelWs.id) {
+            entry.set("body", "WS-P1-SECRET-FOR-DELETE");
+          }
+        }
+      });
+
+      await waitFor(() => {
+        const bRow = db
+          .prepare("SELECT body, edited_at, body_project_id FROM comments WHERE id = ?")
+          .get(cBodyWs.id) as
+          { body: string; edited_at: string | null; body_project_id: string | null } | undefined;
+        const mRow = db
+          .prepare("SELECT mentions, edited_at, mentions_project_id FROM comments WHERE id = ?")
+          .get(cMentionsWs.id) as
+          | { mentions: string; edited_at: string | null; mentions_project_id: string | null }
+          | undefined;
+        return (
+          bRow?.body === "WS-P1-SECRET-BODY-ONLY" &&
+          bRow.edited_at === null &&
+          bRow.body_project_id === p1.id &&
+          mRow?.mentions === JSON.stringify([bob.id]) &&
+          mRow.edited_at === null &&
+          mRow.mentions_project_id === p1.id
+        );
+      });
+
+      for (const provider of providers) {
+        provider.destroy();
+      }
+      providers.length = 0;
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      sockets.length = 0;
+
+      // Move task back P1 -> P2
+      const movedBackP2 = await authedJson<{ task: TaskDto }>(
+        app,
+        alice.cookie,
+        `/api/tasks/${task.id}`,
+        { method: "PATCH", body: { columnId: p1Cols[1]!.id } },
+      );
+      expect(movedBackP2.status).toBe(200);
+      expect(movedBackP2.body.task.projectId).toBe(p2.id);
+
+      const p2Token = (
+        await authedJson<CreateMcpTokenResponse>(app, alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "Clean WS P2 only", scope: "read", projectIds: [p2.id] },
+        })
+      ).body.plaintext;
+      const bothToken = (
+        await authedJson<CreateMcpTokenResponse>(app, alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "Clean WS P1+P2", scope: "read", projectIds: [p1.id, p2.id] },
+        })
+      ).body.plaintext;
+
+      // Check get_task with both includeActivity=false and includeActivity=true before P2 edits
+      for (const includeActivity of [false, true]) {
+        const res = await callTool(app, p2Token, "get_task", {
+          taskId: task.id,
+          includeComments: true,
+          includeActivity,
+        });
+        expect(res.status).toBe(200);
+        const payload = res.json?.result as {
+          isError: boolean;
+          structuredContent: { comments: CommentDto[]; activity?: ActivityEventDto[] };
+        };
+        expect(payload.isError).toBe(false);
+        expect(payload.structuredContent.comments.map((c) => c.id)).toEqual([cP2Control.id]);
+        const serialized = JSON.stringify(payload);
+        expect(serialized).not.toContain("WS-P1-SECRET-BODY-ONLY");
+        expect(serialized).not.toContain("WS-P1-SECRET-FOR-DELETE");
+        expect(serialized).not.toContain(bob.id);
+      }
+
+      // Now edit/delete the WS-modified comments in P2 via REST -> history must redact P1 values
+      expect(
+        (
+          await authedJson(app, alice.cookie, `/api/tasks/${task.id}/comments/${cBodyWs.id}`, {
+            method: "PATCH",
+            body: { body: "P2-SAFE-NEW-BODY", mentions: [] },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await authedJson(app, alice.cookie, `/api/tasks/${task.id}/comments/${cMentionsWs.id}`, {
+            method: "PATCH",
+            body: { body: "P2 initial body 2", mentions: [] },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await authedJson(app, alice.cookie, `/api/tasks/${task.id}/comments/${cDelWs.id}`, {
+            method: "DELETE",
+          })
+        ).status,
+      ).toBe(200);
+
+      const p2After = await callTool(app, p2Token, "get_task", {
+        taskId: task.id,
+        includeComments: true,
+        includeActivity: true,
+      });
+      expect(p2After.status).toBe(200);
+      const p2AfterPayload = p2After.json?.result as {
+        isError: boolean;
+        structuredContent: { comments: CommentDto[]; activity: ActivityEventDto[] };
+      };
+      expect(p2AfterPayload.isError).toBe(false);
+      expect(p2AfterPayload.structuredContent.comments.map((c) => c.id)).toContain(cP2Control.id);
+
+      const bodyUpdEv = p2AfterPayload.structuredContent.activity.find(
+        (ev) => ev.type === "comment_updated" && "body" in ev.changes,
+      );
+      expect(bodyUpdEv?.changes.body).toEqual({ from: null, to: "P2-SAFE-NEW-BODY" });
+      const mentionsUpdEv = p2AfterPayload.structuredContent.activity.find(
+        (ev) => ev.type === "comment_updated" && "mentions" in ev.changes,
+      );
+      expect(mentionsUpdEv?.changes.mentions).toEqual({ from: [], to: [] });
+      const delEv = p2AfterPayload.structuredContent.activity.find(
+        (ev) => ev.type === "comment_deleted",
+      );
+      expect(delEv?.changes.body).toEqual({ from: null, to: null });
+
+      const p2AfterSerialized = JSON.stringify(p2AfterPayload);
+      expect(p2AfterSerialized).not.toContain("WS-P1-SECRET-BODY-ONLY");
+      expect(p2AfterSerialized).not.toContain("WS-P1-SECRET-FOR-DELETE");
+      expect(p2AfterSerialized).not.toContain(bob.id);
+
+      // Control: P1+P2 token sees unredacted prior P1 values
+      const bothAfter = await callTool(app, bothToken, "get_task", {
+        taskId: task.id,
+        includeComments: true,
+        includeActivity: true,
+      });
+      expect(bothAfter.status).toBe(200);
+      const bothSerialized = JSON.stringify(bothAfter.json?.result);
+      expect(bothSerialized).toContain("WS-P1-SECRET-BODY-ONLY");
+      expect(bothSerialized).toContain("WS-P1-SECRET-FOR-DELETE");
+      expect(bothSerialized).toContain(bob.id);
+    } finally {
+      for (const provider of providers) {
+        try {
+          provider.destroy();
+        } catch {
+          // already closed
+        }
+      }
+      for (const socket of sockets) {
+        try {
+          socket.destroy();
+        } catch {
+          // already closed
+        }
+      }
+      for (const doc of docs) {
+        doc.destroy();
+      }
+      await gateway.destroy();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+      db.close();
+    }
+  });
+
+  it("B2a/B2b/R1 migration matrix: v16->v21, v19->v21 (+ R1 rebuildDocument), and v20->v21 repair block WS edited_at=NULL leaks while keeping P2 positive controls visible", async () => {
+    const { syncStateChecksum } = await import("../sync");
+
+    const buildTaskSnapshot = (options: {
+      readonly format: "v16" | "v19" | "v20_buggy";
+    }): Uint8Array => {
+      const doc = new Y.Doc();
+      doc.transact(() => {
+        const fields = doc.getMap("fields");
+        fields.set("projectId", "p2");
+        fields.set("humanId", "PUB-1");
+        fields.set("title", "Matrix Task");
+        fields.set("createdBy", "u-alice");
+        const comments = doc.getArray<Y.Map<unknown>>("comments");
+        const addComment = (
+          id: string,
+          body: string,
+          mentions: string[],
+          createdAt: string,
+        ): void => {
+          const m = new Y.Map<unknown>();
+          m.set("id", id);
+          m.set("authorId", "u-alice");
+          m.set("body", body);
+          m.set("mentions", mentions);
+          m.set("createdAt", createdAt);
+          m.set("editedAt", null);
+          comments.push([m]);
+        };
+        addComment("c-ws-body", "P1-WS-BODY-SECRET", [], "2026-01-01T10:00:00.000Z");
+        addComment("c-ws-mentions", "P2-INIT-BODY-2", ["u-bob"], "2026-01-01T10:00:10.000Z");
+        addComment("c-ws-del", "P1-WS-DEL-SECRET", [], "2026-01-01T10:00:20.000Z");
+        addComment("c-p2-ctrl", "P2-CONTROL-SAFE", [], "2026-01-01T10:05:00.000Z");
+
+        if (options.format === "v19") {
+          const origin = doc.getMap("serverOrigin");
+          origin.set("dueEmailOrigin", "user");
+          origin.set("responsibleOrigin", "user");
+          origin.set("assigneeOrigins", {});
+          origin.set("commentOrigins", {
+            "c-ws-body": { projectId: "p2", contentProjectId: "p2" },
+            "c-ws-mentions": { projectId: "p2", contentProjectId: "p1" },
+            "c-ws-del": { projectId: "p2", contentProjectId: "p2" },
+            "c-p2-ctrl": { projectId: "p2", contentProjectId: "p2" },
+          });
+        } else if (options.format === "v20_buggy") {
+          const origin = doc.getMap("serverOrigin");
+          origin.set("dueEmailOrigin", "user");
+          origin.set("responsibleOrigin", "user");
+          origin.set("assigneeOrigins", {});
+          // Unversioned buggy v20 snapshot carrying polluted bodyProjectId/mentionsProjectId='p2'
+          origin.set("commentOrigins", {
+            "c-ws-body": { projectId: "p2", bodyProjectId: "p2", mentionsProjectId: "p2" },
+            "c-ws-mentions": { projectId: "p2", bodyProjectId: "p2", mentionsProjectId: "p2" },
+            "c-ws-del": { projectId: "p2", bodyProjectId: "p2", mentionsProjectId: "p2" },
+            "c-p2-ctrl": { projectId: "p2", bodyProjectId: "p2", mentionsProjectId: "p2" },
+          });
+        }
+      });
+      const state = Y.encodeStateAsUpdate(doc);
+      doc.destroy();
+      return state;
+    };
+
+    const runScenario = async (scenario: "v16" | "v19" | "v20_buggy") => {
+      const dir = mkdtempSync(join(tmpdir(), `kanset-mcp-matrix-${scenario}-`));
+      tempDirs.push(dir);
+      const db = openDatabase(join(dir, `${scenario}.db`));
+      try {
+        const startVersion = scenario === "v16" ? 16 : scenario === "v19" ? 19 : 20;
+        runMigrations(
+          db,
+          migrations.filter((m) => m.version <= startVersion),
+        );
+
+        db.exec(`
+          INSERT INTO users (id, email, password_hash, display_name) VALUES
+            ('u-alice', 'alice@example.com', 'hash', 'Alice'),
+            ('u-bob', 'bob@example.com', 'hash', 'Bob');
+          INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('ws-1', 'Team', 'team', 'u-alice');
+          INSERT INTO workspace_members (workspace_id, user_id, role) VALUES
+            ('ws-1', 'u-alice', 'owner'),
+            ('ws-1', 'u-bob', 'member');
+          INSERT INTO projects (id, workspace_id, name, prefix) VALUES
+            ('p1', 'ws-1', 'Secret P1', 'SEC'),
+            ('p2', 'ws-1', 'Public P2', 'PUB');
+          INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) VALUES
+            ('t-m', 'ws-1', 'p2', 'PUB-1', 'Matrix Task', 'u-alice');
+        `);
+
+        if (scenario === "v16") {
+          db.exec(`
+            INSERT INTO comments (id, task_id, author_id, body, mentions, created_at, edited_at) VALUES
+              ('c-ws-body', 't-m', 'u-alice', 'P1-WS-BODY-SECRET', '[]', '2026-01-01T10:00:00.000Z', NULL),
+              ('c-ws-mentions', 't-m', 'u-alice', 'P2-INIT-BODY-2', '["u-bob"]', '2026-01-01T10:00:10.000Z', NULL),
+              ('c-ws-del', 't-m', 'u-alice', 'P1-WS-DEL-SECRET', '[]', '2026-01-01T10:00:20.000Z', NULL),
+              ('c-p2-ctrl', 't-m', 'u-alice', 'P2-CONTROL-SAFE', '[]', '2026-01-01T10:05:00.000Z', NULL);
+          `);
+        } else if (scenario === "v19") {
+          db.exec(`
+            INSERT INTO comments (id, task_id, project_id, content_project_id, author_id, body, mentions, created_at, edited_at) VALUES
+              ('c-ws-body', 't-m', 'p2', 'p1', 'u-alice', 'P1-WS-BODY-SECRET', '[]', '2026-01-01T10:00:00.000Z', NULL),
+              ('c-ws-mentions', 't-m', 'p2', 'p1', 'u-alice', 'P2-INIT-BODY-2', '["u-bob"]', '2026-01-01T10:00:10.000Z', NULL),
+              ('c-ws-del', 't-m', 'p2', 'p1', 'u-alice', 'P1-WS-DEL-SECRET', '[]', '2026-01-01T10:00:20.000Z', NULL),
+              ('c-p2-ctrl', 't-m', 'p2', 'p2', 'u-alice', 'P2-CONTROL-SAFE', '[]', '2026-01-01T10:05:00.000Z', NULL);
+          `);
+        } else {
+          // Polluted v20 DB: buggy v20 set body_project_id='p2' and mentions_project_id='p2' on edited_at IS NULL
+          db.exec(`
+            INSERT INTO comments (id, task_id, project_id, content_project_id, body_project_id, mentions_project_id, author_id, body, mentions, created_at, edited_at) VALUES
+              ('c-ws-body', 't-m', 'p2', 'p2', 'p2', 'p2', 'u-alice', 'P1-WS-BODY-SECRET', '[]', '2026-01-01T10:00:00.000Z', NULL),
+              ('c-ws-mentions', 't-m', 'p2', 'p2', 'p2', 'p2', 'u-alice', 'P2-INIT-BODY-2', '["u-bob"]', '2026-01-01T10:00:10.000Z', NULL),
+              ('c-ws-del', 't-m', 'p2', 'p2', 'p2', 'p2', 'u-alice', 'P1-WS-DEL-SECRET', '[]', '2026-01-01T10:00:20.000Z', NULL),
+              ('c-p2-ctrl', 't-m', 'p2', 'p2', 'p2', 'p2', 'u-alice', 'P2-CONTROL-SAFE', '[]', '2026-01-01T10:05:00.000Z', NULL);
+          `);
+        }
+
+        db.exec(`
+          INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, type, changes, created_at) VALUES
+            ('e-c1', 'ws-1', 'p2', 't-m', 't-m', 'u-alice', 'comment_created', '{"body":{"from":null,"to":"P2-INIT-BODY-1"},"mentions":{"from":[],"to":[]}}', '2026-01-01T10:00:00.000Z'),
+            ('e-c2', 'ws-1', 'p2', 't-m', 't-m', 'u-alice', 'comment_created', '{"body":{"from":null,"to":"P2-INIT-BODY-2"},"mentions":{"from":[],"to":[]}}', '2026-01-01T10:00:10.000Z'),
+            ('e-c3', 'ws-1', 'p2', 't-m', 't-m', 'u-alice', 'comment_created', '{"body":{"from":null,"to":"P2-INIT-BODY-3"},"mentions":{"from":[],"to":[]}}', '2026-01-01T10:00:20.000Z'),
+            ('e-mv1', 'ws-1', 'p1', 't-m', 't-m', 'u-alice', 'task_updated', '{"projectId":{"from":"p2","to":"p1"}}', '2026-01-01T10:01:00.000Z'),
+            ('e-mv2', 'ws-1', 'p2', 't-m', 't-m', 'u-alice', 'task_updated', '{"projectId":{"from":"p1","to":"p2"}}', '2026-01-01T10:03:00.000Z'),
+            ('e-c4', 'ws-1', 'p2', 't-m', 't-m', 'u-alice', 'comment_created', '{"body":{"from":null,"to":"P2-CONTROL-SAFE"},"mentions":{"from":[],"to":[]}}', '2026-01-01T10:05:00.000Z');
+        `);
+
+        if (scenario === "v20_buggy") {
+          // Simulate post-v20 TaskService writes that carried erroneous v20 labels into activity_events
+          db.exec(`
+            INSERT INTO activity_events (id, workspace_id, project_id, source_project_id, body_source_project_id, mentions_source_project_id, task_id, task_ref_id, actor_id, type, changes, created_at) VALUES
+              ('e-v20-upd', 'ws-1', 'p2', 'p2', NULL, 'p2', 't-m', 't-m', 'u-alice', 'comment_updated', '{"mentions":{"from":["u-bob"],"to":[]}}', '2026-01-01T10:06:00.000Z'),
+              ('e-v20-del', 'ws-1', 'p2', 'p2', 'p2', 'p2', 't-m', 't-m', 'u-alice', 'comment_deleted', '{"body":{"from":"V20-POLLUTED-P1-BODY","to":null}}', '2026-01-01T10:06:10.000Z');
+          `);
+        }
+
+        const snapshot = buildTaskSnapshot({ format: scenario });
+        db.prepare(
+          "INSERT INTO yjs_documents (document_name, state, version, checksum, updated_at) VALUES (?, ?, 1, ?, '2026-01-01T10:05:30.000Z')",
+        ).run("task:t-m", snapshot, syncStateChecksum(snapshot));
+
+        // Upgrade to latest (v21)
+        const applied = runMigrations(db, migrations).applied;
+        if (scenario === "v16") {
+          expect(applied).toEqual([17, 18, 19, 20, 21]);
+        } else if (scenario === "v19") {
+          expect(applied).toEqual([20, 21]);
+        } else {
+          expect(applied).toEqual([21]);
+        }
+
+        // Minor R1: in-place rebuildDocument (without deleting rows) must preserve c-p2-ctrl
+        // AND must not resurrect unproven labels on WS-edited comments
+        const materializer = new SyncMaterializer({
+          db,
+          now: () => new Date("2026-06-01T10:00:00.000Z"),
+        });
+        expect(materializer.rebuildDocument("task:t-m").applied).toBe(true);
+
+        const app = createApp({
+          db,
+          now: () => new Date("2026-06-01T10:00:00.000Z"),
+          wallpapersDir: join(dir, "wallpapers"),
+          mcpConfig: { writeEnabled: false },
+        });
+        const p2Plain = `${MCP_TOKEN_PREFIX}matrix_${scenario}_p2_only`;
+        db.prepare(
+          "INSERT INTO mcp_tokens (id, user_id, label, token_hash, scope, project_ids) VALUES (?, ?, ?, ?, 'read', ?)",
+        ).run(`tok-${scenario}`, "u-alice", "P2", hashToken(p2Plain), JSON.stringify(["p2"]));
+
+        // 1) Check get_task with BOTH includeActivity=false and includeActivity=true
+        for (const includeActivity of [false, true]) {
+          const res = await callTool(app, p2Plain, "get_task", {
+            taskId: "t-m",
+            includeComments: true,
+            includeActivity,
+          });
+          expect(res.status).toBe(200);
+          const payload = res.json?.result as {
+            isError: boolean;
+            structuredContent: { comments: CommentDto[]; activity?: ActivityEventDto[] };
+          };
+          expect(payload.isError).toBe(false);
+          expect(payload.structuredContent.comments.map((c) => c.id)).toEqual(["c-p2-ctrl"]);
+          const serialized = JSON.stringify(payload);
+          expect(serialized).not.toContain("P1-WS-BODY-SECRET");
+          expect(serialized).not.toContain("P1-WS-DEL-SECRET");
+          expect(serialized).not.toContain("V20-POLLUTED-P1-BODY");
+          expect(serialized).not.toContain("u-bob");
+        }
+
+        // 2) Perform subsequent TaskService updates/deletes in P2 -> TaskService must NOT carry
+        //    any erroneous P2 provenance into changes.body.from / changes.mentions.from
+        const sessionToken = `sess-${scenario}-token`;
+        db.prepare(
+          "INSERT INTO sessions (id, user_id, token_hash, expires_at) VALUES (?, 'u-alice', ?, '2099-01-01T00:00:00.000Z')",
+        ).run(`s-${scenario}`, hashToken(sessionToken));
+        const aliceCookie = `kanset_session=${sessionToken}`;
+
+        expect(
+          (
+            await authedJson(app, aliceCookie, "/api/tasks/t-m/comments/c-ws-body", {
+              method: "PATCH",
+              body: { body: "P2-POST-MIGRATION-BODY", mentions: [] },
+            })
+          ).status,
+        ).toBe(200);
+        expect(
+          (
+            await authedJson(app, aliceCookie, "/api/tasks/t-m/comments/c-ws-mentions", {
+              method: "PATCH",
+              body: { body: "P2-INIT-BODY-2", mentions: [] },
+            })
+          ).status,
+        ).toBe(200);
+        expect(
+          (
+            await authedJson(app, aliceCookie, "/api/tasks/t-m/comments/c-ws-del", {
+              method: "DELETE",
+            })
+          ).status,
+        ).toBe(200);
+
+        const afterRes = await callTool(app, p2Plain, "get_task", {
+          taskId: "t-m",
+          includeComments: true,
+          includeActivity: true,
+        });
+        expect(afterRes.status).toBe(200);
+        const afterPayload = afterRes.json?.result as {
+          isError: boolean;
+          structuredContent: { comments: CommentDto[]; activity: ActivityEventDto[] };
+        };
+        expect(afterPayload.isError).toBe(false);
+        expect(afterPayload.structuredContent.comments.map((c) => c.id)).toContain("c-p2-ctrl");
+
+        const bodyUpd = afterPayload.structuredContent.activity.find(
+          (ev) => ev.type === "comment_updated" && "body" in ev.changes,
+        );
+        expect(bodyUpd?.changes.body).toEqual({ from: null, to: "P2-POST-MIGRATION-BODY" });
+        const mentionsUpds = afterPayload.structuredContent.activity.filter(
+          (ev) => ev.type === "comment_updated" && "mentions" in ev.changes,
+        );
+        expect(mentionsUpds.length).toBeGreaterThanOrEqual(1);
+        for (const ev of mentionsUpds) {
+          expect(ev.changes.mentions).toEqual({ from: [], to: [] });
+        }
+        const dels = afterPayload.structuredContent.activity.filter(
+          (ev) => ev.type === "comment_deleted",
+        );
+        expect(dels.length).toBeGreaterThanOrEqual(1);
+        for (const ev of dels) {
+          expect(ev.changes.body).toEqual({ from: null, to: null });
+        }
+
+        const afterSerialized = JSON.stringify(afterPayload);
+        expect(afterSerialized).not.toContain("P1-WS-BODY-SECRET");
+        expect(afterSerialized).not.toContain("P1-WS-DEL-SECRET");
+        expect(afterSerialized).not.toContain("V20-POLLUTED-P1-BODY");
+        expect(afterSerialized).not.toContain("u-bob");
+      } finally {
+        db.close();
+      }
+    };
+
+    await runScenario("v16");
+    await runScenario("v19");
+    await runScenario("v20_buggy");
   });
 });

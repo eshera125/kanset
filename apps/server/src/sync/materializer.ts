@@ -501,12 +501,21 @@ interface CommentOriginRecord {
   readonly mentionsProjectId: string | null;
 }
 
+interface ParsedCommentOriginRecord extends CommentOriginRecord {
+  readonly hasProjectId: boolean;
+  readonly hasBodyProjectId: boolean;
+  readonly hasMentionsProjectId: boolean;
+}
+
+const COMMENT_ORIGINS_SNAPSHOT_VERSION = 2;
+
 interface TaskServerOriginSnapshot {
   readonly present: boolean;
   readonly dueEmailOrigin: ServerOriginTag | null;
   readonly responsibleOrigin: ServerOriginTag | null;
   readonly assigneeOrigins: Record<string, ServerOriginTag>;
-  readonly commentOrigins: Record<string, CommentOriginRecord>;
+  readonly commentOrigins: Record<string, ParsedCommentOriginRecord>;
+  readonly commentOriginsVersion: number | null;
 }
 
 const toOriginTag = (origin: string, known: number): ServerOriginTag => {
@@ -544,6 +553,7 @@ const readTaskServerOrigin = (doc: Y.Doc): TaskServerOriginSnapshot => {
       responsibleOrigin: null,
       assigneeOrigins: {},
       commentOrigins: {},
+      commentOriginsVersion: null,
     };
   }
   const raw = asRecord(originMap) ?? {};
@@ -559,23 +569,38 @@ const readTaskServerOrigin = (doc: Y.Doc): TaskServerOriginSnapshot => {
       }
     }
   }
-  const commentOrigins: Record<string, CommentOriginRecord> = {};
+  const commentOriginsVersion =
+    typeof raw.commentOriginsVersion === "number" && Number.isInteger(raw.commentOriginsVersion)
+      ? raw.commentOriginsVersion
+      : null;
+  const commentOrigins: Record<string, ParsedCommentOriginRecord> = {};
   const rawComments = asRecord(raw.commentOrigins);
   if (rawComments) {
     for (const [commentId, value] of Object.entries(rawComments)) {
       const rec = asRecord(value);
       if (rec) {
+        const hasProjectId = has(rec, "projectId") && rec.projectId !== undefined;
         const projectId =
           typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : null;
+        const hasBodyProjectId = has(rec, "bodyProjectId") && rec.bodyProjectId !== undefined;
         const bodyProjectId =
           typeof rec.bodyProjectId === "string" && rec.bodyProjectId.length > 0
             ? rec.bodyProjectId
             : null;
+        const hasMentionsProjectId =
+          has(rec, "mentionsProjectId") && rec.mentionsProjectId !== undefined;
         const mentionsProjectId =
           typeof rec.mentionsProjectId === "string" && rec.mentionsProjectId.length > 0
             ? rec.mentionsProjectId
             : null;
-        commentOrigins[commentId] = { projectId, bodyProjectId, mentionsProjectId };
+        commentOrigins[commentId] = {
+          projectId,
+          bodyProjectId,
+          mentionsProjectId,
+          hasProjectId,
+          hasBodyProjectId,
+          hasMentionsProjectId,
+        };
       }
     }
   }
@@ -585,6 +610,7 @@ const readTaskServerOrigin = (doc: Y.Doc): TaskServerOriginSnapshot => {
     responsibleOrigin,
     assigneeOrigins,
     commentOrigins,
+    commentOriginsVersion,
   };
 };
 
@@ -2829,6 +2855,7 @@ export class SyncMaterializer {
         responsibleOrigin: toOriginTag(task.responsible_origin, task.responsible_origin_known),
         assigneeOrigins: children.assigneeOrigins,
         commentOrigins: children.commentOrigins,
+        commentOriginsVersion: COMMENT_ORIGINS_SNAPSHOT_VERSION,
       };
       if (!doc.share.has("serverOrigin")) {
         const originMap = doc.getMap("serverOrigin");
@@ -2870,6 +2897,7 @@ export class SyncMaterializer {
       responsibleOrigin: toOriginTag(task.responsible_origin, task.responsible_origin_known),
       assigneeOrigins: children.assigneeOrigins,
       commentOrigins: children.commentOrigins,
+      commentOriginsVersion: COMMENT_ORIGINS_SNAPSHOT_VERSION,
     };
     let changed = false;
     doc.transact(() => {
@@ -5338,6 +5366,12 @@ export class SyncMaterializer {
       const storedOrigin = has(serverOrigin.commentOrigins, id)
         ? serverOrigin.commentOrigins[id]
         : undefined;
+      const trustedStoredOrigin =
+        isRebuild &&
+        storedOrigin &&
+        serverOrigin.commentOriginsVersion === COMMENT_ORIGINS_SNAPSHOT_VERSION
+          ? storedOrigin
+          : undefined;
       if (existing) {
         const existingMentionsNorm = normalizeMentionsText(existing.mentions);
         const nextMentionsNorm = normalizeMentionsText(mentions);
@@ -5346,11 +5380,19 @@ export class SyncMaterializer {
         const unchanged =
           !bodyChanged && !mentionsChanged && (existing.edited_at ?? null) === editedAt;
         if (unchanged) {
-          if (isRebuild && storedOrigin) {
+          if (trustedStoredOrigin) {
+            const restoredProjectId = trustedStoredOrigin.hasProjectId
+              ? trustedStoredOrigin.projectId
+              : (existing.project_id ?? null);
+            const restoredBodyProjectId = trustedStoredOrigin.hasBodyProjectId
+              ? trustedStoredOrigin.bodyProjectId
+              : (existing.body_project_id ?? null);
+            const restoredMentionsProjectId = trustedStoredOrigin.hasMentionsProjectId
+              ? trustedStoredOrigin.mentionsProjectId
+              : (existing.mentions_project_id ?? null);
             const restoredContentProjectId =
-              storedOrigin.bodyProjectId !== null &&
-              storedOrigin.bodyProjectId === storedOrigin.mentionsProjectId
-                ? storedOrigin.bodyProjectId
+              restoredBodyProjectId !== null && restoredBodyProjectId === restoredMentionsProjectId
+                ? restoredBodyProjectId
                 : null;
             this.db
               .prepare(
@@ -5358,10 +5400,10 @@ export class SyncMaterializer {
                   "body_project_id = ?, mentions_project_id = ? WHERE id = ? AND task_id = ?",
               )
               .run(
-                storedOrigin.projectId,
+                restoredProjectId,
                 restoredContentProjectId,
-                storedOrigin.bodyProjectId,
-                storedOrigin.mentionsProjectId,
+                restoredBodyProjectId,
+                restoredMentionsProjectId,
                 id,
                 task.id,
               );
@@ -5378,24 +5420,27 @@ export class SyncMaterializer {
           seen.add(id);
           continue;
         }
-        const nextProjectId =
-          isRebuild && storedOrigin ? storedOrigin.projectId : (existing.project_id ?? null);
-        const nextBodyProjectId =
-          isRebuild && storedOrigin
-            ? storedOrigin.bodyProjectId
-            : isRebuild
-              ? (existing.body_project_id ?? null)
-              : bodyChanged
-                ? task.project_id
-                : (existing.body_project_id ?? null);
-        const nextMentionsProjectId =
-          isRebuild && storedOrigin
-            ? storedOrigin.mentionsProjectId
-            : isRebuild
-              ? (existing.mentions_project_id ?? null)
-              : mentionsChanged
-                ? task.project_id
-                : (existing.mentions_project_id ?? null);
+        const nextProjectId = trustedStoredOrigin?.hasProjectId
+          ? trustedStoredOrigin.projectId
+          : (existing.project_id ?? null);
+        const nextBodyProjectId = trustedStoredOrigin?.hasBodyProjectId
+          ? trustedStoredOrigin.bodyProjectId
+          : isRebuild
+            ? bodyChanged
+              ? null
+              : (existing.body_project_id ?? null)
+            : bodyChanged
+              ? task.project_id
+              : (existing.body_project_id ?? null);
+        const nextMentionsProjectId = trustedStoredOrigin?.hasMentionsProjectId
+          ? trustedStoredOrigin.mentionsProjectId
+          : isRebuild
+            ? mentionsChanged
+              ? null
+              : (existing.mentions_project_id ?? null)
+            : mentionsChanged
+              ? task.project_id
+              : (existing.mentions_project_id ?? null);
         const nextContentProjectId =
           nextBodyProjectId !== null && nextBodyProjectId === nextMentionsProjectId
             ? nextBodyProjectId
@@ -5421,10 +5466,12 @@ export class SyncMaterializer {
         if (actor && (!actor.canComment || authorId !== actor.userId)) {
           continue;
         }
-        const projectId = isRebuild ? (storedOrigin?.projectId ?? null) : task.project_id;
-        const bodyProjectId = isRebuild ? (storedOrigin?.bodyProjectId ?? null) : task.project_id;
+        const projectId = isRebuild ? (trustedStoredOrigin?.projectId ?? null) : task.project_id;
+        const bodyProjectId = isRebuild
+          ? (trustedStoredOrigin?.bodyProjectId ?? null)
+          : task.project_id;
         const mentionsProjectId = isRebuild
-          ? (storedOrigin?.mentionsProjectId ?? null)
+          ? (trustedStoredOrigin?.mentionsProjectId ?? null)
           : task.project_id;
         const contentProjectId =
           bodyProjectId !== null && bodyProjectId === mentionsProjectId ? bodyProjectId : null;
