@@ -1528,3 +1528,30 @@ a snapshot is restored with covered sequence zero so uploaded updates are retain
 This requires an update to create the document and fails if an existing snapshot has
 already advanced. Existing keys require explicit opt-in and should be checked by the
 operator before continuing.
+
+## D48: Phase 3.5 — One-off OpenTodo migration CLI
+
+- **Scope**: standalone admin CLI (`apps/server/src/migration/opentodo-cli.ts`, built to
+  `apps/server/dist/migration/opentodo-cli.js`) for migrating the initial team from an
+  `opentodo-export` v1 JSON bundle into a local KanSet SQLite database (`spec.md` §18, D1/D23).
+  No REST endpoints, no web UI, no outbound network calls, no automations, and no SMTP emails.
+- **Validation (`opentodo-schema.ts`)**: bounded bundle size (`50 MiB`) and entity counts;
+  reuses `@kanset/shared` field validators; rejects duplicate `externalId`s, duplicate tag
+  names/project prefixes/member emails, dangling cross-references, cross-project/self parents,
+  parent cycles, and invalid dates/timestamps/priorities/prefixes with structured errors.
+- **Importer (`opentodo-importer.ts`)**: requires an active `--owner-email` and either
+  `--create-workspace` or an existing `team` `--workspace-id` owned by that user (personal E2EE
+  workspaces rejected fail-closed with `workspace_not_team`). Maps members by normalized email
+  (adding mapped users to `workspace_members` as `member`) with clean fallbacks and warnings
+  for unmapped assignees/authors. Default `--dry-run` opens the DB read-only (zero writes);
+  `--apply` runs inside a single `BEGIN IMMEDIATE` transaction with full rollback on error.
+- **Idempotency & consistency**: derives deterministic SHA-256 UUIDs scoped by `(workspaceId,
+entityKind, externalId)` and reuses existing workspace tags by case-insensitive name. Creates
+  built-in `manager`/`member`/`viewer` project roles, owner `manager` membership, default
+  `To do`/`In progress`/`Done` columns when absent, tasks in topological parent-first order with
+  sequential `PREFIX-N` IDs synced into `project_task_counters`, fail-closed origin flags
+  (`*_origin_known = 0`), full comment provenance, `note_links` via
+  `recalculateWorkspaceNoteLinks`, and canonical `yjs_documents` snapshots via
+  `SyncMaterializer.syncDocumentFromReadModel` so REST, sync, and `rebuildAll()` stay consistent.
+- **Docs**: workflow, format, limits, and security rules live in
+  [opentodo-migration.md](opentodo-migration.md).
