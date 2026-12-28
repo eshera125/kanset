@@ -45,6 +45,11 @@ interface TableViewProps {
   onRetry: () => void;
 }
 
+const TABLE_SORT_OPTIONS = TASK_SORT_FIELDS.map((field) => ({
+  value: field,
+  label: TASK_SORT_LABELS[field],
+}));
+
 export function TableView({
   result,
   loading,
@@ -154,9 +159,24 @@ export function TableView({
           tags={tags}
           disabled={multiProject}
           onChange={onFiltersChange}
+          sort={activeSort}
+          sortOptions={TABLE_SORT_OPTIONS}
+          onSortChange={(next) => onSortChange([next])}
         />
         <DetailsMenu className="toolbar-menu">
-          <summary>Сортировка</summary>
+          <summary
+            className="icon-button toolbar-icon-btn"
+            aria-label="Сортировка"
+            title="Сортировка"
+            data-tooltip="Сортировка"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+              <path
+                d="M7 4v14l-3-3-1.4 1.4L8 21.8l5.4-5.4L12 15l-3 3V4H7Zm10 16V6l3 3 1.4-1.4L16 2.2l-5.4 5.4L12 9l3-3v14h2Z"
+                fill="currentColor"
+              />
+            </svg>
+          </summary>
           <div className="toolbar-menu-content">
             <label className="inline-field">
               <span>Поле</span>

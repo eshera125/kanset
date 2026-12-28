@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   GROUP_NAME_MAX_LENGTH,
+  makeWorkspaceWallpaperMarker,
+  parseWorkspaceWallpaperUploadMarker,
   validateGroupName,
   validateRequiredWorkspaceRole,
   validateUserId,
+  validateWorkspaceBackground,
   validateWorkspaceColor,
   validateWorkspaceIcon,
   validateWorkspaceName,
   validateWorkspaceRole,
+  workspaceWallpaperUrl,
+  WORKSPACE_BACKGROUND_MAX_LENGTH,
   WORKSPACE_NAME_MAX_LENGTH,
 } from "./workspaces";
 
@@ -72,5 +77,44 @@ describe("workspace validators", () => {
     expect(validateUserId("  user-1  ")).toEqual({ ok: true, value: "user-1" });
     expect(validateUserId("")).toEqual({ ok: false, error: "user_id_required" });
     expect(validateUserId(null)).toEqual({ ok: false, error: "user_id_required" });
+  });
+
+  it("validates workspace backgrounds and wallpaper markers", () => {
+    expect(validateWorkspaceBackground(undefined)).toEqual({ ok: true, value: null });
+    expect(validateWorkspaceBackground("   ")).toEqual({ ok: true, value: null });
+    expect(validateWorkspaceBackground("none")).toEqual({ ok: true, value: null });
+    expect(validateWorkspaceBackground(" aurora ")).toEqual({ ok: true, value: "aurora" });
+    expect(validateWorkspaceBackground("missing")).toEqual({
+      ok: false,
+      error: "workspace_background_invalid",
+    });
+    expect(validateWorkspaceBackground(42)).toEqual({
+      ok: false,
+      error: "workspace_background_invalid",
+    });
+    expect(validateWorkspaceBackground("a".repeat(WORKSPACE_BACKGROUND_MAX_LENGTH + 1))).toEqual({
+      ok: false,
+      error: "workspace_background_too_long",
+    });
+    expect(validateWorkspaceBackground("upload:workspace:ws-1", { workspaceId: "ws-1" })).toEqual({
+      ok: true,
+      value: "upload:workspace:ws-1",
+    });
+    expect(validateWorkspaceBackground("upload:workspace:ws-1", { workspaceId: "ws-2" })).toEqual({
+      ok: false,
+      error: "workspace_background_invalid",
+    });
+    expect(
+      validateWorkspaceBackground("upload:workspace:ws-1", { allowUploadMarker: false }),
+    ).toEqual({ ok: false, error: "workspace_background_invalid" });
+    expect(validateWorkspaceBackground("upload:ws-1")).toEqual({
+      ok: false,
+      error: "workspace_background_invalid",
+    });
+    expect(makeWorkspaceWallpaperMarker("ws-1")).toBe("upload:workspace:ws-1");
+    expect(parseWorkspaceWallpaperUploadMarker(" upload:workspace:ws-1 ")).toBe("ws-1");
+    expect(parseWorkspaceWallpaperUploadMarker("upload:project-1")).toBeNull();
+    expect(parseWorkspaceWallpaperUploadMarker("aurora")).toBeNull();
+    expect(workspaceWallpaperUrl("w 1", "abc")).toBe("/api/workspaces/w%201/wallpaper?v=abc");
   });
 });

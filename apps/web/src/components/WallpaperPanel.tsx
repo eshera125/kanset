@@ -6,6 +6,8 @@ import {
   projectWallpaperUrl,
   resolveWallpaperSelection,
   WALLPAPERS,
+  workspaceWallpaperUrl,
+  type WallpaperScope,
 } from "../lib/wallpapers";
 
 export interface WallpaperUploadMeta {
@@ -15,17 +17,22 @@ export interface WallpaperUploadMeta {
 
 interface WallpaperPanelProps {
   currentId: string | null;
+  workspaceCurrentId?: string | null;
   theme?: ResolvedTheme;
   canEdit: boolean;
+  canEditWorkspace?: boolean;
   saving: boolean;
   error: string | null;
   projectId?: string | null;
+  workspaceId?: string | null;
   wallpaperVersion?: string | null;
+  workspaceWallpaperVersion?: string | null;
   uploadedMeta?: WallpaperUploadMeta | null;
+  workspaceUploadedMeta?: WallpaperUploadMeta | null;
   uploading?: boolean;
-  onSelect: (id: string | null) => void;
-  onUpload?: (file: File) => void | Promise<void>;
-  onDeleteUpload?: () => void | Promise<void>;
+  onSelect: (id: string | null, scope: WallpaperScope) => void;
+  onUpload?: (file: File, scope: WallpaperScope) => void | Promise<void>;
+  onDeleteUpload?: (scope: WallpaperScope) => void | Promise<void>;
   onClose: () => void;
 }
 
@@ -36,13 +43,18 @@ const mimeLabel = (mime: string): string => {
 
 export function WallpaperPanel({
   currentId,
+  workspaceCurrentId = null,
   theme = "dark",
   canEdit,
+  canEditWorkspace = false,
   saving,
   error,
   projectId = null,
+  workspaceId = null,
   wallpaperVersion = null,
+  workspaceWallpaperVersion = null,
   uploadedMeta = null,
+  workspaceUploadedMeta = null,
   uploading = false,
   onSelect,
   onUpload,
@@ -51,6 +63,7 @@ export function WallpaperPanel({
 }: WallpaperPanelProps) {
   const onCloseRef = useRef(onClose);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [scope, setScope] = useState<WallpaperScope>("project");
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [previewFailed, setPreviewFailed] = useState(false);
   const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
@@ -63,19 +76,28 @@ export function WallpaperPanel({
     return registerEscapeLayer(() => onCloseRef.current(), ESCAPE_LAYER_PRIORITY.panel);
   }, []);
 
-  const selection = resolveWallpaperSelection(currentId);
+  const activeCurrentId = scope === "workspace" ? workspaceCurrentId : currentId;
+  const activeVersion = scope === "workspace" ? workspaceWallpaperVersion : wallpaperVersion;
+  const activeMeta = scope === "workspace" ? workspaceUploadedMeta : uploadedMeta;
+  const selection = resolveWallpaperSelection(activeCurrentId);
   const uploadProjectId = selection.kind === "upload" ? selection.projectId : null;
-  const uploadActive = uploadProjectId !== null;
-  const uploadUrl = uploadProjectId
-    ? projectWallpaperUrl(projectId ?? uploadProjectId, wallpaperVersion)
-    : null;
+  const uploadWorkspaceId = selection.kind === "workspace-upload" ? selection.workspaceId : null;
+  const uploadActive =
+    scope === "workspace" ? uploadWorkspaceId !== null : uploadProjectId !== null;
+  const uploadUrl =
+    uploadActive && scope === "workspace"
+      ? workspaceWallpaperUrl(workspaceId ?? uploadWorkspaceId ?? "", activeVersion)
+      : uploadActive && uploadProjectId
+        ? projectWallpaperUrl(projectId ?? uploadProjectId, activeVersion)
+        : null;
 
   useEffect(() => {
     setConfirmingDelete(false);
     setPreviewFailed(false);
   }, [uploadUrl]);
 
-  const disabled = !canEdit || saving || uploading;
+  const scopeCanEdit = scope === "workspace" ? canEditWorkspace : canEdit;
+  const disabled = !scopeCanEdit || saving || uploading;
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -84,7 +106,7 @@ export function WallpaperPanel({
       return;
     }
     setSelectedFileName(file.name);
-    void onUpload(file);
+    void onUpload(file, scope);
   };
 
   return (
@@ -113,21 +135,52 @@ export function WallpaperPanel({
           {error}
         </p>
       ) : null}
-      {!canEdit ? (
-        <p className="muted small">Для изменения обоев нужно право управления доской проекта.</p>
+      <div className="wallpaper-scope" role="group" aria-label="Область применения обоев">
+        <button
+          type="button"
+          className={`wallpaper-scope-option ${scope === "project" ? "active" : ""}`}
+          aria-pressed={scope === "project"}
+          disabled={saving || uploading}
+          onClick={() => setScope("project")}
+        >
+          Только этот проект
+        </button>
+        <button
+          type="button"
+          className={`wallpaper-scope-option ${scope === "workspace" ? "active" : ""}`}
+          aria-pressed={scope === "workspace"}
+          disabled={!canEditWorkspace || saving || uploading}
+          title={
+            canEditWorkspace
+              ? "Применить обои ко всем проектам пространства"
+              : "Нужны права владельца или администратора пространства"
+          }
+          onClick={() => setScope("workspace")}
+        >
+          Применить ко всем проектам
+        </button>
+      </div>
+      {!scopeCanEdit ? (
+        <p className="muted small">
+          {scope === "workspace"
+            ? "Для изменения общих обоев нужны права владельца или администратора пространства."
+            : "Для изменения обоев нужно право управления доской проекта."}
+        </p>
       ) : null}
       <div className="wallpaper-grid">
         <button
           type="button"
-          className={`wallpaper-swatch wallpaper-none ${currentId === null ? "active" : ""}`}
-          aria-pressed={currentId === null}
+          className={`wallpaper-swatch wallpaper-none ${
+            activeCurrentId === null || activeCurrentId === "none" ? "active" : ""
+          }`}
+          aria-pressed={activeCurrentId === null || activeCurrentId === "none"}
           disabled={disabled}
-          onClick={() => onSelect(null)}
+          onClick={() => onSelect(null, scope)}
         >
           <span className="wallpaper-swatch-label">Без обоев</span>
         </button>
         {WALLPAPERS.map((preset) => {
-          const active = currentId === preset.id;
+          const active = activeCurrentId === preset.id;
           return (
             <button
               key={preset.id}
@@ -136,7 +189,7 @@ export function WallpaperPanel({
               style={{ backgroundImage: theme === "light" ? preset.light : preset.dark }}
               aria-pressed={active}
               disabled={disabled}
-              onClick={() => onSelect(preset.id)}
+              onClick={() => onSelect(preset.id, scope)}
             >
               <span className="wallpaper-swatch-label">{preset.name}</span>
             </button>
@@ -157,9 +210,9 @@ export function WallpaperPanel({
             />
             <div className="wallpaper-upload-meta">
               <span className="wallpaper-swatch-label">Загруженные обои</span>
-              {uploadedMeta ? (
+              {activeMeta ? (
                 <span className="muted small">
-                  {mimeLabel(uploadedMeta.mime)} · {formatWallpaperSize(uploadedMeta.size)}
+                  {mimeLabel(activeMeta.mime)} · {formatWallpaperSize(activeMeta.size)}
                 </span>
               ) : null}
             </div>
@@ -213,7 +266,7 @@ export function WallpaperPanel({
                 disabled={disabled}
                 onClick={() => {
                   setConfirmingDelete(false);
-                  void onDeleteUpload();
+                  void onDeleteUpload(scope);
                 }}
               >
                 Удалить

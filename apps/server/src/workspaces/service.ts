@@ -1,24 +1,39 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  isProjectWallpaperMime,
+  makeWorkspaceWallpaperMarker,
+  parseWorkspaceWallpaperUploadMarker,
   validateGroupName,
   validateRequiredWorkspaceRole,
   validateUserId,
+  validateWorkspaceBackground,
   validateWorkspaceColor,
   validateWorkspaceIcon,
   validateWorkspaceName,
   validateWorkspaceRole,
+  WORKSPACE_WALLPAPER_MAX_SIZE_BYTES,
+  workspaceWallpaperUrl,
   type GroupDto,
   type GroupMemberDto,
   type WorkspaceDto,
   type WorkspaceKind,
   type WorkspaceMemberDto,
   type WorkspaceRole,
+  type WorkspaceWallpaperDto,
+  type WorkspaceWallpaperMimeType,
+  type WorkspaceWallpaperResponse,
 } from "@kanset/shared";
 import { loadWallpapersDir } from "../config";
+import type { EntitlementsService } from "../entitlements/service";
 import { HttpError } from "../errors";
 import { countProjectManagers } from "../projects/service";
-import { ProjectWallpaperStore } from "../projects/wallpaper-store";
+import {
+  detectProjectWallpaperMime,
+  projectWallpaperChecksum,
+  ProjectWallpaperStore,
+  sanitizeProjectWallpaperFilename,
+} from "../projects/wallpaper-store";
 import { SyncMaterializer } from "../sync/materializer";
 import type { SyncAccessRevoker } from "../sync/registry";
 
@@ -35,6 +50,9 @@ export type WorkspaceErrorCode =
   | "group_not_found"
   | "group_member_exists"
   | "group_member_not_found"
+  | "wallpaper_type_invalid"
+  | "wallpaper_too_large"
+  | "wallpaper_not_found"
   | "service_unavailable";
 
 export class WorkspaceError extends HttpError {
@@ -52,6 +70,7 @@ export interface WorkspaceServiceOptions {
   readonly now?: () => Date;
   readonly revoker?: SyncAccessRevoker;
   readonly wallpapersDir?: string;
+  readonly entitlements?: EntitlementsService;
 }
 
 interface WorkspaceRow {
@@ -60,9 +79,36 @@ interface WorkspaceRow {
   color: string | null;
   icon: string | null;
   kind: WorkspaceKind;
+  background: string | null;
   owner_id: string;
   created_at: string;
   role: WorkspaceRole;
+}
+
+interface WorkspaceWallpaperRow {
+  workspace_id: string;
+  storage_key: string;
+  filename: string;
+  mime: WorkspaceWallpaperMimeType;
+  size_bytes: number;
+  checksum: string;
+  uploaded_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UploadWorkspaceWallpaperInput {
+  readonly contentType?: string | null;
+  readonly bytes?: Uint8Array;
+  readonly filename?: string | null;
+}
+
+export interface WorkspaceWallpaperFile {
+  readonly bytes: Buffer;
+  readonly mime: WorkspaceWallpaperMimeType;
+  readonly checksum: string;
+  readonly updatedAt: string;
+  readonly size: number;
 }
 
 interface UserRow {
@@ -104,8 +150,8 @@ interface GroupMemberRow {
 }
 
 const WORKSPACE_SELECT =
-  "SELECT w.id, w.name, w.color, w.icon, w.kind, w.owner_id, w.created_at, wm.role " +
-  "FROM workspaces w JOIN workspace_members wm ON wm.workspace_id = w.id " +
+  "SELECT w.id, w.name, w.color, w.icon, w.kind, w.background, w.owner_id, w.created_at, " +
+  "wm.role FROM workspaces w JOIN workspace_members wm ON wm.workspace_id = w.id " +
   "AND wm.user_id = ? ";
 
 const MEMBER_SELECT =
@@ -118,6 +164,7 @@ const toWorkspaceDto = (row: WorkspaceRow): WorkspaceDto => ({
   color: row.color,
   icon: row.icon,
   kind: row.kind,
+  background: row.background,
   ownerId: row.owner_id,
   createdAt: row.created_at,
   role: row.role,
@@ -154,13 +201,15 @@ export class WorkspaceService {
   private readonly revoker?: SyncAccessRevoker;
   private readonly syncMaterializer: SyncMaterializer;
   private readonly wallpaperStore: ProjectWallpaperStore;
+  private readonly entitlements?: EntitlementsService;
 
-  constructor({ db, now, revoker, wallpapersDir }: WorkspaceServiceOptions) {
+  constructor({ db, now, revoker, wallpapersDir, entitlements }: WorkspaceServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
     this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
     this.wallpaperStore = new ProjectWallpaperStore(wallpapersDir ?? loadWallpapersDir());
+    this.entitlements = entitlements;
   }
 
   private syncSnapshot(documentName: string): void {
@@ -366,6 +415,7 @@ export class WorkspaceService {
       color: color.value,
       icon: icon.value,
       kind: "team",
+      background: null,
       ownerId: userId,
       createdAt,
       role: "owner",
@@ -379,13 +429,23 @@ export class WorkspaceService {
   updateWorkspace(
     userId: string,
     workspaceId: string,
-    input: { name?: unknown; color?: unknown; icon?: unknown },
+    input: { name?: unknown; color?: unknown; icon?: unknown; background?: unknown },
   ): WorkspaceDto {
     const row = this.requireWorkspaceAccess(userId, workspaceId);
-    this.requireOwnerRole(row);
+    const hasIdentityInput =
+      input.name !== undefined || input.color !== undefined || input.icon !== undefined;
+    if (hasIdentityInput || input.background === undefined) {
+      this.requireOwnerRole(row);
+    } else {
+      this.requireManagerRole(row);
+    }
+    if (input.background !== undefined) {
+      this.requireTeamKind(row);
+    }
     let nextName = row.name;
     let nextColor = row.color;
     let nextIcon = row.icon;
+    let nextBackground = row.background;
     if (input.name !== undefined) {
       const name = validateWorkspaceName(input.name);
       if (!name.ok) {
@@ -407,11 +467,42 @@ export class WorkspaceService {
       }
       nextIcon = icon.value;
     }
-    this.db
-      .prepare("UPDATE workspaces SET name = ?, color = ?, icon = ? WHERE id = ?")
-      .run(nextName, nextColor, nextIcon, workspaceId);
+    if (input.background !== undefined) {
+      const background = validateWorkspaceBackground(input.background, {
+        allowUploadMarker: false,
+      });
+      if (!background.ok) {
+        throw new WorkspaceError("invalid_input", 400);
+      }
+      nextBackground = background.value;
+    }
+    const committed = this.transaction(() => {
+      this.db
+        .prepare("UPDATE workspaces SET name = ?, color = ?, icon = ?, background = ? WHERE id = ?")
+        .run(nextName, nextColor, nextIcon, nextBackground, workspaceId);
+      let removedWallpaperKey: string | null = null;
+      if (input.background !== undefined && nextBackground !== row.background) {
+        const wallpaper = this.getWallpaperRow(workspaceId);
+        if (wallpaper) {
+          removedWallpaperKey = wallpaper.storage_key;
+          this.db
+            .prepare("DELETE FROM workspace_wallpapers WHERE workspace_id = ?")
+            .run(workspaceId);
+        }
+      }
+      return { removedWallpaperKey };
+    });
+    if (committed.removedWallpaperKey) {
+      this.wallpaperStore.remove(committed.removedWallpaperKey);
+    }
     this.syncSnapshot(`workspace:${workspaceId}`);
-    return { ...toWorkspaceDto(row), name: nextName, color: nextColor, icon: nextIcon };
+    return {
+      ...toWorkspaceDto(row),
+      name: nextName,
+      color: nextColor,
+      icon: nextIcon,
+      background: nextBackground,
+    };
   }
 
   deleteWorkspace(userId: string, workspaceId: string): void {
@@ -426,9 +517,11 @@ export class WorkspaceService {
       this.db
         .prepare(
           "SELECT pw.storage_key FROM project_wallpapers pw " +
-            "JOIN projects p ON p.id = pw.project_id WHERE p.workspace_id = ?",
+            "JOIN projects p ON p.id = pw.project_id WHERE p.workspace_id = ? " +
+            "UNION ALL SELECT ww.storage_key FROM workspace_wallpapers ww " +
+            "WHERE ww.workspace_id = ?",
         )
-        .all(workspaceId) as unknown as { storage_key: string }[]
+        .all(workspaceId, workspaceId) as unknown as { storage_key: string }[]
     ).map((item) => item.storage_key);
     const taskIds = (
       this.db
@@ -455,6 +548,156 @@ export class WorkspaceService {
       this.syncSnapshot(`view:${viewId}`);
     }
     this.revoker?.revokeWorkspace(workspaceId);
+  }
+
+  private requireWallpaperTeamAccess(userId: string, workspaceId: string): WorkspaceRow {
+    const row = this.requireWorkspaceAccess(userId, workspaceId);
+    this.requireTeamKind(row);
+    return row;
+  }
+
+  private requireWallpaperManageAccess(userId: string, workspaceId: string): WorkspaceRow {
+    const row = this.requireWallpaperTeamAccess(userId, workspaceId);
+    this.requireManagerRole(row);
+    return row;
+  }
+
+  assertCanManageWallpaper(userId: string, workspaceId: string): void {
+    this.requireWallpaperManageAccess(userId, workspaceId);
+  }
+
+  private getWallpaperRow(workspaceId: string): WorkspaceWallpaperRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT workspace_id, storage_key, filename, mime, size_bytes, checksum, uploaded_by, " +
+          "created_at, updated_at FROM workspace_wallpapers WHERE workspace_id = ?",
+      )
+      .get(workspaceId) as unknown as WorkspaceWallpaperRow | undefined;
+  }
+
+  uploadWallpaper(
+    userId: string,
+    workspaceId: string,
+    input: UploadWorkspaceWallpaperInput,
+  ): WorkspaceWallpaperResponse {
+    this.requireWallpaperManageAccess(userId, workspaceId);
+    const rawContentType = (input.contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!isProjectWallpaperMime(rawContentType)) {
+      throw new WorkspaceError("wallpaper_type_invalid", 400);
+    }
+    const mime = rawContentType;
+    const bytes = input.bytes ?? new Uint8Array();
+    if (bytes.length === 0 || bytes.length > WORKSPACE_WALLPAPER_MAX_SIZE_BYTES) {
+      throw new WorkspaceError(
+        bytes.length > WORKSPACE_WALLPAPER_MAX_SIZE_BYTES
+          ? "wallpaper_too_large"
+          : "wallpaper_type_invalid",
+        bytes.length > WORKSPACE_WALLPAPER_MAX_SIZE_BYTES ? 413 : 400,
+      );
+    }
+    if (detectProjectWallpaperMime(bytes) !== mime) {
+      throw new WorkspaceError("wallpaper_type_invalid", 400);
+    }
+    const checksum = projectWallpaperChecksum(bytes);
+    let storageKey: string | null = null;
+    let committed: { result: WorkspaceWallpaperResponse; previousStorageKey: string | null };
+    try {
+      committed = this.transaction(() => {
+        const access = this.requireWallpaperManageAccess(userId, workspaceId);
+        const existing = this.getWallpaperRow(workspaceId);
+        this.entitlements?.assertCanUseStorage(bytes.length - (existing?.size_bytes ?? 0));
+        storageKey = this.wallpaperStore.write(bytes, mime);
+        const now = this.nowIso();
+        this.db
+          .prepare(
+            "INSERT INTO workspace_wallpapers (workspace_id, storage_key, filename, mime, " +
+              "size_bytes, checksum, uploaded_by, created_at, updated_at) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+              "ON CONFLICT(workspace_id) DO UPDATE SET storage_key = excluded.storage_key, " +
+              "filename = excluded.filename, mime = excluded.mime, " +
+              "size_bytes = excluded.size_bytes, checksum = excluded.checksum, " +
+              "uploaded_by = excluded.uploaded_by, updated_at = excluded.updated_at",
+          )
+          .run(
+            workspaceId,
+            storageKey,
+            sanitizeProjectWallpaperFilename(input.filename, mime),
+            mime,
+            bytes.length,
+            checksum,
+            userId,
+            now,
+            now,
+          );
+        const background = makeWorkspaceWallpaperMarker(workspaceId);
+        this.db
+          .prepare("UPDATE workspaces SET background = ? WHERE id = ?")
+          .run(background, workspaceId);
+        const wallpaper: WorkspaceWallpaperDto = {
+          url: workspaceWallpaperUrl(workspaceId, checksum),
+          mime,
+          size: bytes.length,
+          checksum,
+          updatedAt: now,
+        };
+        return {
+          result: { workspace: { ...toWorkspaceDto(access), background }, wallpaper },
+          previousStorageKey: existing?.storage_key ?? null,
+        };
+      });
+    } catch (error) {
+      if (storageKey !== null) this.wallpaperStore.remove(storageKey);
+      throw error;
+    }
+    if (committed.previousStorageKey && committed.previousStorageKey !== storageKey) {
+      this.wallpaperStore.remove(committed.previousStorageKey);
+    }
+    this.syncSnapshot(`workspace:${workspaceId}`);
+    return committed.result;
+  }
+
+  getWallpaper(userId: string, workspaceId: string): WorkspaceWallpaperFile {
+    this.requireWallpaperTeamAccess(userId, workspaceId);
+    const row = this.getWallpaperRow(workspaceId);
+    if (!row) {
+      throw new WorkspaceError("wallpaper_not_found", 404);
+    }
+    const bytes = this.wallpaperStore.read(row.storage_key);
+    if (!bytes) {
+      throw new WorkspaceError("wallpaper_not_found", 404);
+    }
+    return {
+      bytes,
+      mime: row.mime,
+      checksum: row.checksum,
+      updatedAt: row.updated_at,
+      size: Number(row.size_bytes),
+    };
+  }
+
+  deleteWallpaper(userId: string, workspaceId: string): WorkspaceDto {
+    this.requireWallpaperManageAccess(userId, workspaceId);
+    const committed = this.transaction(() => {
+      const access = this.requireWallpaperManageAccess(userId, workspaceId);
+      const row = this.getWallpaperRow(workspaceId);
+      const hasMarker = parseWorkspaceWallpaperUploadMarker(access.background) === workspaceId;
+      if (!row && !hasMarker) {
+        throw new WorkspaceError("wallpaper_not_found", 404);
+      }
+      if (row) {
+        this.db.prepare("DELETE FROM workspace_wallpapers WHERE workspace_id = ?").run(workspaceId);
+      }
+      this.db.prepare("UPDATE workspaces SET background = NULL WHERE id = ?").run(workspaceId);
+      return {
+        workspace: { ...toWorkspaceDto(access), background: null },
+        previousStorageKey: row?.storage_key ?? null,
+      };
+    });
+    if (committed.previousStorageKey) {
+      this.wallpaperStore.remove(committed.previousStorageKey);
+    }
+    this.syncSnapshot(`workspace:${workspaceId}`);
+    return committed.workspace;
   }
 
   listMembers(userId: string, workspaceId: string): WorkspaceMemberDto[] {

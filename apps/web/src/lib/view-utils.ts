@@ -10,6 +10,7 @@ import {
   type BoardMoveRequest,
   type ColumnDto,
   type CreateSavedViewRequest,
+  type CreateTaskRequest,
   type ProjectDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionFlags,
@@ -955,6 +956,67 @@ export const buildBoardMoveRequest = (
     groupBy,
     responsibleUserId: target.key === "none" ? null : target.key,
   };
+};
+
+export const buildBoardGroupCreatePayload = (
+  title: string,
+  groupBy: BoardGroupingField,
+  group: Pick<BoardGroupDto, "id" | "key" | "kind">,
+  fieldSettings: readonly ProjectFieldSettingDto[] = [],
+): CreateTaskRequest => {
+  const base: CreateTaskRequest = { title };
+  if (groupBy === "status") {
+    return group.kind === "column" ? { ...base, columnId: group.id } : base;
+  }
+  if (groupBy === "priority") {
+    if (TASK_PRIORITIES.includes(group.key as TaskPriority)) {
+      return { ...base, priority: group.key as TaskPriority };
+    }
+    return base;
+  }
+  if (groupBy === "assignee") {
+    return { ...base, assigneeIds: group.key === "none" ? [] : [group.key] };
+  }
+  if (groupBy === "responsible") {
+    return { ...base, responsibleUserId: group.key === "none" ? null : group.key };
+  }
+  if (groupBy === "tag") {
+    return { ...base, tagIds: group.key === "none" ? [] : [group.key] };
+  }
+  if (isCustomFieldGroupField(groupBy)) {
+    const fieldId = customFieldIdFromGroupField(groupBy);
+    if (!fieldId || group.key === "none") {
+      return base;
+    }
+    const raw = group.key.startsWith("value:") ? group.key.slice(6) : group.key;
+    const setting = fieldSettings.find(
+      (item) => item.fieldId === fieldId && item.field.archivedAt === null,
+    );
+    const fieldType = setting?.field.type;
+    if (!fieldType) {
+      return base;
+    }
+    if (fieldType === "multi_select") {
+      return { ...base, fieldValues: { [fieldId]: [raw] } };
+    }
+    if (fieldType === "checkbox") {
+      return { ...base, fieldValues: { [fieldId]: raw === "true" } };
+    }
+    if (fieldType === "number") {
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) ? { ...base, fieldValues: { [fieldId]: parsed } } : base;
+    }
+    if (
+      fieldType === "select" ||
+      fieldType === "text" ||
+      fieldType === "date" ||
+      fieldType === "link" ||
+      fieldType === "person"
+    ) {
+      return { ...base, fieldValues: { [fieldId]: raw } };
+    }
+  }
+  return base;
 };
 
 export const collectDescendantIds = (tasks: readonly TaskDto[], rootId: string): Set<string> => {

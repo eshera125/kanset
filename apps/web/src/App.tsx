@@ -5,7 +5,6 @@ import { AuthScreen } from "./components/AuthScreen";
 import { AccountSettingsDialog } from "./components/AccountSettingsDialog";
 import { GlobalSearchDialog } from "./components/GlobalSearchDialog";
 import { InviteAcceptScreen } from "./components/InviteAcceptScreen";
-import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
 import { WorkspaceMembersDialog } from "./components/WorkspaceMembersDialog";
 import { WorkspaceSettingsDialog } from "./components/WorkspaceSettingsDialog";
 import { inviteTokenFromLocation, inviteUrls, locationWithoutInvite } from "./lib/invites";
@@ -16,6 +15,11 @@ import { EmptyProjectNotice, PersonalNotice } from "./components/PersonalNotice"
 import { PlacesPanel } from "./components/PlacesPanel";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { Sidebar } from "./components/Sidebar";
+import {
+  actionForProject,
+  type PendingProjectAction,
+  type ProjectMenuAction,
+} from "./lib/project-menu";
 import { TaskPanel, type TaskPanelGuardHandle } from "./components/TaskPanel";
 import { ThemeSwitcher } from "./components/ThemeSwitcher";
 import { WorkspaceCalendar } from "./components/WorkspaceCalendar";
@@ -66,11 +70,10 @@ import {
   type ThemePreference,
 } from "./lib/theme";
 import {
-  readWallpaperHidden,
   resolveActiveUploadWallpaperUrl,
+  resolveEffectiveWallpaper,
   wallpaperBackground,
   wallpaperUploadBackground,
-  writeWallpaperHidden,
 } from "./lib/wallpapers";
 import { SyncClient, type SyncStatus } from "./sync/client";
 import { projectDocumentName } from "./sync/documents";
@@ -116,7 +119,7 @@ export function App() {
   const [membersOpen, setMembersOpen] = useState(false);
   const [workspaceSettingsOpen, setWorkspaceSettingsOpen] = useState(false);
   const [workspaceSettingsFocusDelete, setWorkspaceSettingsFocusDelete] = useState(false);
-  const [sidebarProjectSettingsId, setSidebarProjectSettingsId] = useState<string | null>(null);
+  const [projectAction, setProjectAction] = useState<PendingProjectAction | null>(null);
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [booting, setBooting] = useState(true);
@@ -151,6 +154,13 @@ export function App() {
   const [columnsVersion, setColumnsVersion] = useState(0);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem("kanset.sidebarCollapsed") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
   const [notificationNotice, setNotificationNotice] = useState<string | null>(null);
@@ -158,9 +168,11 @@ export function App() {
     readThemePreference(),
   );
   const [systemDark, setSystemDark] = useState<boolean>(() => systemPrefersDark());
-  const [hideWallpaper, setHideWallpaper] = useState<boolean>(() => readWallpaperHidden());
   const [failedWallpaperUrl, setFailedWallpaperUrl] = useState<string | null>(null);
   const [wallpaperChecksums, setWallpaperChecksums] = useState<Record<string, string>>({});
+  const [workspaceWallpaperChecksums, setWorkspaceWallpaperChecksums] = useState<
+    Record<string, string>
+  >({});
   const resolvedTheme = resolveTheme(themePreference, systemDark);
   const authTokenRef = useRef<string | null>(null);
   const syncClientRef = useRef<SyncClient | null>(null);
@@ -388,11 +400,6 @@ export function App() {
     writeThemePreference(preference);
   };
 
-  const handleToggleHideWallpaper = (hidden: boolean) => {
-    setHideWallpaper(hidden);
-    writeWallpaperHidden(hidden);
-  };
-
   const loadWorkspaces = useCallback(async (preferredId?: string) => {
     setWorkspacesLoading(true);
     setWorkspaceError(null);
@@ -584,15 +591,23 @@ export function App() {
     }
     document.title = title;
   }, [user, inviteToken, navMode, selectedWorkspace?.kind, selectedProject?.name]);
+  const effectiveWallpaper = resolveEffectiveWallpaper(
+    navMode === "project" ? selectedProject?.background : null,
+    selectedWorkspace?.background ?? null,
+  );
   const uploadWallpaperUrl = resolveActiveUploadWallpaperUrl({
-    projectId: selectedProject?.id,
-    background: selectedProject?.background,
-    checksum: selectedProject ? (wallpaperChecksums[selectedProject.id] ?? null) : null,
-    hideWallpaper: hideWallpaper || navMode !== "project",
+    projectId: navMode === "project" ? selectedProject?.id : null,
+    workspaceId: selectedWorkspace?.id ?? null,
+    projectBackground: selectedProject?.background,
+    workspaceBackground: selectedWorkspace?.background,
+    projectChecksum: selectedProject ? (wallpaperChecksums[selectedProject.id] ?? null) : null,
+    workspaceChecksum: selectedWorkspace
+      ? (workspaceWallpaperChecksums[selectedWorkspace.id] ?? null)
+      : null,
   });
 
   useEffect(() => {
-    if (!uploadWallpaperUrl || hideWallpaper) {
+    if (!uploadWallpaperUrl) {
       return;
     }
     let cancelled = false;
@@ -613,18 +628,18 @@ export function App() {
       image.onload = null;
       image.onerror = null;
     };
-  }, [uploadWallpaperUrl, hideWallpaper]);
+  }, [uploadWallpaperUrl]);
 
   const presetWallpaperImage =
     navMode === "project" && selectedProject
-      ? wallpaperBackground(selectedProject.background, resolvedTheme)
+      ? wallpaperBackground(effectiveWallpaper.background, resolvedTheme)
       : undefined;
   const uploadBackground =
     uploadWallpaperUrl && failedWallpaperUrl !== uploadWallpaperUrl
-      ? wallpaperUploadBackground(uploadWallpaperUrl, resolvedTheme)
+      ? wallpaperUploadBackground(uploadWallpaperUrl)
       : undefined;
   const wallpaperImage =
-    navMode === "project" && selectedProject && !hideWallpaper
+    navMode === "project" && selectedProject
       ? (presetWallpaperImage ?? uploadBackground)
       : undefined;
   const teamWorkspaces = workspaces.filter((item) => item.kind === "team");
@@ -671,6 +686,7 @@ export function App() {
         locationWithoutInvite(window.location.href),
       );
       setInviteToken(null);
+      setProjectAction(null);
       setNavMode("project");
       await loadWorkspaces(result.workspaceId);
     } catch (caught) {
@@ -714,6 +730,7 @@ export function App() {
     setSelectedProjectId(null);
     setFailedWallpaperUrl(null);
     setWallpaperChecksums({});
+    setWorkspaceWallpaperChecksums({});
     setSelectedTaskId(null);
     setNotesFocus(null);
     notesDirtyRef.current = { dirty: false, noteId: null, draftVersion: 0 };
@@ -724,7 +741,7 @@ export function App() {
     setMembersOpen(false);
     setWorkspaceSettingsOpen(false);
     setWorkspaceSettingsFocusDelete(false);
-    setSidebarProjectSettingsId(null);
+    setProjectAction(null);
     setAccountSettingsOpen(false);
     setSearchOpen(false);
     setNotificationsOpen(false);
@@ -760,6 +777,7 @@ export function App() {
     const applySelect = () => {
       pendingProjectRef.current = null;
       pendingStartupViewRef.current = navTransition.nextPendingStartupView;
+      setProjectAction(null);
       setSelectedWorkspaceId(workspaceId);
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -799,6 +817,7 @@ export function App() {
       targetWorkspaceKind: workspace.kind,
     });
     pendingStartupViewRef.current = navTransition.nextPendingStartupView;
+    setProjectAction(null);
     await loadWorkspaces(workspace.id);
     setNavMode(navTransition.nextNavMode);
     setSelectedTaskId(null);
@@ -808,7 +827,7 @@ export function App() {
 
   const handleSelectProject = (
     projectId: string,
-    options?: { readonly discardConfirmed?: boolean },
+    options?: { readonly discardConfirmed?: boolean; readonly action?: ProjectMenuAction },
   ) => {
     const switchesHost = navMode !== "project" || selectedProjectId !== projectId;
     if (
@@ -822,6 +841,11 @@ export function App() {
     const applySelect = () => {
       pendingStartupViewRef.current = null;
       setSelectedProjectId(projectId);
+      setProjectAction(
+        options?.action && selectedWorkspaceId
+          ? { projectId, workspaceId: selectedWorkspaceId, action: options.action }
+          : null,
+      );
       setNavMode("project");
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -834,10 +858,26 @@ export function App() {
     applySelect();
   };
 
-  const handleWorkspaceUpdated = (updated: WorkspaceDto) => {
+  const handleWorkspaceUpdated = (
+    updated: WorkspaceDto,
+    options?: { readonly wallpaperChecksum?: string | null },
+  ) => {
     setWorkspaces((current) =>
       current.map((workspace) => (workspace.id === updated.id ? updated : workspace)),
     );
+    if (options && "wallpaperChecksum" in options) {
+      setWorkspaceWallpaperChecksums((current) => {
+        if (options.wallpaperChecksum) {
+          return { ...current, [updated.id]: options.wallpaperChecksum };
+        }
+        if (!(updated.id in current)) {
+          return current;
+        }
+        const next = { ...current };
+        delete next[updated.id];
+        return next;
+      });
+    }
   };
 
   const handleBeforeDeleteWorkspace = async (): Promise<boolean> => {
@@ -858,7 +898,7 @@ export function App() {
   const handleWorkspaceDeleted = (workspaceId: string) => {
     setWorkspaceSettingsOpen(false);
     setWorkspaceSettingsFocusDelete(false);
-    setSidebarProjectSettingsId(null);
+    setProjectAction(null);
     setMembersOpen(false);
     setSelectedTaskId(null);
     setNotesFocus(null);
@@ -917,6 +957,7 @@ export function App() {
     }
     const applySelect = () => {
       pendingStartupViewRef.current = null;
+      setProjectAction(null);
       setNavMode("my-tasks");
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -939,6 +980,7 @@ export function App() {
     }
     const applySelect = () => {
       pendingStartupViewRef.current = null;
+      setProjectAction(null);
       setNavMode("notes");
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -961,6 +1003,7 @@ export function App() {
     }
     const applySelect = () => {
       pendingStartupViewRef.current = null;
+      setProjectAction(null);
       setNavMode("places");
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -983,6 +1026,7 @@ export function App() {
     }
     const applySelect = () => {
       pendingStartupViewRef.current = null;
+      setProjectAction(null);
       setNavMode("calendar");
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -1027,6 +1071,7 @@ export function App() {
       return;
     }
     const applyNav = () => {
+      setProjectAction(null);
       setNotificationNotice(null);
       pendingStartupViewRef.current = null;
       if (action.nextWorkspaceId !== null) {
@@ -1074,6 +1119,7 @@ export function App() {
     }
     setSearchOpen(false);
     const applyNav = () => {
+      setProjectAction(null);
       setNotificationNotice(null);
       pendingStartupViewRef.current = null;
       if (action.nextWorkspaceId !== null) {
@@ -1131,6 +1177,7 @@ export function App() {
       }
       notesFocusNonceRef.current = action.focus.nonce;
       pendingStartupViewRef.current = null;
+      setProjectAction(null);
       setNavMode("notes");
       setSelectedTaskId(null);
       setNotesFocus(action.focus);
@@ -1441,11 +1488,15 @@ export function App() {
         refreshToken={refreshToken}
         theme={resolvedTheme}
         wallpaperChecksum={wallpaperChecksums[selectedProject.id] ?? null}
+        workspaceWallpaperChecksum={workspaceWallpaperChecksums[selectedWorkspace.id] ?? null}
         onOpenTask={handleOpenTask}
+        action={actionForProject(projectAction, selectedWorkspace.id, selectedProject.id)}
+        onActionHandled={() => setProjectAction(null)}
         onOpenProject={handleSelectProject}
         onNotesDirtyChange={handleNotesDirtyChange}
         onColumnsChanged={handleColumnsChanged}
         onProjectUpdated={handleProjectUpdated}
+        onWorkspaceUpdated={handleWorkspaceUpdated}
       />
     );
   };
@@ -1455,7 +1506,7 @@ export function App() {
 
   return (
     <div
-      className={`app-shell ${wallpaperImage ? "has-wallpaper" : ""}`}
+      className={`app-shell ${wallpaperImage ? "has-wallpaper" : ""} ${sidebarCollapsed ? "sidebar-is-collapsed" : ""}`}
       style={wallpaperImage ? { backgroundImage: wallpaperImage } : undefined}
     >
       <header className="mobile-topbar">
@@ -1519,7 +1570,9 @@ export function App() {
         selectedWorkspaceId={selectedWorkspaceId}
         onSelectWorkspace={handleSelectWorkspace}
         onCreateWorkspace={handleCreateWorkspace}
+        membersOpen={membersOpen}
         onManageMembers={() => {
+          setProjectAction(null);
           setSidebarOpen(false);
           setMembersOpen(true);
         }}
@@ -1539,10 +1592,7 @@ export function App() {
         selectedProjectId={selectedProjectId}
         onSelectProject={handleSelectProject}
         onCreateProject={handleCreateProject}
-        onOpenProjectSettings={(projectId) => {
-          setSidebarOpen(false);
-          setSidebarProjectSettingsId(projectId);
-        }}
+        onProjectAction={(projectId, action) => handleSelectProject(projectId, { action })}
         navMode={navMode}
         syncStatus={syncStatus}
         onSelectMyTasks={handleSelectMyTasks}
@@ -1567,10 +1617,18 @@ export function App() {
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
         drawerRef={sidebarRef}
+        collapsed={sidebarCollapsed}
+        onToggleCollapsed={() => {
+          const next = !sidebarCollapsed;
+          setSidebarCollapsed(next);
+          try {
+            localStorage.setItem("kanset.sidebarCollapsed", String(next));
+          } catch {
+            // The sidebar still works when storage is unavailable.
+          }
+        }}
         themePreference={themePreference}
         onThemeChange={handleThemeChange}
-        hideWallpaper={hideWallpaper}
-        onToggleHideWallpaper={handleToggleHideWallpaper}
         installAffordance={pwa.installAffordance}
         onInstall={handleInstallApp}
       />
@@ -1598,30 +1656,11 @@ export function App() {
           onDeleted={handleWorkspaceDeleted}
         />
       ) : null}
-      {sidebarProjectSettingsId && selectedWorkspace
-        ? (() => {
-            const targetProject = projects.find((item) => item.id === sidebarProjectSettingsId);
-            if (!targetProject) {
-              return null;
-            }
-            return (
-              <ProjectSettingsDialog
-                key={targetProject.id}
-                project={targetProject}
-                workspace={selectedWorkspace}
-                onClose={() => setSidebarProjectSettingsId(null)}
-                onProjectUpdated={(updated) => handleProjectUpdated(updated)}
-              />
-            );
-          })()
-        : null}
       {accountSettingsOpen ? (
         <AccountSettingsDialog
           user={user}
           themePreference={themePreference}
           onThemeChange={handleThemeChange}
-          hideWallpaper={hideWallpaper}
-          onToggleHideWallpaper={handleToggleHideWallpaper}
           installAffordance={pwa.installAffordance}
           onInstall={handleInstallApp}
           onLogout={() => {

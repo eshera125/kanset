@@ -123,6 +123,7 @@ describe("project validators", () => {
     expect(validateProjectBackground(" aurora ")).toEqual({ ok: true, value: "aurora" });
     expect(validateProjectBackground("   ")).toEqual({ ok: true, value: null });
     expect(validateProjectBackground(null)).toEqual({ ok: true, value: null });
+    expect(validateProjectBackground("none")).toEqual({ ok: true, value: "none" });
     expect(validateProjectBackground("wall-1")).toEqual({
       ok: false,
       error: "project_background_invalid",

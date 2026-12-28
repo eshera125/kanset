@@ -148,6 +148,10 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
     if (c.req.method === "POST") await initializeEntitlements();
     await next();
   });
+  app.use("/api/workspaces/:id/wallpaper", async (c, next) => {
+    if (c.req.method === "POST") await initializeEntitlements();
+    await next();
+  });
   const service = options.db
     ? new AuthService({
         db: options.db,
@@ -162,6 +166,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         now: options.now,
         revoker: options.syncAccessRevoker,
         wallpapersDir: options.wallpapersDir ?? loadWallpapersDir(process.env),
+        entitlements: entitlements ?? undefined,
       })
     : null;
   const projectService = options.db

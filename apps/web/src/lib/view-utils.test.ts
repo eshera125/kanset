@@ -12,6 +12,7 @@ import {
 import {
   applyViewToBoard,
   buildBoardFromTasks,
+  buildBoardGroupCreatePayload,
   buildBoardHiddenColumnOptions,
   buildBoardMoveRequest,
   buildSavedViewPayload,
@@ -1430,5 +1431,168 @@ describe("view utils", () => {
       ["false", "Нет"],
       ["none", "Без значения"],
     ]);
+  });
+});
+
+describe("buildBoardGroupCreatePayload", () => {
+  it("prefills status, priority, assignee, responsible and tag groups", () => {
+    expect(
+      buildBoardGroupCreatePayload(
+        "Task",
+        "status",
+        makeGroup({ id: "col-1", key: "col-1", kind: "column" }),
+      ),
+    ).toEqual({ title: "Task", columnId: "col-1" });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Task",
+        "status",
+        makeGroup({ id: "none", key: "none", kind: "value" }),
+      ),
+    ).toEqual({ title: "Task" });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Urgent task",
+        "priority",
+        makeGroup({ id: "urgent", key: "urgent", kind: "value" }),
+      ),
+    ).toEqual({ title: "Urgent task", priority: "urgent" });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Assigned",
+        "assignee",
+        makeGroup({ id: "u-2", key: "u-2", kind: "value" }),
+      ),
+    ).toEqual({ title: "Assigned", assigneeIds: ["u-2"] });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Unassigned",
+        "assignee",
+        makeGroup({ id: "none", key: "none", kind: "value" }),
+      ),
+    ).toEqual({ title: "Unassigned", assigneeIds: [] });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Owned",
+        "responsible",
+        makeGroup({ id: "u-3", key: "u-3", kind: "value" }),
+      ),
+    ).toEqual({ title: "Owned", responsibleUserId: "u-3" });
+    expect(
+      buildBoardGroupCreatePayload(
+        "No owner",
+        "responsible",
+        makeGroup({ id: "none", key: "none", kind: "value" }),
+      ),
+    ).toEqual({ title: "No owner", responsibleUserId: null });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Tagged",
+        "tag",
+        makeGroup({ id: "tag-1", key: "tag-1", kind: "value" }),
+      ),
+    ).toEqual({ title: "Tagged", tagIds: ["tag-1"] });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Untagged",
+        "tag",
+        makeGroup({ id: "none", key: "none", kind: "value" }),
+      ),
+    ).toEqual({ title: "Untagged", tagIds: [] });
+  });
+
+  it("prefills custom field values and handles prefixed or empty keys", () => {
+    const makeFieldSetting = (
+      id: string,
+      type: FieldDefinitionDto["type"],
+    ): ProjectFieldSettingDto => ({
+      projectId: "p-1",
+      workspaceId: "ws-1",
+      fieldId: id,
+      visible: true,
+      showOnCard: true,
+      required: false,
+      position: 0,
+      label: null,
+      color: null,
+      icon: null,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+      field: {
+        id,
+        workspaceId: "ws-1",
+        name: id,
+        type,
+        options: [],
+        createdBy: "u-1",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+        archivedAt: null,
+      },
+    });
+    const settings = [
+      makeFieldSetting("f-select", "select"),
+      makeFieldSetting("f-multi", "multi_select"),
+      makeFieldSetting("f-check", "checkbox"),
+      makeFieldSetting("f-num", "number"),
+      makeFieldSetting("f-link", "link"),
+    ];
+
+    expect(
+      buildBoardGroupCreatePayload(
+        "Select",
+        "field:f-select",
+        makeGroup({ key: "value:none", kind: "value" }),
+        settings,
+      ),
+    ).toEqual({ title: "Select", fieldValues: { "f-select": "none" } });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Empty",
+        "field:f-select",
+        makeGroup({ key: "none", kind: "value" }),
+        settings,
+      ),
+    ).toEqual({ title: "Empty" });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Multi",
+        "field:f-multi",
+        makeGroup({ key: "opt-1", kind: "value" }),
+        settings,
+      ),
+    ).toEqual({ title: "Multi", fieldValues: { "f-multi": ["opt-1"] } });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Check",
+        "field:f-check",
+        makeGroup({ key: "true", kind: "value" }),
+        settings,
+      ),
+    ).toEqual({ title: "Check", fieldValues: { "f-check": true } });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Num",
+        "field:f-num",
+        makeGroup({ key: "42", kind: "value" }),
+        settings,
+      ),
+    ).toEqual({ title: "Num", fieldValues: { "f-num": 42 } });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Bad num",
+        "field:f-num",
+        makeGroup({ key: "not-a-number", kind: "value" }),
+        settings,
+      ),
+    ).toEqual({ title: "Bad num" });
+    expect(
+      buildBoardGroupCreatePayload(
+        "Link",
+        "field:f-link",
+        makeGroup({ key: "https://example.com", kind: "value" }),
+        settings,
+      ),
+    ).toEqual({ title: "Link", fieldValues: { "f-link": "https://example.com" } });
   });
 });

@@ -119,6 +119,7 @@ describe("migration runner", () => {
         "notifications",
         "task_due_reminders",
         "project_wallpapers",
+        "workspace_wallpapers",
         "encryption_key_records",
         "e2ee_documents",
         "e2ee_document_updates",
@@ -153,7 +154,16 @@ describe("migration runner", () => {
         ]),
       );
       expect(columnNames(db, "workspaces")).toEqual(
-        expect.arrayContaining(["id", "name", "color", "icon", "kind", "owner_id", "created_at"]),
+        expect.arrayContaining([
+          "id",
+          "name",
+          "color",
+          "icon",
+          "kind",
+          "owner_id",
+          "created_at",
+          "background",
+        ]),
       );
       expect(columnNames(db, "workspace_members")).toEqual(
         expect.arrayContaining(["workspace_id", "user_id", "role", "created_at"]),
@@ -507,6 +517,19 @@ describe("migration runner", () => {
           "updated_at",
         ]),
       );
+      expect(columnNames(db, "workspace_wallpapers")).toEqual(
+        expect.arrayContaining([
+          "workspace_id",
+          "storage_key",
+          "filename",
+          "mime",
+          "size_bytes",
+          "checksum",
+          "uploaded_by",
+          "created_at",
+          "updated_at",
+        ]),
+      );
       expect(columnNames(db, "encryption_key_records")).toEqual(
         expect.arrayContaining([
           "user_id",
@@ -604,7 +627,7 @@ describe("migration runner", () => {
           .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
           .get("idx_reseed_operations_workspace_created"),
       ).toBeDefined();
-      expect(migrations[migrations.length - 1]?.version).toBe(26);
+      expect(migrations[migrations.length - 1]?.version).toBe(27);
       expect(columnNames(db, "instance_entitlements")).toEqual([
         "id",
         "plan_id",
@@ -1778,7 +1801,7 @@ describe("migration runner", () => {
 
       const upgraded = runMigrations(db, migrations);
       expect(upgraded.applied).toEqual([
-        10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+        10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
       ]);
       expect(
         db
@@ -2738,7 +2761,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([18, 19, 20, 21, 22, 23, 24, 25, 26]);
+      expect(upgraded.applied).toEqual([18, 19, 20, 21, 22, 23, 24, 25, 26, 27]);
 
       const backfilled = db.prepare("SELECT project_id FROM comments WHERE id = 'c1'").get() as {
         project_id: string | null;
@@ -2932,7 +2955,7 @@ describe("migration runner", () => {
       ).toBe("p3");
 
       // Step 2: Upgrade v18 -> v21 repairs all transferred-task comments and sets activity source_project_id.
-      expect(runMigrations(db, migrations).applied).toEqual([19, 20, 21, 22, 23, 24, 25, 26]);
+      expect(runMigrations(db, migrations).applied).toEqual([19, 20, 21, 22, 23, 24, 25, 26, 27]);
       const getCommentOrigin = (id: string) =>
         db.prepare("SELECT project_id, content_project_id FROM comments WHERE id = ?").get(id) as {
           project_id: string | null;
@@ -3095,7 +3118,7 @@ describe("migration runner", () => {
       run(db, "UPDATE activity_events SET source_project_id = 'p2' WHERE id = 'ev-o1-p2-ment'");
 
       // Step 2: Upgrade v19 -> v21 repairs both field-level comment provenance and transferred-task activity sources
-      expect(runMigrations(db, migrations).applied).toEqual([20, 21, 22, 23, 24, 25, 26]);
+      expect(runMigrations(db, migrations).applied).toEqual([20, 21, 22, 23, 24, 25, 26, 27]);
 
       const getComment = (id: string) =>
         db
@@ -3283,7 +3306,7 @@ describe("migration runner", () => {
       );
       seedTransferredWsEditedComments(dbV16, {});
       expect(runMigrations(dbV16, migrations).applied).toEqual([
-        17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
       ]);
       assertRepaired(dbV16, null);
     } finally {
@@ -3298,7 +3321,7 @@ describe("migration runner", () => {
         migrations.filter((m) => m.version <= 19),
       );
       seedTransferredWsEditedComments(dbV19, { withV19ProjectIds: true });
-      expect(runMigrations(dbV19, migrations).applied).toEqual([20, 21, 22, 23, 24, 25, 26]);
+      expect(runMigrations(dbV19, migrations).applied).toEqual([20, 21, 22, 23, 24, 25, 26, 27]);
       assertRepaired(dbV19, "p2");
     } finally {
       dbV19.close();
@@ -3312,7 +3335,7 @@ describe("migration runner", () => {
         migrations.filter((m) => m.version <= 20),
       );
       seedTransferredWsEditedComments(dbV20, { withPollutedV20: true });
-      expect(runMigrations(dbV20, migrations).applied).toEqual([21, 22, 23, 24, 25, 26]);
+      expect(runMigrations(dbV20, migrations).applied).toEqual([21, 22, 23, 24, 25, 26, 27]);
       assertRepaired(dbV20, "p2");
 
       const getEvent = (id: string) =>
@@ -3333,6 +3356,35 @@ describe("migration runner", () => {
       });
     } finally {
       dbV20.close();
+    }
+  });
+
+  it("upgrades v26 to v27 preserving workspaces and cascades workspace wallpapers", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 26),
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      expect(runMigrations(db, migrations).applied).toEqual([27]);
+      expect(columnNames(db, "workspaces")).toContain("background");
+      expect(db.prepare("SELECT background FROM workspaces WHERE id = 'w1'").get()).toEqual({
+        background: null,
+      });
+      run(
+        db,
+        "INSERT INTO workspace_wallpapers (workspace_id, storage_key, filename, mime, size_bytes, checksum) " +
+          "VALUES ('w1', 'k.png', 'a.png', 'image/png', 10, 'c')",
+      );
+      run(db, "DELETE FROM workspaces WHERE id = 'w1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM workspace_wallpapers")).toBe(0);
+    } finally {
+      db.close();
     }
   });
 
