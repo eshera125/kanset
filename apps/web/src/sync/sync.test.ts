@@ -240,7 +240,11 @@ describe("sync client offline persistence", () => {
     first.setOnline(false);
     expect(first.client.status).toBe("offline");
     doc.getMap("meta").set("offlineEdit", "kept");
+    doc.getMap("meta").set("offlineSecond", "also kept");
     await waitFor(async () => (await readMetaValue(store, documentName, "offlineEdit")) === "kept");
+    await waitFor(
+      async () => (await readMetaValue(store, documentName, "offlineSecond")) === "also kept",
+    );
     await first.client.shutdown();
 
     const restartedStore = new IndexedDbDocumentStore(dbName, factory);
@@ -249,10 +253,12 @@ describe("sync client offline persistence", () => {
     const restored = await second.client.openDocument(documentName);
     expect(restored.getMap("meta").get("name")).toBe("Online");
     expect(restored.getMap("meta").get("offlineEdit")).toBe("kept");
+    expect(restored.getMap("meta").get("offlineSecond")).toBe("also kept");
 
     second.setOnline(true);
     await waitFor(() => second.client.status === "connected");
     await waitFor(() => server.readMeta(documentName, "offlineEdit") === "kept");
+    await waitFor(() => server.readMeta(documentName, "offlineSecond") === "also kept");
     expect(server.readMeta(documentName, "name")).toBe("Online");
   });
 
