@@ -79,6 +79,9 @@ configured interval. Schema v22 stores status and the last remote ID, never cred
 or passphrases. The latest status is in the single `backup_job` row. A failed upload
 never triggers retention; after a successful upload and a confirming Drive listing,
 oldest scoped backups are deleted until the configured count remains.
+Each Google OAuth or Drive request has a 60-second timeout. If an upload receives HTTP
+401, the worker refreshes its access token and queries the resumable session before
+continuing.
 
 The snapshot uses SQLite `VACUUM INTO` and captures attachments and wallpapers while the
 server event loop is blocked. Run exactly **one** KanSet server process against a given

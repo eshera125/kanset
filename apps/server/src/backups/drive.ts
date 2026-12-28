@@ -26,8 +26,14 @@ export class GoogleDrive implements BackupDrive {
   ) {
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(instanceId)) throw new Error("Invalid backup instance ID");
   }
+  private async boundedRequest(
+    input: string | URL | Request,
+    init: RequestInit = {},
+  ): Promise<Response> {
+    return this.request(input, { ...init, signal: AbortSignal.timeout(60_000) });
+  }
   private async token(): Promise<string> {
-    const response = await this.request("https://oauth2.googleapis.com/token", {
+    const response = await this.boundedRequest("https://oauth2.googleapis.com/token", {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
@@ -46,8 +52,8 @@ export class GoogleDrive implements BackupDrive {
   async upload(path: string, name: string): Promise<DriveFile> {
     const size = statSync(path).size;
     if (!size) throw new Error("Empty backup");
-    const token = await this.token();
-    const init = await this.request(
+    let token = await this.token();
+    const init = await this.boundedRequest(
       "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,createdTime",
       {
         method: "POST",
@@ -88,7 +94,7 @@ export class GoogleDrive implements BackupDrive {
           throw new Error("Backup spool changed");
         let response: Response;
         try {
-          response = await this.request(url, {
+          response = await this.boundedRequest(url, {
             method: "PUT",
             headers: {
               authorization: `Bearer ${token}`,
@@ -109,9 +115,13 @@ export class GoogleDrive implements BackupDrive {
             throw new Error("Invalid Drive upload response");
           return data;
         }
-        if (response.status >= 500 || response.status === 429) {
+        if (response.status === 401) {
+          if (++retries > 4) throw new Error("Drive upload authorization retries exhausted");
+          token = await this.token();
+        }
+        if (response.status === 401 || response.status >= 500 || response.status === 429) {
           if (++retries > 4) throw new Error("Drive upload retries exhausted");
-          response = await this.request(url, {
+          response = await this.boundedRequest(url, {
             method: "PUT",
             headers: {
               authorization: `Bearer ${token}`,
@@ -120,6 +130,11 @@ export class GoogleDrive implements BackupDrive {
             },
             redirect: "manual",
           });
+          if (response.status === 401) {
+            if (++retries > 4) throw new Error("Drive upload authorization retries exhausted");
+            token = await this.token();
+            continue;
+          }
           if (response.status === 200 || response.status === 201) {
             if (offset + length !== size) throw new Error("Drive completed upload prematurely");
             const data = (await response.json()) as DriveFile;
@@ -157,10 +172,13 @@ export class GoogleDrive implements BackupDrive {
         pageSize: "1000",
       });
       if (pageToken) params.set("pageToken", pageToken);
-      const response = await this.request(`https://www.googleapis.com/drive/v3/files?${params}`, {
-        headers: { authorization: `Bearer ${token}` },
-        redirect: "error",
-      });
+      const response = await this.boundedRequest(
+        `https://www.googleapis.com/drive/v3/files?${params}`,
+        {
+          headers: { authorization: `Bearer ${token}` },
+          redirect: "error",
+        },
+      );
       if (!response.ok) throw new Error(`Drive list failed (${response.status})`);
       const data = (await response.json()) as { files?: DriveFile[]; nextPageToken?: string };
       if (!Array.isArray(data.files)) throw new Error("Invalid Drive list response");
@@ -190,7 +208,7 @@ export class GoogleDrive implements BackupDrive {
   }
   async download(id: string): Promise<Response> {
     const token = await this.token();
-    const response = await this.request(
+    const response = await this.boundedRequest(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}?alt=media`,
       { headers: { authorization: `Bearer ${token}` }, redirect: "error" },
     );
@@ -200,7 +218,7 @@ export class GoogleDrive implements BackupDrive {
   }
   async delete(id: string): Promise<void> {
     const token = await this.token();
-    const response = await this.request(
+    const response = await this.boundedRequest(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}`,
       { method: "DELETE", headers: { authorization: `Bearer ${token}` }, redirect: "error" },
     );

@@ -263,4 +263,40 @@ describe("encrypted remote backups", () => {
       "bytes 262144-299999/300000",
     ]);
   });
+  it("refreshes an expired upload token and queries its session", async () => {
+    const dir = temp();
+    const path = join(dir, "data");
+    writeFileSync(path, Buffer.alloc(300000));
+    let tokens = 0;
+    const ranges: string[] = [];
+    const request: typeof fetch = async (input, init) => {
+      expect(init?.signal).toBeDefined();
+      if (String(input).includes("oauth2.googleapis.com"))
+        return Response.json({ access_token: `token${++tokens}` });
+      if (init?.method === "POST")
+        return new Response(null, {
+          status: 200,
+          headers: { location: "https://www.googleapis.com/upload/session" },
+        });
+      const headers = new Headers(init?.headers);
+      const range = headers.get("content-range")!;
+      ranges.push(range);
+      if (headers.get("authorization") === "Bearer token1")
+        return new Response(null, { status: 401 });
+      if (range.startsWith("bytes */"))
+        return new Response(null, { status: 308, headers: { range: "bytes=0-262143" } });
+      return Response.json({ id: "id", name: "backup", createdTime: "2026-01-01T00:00:00Z" });
+    };
+    await new GoogleDrive(
+      { clientId: "id", clientSecret: "secret", refreshToken: "refresh" },
+      "test",
+      request,
+    ).upload(path, "backup");
+    expect(tokens).toBe(2);
+    expect(ranges).toEqual([
+      "bytes 0-262143/300000",
+      "bytes */300000",
+      "bytes 262144-299999/300000",
+    ]);
+  });
 });
