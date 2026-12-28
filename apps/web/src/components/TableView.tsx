@@ -188,64 +188,70 @@ export function TableView({
       ) : null}
 
       <p className="table-scroll-hint muted small">Прокрутите таблицу по горизонтали →</p>
-      <div className="table-wrap" tabIndex={0} aria-label="Таблица задач: горизонтальная прокрутка">
-        <table>
-          <thead>
-            <tr>
-              {multiProject ? (
-                <th className="table-project" style={projectOrder}>
-                  Проект
-                </th>
-              ) : null}
-              {visibleColumns.map((column) => (
-                <th key={column.key} style={mobileOrder(column.key)}>
-                  {column.label}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {result?.tasks.map((task) => (
-              <tr
-                key={task.id}
-                className="task-row"
-                tabIndex={0}
-                onClick={() => onOpenTask(task.id)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    onOpenTask(task.id);
-                  }
-                }}
-              >
+      <div className="table-scroll-container">
+        <div
+          className="table-wrap"
+          tabIndex={0}
+          aria-label="Таблица задач: горизонтальная прокрутка"
+        >
+          <table>
+            <thead>
+              <tr>
                 {multiProject ? (
-                  <td className="table-project" style={projectOrder}>
-                    {projectNames.get(task.projectId) ?? task.projectId}
-                  </td>
+                  <th className="table-project" style={projectOrder}>
+                    Проект
+                  </th>
                 ) : null}
                 {visibleColumns.map((column) => (
-                  <td key={column.key} style={mobileOrder(column.key)}>
-                    {renderCell(column.key, task)}
-                  </td>
+                  <th key={column.key} style={mobileOrder(column.key)}>
+                    {column.label}
+                  </th>
                 ))}
               </tr>
-            ))}
-            {!loading && !error && (result?.tasks.length ?? 0) === 0 ? (
-              <tr>
-                <td className="table-empty" colSpan={colSpan}>
-                  Задач не найдено.
-                </td>
-              </tr>
-            ) : null}
-            {loading && result === null ? (
-              <tr>
-                <td className="table-empty" colSpan={colSpan}>
-                  Загрузка задач…
-                </td>
-              </tr>
-            ) : null}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {result?.tasks.map((task) => (
+                <tr
+                  key={task.id}
+                  className="task-row"
+                  tabIndex={0}
+                  onClick={() => onOpenTask(task.id)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      onOpenTask(task.id);
+                    }
+                  }}
+                >
+                  {multiProject ? (
+                    <td className="table-project" style={projectOrder}>
+                      {projectNames.get(task.projectId) ?? task.projectId}
+                    </td>
+                  ) : null}
+                  {visibleColumns.map((column) => (
+                    <td key={column.key} style={mobileOrder(column.key)}>
+                      {renderCell(column.key, task)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+              {!loading && !error && (result?.tasks.length ?? 0) === 0 ? (
+                <tr>
+                  <td className="table-empty" colSpan={colSpan}>
+                    Задач не найдено.
+                  </td>
+                </tr>
+              ) : null}
+              {loading && result === null ? (
+                <tr>
+                  <td className="table-empty" colSpan={colSpan}>
+                    Загрузка задач…
+                  </td>
+                </tr>
+              ) : null}
+            </tbody>
+          </table>
+        </div>
       </div>
 
       <footer className="pagination">

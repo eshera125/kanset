@@ -3,6 +3,7 @@ import type { ProjectDto, TaskDto } from "@kanset/shared";
 import {
   addMonths,
   buildMonthGrid,
+  calendarAgendaGroups,
   formatMonthLabel,
   monthOfDate,
   splitCalendarTasks,
@@ -34,10 +35,12 @@ export function CalendarView({
   onRetry,
 }: CalendarViewProps) {
   const [month, setMonth] = useState<CalendarMonth>(() => monthOfDate(null));
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const today = todayIsoDate();
   const grid = buildMonthGrid(month, { todayIso: today });
   const { scheduled, unscheduled } = splitCalendarTasks(tasks);
   const tasksByDate = new Map(scheduled.map((group) => [group.date, group.tasks]));
+  const agendaGroups = calendarAgendaGroups(scheduled, month, selectedDate);
   const projectNames = new Map(projects.map((project) => [project.id, project.name]));
   const monthTaskCount = scheduled
     .filter((group) =>
@@ -46,6 +49,7 @@ export function CalendarView({
     .reduce((total, group) => total + group.tasks.length, 0);
 
   const goToToday = () => {
+    setSelectedDate(null);
     setMonth(monthOfDate(today));
   };
 
@@ -106,7 +110,10 @@ export function CalendarView({
             type="button"
             className="icon-button"
             aria-label="Предыдущий месяц"
-            onClick={() => setMonth((current) => addMonths(current, -1))}
+            onClick={() => {
+              setSelectedDate(null);
+              setMonth((current) => addMonths(current, -1));
+            }}
           >
             ‹
           </button>
@@ -117,7 +124,10 @@ export function CalendarView({
             type="button"
             className="icon-button"
             aria-label="Следующий месяц"
-            onClick={() => setMonth((current) => addMonths(current, 1))}
+            onClick={() => {
+              setSelectedDate(null);
+              setMonth((current) => addMonths(current, 1));
+            }}
           >
             ›
           </button>
@@ -160,6 +170,23 @@ export function CalendarView({
               <span className="calendar-day-number" aria-label={cell.date}>
                 {cell.day}
               </span>
+              <button
+                type="button"
+                className="calendar-day-select"
+                aria-label={`${cell.date}, задач: ${dayTasks.length}`}
+                aria-pressed={selectedDate === cell.date}
+                onClick={() => {
+                  setSelectedDate((current) => (current === cell.date ? null : cell.date));
+                  if (!cell.inMonth) {
+                    setMonth({ year: cell.year, month: cell.month });
+                  }
+                }}
+              >
+                <span>{cell.day}</span>
+                {dayTasks.length > 0 ? (
+                  <span className="calendar-day-count">{dayTasks.length}</span>
+                ) : null}
+              </button>
               <div className="calendar-day-tasks">
                 {dayTasks.map((task) => {
                   const time = task.dueTime ? task.dueTime.slice(0, 5) : "";
@@ -187,6 +214,34 @@ export function CalendarView({
           );
         })}
       </div>
+
+      <section className="calendar-agenda calendar-mobile-agenda" aria-label="Задачи календаря">
+        <h3>{selectedDate ?? "Задачи месяца"}</h3>
+        {agendaGroups.length === 0 ? (
+          <p className="muted small">Задач за этот период нет.</p>
+        ) : (
+          <ul className="calendar-event-list">
+            {agendaGroups.map((group) => (
+              <li key={group.date} className="calendar-event-group">
+                <h4 className="calendar-event-group-date">{group.date}</h4>
+                {group.tasks.map((task) => (
+                  <button
+                    key={task.id}
+                    type="button"
+                    className="calendar-task calendar-agenda-task"
+                    onClick={() => onOpenTask(task.id)}
+                  >
+                    <span className="calendar-task-time">
+                      {task.dueTime ? task.dueTime.slice(0, 5) : "Весь день"}
+                    </span>
+                    <span className="calendar-task-title">{task.title}</span>
+                  </button>
+                ))}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
 
       <section className="calendar-agenda">
         <h3>Задачи без срока</h3>

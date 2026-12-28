@@ -14,6 +14,7 @@ import {
   beginSubscriptionOperation,
   buildCalendarEventsQuery,
   buildMonthGrid,
+  calendarAgendaGroups,
   calendarEventKindLabel,
   calendarScopeKey,
   calendarWarningMessage,
@@ -28,6 +29,7 @@ import {
   finishCalendarFeedTokenOperation,
   finishSubscriptionEditorSave,
   finishSubscriptionOperation,
+  formatCalendarEventShortTime,
   formatCalendarEventTime,
   formatMonthLabel,
   groupCalendarEventsByDay,
@@ -79,6 +81,18 @@ const makeTask = (overrides: Partial<TaskDto> = {}): TaskDto => ({
   tagIds: [],
   checklists: [],
   ...overrides,
+});
+
+describe("calendarAgendaGroups", () => {
+  it("filters by month and selected day, including empty and stale selections", () => {
+    const groups = [{ date: "2026-11-30" }, { date: "2026-12-01" }, { date: "2026-12-02" }];
+    const month = { year: 2026, month: 12 };
+    expect(calendarAgendaGroups(groups, month, null)).toEqual(groups.slice(1));
+    expect(calendarAgendaGroups(groups, month, "2026-12-02")).toEqual([groups[2]]);
+    expect(calendarAgendaGroups(groups, month, "2026-12-03")).toEqual([]);
+    expect(calendarAgendaGroups(groups, month, "2026-11-30")).toEqual(groups.slice(1));
+    expect(calendarAgendaGroups(groups, month, "invalid")).toEqual(groups.slice(1));
+  });
 });
 
 const makeEvent = (overrides: Partial<CalendarEventDto> = {}): CalendarEventDto => ({
@@ -443,6 +457,9 @@ describe("calendar helpers", () => {
   });
 
   it("formats event times, kind labels and safe colors/urls", () => {
+    expect(formatCalendarEventShortTime(makeEvent())).toBe("09:00");
+    expect(formatCalendarEventShortTime(makeEvent({ allDay: true }))).toBe("Весь день");
+    expect(formatCalendarEventShortTime(makeEvent({ start: "bad" }))).toBe("");
     expect(formatCalendarEventTime(makeEvent({ allDay: true }))).toBe("Весь день");
     expect(formatCalendarEventTime(makeEvent())).toBe("09:00–10:00");
     expect(

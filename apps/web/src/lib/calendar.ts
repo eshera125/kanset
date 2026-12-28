@@ -131,6 +131,27 @@ export const daysInMonth = (year: number, month: number): number =>
 export const formatMonthLabel = (month: CalendarMonth): string =>
   `${MONTH_LABELS_RU[month.month - 1] ?? ""} ${month.year}`.trim();
 
+export const calendarAgendaGroups = <T extends { date: string }>(
+  groups: readonly T[],
+  month: CalendarMonth,
+  selectedDate: string | null,
+): T[] => {
+  const selected = parseIsoDate(selectedDate);
+  const activeDate =
+    selected && selected.year === month.year && selected.month === month.month
+      ? selectedDate
+      : null;
+  return groups.filter((group) => {
+    const date = parseIsoDate(group.date);
+    return (
+      date !== null &&
+      date.year === month.year &&
+      date.month === month.month &&
+      (activeDate === null || group.date === activeDate)
+    );
+  });
+};
+
 export const buildMonthGrid = (
   anchor: CalendarMonth,
   options: { todayIso?: string; weekStartsOn?: number } = {},
@@ -397,6 +418,12 @@ const formatUtcTime = (date: Date): string =>
 
 const formatUtcDayMonth = (date: Date): string =>
   `${pad2(date.getUTCDate())}.${pad2(date.getUTCMonth() + 1)}`;
+
+export const formatCalendarEventShortTime = (event: CalendarEventDto): string => {
+  if (event.allDay) return "Весь день";
+  const start = Date.parse(event.start);
+  return Number.isNaN(start) ? "" : formatUtcTime(new Date(start));
+};
 
 export const formatCalendarEventTime = (event: CalendarEventDto): string => {
   const startMs = Date.parse(event.start);
