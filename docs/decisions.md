@@ -1503,6 +1503,8 @@ mentionsProjectId }`, and `commentOriginsVersion: 2`) inside a client-immutable
 - Migration v22 records job status only. Schedule, retention and credentials are instance
   configuration. Retention acts after upload confirmation; restore is an OS administrator
   CLI that authenticates before parsing and writes only to a new directory.
-- Abrupt process termination requires manual cleanup of private temporary spool remnants
-  and a stale running status; external concurrent writers are unsupported.
+- Abrupt process termination requires manual cleanup of private temporary spool remnants;
+  external concurrent writers are unsupported.
 - Migration v23 records volume paths so later missing or changed volumes fail closed.
+- Migration v24 adds a renewable owner lease and expiry so the scheduler can recover a
+  stale job. Synchronous capture must finish before the lease expires.

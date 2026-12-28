@@ -4,7 +4,7 @@ import { serve } from "@hono/node-server";
 import { APP_NAME } from "@kanset/shared";
 import { createApp } from "./app";
 import { loadBackupConfig } from "./backups/config";
-import { BackupService } from "./backups/service";
+import { backupDue, BackupService } from "./backups/service";
 import { provisionBackupVolumes } from "./backups/volumes";
 import { AutomationsService } from "./automations";
 import { loadServerConfig } from "./config";
@@ -76,11 +76,15 @@ const backupTimer =
   backupConfig && backupService
     ? setInterval(() => {
         const state = db
-          .prepare("SELECT last_status, last_started_at FROM backup_job WHERE id = 1")
-          .get() as { last_status: string; last_started_at: string | null };
-        if (state.last_status === "running") return;
-        const last = state.last_started_at ? Date.parse(state.last_started_at) : 0;
-        if (!Number.isFinite(last) || Date.now() - last >= backupConfig.intervalMs) {
+          .prepare(
+            "SELECT last_status, last_started_at, lease_expires_at FROM backup_job WHERE id = 1",
+          )
+          .get() as {
+          last_status: string;
+          last_started_at: string | null;
+          lease_expires_at: string | null;
+        };
+        if (backupDue(state, Date.now(), backupConfig.intervalMs)) {
           void backupService
             .run()
             .catch(() =>

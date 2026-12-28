@@ -2322,4 +2322,12 @@ export const migrations: readonly Migration[] = [
     name: "backup_volume_registry",
     sql: `CREATE TABLE backup_volumes (kind TEXT PRIMARY KEY, path TEXT NOT NULL);`,
   },
+  {
+    version: 24,
+    name: "backup_job_lease",
+    sql: `
+      ALTER TABLE backup_job ADD COLUMN lease_owner TEXT;
+      ALTER TABLE backup_job ADD COLUMN lease_expires_at TEXT;
+    `,
+  },
 ];

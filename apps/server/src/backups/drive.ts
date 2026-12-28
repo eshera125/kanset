@@ -1,16 +1,18 @@
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 
 const CHUNK = 256 * 1024;
+const OPERATION_TIMEOUT_MS = 60 * 60_000;
+const MAX_LIST_PAGES = 100;
 export interface DriveFile {
   id: string;
   name: string;
   createdTime: string;
 }
 export interface BackupDrive {
-  upload(path: string, name: string): Promise<DriveFile>;
-  list(): Promise<DriveFile[]>;
+  upload(path: string, name: string, signal?: AbortSignal): Promise<DriveFile>;
+  list(signal?: AbortSignal): Promise<DriveFile[]>;
   download(id: string): Promise<Response>;
-  delete(id: string): Promise<void>;
+  delete(id: string, signal?: AbortSignal): Promise<void>;
 }
 export interface GoogleCredentials {
   clientId: string;
@@ -23,18 +25,35 @@ export class GoogleDrive implements BackupDrive {
     private readonly credentials: GoogleCredentials,
     private readonly instanceId: string,
     private readonly request: typeof fetch = fetch,
+    private readonly requestTimeoutMs = 60_000,
   ) {
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(instanceId)) throw new Error("Invalid backup instance ID");
   }
   private async boundedRequest(
     input: string | URL | Request,
     init: RequestInit = {},
+    headersOnly = false,
   ): Promise<Response> {
-    return this.request(input, { ...init, signal: AbortSignal.timeout(60_000) });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    timer.unref();
+    try {
+      const response = await this.request(input, {
+        ...init,
+        signal: init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal,
+      });
+      if (!headersOnly) return response;
+      clearTimeout(timer);
+      return response;
+    } catch (error) {
+      clearTimeout(timer);
+      throw error;
+    }
   }
-  private async token(): Promise<string> {
+  private async token(signal: AbortSignal): Promise<string> {
     const response = await this.boundedRequest("https://oauth2.googleapis.com/token", {
       method: "POST",
+      signal,
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         client_id: this.credentials.clientId,
@@ -49,14 +68,17 @@ export class GoogleDrive implements BackupDrive {
       throw new Error("Invalid Google OAuth response");
     return data.access_token;
   }
-  async upload(path: string, name: string): Promise<DriveFile> {
+  async upload(path: string, name: string, abort?: AbortSignal): Promise<DriveFile> {
+    const timeout = AbortSignal.timeout(OPERATION_TIMEOUT_MS);
+    const signal = abort ? AbortSignal.any([abort, timeout]) : timeout;
     const size = statSync(path).size;
     if (!size) throw new Error("Empty backup");
-    let token = await this.token();
+    let token = await this.token(signal);
     const init = await this.boundedRequest(
       "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,createdTime",
       {
         method: "POST",
+        signal,
         headers: {
           authorization: `Bearer ${token}`,
           "content-type": "application/json",
@@ -88,6 +110,7 @@ export class GoogleDrive implements BackupDrive {
       let offset = 0;
       let retries = 0;
       while (offset < size) {
+        let retried = false;
         const length = Math.min(CHUNK, size - offset);
         const buffer = Buffer.alloc(length);
         if (readSync(fd, buffer, 0, length, offset) !== length)
@@ -96,6 +119,7 @@ export class GoogleDrive implements BackupDrive {
         try {
           response = await this.boundedRequest(url, {
             method: "PUT",
+            signal,
             headers: {
               authorization: `Bearer ${token}`,
               "content-type": "application/octet-stream",
@@ -105,7 +129,8 @@ export class GoogleDrive implements BackupDrive {
             body: buffer,
             redirect: "manual",
           });
-        } catch {
+        } catch (error) {
+          if (signal.aborted) throw error;
           response = new Response(null, { status: 503 });
         }
         if (response.status === 200 || response.status === 201) {
@@ -116,13 +141,14 @@ export class GoogleDrive implements BackupDrive {
           return data;
         }
         if (response.status === 401) {
-          if (++retries > 4) throw new Error("Drive upload authorization retries exhausted");
-          token = await this.token();
+          token = await this.token(signal);
         }
         if (response.status === 401 || response.status >= 500 || response.status === 429) {
           if (++retries > 4) throw new Error("Drive upload retries exhausted");
+          retried = true;
           response = await this.boundedRequest(url, {
             method: "PUT",
+            signal,
             headers: {
               authorization: `Bearer ${token}`,
               "content-length": "0",
@@ -132,7 +158,7 @@ export class GoogleDrive implements BackupDrive {
           });
           if (response.status === 401) {
             if (++retries > 4) throw new Error("Drive upload authorization retries exhausted");
-            token = await this.token();
+            token = await this.token(signal);
             continue;
           }
           if (response.status === 200 || response.status === 201) {
@@ -150,7 +176,7 @@ export class GoogleDrive implements BackupDrive {
         if (!Number.isSafeInteger(next) || next < offset || next > offset + length || next >= size)
           throw new Error("Invalid Drive upload range");
         if (next === offset) {
-          if (++retries > 4) throw new Error("Drive upload made no progress");
+          if (!retried && ++retries > 4) throw new Error("Drive upload made no progress");
         } else retries = 0;
         offset = next;
       }
@@ -159,13 +185,17 @@ export class GoogleDrive implements BackupDrive {
       closeSync(fd);
     }
   }
-  async list(): Promise<DriveFile[]> {
-    const token = await this.token();
+  async list(abort?: AbortSignal): Promise<DriveFile[]> {
+    const timeout = AbortSignal.timeout(OPERATION_TIMEOUT_MS);
+    const signal = abort ? AbortSignal.any([abort, timeout]) : timeout;
+    const token = await this.token(signal);
     const files: DriveFile[] = [];
     const seenPages = new Set<string>();
     const seenFiles = new Set<string>();
     let pageToken: string | undefined;
+    let pages = 0;
     do {
+      if (++pages > MAX_LIST_PAGES) throw new Error("Drive pagination limit exceeded");
       const params = new URLSearchParams({
         q: `trashed = false and appProperties has { key='kansetBackup' and value='1' } and appProperties has { key='kansetInstance' and value='${this.instanceId}' }`,
         fields: "nextPageToken,files(id,name,createdTime)",
@@ -176,6 +206,7 @@ export class GoogleDrive implements BackupDrive {
         `https://www.googleapis.com/drive/v3/files?${params}`,
         {
           headers: { authorization: `Bearer ${token}` },
+          signal,
           redirect: "error",
         },
       );
@@ -207,20 +238,29 @@ export class GoogleDrive implements BackupDrive {
     return files;
   }
   async download(id: string): Promise<Response> {
-    const token = await this.token();
+    const signal = AbortSignal.timeout(OPERATION_TIMEOUT_MS);
+    const token = await this.token(signal);
     const response = await this.boundedRequest(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}?alt=media`,
-      { headers: { authorization: `Bearer ${token}` }, redirect: "error" },
+      { headers: { authorization: `Bearer ${token}` }, redirect: "error", signal },
+      true,
     );
     if (!response.ok || !response.body)
       throw new Error(`Drive download failed (${response.status})`);
     return response;
   }
-  async delete(id: string): Promise<void> {
-    const token = await this.token();
+  async delete(id: string, abort?: AbortSignal): Promise<void> {
+    const timeout = AbortSignal.timeout(OPERATION_TIMEOUT_MS);
+    const signal = abort ? AbortSignal.any([abort, timeout]) : timeout;
+    const token = await this.token(signal);
     const response = await this.boundedRequest(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}`,
-      { method: "DELETE", headers: { authorization: `Bearer ${token}` }, redirect: "error" },
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${token}` },
+        redirect: "error",
+        signal,
+      },
     );
     if (!response.ok) throw new Error(`Drive deletion failed (${response.status})`);
   }

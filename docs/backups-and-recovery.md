@@ -79,9 +79,10 @@ configured interval. Schema v22 stores status and the last remote ID, never cred
 or passphrases. The latest status is in the single `backup_job` row. A failed upload
 never triggers retention; after a successful upload and a confirming Drive listing,
 oldest scoped backups are deleted until the configured count remains.
-Each Google OAuth or Drive request has a 60-second timeout. If an upload receives HTTP
-401, the worker refreshes its access token and queries the resumable session before
-continuing.
+Each Google OAuth or Drive request, including its response body, has a 60-second timeout;
+each Drive operation has a one-hour deadline, and listings are limited to 100 pages. If
+an upload receives HTTP 401, the worker refreshes its access token and queries the
+resumable session before continuing.
 
 The snapshot uses SQLite `VACUUM INTO` and captures attachments and wallpapers while the
 server event loop is blocked. Run exactly **one** KanSet server process against a given
@@ -95,12 +96,13 @@ volumes and update the `backup_volumes` paths before enabling backups.
 Large volumes block the server during capture and need temporary disk space. Files and
 SQLite are encrypted using AES-256-GCM with a fresh salt and nonce; scrypt derives the
 key. Temporary directories are private and removed on completion or ordinary errors.
-A forced termination or machine crash can leave `kanset-backup-*` or
+A lease is renewed once a minute and expires after 15 minutes; the scheduler retries an
+expired or legacy running job. Synchronous capture blocks renewal, so it must finish within
+the lease period. A forced termination or machine crash can leave `kanset-backup-*` or
 `kanset-download-*` directories under the process temporary directory, including a
 plaintext SQLite snapshot or authenticated restore staging data. After stopping all
-KanSet processes, an administrator must remove those remnants and, if `backup_job` is
-still `running`, reset it to `failed` before restarting the scheduler. Do not reset a
-running job while another process is active.
+KanSet processes, an administrator must remove those remnants before restarting the
+scheduler.
 
 ## Restore drill
 
