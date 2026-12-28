@@ -17,6 +17,7 @@ import { createEncryptedArchive, restoreEncryptedArchive } from "./archive";
 import { GoogleDrive, type BackupDrive, type DriveFile } from "./drive";
 import { BackupService } from "./service";
 import { restoreRemote } from "./restore";
+import { provisionBackupVolumes } from "./volumes";
 
 const dirs: string[] = [];
 function temp(): string {
@@ -57,6 +58,23 @@ class MockDrive implements BackupDrive {
 }
 
 describe("encrypted remote backups", () => {
+  it("provisions fresh volumes but rejects missing or changed registered volumes", () => {
+    const dir = temp();
+    const db = openDatabase(join(dir, "database"));
+    runMigrations(db);
+    const volumes = { attachments: join(dir, "attachments"), wallpapers: join(dir, "wallpapers") };
+    expect(() => provisionBackupVolumes(db, volumes, false)).toThrow();
+    provisionBackupVolumes(db, volumes, true);
+    expect(existsSync(volumes.attachments)).toBe(true);
+    provisionBackupVolumes(db, volumes, false);
+    expect(() =>
+      provisionBackupVolumes(db, { ...volumes, attachments: join(dir, "other") }, true),
+    ).toThrow();
+    rmSync(volumes.attachments, { recursive: true });
+    expect(() => provisionBackupVolumes(db, volumes, true)).toThrow();
+    expect(existsSync(volumes.attachments)).toBe(false);
+    db.close();
+  });
   it("rejects authenticated archive entries that escape the destination", () => {
     const dir = temp();
     const archive = join(dir, "malicious");

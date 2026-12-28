@@ -87,7 +87,11 @@ The snapshot uses SQLite `VACUUM INTO` and captures attachments and wallpapers w
 server event loop is blocked. Run exactly **one** KanSet server process against a given
 SQLite database and its volumes; external writers to the database or volumes are not
 coordinated. The configured volume directories must not contain the temporary directory.
-Both volume directories must exist, even if empty; a missing volume fails the backup.
+On a new installation started with backups enabled, the server creates empty volume
+directories and records their paths in schema v23. On an existing installation, create
+the directories before enabling backups. Once recorded, a missing or changed volume fails
+closed. After a restore to different paths, an administrator must review the restored
+volumes and update the `backup_volumes` paths before enabling backups.
 Large volumes block the server during capture and need temporary disk space. Files and
 SQLite are encrypted using AES-256-GCM with a fresh salt and nonce; scrypt derives the
 key. Temporary directories are private and removed on completion or ordinary errors.

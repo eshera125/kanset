@@ -4743,7 +4743,7 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
       `);
 
       // Upgrade v19 -> v21
-      expect(runMigrations(db, migrations).applied).toEqual([20, 21, 22]);
+      expect(runMigrations(db, migrations).applied).toEqual([20, 21, 22, 23]);
 
       const app = createApp({
         db,
@@ -5771,11 +5771,11 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
         // Upgrade to latest (v21)
         const applied = runMigrations(db, migrations).applied;
         if (scenario === "v16") {
-          expect(applied).toEqual([17, 18, 19, 20, 21, 22]);
+          expect(applied).toEqual([17, 18, 19, 20, 21, 22, 23]);
         } else if (scenario === "v19") {
-          expect(applied).toEqual([20, 21, 22]);
+          expect(applied).toEqual([20, 21, 22, 23]);
         } else {
-          expect(applied).toEqual([21, 22]);
+          expect(applied).toEqual([21, 22, 23]);
         }
 
         // Minor R1: in-place rebuildDocument (without deleting rows) must preserve c-p2-ctrl

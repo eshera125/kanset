@@ -1,9 +1,11 @@
 import type { Server as HttpServer } from "node:http";
+import { existsSync } from "node:fs";
 import { serve } from "@hono/node-server";
 import { APP_NAME } from "@kanset/shared";
 import { createApp } from "./app";
 import { loadBackupConfig } from "./backups/config";
 import { BackupService } from "./backups/service";
+import { provisionBackupVolumes } from "./backups/volumes";
 import { AutomationsService } from "./automations";
 import { loadServerConfig } from "./config";
 import { openDatabase, runMigrations } from "./db";
@@ -11,6 +13,7 @@ import { createMailerFromEnv, NotificationService } from "./notifications";
 import { ConnectionRegistry, SyncGateway } from "./sync";
 
 const config = loadServerConfig();
+const newInstance = !existsSync(config.databasePath);
 const db = openDatabase(config.databasePath);
 runMigrations(db);
 const registry = new ConnectionRegistry();
@@ -50,6 +53,15 @@ const notificationSweepTimer = setInterval(() => {
 notificationSweepTimer.unref?.();
 
 const backupConfig = loadBackupConfig(process.env, config.databasePath);
+if (backupConfig)
+  provisionBackupVolumes(
+    db,
+    {
+      attachments: backupConfig.attachments,
+      wallpapers: config.wallpapersDir,
+    },
+    newInstance,
+  );
 const backupService = backupConfig
   ? new BackupService({
       db,

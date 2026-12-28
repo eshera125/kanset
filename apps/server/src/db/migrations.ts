@@ -2317,4 +2317,9 @@ export const migrations: readonly Migration[] = [
       INSERT INTO backup_job (id) VALUES (1);
     `,
   },
+  {
+    version: 23,
+    name: "backup_volume_registry",
+    sql: `CREATE TABLE backup_volumes (kind TEXT PRIMARY KEY, path TEXT NOT NULL);`,
+  },
 ];

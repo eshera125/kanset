@@ -1505,3 +1505,4 @@ mentionsProjectId }`, and `commentOriginsVersion: 2`) inside a client-immutable
   CLI that authenticates before parsing and writes only to a new directory.
 - Abrupt process termination requires manual cleanup of private temporary spool remnants
   and a stale running status; external concurrent writers are unsupported.
+- Migration v23 records volume paths so later missing or changed volumes fail closed.
