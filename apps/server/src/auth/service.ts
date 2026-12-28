@@ -179,7 +179,7 @@ export class AuthService {
       this.db
         .prepare(
           "INSERT INTO workspaces (id, name, color, icon, kind, owner_id, created_at) " +
-            "VALUES (?, 'Personal', NULL, NULL, 'personal', ?, ?)",
+            "VALUES (?, 'Личное', NULL, NULL, 'personal', ?, ?)",
         )
         .run(personalWorkspaceId, id, createdAt);
       this.db

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   activityLabel,
+  displayWorkspaceName,
   formatDate,
   formatDateTime,
   formatDueDate,
@@ -8,6 +9,15 @@ import {
 } from "./format";
 
 describe("format helpers", () => {
+  it("maps legacy personal workspace names to Russian while keeping team names intact", () => {
+    expect(displayWorkspaceName({ kind: "personal", name: "Personal" })).toBe("Личное");
+    expect(displayWorkspaceName({ kind: "personal", name: " personal " })).toBe("Личное");
+    expect(displayWorkspaceName({ kind: "personal", name: "Личное" })).toBe("Личное");
+    expect(displayWorkspaceName({ kind: "personal", name: "Секреты" })).toBe("Секреты");
+    expect(displayWorkspaceName({ kind: "team", name: "Personal" })).toBe("Personal");
+    expect(displayWorkspaceName({ kind: "team", name: "Студия" })).toBe("Студия");
+  });
+
   it("formats due dates including ISO timestamps and times", () => {
     expect(formatDueDate(null, null)).toBe("—");
     expect(formatDueDate("2026-12-30", null)).toBe("2026-12-30");

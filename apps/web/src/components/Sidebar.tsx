@@ -1,6 +1,7 @@
 import { useState, type RefObject } from "react";
 import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { errorMessage } from "../lib/errors";
+import { displayWorkspaceName } from "../lib/format";
 import type { InstallAffordance } from "../lib/pwa";
 import type { ThemePreference } from "../lib/theme";
 import type { SyncStatus } from "../sync/client";
@@ -176,11 +177,12 @@ export function Sidebar({
           <h2>Пространства</h2>
           <button
             type="button"
-            className="icon-button"
+            className="ghost small sidebar-create-btn"
             aria-label="Создать командное пространство"
+            title="Новое пространство"
             onClick={() => setWorkspaceFormOpen((open) => !open)}
           >
-            +
+            + Новое
           </button>
         </div>
         {workspaceFormOpen ? (
@@ -193,6 +195,7 @@ export function Sidebar({
           >
             <input
               type="text"
+              autoFocus
               value={workspaceName}
               onChange={(event) => setWorkspaceName(event.target.value)}
               placeholder="Название команды"
@@ -223,7 +226,7 @@ export function Sidebar({
               className={`sidebar-item ${workspace.id === selectedWorkspaceId ? "active" : ""}`}
               onClick={() => onSelectWorkspace(workspace.id)}
             >
-              <span className="item-title">{workspace.name}</span>
+              <span className="item-title">{displayWorkspaceName(workspace)}</span>
               <span className={`badge kind-${workspace.kind}`}>
                 {workspace.kind === "team" ? "команда" : "личное"}
               </span>
@@ -237,12 +240,13 @@ export function Sidebar({
           <h2>Проекты</h2>
           <button
             type="button"
-            className="icon-button"
+            className="ghost small sidebar-create-btn"
             aria-label="Создать проект"
+            title="Новый проект"
             disabled={!selectedWorkspace}
             onClick={() => setProjectFormOpen((open) => !open)}
           >
-            +
+            + Новый
           </button>
         </div>
         {projectFormOpen ? (
@@ -255,6 +259,7 @@ export function Sidebar({
           >
             <input
               type="text"
+              autoFocus
               value={projectName}
               onChange={(event) => setProjectName(event.target.value)}
               placeholder="Название проекта"

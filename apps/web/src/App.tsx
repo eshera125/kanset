@@ -5,11 +5,11 @@ import { AuthScreen } from "./components/AuthScreen";
 import { MyTasksView } from "./components/MyTasksView";
 import { NotesPanel } from "./components/NotesPanel";
 import { NotificationBell, NotificationCenter } from "./components/NotificationCenter";
-import { PersonalNotice } from "./components/PersonalNotice";
+import { EmptyProjectNotice, PersonalNotice } from "./components/PersonalNotice";
 import { PlacesPanel } from "./components/PlacesPanel";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { Sidebar } from "./components/Sidebar";
-import { TaskPanel } from "./components/TaskPanel";
+import { TaskPanel, type TaskPanelGuardHandle } from "./components/TaskPanel";
 import { ThemeSwitcher } from "./components/ThemeSwitcher";
 import { WorkspaceCalendar } from "./components/WorkspaceCalendar";
 import { errorMessage } from "./lib/errors";
@@ -148,6 +148,7 @@ export function App() {
   const pwaUpdateStatusRef = useRef(pwa.updateStatus);
   pwaUpdateStatusRef.current = pwa.updateStatus;
   const notesFocusNonceRef = useRef(0);
+  const taskPanelGuardRef = useRef<TaskPanelGuardHandle | null>(null);
   const notesDirtyRef = useRef<{ dirty: boolean; noteId: string | null; draftVersion: number }>({
     dirty: false,
     noteId: null,
@@ -581,10 +582,16 @@ export function App() {
     await loadWorkspaces();
   };
 
-  const handleLogout = async () => {
-    if (!confirmLeaveNotes(true, "Есть несохранённые изменения. Выйти из аккаунта?")) {
+  const runWithTaskGuard = useCallback((action: () => void, onCancel?: () => void): void => {
+    const guard = taskPanelGuardRef.current;
+    if (!guard) {
+      action();
       return;
     }
+    guard.requestLeave(action, onCancel);
+  }, []);
+
+  const performLogout = async () => {
     try {
       await api.logout();
     } catch {
@@ -621,6 +628,15 @@ export function App() {
     removeStored(SELECTED_WORKSPACE_KEY);
   };
 
+  const handleLogout = () => {
+    if (!confirmLeaveNotes(true, "Есть несохранённые изменения. Выйти из аккаунта?")) {
+      return;
+    }
+    runWithTaskGuard(() => {
+      void performLogout();
+    });
+  };
+
   const handleSelectWorkspace = (workspaceId: string) => {
     const targetWorkspace = workspaces.find((item) => item.id === workspaceId) ?? null;
     const navTransition = resolveWorkspaceSelectNav({
@@ -636,13 +652,20 @@ export function App() {
     ) {
       return;
     }
-    pendingProjectRef.current = null;
-    pendingStartupViewRef.current = navTransition.nextPendingStartupView;
-    setSelectedWorkspaceId(workspaceId);
-    setSelectedTaskId(null);
-    setNotesFocus(null);
-    setNavMode(navTransition.nextNavMode);
-    setSidebarOpen(false);
+    const applySelect = () => {
+      pendingProjectRef.current = null;
+      pendingStartupViewRef.current = navTransition.nextPendingStartupView;
+      setSelectedWorkspaceId(workspaceId);
+      setSelectedTaskId(null);
+      setNotesFocus(null);
+      setNavMode(navTransition.nextNavMode);
+      setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null) {
+      runWithTaskGuard(applySelect);
+      return;
+    }
+    applySelect();
   };
 
   const handleCreateWorkspace = async (name: string) => {
@@ -653,9 +676,20 @@ export function App() {
     if (transition === "blocked") {
       return;
     }
+    if (selectedTaskId !== null) {
+      const allowed = await new Promise<boolean>((resolve) => {
+        runWithTaskGuard(
+          () => resolve(true),
+          () => resolve(false),
+        );
+      });
+      if (!allowed) {
+        return;
+      }
+    }
     const workspace = await api.createWorkspace({ name });
     const navTransition = resolveWorkspaceSelectNav({
-      currentNavMode: navMode,
+      currentNavMode: selectedWorkspace?.kind === "personal" ? "project" : navMode,
       pendingStartupView: pendingStartupViewRef.current,
       targetWorkspaceKind: workspace.kind,
     });
@@ -664,6 +698,7 @@ export function App() {
     setNavMode(navTransition.nextNavMode);
     setSelectedTaskId(null);
     setNotesFocus(null);
+    setSidebarOpen(false);
   };
 
   const handleSelectProject = (
@@ -679,12 +714,19 @@ export function App() {
     ) {
       return;
     }
-    pendingStartupViewRef.current = null;
-    setSelectedProjectId(projectId);
-    setNavMode("project");
-    setSelectedTaskId(null);
-    setNotesFocus(null);
-    setSidebarOpen(false);
+    const applySelect = () => {
+      pendingStartupViewRef.current = null;
+      setSelectedProjectId(projectId);
+      setNavMode("project");
+      setSelectedTaskId(null);
+      setNotesFocus(null);
+      setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null) {
+      runWithTaskGuard(applySelect);
+      return;
+    }
+    applySelect();
   };
 
   const handleProjectUpdated = (
@@ -729,11 +771,18 @@ export function App() {
     ) {
       return;
     }
-    pendingStartupViewRef.current = null;
-    setNavMode("my-tasks");
-    setSelectedTaskId(null);
-    setNotesFocus(null);
-    setSidebarOpen(false);
+    const applySelect = () => {
+      pendingStartupViewRef.current = null;
+      setNavMode("my-tasks");
+      setSelectedTaskId(null);
+      setNotesFocus(null);
+      setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null) {
+      runWithTaskGuard(applySelect);
+      return;
+    }
+    applySelect();
   };
 
   const handleSelectNotes = () => {
@@ -744,11 +793,18 @@ export function App() {
     ) {
       return;
     }
-    pendingStartupViewRef.current = null;
-    setNavMode("notes");
-    setSelectedTaskId(null);
-    setNotesFocus(null);
-    setSidebarOpen(false);
+    const applySelect = () => {
+      pendingStartupViewRef.current = null;
+      setNavMode("notes");
+      setSelectedTaskId(null);
+      setNotesFocus(null);
+      setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null) {
+      runWithTaskGuard(applySelect);
+      return;
+    }
+    applySelect();
   };
 
   const handleSelectPlaces = () => {
@@ -759,11 +815,18 @@ export function App() {
     ) {
       return;
     }
-    pendingStartupViewRef.current = null;
-    setNavMode("places");
-    setSelectedTaskId(null);
-    setNotesFocus(null);
-    setSidebarOpen(false);
+    const applySelect = () => {
+      pendingStartupViewRef.current = null;
+      setNavMode("places");
+      setSelectedTaskId(null);
+      setNotesFocus(null);
+      setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null) {
+      runWithTaskGuard(applySelect);
+      return;
+    }
+    applySelect();
   };
 
   const handleSelectCalendar = () => {
@@ -774,14 +837,28 @@ export function App() {
     ) {
       return;
     }
-    pendingStartupViewRef.current = null;
-    setNavMode("calendar");
-    setSelectedTaskId(null);
-    setNotesFocus(null);
-    setSidebarOpen(false);
+    const applySelect = () => {
+      pendingStartupViewRef.current = null;
+      setNavMode("calendar");
+      setSelectedTaskId(null);
+      setNotesFocus(null);
+      setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null) {
+      runWithTaskGuard(applySelect);
+      return;
+    }
+    applySelect();
   };
 
   const handleOpenTask = (taskId: string) => {
+    if (taskId === selectedTaskId) {
+      return;
+    }
+    if (selectedTaskId !== null) {
+      runWithTaskGuard(() => setSelectedTaskId(taskId));
+      return;
+    }
     setSelectedTaskId(taskId);
   };
 
@@ -805,47 +882,61 @@ export function App() {
     if (action.switchesMode && !confirmLeaveNotes(true, action.confirmMessage)) {
       return;
     }
-    setNotificationNotice(null);
-    pendingStartupViewRef.current = null;
-    if (action.nextWorkspaceId !== null) {
-      pendingProjectRef.current = action.pendingProjectId;
-      setSelectedWorkspaceId(action.nextWorkspaceId);
-    } else if (action.nextProjectId !== null) {
-      pendingProjectRef.current = null;
-      setSelectedProjectId(action.nextProjectId);
+    const applyNav = () => {
+      setNotificationNotice(null);
+      pendingStartupViewRef.current = null;
+      if (action.nextWorkspaceId !== null) {
+        pendingProjectRef.current = action.pendingProjectId;
+        setSelectedWorkspaceId(action.nextWorkspaceId);
+      } else if (action.nextProjectId !== null) {
+        pendingProjectRef.current = null;
+        setSelectedProjectId(action.nextProjectId);
+      }
+      if (action.nextNavMode !== null) {
+        setNavMode(action.nextNavMode);
+        setNotesFocus(null);
+      }
+      setSelectedTaskId(action.taskId);
+      setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null && action.taskId !== selectedTaskId) {
+      runWithTaskGuard(applyNav);
+      return;
     }
-    if (action.nextNavMode !== null) {
-      setNavMode(action.nextNavMode);
-      setNotesFocus(null);
-    }
-    setSelectedTaskId(action.taskId);
-    setSidebarOpen(false);
+    applyNav();
   };
 
   const handleOpenNoteFromTask = (noteId: string) => {
-    const action = resolveOpenNoteFromTaskTransition({
-      workspaceKind: selectedWorkspace?.kind ?? null,
-      navMode,
-      noteId,
-      lastNonce: notesFocusNonceRef.current,
-      isDirty: notesDirtyRef.current.dirty,
-      activeNoteId: notesDirtyRef.current.noteId,
-      confirmDiscard: (message) => window.confirm(message),
-    });
-    if (action.kind === "ignore" || action.kind === "blocked") {
-      return;
-    }
-    if (action.kind === "stay_close_task") {
+    const applyOpen = () => {
+      const action = resolveOpenNoteFromTaskTransition({
+        workspaceKind: selectedWorkspace?.kind ?? null,
+        navMode,
+        noteId,
+        lastNonce: notesFocusNonceRef.current,
+        isDirty: notesDirtyRef.current.dirty,
+        activeNoteId: notesDirtyRef.current.noteId,
+        confirmDiscard: (message) => window.confirm(message),
+      });
+      if (action.kind === "ignore" || action.kind === "blocked") {
+        return;
+      }
+      if (action.kind === "stay_close_task") {
+        setSelectedTaskId(null);
+        setSidebarOpen(false);
+        return;
+      }
+      notesFocusNonceRef.current = action.focus.nonce;
+      pendingStartupViewRef.current = null;
+      setNavMode("notes");
       setSelectedTaskId(null);
+      setNotesFocus(action.focus);
       setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null) {
+      runWithTaskGuard(applyOpen);
       return;
     }
-    notesFocusNonceRef.current = action.focus.nonce;
-    pendingStartupViewRef.current = null;
-    setNavMode("notes");
-    setSelectedTaskId(null);
-    setNotesFocus(action.focus);
-    setSidebarOpen(false);
+    applyOpen();
   };
 
   const handleTaskChanged = () => {
@@ -942,6 +1033,7 @@ export function App() {
             workspace={selectedWorkspace}
             teamWorkspaces={teamWorkspaces}
             onSelectWorkspace={handleSelectWorkspace}
+            onCreateWorkspace={handleCreateWorkspace}
             heading="Календарь"
           />
         );
@@ -977,6 +1069,7 @@ export function App() {
             workspace={selectedWorkspace}
             teamWorkspaces={teamWorkspaces}
             onSelectWorkspace={handleSelectWorkspace}
+            onCreateWorkspace={handleCreateWorkspace}
             heading="Заметки"
           />
         );
@@ -1016,6 +1109,7 @@ export function App() {
             workspace={selectedWorkspace}
             teamWorkspaces={teamWorkspaces}
             onSelectWorkspace={handleSelectWorkspace}
+            onCreateWorkspace={handleCreateWorkspace}
             heading="Мои задачи"
           />
         );
@@ -1043,6 +1137,7 @@ export function App() {
             workspace={selectedWorkspace}
             teamWorkspaces={teamWorkspaces}
             onSelectWorkspace={handleSelectWorkspace}
+            onCreateWorkspace={handleCreateWorkspace}
             heading="Места"
           />
         );
@@ -1081,6 +1176,7 @@ export function App() {
           workspace={selectedWorkspace}
           teamWorkspaces={teamWorkspaces}
           onSelectWorkspace={handleSelectWorkspace}
+          onCreateWorkspace={handleCreateWorkspace}
           heading="Командные доски"
         />
       );
@@ -1094,12 +1190,13 @@ export function App() {
     }
     if (!selectedProject) {
       return (
-        <div className="state-wrap">
-          <div className="state-card">
-            <h1>Проект не выбран</h1>
-            <p>Создайте проект в боковой панели или выберите существующий.</p>
-          </div>
-        </div>
+        <EmptyProjectNotice
+          workspace={selectedWorkspace}
+          projects={projects}
+          projectsError={projectsError}
+          onSelectProject={handleSelectProject}
+          onCreateProject={handleCreateProject}
+        />
       );
     }
     return (
@@ -1261,6 +1358,7 @@ export function App() {
           key={selectedTaskId}
           taskId={selectedTaskId}
           userId={user.id}
+          guardRef={taskPanelGuardRef}
           onClose={() => setSelectedTaskId(null)}
           onChanged={handleTaskChanged}
           onOpenTask={handleOpenTask}

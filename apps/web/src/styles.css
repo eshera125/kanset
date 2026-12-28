@@ -489,6 +489,22 @@ ul {
   color: var(--muted);
 }
 
+.onboarding-card {
+  display: grid;
+  gap: 10px;
+}
+
+.onboarding-form {
+  max-width: 420px;
+}
+
+.sidebar-create-btn {
+  flex: none;
+  padding: 4px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .compact-form {
   display: grid;
   gap: 6px;
@@ -1218,7 +1234,196 @@ tbody tr:last-child td {
 .task-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+}
+
+.task-more-wrap {
+  position: relative;
+  margin-left: auto;
+}
+
+.task-more-trigger {
+  font-size: 18px;
+  line-height: 1;
+}
+
+.task-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  min-width: 190px;
+  padding: 6px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--border);
+  background: var(--bg-card-strong);
+  box-shadow: var(--shadow);
+  display: grid;
+  gap: 4px;
+}
+
+.task-more-item {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.task-more-item.danger {
+  color: var(--danger);
+}
+
+.task-more-item.danger:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.16);
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.accordion-section {
+  gap: 8px;
+}
+
+.accordion-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-align: left;
+}
+
+.accordion-trigger:hover {
+  color: var(--accent);
+}
+
+.accordion-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.accordion-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.accordion-chevron {
+  flex: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.accordion-content {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.task-panel-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 20px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  backdrop-filter: blur(18px);
+}
+
+.task-save-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 180px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.task-save-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.task-save-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.task-save-status.status-saving {
+  color: var(--warning);
+}
+
+.task-save-status.status-saved {
+  color: var(--success);
+}
+
+.task-save-status.status-dirty {
+  color: var(--accent);
+}
+
+.task-save-status.status-error,
+.task-save-status.status-invalid {
+  color: var(--danger);
+}
+
+.task-save-error {
+  overflow-wrap: anywhere;
+}
+
+.task-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.dirty-guard-backdrop {
+  z-index: 70;
+}
+
+.dirty-guard-dialog {
+  width: min(440px, 100%);
+  display: grid;
+  gap: 12px;
+}
+
+.dirty-guard-dialog h3 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.dirty-guard-dialog p {
+  margin: 0;
 }
 
 .task-form {
@@ -2393,6 +2598,9 @@ tbody tr:last-child td {
 @media (max-width: 900px) {
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    align-content: start;
+    min-height: 100dvh;
   }
 
   .mobile-topbar {
@@ -3656,6 +3864,11 @@ textarea:focus-visible,
     padding-top: calc(18px + env(safe-area-inset-top));
     padding-right: calc(20px + env(safe-area-inset-right));
     padding-left: calc(20px + env(safe-area-inset-left));
+  }
+
+  .task-panel-footer {
+    padding-right: calc(16px + env(safe-area-inset-right));
+    padding-left: calc(16px + env(safe-area-inset-left));
   }
 
   .notification-panel-backdrop {

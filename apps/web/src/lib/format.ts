@@ -1,4 +1,19 @@
-import type { ActivityChanges, BoardGroupField, TaskSortField } from "@kanset/shared";
+import type {
+  ActivityChanges,
+  BoardGroupField,
+  TaskSortField,
+  WorkspaceKind,
+} from "@kanset/shared";
+
+export const displayWorkspaceName = (workspace: {
+  readonly kind: WorkspaceKind;
+  readonly name: string;
+}): string => {
+  if (workspace.kind === "personal" && workspace.name.trim().toLowerCase() === "personal") {
+    return "Личное";
+  }
+  return workspace.name;
+};
 
 export const formatDateTime = (iso: string): string => {
   const date = new Date(iso);
