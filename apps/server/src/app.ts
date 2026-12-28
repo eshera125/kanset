@@ -1,7 +1,9 @@
 import { Hono, type Context } from "hono";
+import { getCookie } from "hono/cookie";
 import type { DatabaseSync } from "node:sqlite";
 import { APP_NAME, APP_VERSION, type HealthResponse } from "@kanset/shared";
 import { AuthService, registerAuthRoutes } from "./auth";
+import { SESSION_COOKIE_NAME } from "./auth/http";
 import { AutomationsService, registerAutomationRoutes } from "./automations";
 import { CalendarService, registerCalendarRoutes, type CalendarFetchOptions } from "./calendar";
 import {
@@ -62,6 +64,49 @@ export interface CreateAppOptions {
 
 export const createApp = (options: CreateAppOptions = {}): Hono => {
   const app = new Hono();
+  app.use("*", async (c, next) => {
+    await next();
+    c.header("X-Content-Type-Options", "nosniff");
+    const isHtml = c.res.headers.get("content-type")?.startsWith("text/html");
+    c.header("Referrer-Policy", isHtml ? "same-origin" : "no-referrer");
+  });
+  app.use("/api/*", async (c, next) => {
+    const method = c.req.method;
+    if (["GET", "HEAD", "OPTIONS"].includes(method) || c.req.path === "/api/mcp") {
+      await next();
+      return;
+    }
+    const origin = c.req.header("origin");
+    const cookie = getCookie(c, SESSION_COOKIE_NAME);
+    const bearer = /^Bearer\s+\S+$/i.test(c.req.header("authorization") ?? "");
+    const createsSession = c.req.path === "/api/auth/login" || c.req.path === "/api/auth/register";
+    if (!cookie && bearer && !createsSession) {
+      await next();
+      return;
+    }
+    if (origin === undefined) {
+      if (["cross-site", "same-site"].includes(c.req.header("sec-fetch-site") ?? "")) {
+        return c.json({ error: "origin_not_allowed" }, 403);
+      }
+    } else {
+      try {
+        const parsed = new URL(origin);
+        const host = c.req.header("host") ?? new URL(c.req.url).host;
+        if (
+          (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+          parsed.origin !== origin ||
+          parsed.username !== "" ||
+          parsed.password !== "" ||
+          parsed.host.toLowerCase() !== host.toLowerCase()
+        ) {
+          return c.json({ error: "origin_not_allowed" }, 403);
+        }
+      } catch {
+        return c.json({ error: "origin_not_allowed" }, 403);
+      }
+    }
+    await next();
+  });
   const editionConfig =
     options.edition === undefined || (options.edition === "cloud" && options.tenantId === undefined)
       ? loadEditionConfig(process.env)

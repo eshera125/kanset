@@ -684,6 +684,27 @@ describe("encrypted remote backups", () => {
     await expect(drive.upload(path, "backup")).rejects.toThrow("retries exhausted");
     expect(uploads).toBe(5);
   });
+  it.each([307, 308])("does not follow OAuth redirect %i with credentials", async (status) => {
+    const requests: string[] = [];
+    const request: typeof fetch = async (input, init) => {
+      requests.push(String(input));
+      expect(init?.redirect).toBe("error");
+      const response = new Response(null, {
+        status,
+        headers: { location: "https://attacker.example/token" },
+      });
+      if (init?.redirect === "error") throw new TypeError("redirect blocked");
+      requests.push(response.headers.get("location")!);
+      return Response.json({ access_token: "token" });
+    };
+    const drive = new GoogleDrive(
+      { clientId: "id", clientSecret: "secret", refreshToken: "refresh" },
+      "test",
+      request,
+    );
+    await expect(drive.list()).rejects.toThrow("redirect blocked");
+    expect(requests).toEqual(["https://oauth2.googleapis.com/token"]);
+  });
   it("stops listing after 100 pages", async () => {
     let pages = 0;
     const request: typeof fetch = async (input) => {

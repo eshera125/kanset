@@ -51,6 +51,7 @@ describe("static web asset serving", () => {
     expect(root.headers.get("content-type")).toBe("text/html; charset=utf-8");
     expect(root.headers.get("cache-control")).toBe("no-cache");
     expect(root.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(root.headers.get("referrer-policy")).toBe("same-origin");
     expect(await root.text()).toContain("KanSet Shell");
 
     const asset = await app.request("/assets/app-abc.js");
@@ -76,6 +77,9 @@ describe("static web asset serving", () => {
       expect(response.status).toBe(200);
       expect(response.headers.get("cache-control")).toBe("no-cache");
       expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(response.headers.get("referrer-policy")).toBe(
+        path === "/index.html" ? "same-origin" : "no-referrer",
+      );
     }
   });
 
@@ -110,6 +114,7 @@ describe("static web asset serving", () => {
     expect(route.status).toBe(200);
     expect(route.headers.get("content-type")).toBe("text/html; charset=utf-8");
     expect(route.headers.get("cache-control")).toBe("no-cache");
+    expect(route.headers.get("referrer-policy")).toBe("same-origin");
     expect(await route.text()).toContain("KanSet Shell");
 
     const missingAsset = await app.request("/assets/missing.js");

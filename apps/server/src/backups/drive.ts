@@ -54,6 +54,7 @@ export class GoogleDrive implements BackupDrive {
     const response = await this.boundedRequest("https://oauth2.googleapis.com/token", {
       method: "POST",
       signal,
+      redirect: "error",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         client_id: this.credentials.clientId,

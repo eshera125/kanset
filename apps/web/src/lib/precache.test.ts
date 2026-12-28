@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  default as viteConfig,
   buildServiceWorkerSource,
   computePrecacheVersion,
   PRECACHE_PREFIX,
@@ -13,6 +14,15 @@ import {
 } from "../../vite.config";
 
 const tempDirs: string[] = [];
+
+describe("development API proxy", () => {
+  it("preserves the browser Host for the REST Origin guard", () => {
+    expect(viteConfig.server?.proxy?.["/api"]).toEqual({
+      target: "http://localhost:3000",
+      changeOrigin: false,
+    });
+  });
+});
 
 afterEach(() => {
   while (tempDirs.length > 0) {

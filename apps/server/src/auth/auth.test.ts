@@ -73,6 +73,25 @@ const createTeamWorkspace = (
 };
 
 describe("auth endpoints", () => {
+  it("does not revoke a session on a cross-origin logout", async () => {
+    const { app } = setup();
+    const { response, body } = await register(app);
+    expect(response.status).toBe(201);
+    const cookie = `kanset_session=${body.token}`;
+    const rejected = await app.request("/api/auth/logout", {
+      method: "POST",
+      headers: { cookie, origin: "https://evil.example" },
+    });
+    expect(rejected.status).toBe(403);
+    expect((await app.request("/api/auth/me", { headers: { cookie } })).status).toBe(200);
+    const logout = await app.request("/api/auth/logout", {
+      method: "POST",
+      headers: { cookie, origin: "http://localhost" },
+    });
+    expect(logout.status).toBe(200);
+    expect((await app.request("/api/auth/me", { headers: { cookie } })).status).toBe(401);
+  });
+
   it("registers a user with normalized email and sets a secure session cookie", async () => {
     const { app } = setup();
     const { response, body } = await register(
