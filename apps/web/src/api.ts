@@ -1,7 +1,10 @@
 import type {
   AcceptInviteResponse,
+  AddProjectMemberRequest,
   AddWorkspaceMemberRequest,
   CreateInviteResponse,
+  CreateMcpTokenRequest,
+  CreateMcpTokenResponse,
   CreateWorkspaceInviteRequest,
   ActivityEventDto,
   AuthResponse,
@@ -36,6 +39,7 @@ import type {
   CreateNoteRequest,
   CreatePlaceRequest,
   CreateProjectRequest,
+  CreateProjectRoleRequest,
   CreateSavedViewRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
@@ -45,9 +49,15 @@ import type {
   GeocodeResultDto,
   GeocodeReverseResponse,
   GeocodeSearchResponse,
+  GroupDto,
+  GroupListResponse,
   LoginRequest,
   MapsConfigDto,
   MapsConfigResponse,
+  McpSettingsDto,
+  McpSettingsResponse,
+  McpTokenDto,
+  McpTokenListResponse,
   MeResponse,
   NoteDto,
   NoteLinkDto,
@@ -75,13 +85,20 @@ import type {
   ProjectFieldSettingsRequest,
   ProjectFieldSettingsResponse,
   ProjectListResponse,
+  ProjectMemberDto,
+  ProjectMemberResponse,
+  ProjectMembersResponse,
   ProjectPermissionsDto,
   ProjectPermissionsResponse,
   ProjectResponse,
+  ProjectRoleDto,
+  ProjectRoleListResponse,
+  ProjectRoleResponse,
   ProjectWallpaperResponse,
   RegisterRequest,
   ReorderColumnsRequest,
   RevokeCalendarFeedTokenResponse,
+  RevokeMcpTokenResponse,
   SavedViewDto,
   SavedViewListResponse,
   SavedViewResponse,
@@ -103,13 +120,17 @@ import type {
   UpdateChecklistItemRequest,
   UpdateColumnRequest,
   UpdateFieldRequest,
+  UpdateMcpSettingsRequest,
   UpdateNoteRequest,
   UpdateNotificationPreferencesRequest,
   UpdatePlaceRequest,
+  UpdateProjectMemberRequest,
   UpdateProjectRequest,
+  UpdateProjectRoleRequest,
   UpdateSavedViewRequest,
   UpdateTaskRequest,
   UpdateWorkspaceMemberRoleRequest,
+  UpdateWorkspaceRequest,
   UserDto,
   WorkspaceDto,
   WorkspaceListResponse,
@@ -214,6 +235,16 @@ export const api = {
     request<WorkspaceListResponse>("/api/workspaces").then((res) => res.workspaces),
   createWorkspace: (input: CreateWorkspaceRequest): Promise<WorkspaceDto> =>
     ok<WorkspaceResponse>("/api/workspaces", input).then((res) => res.workspace),
+  updateWorkspace: (workspaceId: string, input: UpdateWorkspaceRequest): Promise<WorkspaceDto> =>
+    patch<WorkspaceResponse>(`/api/workspaces/${segment(workspaceId)}`, input).then(
+      (res) => res.workspace,
+    ),
+  deleteWorkspace: (workspaceId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/workspaces/${segment(workspaceId)}`).then(() => undefined),
+  listGroups: (workspaceId: string): Promise<GroupDto[]> =>
+    request<GroupListResponse>(`/api/workspaces/${segment(workspaceId)}/groups`).then(
+      (res) => res.groups,
+    ),
   listWorkspaceMembers: (workspaceId: string): Promise<WorkspaceMemberDto[]> =>
     request<WorkspaceMembersResponse>(`/api/workspaces/${segment(workspaceId)}/members`).then(
       (res) => res.members,
@@ -268,6 +299,62 @@ export const api = {
     ),
   updateProject: (projectId: string, input: UpdateProjectRequest): Promise<ProjectDto> =>
     patch<ProjectResponse>(`/api/projects/${segment(projectId)}`, input).then((res) => res.project),
+  archiveProject: (projectId: string): Promise<ProjectDto> =>
+    ok<ProjectResponse>(`/api/projects/${segment(projectId)}/archive`, {}).then(
+      (res) => res.project,
+    ),
+  restoreProject: (projectId: string): Promise<ProjectDto> =>
+    ok<ProjectResponse>(`/api/projects/${segment(projectId)}/restore`, {}).then(
+      (res) => res.project,
+    ),
+  listProjectMembers: (projectId: string): Promise<ProjectMemberDto[]> =>
+    request<ProjectMembersResponse>(`/api/projects/${segment(projectId)}/members`).then(
+      (res) => res.members,
+    ),
+  addProjectMember: (
+    projectId: string,
+    input: AddProjectMemberRequest,
+  ): Promise<ProjectMemberDto> =>
+    ok<ProjectMemberResponse>(`/api/projects/${segment(projectId)}/members`, input).then(
+      (res) => res.member,
+    ),
+  updateProjectMember: (
+    projectId: string,
+    memberId: string,
+    input: UpdateProjectMemberRequest,
+  ): Promise<ProjectMemberDto> =>
+    patch<ProjectMemberResponse>(
+      `/api/projects/${segment(projectId)}/members/${segment(memberId)}`,
+      input,
+    ).then((res) => res.member),
+  removeProjectMember: (projectId: string, memberId: string): Promise<void> =>
+    remove<{ ok: boolean }>(
+      `/api/projects/${segment(projectId)}/members/${segment(memberId)}`,
+    ).then(() => undefined),
+  listProjectRoles: (projectId: string): Promise<ProjectRoleDto[]> =>
+    request<ProjectRoleListResponse>(`/api/projects/${segment(projectId)}/roles`).then(
+      (res) => res.roles,
+    ),
+  createProjectRole: (
+    projectId: string,
+    input: CreateProjectRoleRequest,
+  ): Promise<ProjectRoleDto> =>
+    ok<ProjectRoleResponse>(`/api/projects/${segment(projectId)}/roles`, input).then(
+      (res) => res.role,
+    ),
+  updateProjectRole: (
+    projectId: string,
+    roleId: string,
+    input: UpdateProjectRoleRequest,
+  ): Promise<ProjectRoleDto> =>
+    patch<ProjectRoleResponse>(
+      `/api/projects/${segment(projectId)}/roles/${segment(roleId)}`,
+      input,
+    ).then((res) => res.role),
+  deleteProjectRole: (projectId: string, roleId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/projects/${segment(projectId)}/roles/${segment(roleId)}`).then(
+      () => undefined,
+    ),
   uploadProjectWallpaper: (
     projectId: string,
     file: Blob,
@@ -710,4 +797,15 @@ export const api = {
     ),
   getCalendarEvents: (query: URLSearchParams): Promise<CalendarEventsResponse> =>
     request<CalendarEventsResponse>("/api/calendar/events", { query }),
+
+  getMcpSettings: (): Promise<McpSettingsDto> =>
+    request<McpSettingsResponse>("/api/mcp/settings").then((res) => res.settings),
+  updateMcpSettings: (input: UpdateMcpSettingsRequest): Promise<McpSettingsDto> =>
+    patch<McpSettingsResponse>("/api/mcp/settings", input).then((res) => res.settings),
+  listMcpTokens: (): Promise<McpTokenDto[]> =>
+    request<McpTokenListResponse>("/api/mcp/tokens").then((res) => res.tokens),
+  createMcpToken: (input: CreateMcpTokenRequest): Promise<CreateMcpTokenResponse> =>
+    ok<CreateMcpTokenResponse>("/api/mcp/tokens", input),
+  revokeMcpToken: (tokenId: string): Promise<McpTokenDto> =>
+    remove<RevokeMcpTokenResponse>(`/api/mcp/tokens/${segment(tokenId)}`).then((res) => res.token),
 };

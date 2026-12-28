@@ -2,8 +2,11 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { api } from "./api";
 import { AuthScreen } from "./components/AuthScreen";
+import { AccountSettingsDialog } from "./components/AccountSettingsDialog";
 import { InviteAcceptScreen } from "./components/InviteAcceptScreen";
+import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
 import { WorkspaceMembersDialog } from "./components/WorkspaceMembersDialog";
+import { WorkspaceSettingsDialog } from "./components/WorkspaceSettingsDialog";
 import { inviteTokenFromLocation, inviteUrls, locationWithoutInvite } from "./lib/invites";
 import { MyTasksView } from "./components/MyTasksView";
 import { NotesPanel } from "./components/NotesPanel";
@@ -107,6 +110,10 @@ export function App() {
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [membersOpen, setMembersOpen] = useState(false);
+  const [workspaceSettingsOpen, setWorkspaceSettingsOpen] = useState(false);
+  const [workspaceSettingsFocusDelete, setWorkspaceSettingsFocusDelete] = useState(false);
+  const [sidebarProjectSettingsId, setSidebarProjectSettingsId] = useState<string | null>(null);
+  const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
   const [booting, setBooting] = useState(true);
   const [bootAttempt, setBootAttempt] = useState(0);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -662,6 +669,11 @@ export function App() {
     pendingStartupViewRef.current = null;
     setNavMode("project");
     setSidebarOpen(false);
+    setMembersOpen(false);
+    setWorkspaceSettingsOpen(false);
+    setWorkspaceSettingsFocusDelete(false);
+    setSidebarProjectSettingsId(null);
+    setAccountSettingsOpen(false);
     setNotificationsOpen(false);
     setNotificationUnreadCount(0);
     setNotificationNotice(null);
@@ -767,6 +779,45 @@ export function App() {
       return;
     }
     applySelect();
+  };
+
+  const handleWorkspaceUpdated = (updated: WorkspaceDto) => {
+    setWorkspaces((current) =>
+      current.map((workspace) => (workspace.id === updated.id ? updated : workspace)),
+    );
+  };
+
+  const handleBeforeDeleteWorkspace = async (): Promise<boolean> => {
+    if (!confirmLeaveNotes(true, "Есть несохранённые изменения. Удалить пространство?")) {
+      return false;
+    }
+    if (selectedTaskId !== null) {
+      return new Promise<boolean>((resolve) => {
+        runWithTaskGuard(
+          () => resolve(true),
+          () => resolve(false),
+        );
+      });
+    }
+    return true;
+  };
+
+  const handleWorkspaceDeleted = (workspaceId: string) => {
+    setWorkspaceSettingsOpen(false);
+    setWorkspaceSettingsFocusDelete(false);
+    setSidebarProjectSettingsId(null);
+    setMembersOpen(false);
+    setSelectedTaskId(null);
+    setNotesFocus(null);
+    notesDirtyRef.current = { dirty: false, noteId: null, draftVersion: 0 };
+    pendingProjectRef.current = null;
+    pendingStartupViewRef.current = null;
+    removeStored(`${SELECTED_PROJECT_KEY}.${workspaceId}`);
+    if (selectedWorkspaceId === workspaceId) {
+      setSelectedProjectId(null);
+      setNavMode("project");
+    }
+    void loadWorkspaces();
   };
 
   const handleProjectUpdated = (
@@ -1333,12 +1384,26 @@ export function App() {
           setSidebarOpen(false);
           setMembersOpen(true);
         }}
+        onOpenWorkspaceSettings={() => {
+          setSidebarOpen(false);
+          setWorkspaceSettingsFocusDelete(false);
+          setWorkspaceSettingsOpen(true);
+        }}
+        onOpenWorkspaceDelete={() => {
+          setSidebarOpen(false);
+          setWorkspaceSettingsFocusDelete(true);
+          setWorkspaceSettingsOpen(true);
+        }}
         projects={projects}
         projectsLoading={projectsLoading}
         projectsError={projectsError}
         selectedProjectId={selectedProjectId}
         onSelectProject={handleSelectProject}
         onCreateProject={handleCreateProject}
+        onOpenProjectSettings={(projectId) => {
+          setSidebarOpen(false);
+          setSidebarProjectSettingsId(projectId);
+        }}
         navMode={navMode}
         syncStatus={syncStatus}
         onSelectMyTasks={handleSelectMyTasks}
@@ -1348,6 +1413,10 @@ export function App() {
         notificationUnreadCount={notificationUnreadCount}
         notificationsOpen={notificationsOpen}
         onToggleNotifications={() => setNotificationsOpen((current) => !current)}
+        onOpenAccountSettings={() => {
+          setSidebarOpen(false);
+          setAccountSettingsOpen(true);
+        }}
         onLogout={() => {
           void handleLogout();
         }}
@@ -1368,6 +1437,53 @@ export function App() {
           userId={user.id}
           onClose={() => setMembersOpen(false)}
           onMembershipChange={() => void loadWorkspaces()}
+        />
+      ) : null}
+      {workspaceSettingsOpen && selectedWorkspace ? (
+        <WorkspaceSettingsDialog
+          key={selectedWorkspace.id}
+          workspace={selectedWorkspace}
+          initialFocusDelete={workspaceSettingsFocusDelete}
+          onClose={() => {
+            setWorkspaceSettingsOpen(false);
+            setWorkspaceSettingsFocusDelete(false);
+          }}
+          onUpdated={handleWorkspaceUpdated}
+          onOpenMembers={() => setMembersOpen(true)}
+          onBeforeDelete={handleBeforeDeleteWorkspace}
+          onDeleted={handleWorkspaceDeleted}
+        />
+      ) : null}
+      {sidebarProjectSettingsId && selectedWorkspace
+        ? (() => {
+            const targetProject = projects.find((item) => item.id === sidebarProjectSettingsId);
+            if (!targetProject) {
+              return null;
+            }
+            return (
+              <ProjectSettingsDialog
+                key={targetProject.id}
+                project={targetProject}
+                workspace={selectedWorkspace}
+                onClose={() => setSidebarProjectSettingsId(null)}
+                onProjectUpdated={(updated) => handleProjectUpdated(updated)}
+              />
+            );
+          })()
+        : null}
+      {accountSettingsOpen ? (
+        <AccountSettingsDialog
+          user={user}
+          themePreference={themePreference}
+          onThemeChange={handleThemeChange}
+          hideWallpaper={hideWallpaper}
+          onToggleHideWallpaper={handleToggleHideWallpaper}
+          installAffordance={pwa.installAffordance}
+          onInstall={handleInstallApp}
+          onLogout={() => {
+            void handleLogout();
+          }}
+          onClose={() => setAccountSettingsOpen(false)}
         />
       ) : null}
       <main className="app-main">
