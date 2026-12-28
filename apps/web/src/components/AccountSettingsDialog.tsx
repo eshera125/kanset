@@ -33,8 +33,6 @@ interface AccountSettingsDialogProps {
   user: UserDto;
   themePreference: ThemePreference;
   onThemeChange: (preference: ThemePreference) => void;
-  hideWallpaper: boolean;
-  onToggleHideWallpaper: (hidden: boolean) => void;
   installAffordance: InstallAffordance;
   onInstall: () => void;
   onLogout: () => void;
@@ -45,8 +43,6 @@ export function AccountSettingsDialog({
   user,
   themePreference,
   onThemeChange,
-  hideWallpaper,
-  onToggleHideWallpaper,
   installAffordance,
   onInstall,
   onLogout,
@@ -321,18 +317,7 @@ export function AccountSettingsDialog({
                 </p>
               </section>
 
-              <section className="settings-section-block">
-                <h3>Оформление</h3>
-                <ThemeSwitcher value={themePreference} onChange={onThemeChange} />
-                <label className="checkbox">
-                  <input
-                    type="checkbox"
-                    checked={hideWallpaper}
-                    onChange={(event) => onToggleHideWallpaper(event.target.checked)}
-                  />
-                  <span>Скрыть обои</span>
-                </label>
-              </section>
+              <ThemeSwitcher value={themePreference} onChange={onThemeChange} />
 
               <section className="settings-section-block">
                 <h3>Уведомления</h3>

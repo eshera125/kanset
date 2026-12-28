@@ -1,10 +1,23 @@
 import type { InviteRole, ValidationResult } from "./auth";
 import type { WorkspaceKind, WorkspaceRole } from "./index";
+import {
+  PROJECT_BACKGROUND_MAX_LENGTH,
+  PROJECT_BACKGROUND_NONE,
+  PROJECT_WALLPAPER_MIME_TYPES,
+  PROJECT_WALLPAPER_PRESET_IDS,
+  type ProjectWallpaperMimeType,
+} from "./projects";
 
 export const WORKSPACE_NAME_MAX_LENGTH = 100;
 export const WORKSPACE_COLOR_MAX_LENGTH = 32;
 export const WORKSPACE_ICON_MAX_LENGTH = 100;
 export const GROUP_NAME_MAX_LENGTH = 100;
+export const WORKSPACE_BACKGROUND_MAX_LENGTH = PROJECT_BACKGROUND_MAX_LENGTH;
+export const WORKSPACE_BACKGROUND_NONE = PROJECT_BACKGROUND_NONE;
+export const WORKSPACE_WALLPAPER_UPLOAD_PREFIX = "upload:workspace:";
+export const WORKSPACE_WALLPAPER_MIME_TYPES = PROJECT_WALLPAPER_MIME_TYPES;
+export const WORKSPACE_WALLPAPER_MAX_SIZE_BYTES = 5 * 1024 * 1024;
+export type WorkspaceWallpaperMimeType = ProjectWallpaperMimeType;
 
 export const WORKSPACE_ROLES = ["owner", "admin", "member"] as const;
 
@@ -14,6 +27,7 @@ export interface WorkspaceDto {
   color: string | null;
   icon: string | null;
   kind: WorkspaceKind;
+  background: string | null;
   ownerId: string;
   createdAt: string;
   role: WorkspaceRole;
@@ -37,6 +51,20 @@ export interface UpdateWorkspaceRequest {
   name?: string;
   color?: string | null;
   icon?: string | null;
+  background?: string | null;
+}
+
+export interface WorkspaceWallpaperDto {
+  url: string;
+  mime: WorkspaceWallpaperMimeType;
+  size: number;
+  checksum: string;
+  updatedAt: string;
+}
+
+export interface WorkspaceWallpaperResponse {
+  workspace: WorkspaceDto;
+  wallpaper: WorkspaceWallpaperDto;
 }
 
 export interface WorkspaceMemberDto {
@@ -178,6 +206,69 @@ export function validateWorkspaceIcon(icon: unknown): ValidationResult<string | 
   }
   if (value.length > WORKSPACE_ICON_MAX_LENGTH) {
     return { ok: false, error: "workspace_icon_too_long" };
+  }
+  return { ok: true, value };
+}
+
+const WORKSPACE_WALLPAPER_UPLOAD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+export const makeWorkspaceWallpaperMarker = (workspaceId: string): string =>
+  `${WORKSPACE_WALLPAPER_UPLOAD_PREFIX}${workspaceId}`;
+
+export const parseWorkspaceWallpaperUploadMarker = (value: unknown): string | null => {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!trimmed.startsWith(WORKSPACE_WALLPAPER_UPLOAD_PREFIX)) {
+    return null;
+  }
+  const workspaceId = trimmed.slice(WORKSPACE_WALLPAPER_UPLOAD_PREFIX.length);
+  return WORKSPACE_WALLPAPER_UPLOAD_ID_PATTERN.test(workspaceId) ? workspaceId : null;
+};
+
+export const workspaceWallpaperUrl = (workspaceId: string, version?: string | null): string => {
+  const base = `/api/workspaces/${encodeURIComponent(workspaceId)}/wallpaper`;
+  return version ? `${base}?v=${encodeURIComponent(version)}` : base;
+};
+
+export interface ValidateWorkspaceBackgroundOptions {
+  readonly allowUploadMarker?: boolean;
+  readonly workspaceId?: string;
+}
+
+export function validateWorkspaceBackground(
+  background: unknown,
+  options: ValidateWorkspaceBackgroundOptions = {},
+): ValidationResult<string | null> {
+  if (background === undefined || background === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof background !== "string") {
+    return { ok: false, error: "workspace_background_invalid" };
+  }
+  const value = background.trim();
+  if (value.length === 0 || value === WORKSPACE_BACKGROUND_NONE) {
+    return { ok: true, value: null };
+  }
+  if (value.length > WORKSPACE_BACKGROUND_MAX_LENGTH) {
+    return { ok: false, error: "workspace_background_too_long" };
+  }
+  if (value.startsWith(WORKSPACE_WALLPAPER_UPLOAD_PREFIX)) {
+    if (options.allowUploadMarker === false) {
+      return { ok: false, error: "workspace_background_invalid" };
+    }
+    const workspaceId = parseWorkspaceWallpaperUploadMarker(value);
+    if (workspaceId === null) {
+      return { ok: false, error: "workspace_background_invalid" };
+    }
+    if (options.workspaceId !== undefined && workspaceId !== options.workspaceId) {
+      return { ok: false, error: "workspace_background_invalid" };
+    }
+    return { ok: true, value };
+  }
+  if (!(PROJECT_WALLPAPER_PRESET_IDS as readonly string[]).includes(value)) {
+    return { ok: false, error: "workspace_background_invalid" };
   }
   return { ok: true, value };
 }

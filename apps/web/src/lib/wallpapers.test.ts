@@ -4,29 +4,17 @@ import {
   formatWallpaperSize,
   normalizeWallpaperId,
   projectWallpaperUrl,
-  readWallpaperHidden,
   resolveActiveUploadWallpaperUrl,
+  resolveEffectiveWallpaper,
   resolveWallpaperSelection,
   validateWallpaperFile,
   WALLPAPERS,
   wallpaperBackground,
-  WALLPAPER_HIDDEN_STORAGE_KEY,
   wallpaperUploadBackground,
   wallpaperUploadProjectId,
-  writeWallpaperHidden,
-  type WallpaperStorage,
+  wallpaperUploadWorkspaceId,
+  workspaceWallpaperUrl,
 } from "./wallpapers";
-
-const makeStorage = (initial: Record<string, string> = {}) => {
-  const values = new Map(Object.entries(initial));
-  const storage: WallpaperStorage = {
-    getItem: (key) => values.get(key) ?? null,
-    setItem: (key, value) => {
-      values.set(key, value);
-    },
-  };
-  return { storage, values };
-};
 
 describe("wallpaper helpers", () => {
   it("exposes built-in gallery presets with unique ids", () => {
@@ -61,33 +49,6 @@ describe("wallpaper helpers", () => {
     expect(wallpaperBackground("missing", "light")).toBeUndefined();
   });
 
-  it("persists local hide-wallpaper toggle", () => {
-    const { storage, values } = makeStorage();
-    expect(readWallpaperHidden(storage)).toBe(false);
-    writeWallpaperHidden(true, storage);
-    expect(values.get(WALLPAPER_HIDDEN_STORAGE_KEY)).toBe("1");
-    expect(readWallpaperHidden(storage)).toBe(true);
-    writeWallpaperHidden(false, storage);
-    expect(readWallpaperHidden(storage)).toBe(false);
-    expect(
-      readWallpaperHidden(makeStorage({ [WALLPAPER_HIDDEN_STORAGE_KEY]: "true" }).storage),
-    ).toBe(true);
-    expect(readWallpaperHidden(null)).toBe(false);
-  });
-
-  it("tolerates unavailable storage", () => {
-    const broken: WallpaperStorage = {
-      getItem: () => {
-        throw new Error("denied");
-      },
-      setItem: () => {
-        throw new Error("denied");
-      },
-    };
-    expect(readWallpaperHidden(broken)).toBe(false);
-    expect(() => writeWallpaperHidden(true, broken)).not.toThrow();
-  });
-
   it("resolves preset, upload and invalid wallpaper selections", () => {
     const preset = WALLPAPERS[0]!;
     expect(resolveWallpaperSelection(preset.id)).toEqual({ kind: "preset", preset });
@@ -95,11 +56,19 @@ describe("wallpaper helpers", () => {
       kind: "upload",
       projectId: "project-1",
     });
+    expect(resolveWallpaperSelection("upload:workspace:ws-1")).toEqual({
+      kind: "workspace-upload",
+      workspaceId: "ws-1",
+    });
+    expect(resolveWallpaperSelection("none")).toEqual({ kind: "none" });
     expect(resolveWallpaperSelection("upload:../evil")).toEqual({ kind: "none" });
     expect(resolveWallpaperSelection(null)).toEqual({ kind: "none" });
     expect(resolveWallpaperSelection("unknown")).toEqual({ kind: "none" });
     expect(wallpaperUploadProjectId(" upload:project-1 ")).toBe("project-1");
     expect(wallpaperUploadProjectId("aurora")).toBeNull();
+    expect(wallpaperUploadProjectId("upload:workspace:ws-1")).toBeNull();
+    expect(wallpaperUploadWorkspaceId(" upload:workspace:ws-1 ")).toBe("ws-1");
+    expect(wallpaperUploadWorkspaceId("aurora")).toBeNull();
     expect(wallpaperBackground("upload:project-1", "dark")).toBeUndefined();
   });
 
@@ -108,56 +77,104 @@ describe("wallpaper helpers", () => {
     expect(projectWallpaperUrl("p1", null)).toBe("/api/projects/p1/wallpaper");
     expect(projectWallpaperUrl("p1", "abc")).toBe("/api/projects/p1/wallpaper?v=abc");
     expect(projectWallpaperUrl("p1", "def")).not.toBe(projectWallpaperUrl("p1", "abc"));
-    const dark = wallpaperUploadBackground("/api/projects/p1/wallpaper?v=abc", "dark");
-    expect(dark).toContain("linear-gradient");
-    expect(dark).toContain('url("/api/projects/p1/wallpaper?v=abc")');
-    const light = wallpaperUploadBackground("/api/projects/p1/wallpaper", "light");
-    expect(light).toContain("rgba(248, 250, 252, 0.38)");
-    expect(light).not.toBe(dark);
+    expect(workspaceWallpaperUrl("w 1")).toBe("/api/workspaces/w%201/wallpaper");
+    expect(workspaceWallpaperUrl("w1", "abc")).toBe("/api/workspaces/w1/wallpaper?v=abc");
+    expect(wallpaperUploadBackground("/api/projects/p1/wallpaper?v=abc")).toBe(
+      'url("/api/projects/p1/wallpaper?v=abc")',
+    );
+    expect(wallpaperUploadBackground('/wallpaper?name="test"')).toBe(
+      'url("/wallpaper?name=%22test%22")',
+    );
   });
 
-  it("resolves active upload wallpaper URL with checksum and respects hideWallpaper", () => {
+  it("resolves effective project or workspace wallpaper with explicit none", () => {
+    expect(resolveEffectiveWallpaper("sunset", "ocean")).toEqual({
+      background: "sunset",
+      origin: "project",
+    });
+    expect(resolveEffectiveWallpaper(null, "ocean")).toEqual({
+      background: "ocean",
+      origin: "workspace",
+    });
+    expect(resolveEffectiveWallpaper("none", "ocean")).toEqual({
+      background: null,
+      origin: "none",
+    });
+    expect(resolveEffectiveWallpaper(null, null)).toEqual({ background: null, origin: "none" });
+    expect(resolveEffectiveWallpaper(null, "none")).toEqual({
+      background: null,
+      origin: "none",
+    });
+  });
+
+  it("resolves active upload wallpaper URL for project and workspace scopes", () => {
     expect(
       resolveActiveUploadWallpaperUrl({
         projectId: "p1",
-        background: "upload:p1",
-        checksum: "sha256-1",
+        projectBackground: "upload:p1",
+        projectChecksum: "sha256-1",
       }),
     ).toBe("/api/projects/p1/wallpaper?v=sha256-1");
     expect(
       resolveActiveUploadWallpaperUrl({
         projectId: "p1",
-        background: "upload:p1",
-        checksum: null,
+        projectBackground: "upload:p1",
       }),
     ).toBe("/api/projects/p1/wallpaper");
     expect(
       resolveActiveUploadWallpaperUrl({
         projectId: "p1",
-        background: "upload:p1",
-        checksum: "sha256-1",
-        hideWallpaper: true,
+        projectBackground: "upload:p2",
+        projectChecksum: "sha256-1",
       }),
     ).toBeNull();
     expect(
       resolveActiveUploadWallpaperUrl({
         projectId: "p1",
-        background: "upload:p2",
-        checksum: "sha256-1",
-      }),
-    ).toBeNull();
-    expect(
-      resolveActiveUploadWallpaperUrl({
-        projectId: "p1",
-        background: "aurora",
-        checksum: "sha256-1",
+        projectBackground: "aurora",
+        projectChecksum: "sha256-1",
       }),
     ).toBeNull();
     expect(
       resolveActiveUploadWallpaperUrl({
         projectId: null,
-        background: "upload:p1",
-        checksum: "sha256-1",
+        projectBackground: "upload:p1",
+      }),
+    ).toBeNull();
+    expect(
+      resolveActiveUploadWallpaperUrl({
+        projectId: "p1",
+        workspaceId: "w1",
+        projectBackground: null,
+        workspaceBackground: "upload:workspace:w1",
+        workspaceChecksum: "ws-sha",
+      }),
+    ).toBe("/api/workspaces/w1/wallpaper?v=ws-sha");
+    expect(
+      resolveActiveUploadWallpaperUrl({
+        projectId: "p1",
+        workspaceId: "w1",
+        projectBackground: "none",
+        workspaceBackground: "upload:workspace:w1",
+        workspaceChecksum: "ws-sha",
+      }),
+    ).toBeNull();
+    expect(
+      resolveActiveUploadWallpaperUrl({
+        projectId: "p1",
+        workspaceId: "w1",
+        projectBackground: "aurora",
+        workspaceBackground: "upload:workspace:w1",
+        workspaceChecksum: "ws-sha",
+      }),
+    ).toBeNull();
+    expect(
+      resolveActiveUploadWallpaperUrl({
+        projectId: "p1",
+        workspaceId: "w2",
+        projectBackground: null,
+        workspaceBackground: "upload:workspace:w1",
+        workspaceChecksum: "ws-sha",
       }),
     ).toBeNull();
   });

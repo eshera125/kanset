@@ -590,6 +590,7 @@ ul {
 .sidebar-footer {
   margin-top: auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -2505,8 +2506,8 @@ tbody tr:last-child td {
 }
 
 .theme-switcher {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  display: inline-flex;
+  width: fit-content;
   gap: 4px;
   padding: 3px;
   border-radius: 10px;
@@ -2520,7 +2521,8 @@ tbody tr:last-child td {
   padding: 6px 6px;
   border-radius: 8px;
   color: var(--text-soft);
-  font-size: 12px;
+  min-width: 30px;
+  font-size: 16px;
   font-weight: 600;
 }
 
@@ -2542,6 +2544,33 @@ tbody tr:last-child td {
   background: var(--bg-elevated);
   backdrop-filter: blur(16px);
   box-shadow: var(--shadow);
+}
+
+.wallpaper-scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wallpaper-scope-option {
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.1);
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.wallpaper-scope-option.active {
+  border-color: var(--accent);
+  background: rgba(96, 165, 250, 0.18);
+  color: var(--text);
+}
+
+.wallpaper-scope-option:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .wallpaper-panel-head {
@@ -5186,7 +5215,6 @@ summary:focus-visible,
   .sidebar.collapsed .section-head,
   .sidebar.collapsed .sidebar-workspaces,
   .sidebar.collapsed .sidebar-section:not(.sidebar-projects):not(nav),
-  .sidebar.collapsed .sidebar-footer,
   .sidebar.collapsed .item-title,
   .sidebar.collapsed .item-prefix,
   .sidebar.collapsed .badge,
@@ -5198,6 +5226,18 @@ summary:focus-visible,
   .sidebar.collapsed .sidebar-section,
   .sidebar.collapsed .item-list {
     width: 100%;
+  }
+
+  .sidebar.collapsed .sidebar-footer {
+    justify-content: center;
+  }
+
+  .sidebar.collapsed .sidebar-footer > :not(.theme-switcher) {
+    display: none;
+  }
+
+  .sidebar.collapsed .theme-switcher {
+    flex-direction: column;
   }
 
   .sidebar.collapsed .sidebar-item-row {

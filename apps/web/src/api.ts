@@ -141,8 +141,9 @@ import type {
   WorkspaceMemberResponse,
   WorkspaceMembersResponse,
   WorkspaceResponse,
+  WorkspaceWallpaperResponse,
 } from "@kanset/shared";
-import { projectWallpaperUrl } from "@kanset/shared";
+import { projectWallpaperUrl, workspaceWallpaperUrl } from "@kanset/shared";
 import { ApiError } from "./lib/errors";
 
 interface RequestOptions {
@@ -246,6 +247,22 @@ export const api = {
     ),
   deleteWorkspace: (workspaceId: string): Promise<void> =>
     remove<{ ok: boolean }>(`/api/workspaces/${segment(workspaceId)}`).then(() => undefined),
+  uploadWorkspaceWallpaper: (
+    workspaceId: string,
+    file: Blob,
+    mime?: string,
+  ): Promise<WorkspaceWallpaperResponse> =>
+    uploadBinary<WorkspaceWallpaperResponse>(
+      `/api/workspaces/${segment(workspaceId)}/wallpaper`,
+      file,
+      mime ?? (file.type || "application/octet-stream"),
+    ),
+  deleteWorkspaceWallpaper: (workspaceId: string): Promise<WorkspaceDto> =>
+    remove<{ workspace: WorkspaceDto }>(`/api/workspaces/${segment(workspaceId)}/wallpaper`).then(
+      (res) => res.workspace,
+    ),
+  workspaceWallpaperUrl: (workspaceId: string, version?: string | null): string =>
+    workspaceWallpaperUrl(workspaceId, version),
   listGroups: (workspaceId: string): Promise<GroupDto[]> =>
     request<GroupListResponse>(`/api/workspaces/${segment(workspaceId)}/groups`).then(
       (res) => res.groups,

@@ -54,7 +54,11 @@ import {
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
 import type { ResolvedTheme } from "../lib/theme";
-import { validateWallpaperFile } from "../lib/wallpapers";
+import {
+  validateWallpaperFile,
+  wallpaperUploadWorkspaceId,
+  type WallpaperScope,
+} from "../lib/wallpapers";
 import { AutomationDialog } from "./AutomationDialog";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
@@ -132,12 +136,17 @@ interface ProjectWorkspaceProps {
   onActionHandled: () => void;
   theme?: ResolvedTheme;
   wallpaperChecksum?: string | null;
+  workspaceWallpaperChecksum?: string | null;
   onOpenTask: (taskId: string) => void;
   onOpenProject?: (projectId: string, options?: { readonly discardConfirmed?: boolean }) => void;
   onNotesDirtyChange?: (dirty: boolean, noteId?: string | null, draftVersion?: number) => void;
   onColumnsChanged?: () => void;
   onProjectUpdated?: (
     project: ProjectDto,
+    options?: { readonly wallpaperChecksum?: string | null },
+  ) => void;
+  onWorkspaceUpdated?: (
+    workspace: WorkspaceDto,
     options?: { readonly wallpaperChecksum?: string | null },
   ) => void;
 }
@@ -154,11 +163,13 @@ export function ProjectWorkspace({
   onActionHandled,
   theme = "dark",
   wallpaperChecksum = null,
+  workspaceWallpaperChecksum = null,
   onOpenTask,
   onOpenProject,
   onNotesDirtyChange,
   onColumnsChanged,
   onProjectUpdated,
+  onWorkspaceUpdated,
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
   const defaultGroupField = defaultBoardGroupField(project.boardSettings.defaultGroupField);
@@ -220,6 +231,11 @@ export function ProjectWorkspace({
   const [wallpaperUploading, setWallpaperUploading] = useState(false);
   const [wallpaperError, setWallpaperError] = useState<string | null>(null);
   const [wallpaperMeta, setWallpaperMeta] = useState<{
+    readonly mime: string;
+    readonly size: number;
+    readonly checksum: string;
+  } | null>(null);
+  const [workspaceWallpaperMeta, setWorkspaceWallpaperMeta] = useState<{
     readonly mime: string;
     readonly size: number;
     readonly checksum: string;
@@ -790,19 +806,58 @@ export function ProjectWorkspace({
     [fieldSettings, boardGroupBy],
   );
   const currentWallpaperId = project.background ?? null;
+  const canManageWorkspaceWallpaper =
+    workspace.kind === "team" && (workspace.role === "owner" || workspace.role === "admin");
 
-  const handleSelectWallpaper = async (background: string | null) => {
+  const handleSelectWallpaper = async (background: string | null, scope: WallpaperScope) => {
+    if (scope === "workspace") {
+      if (!canManageWorkspaceWallpaper) {
+        return;
+      }
+      const currentWorkspaceBackground = workspace.background ?? null;
+      if (background !== null && currentWorkspaceBackground === background) {
+        setWallpaperOpen(false);
+        return;
+      }
+      if (background === null && currentWorkspaceBackground === null) {
+        setWallpaperOpen(false);
+        return;
+      }
+      setWallpaperSaving(true);
+      setWallpaperError(null);
+      try {
+        if (
+          background === null &&
+          wallpaperUploadWorkspaceId(currentWorkspaceBackground) !== null
+        ) {
+          const updated = await api.deleteWorkspaceWallpaper(workspace.id);
+          setWorkspaceWallpaperMeta(null);
+          onWorkspaceUpdated?.(updated, { wallpaperChecksum: null });
+        } else {
+          const updated = await api.updateWorkspace(workspace.id, { background });
+          setWorkspaceWallpaperMeta(null);
+          onWorkspaceUpdated?.(updated, { wallpaperChecksum: null });
+        }
+        setWallpaperOpen(false);
+      } catch (caught) {
+        setWallpaperError(errorMessage(caught));
+      } finally {
+        setWallpaperSaving(false);
+      }
+      return;
+    }
     if (!canManageProjectBoard) {
       return;
     }
-    if (currentWallpaperId === background) {
+    const nextBackground = background ?? "none";
+    if (currentWallpaperId === nextBackground) {
       setWallpaperOpen(false);
       return;
     }
     setWallpaperSaving(true);
     setWallpaperError(null);
     try {
-      const updated = await api.updateProject(project.id, { background });
+      const updated = await api.updateProject(project.id, { background: nextBackground });
       setWallpaperMeta(null);
       onProjectUpdated?.(updated, { wallpaperChecksum: null });
       setWallpaperOpen(false);
@@ -813,8 +868,9 @@ export function ProjectWorkspace({
     }
   };
 
-  const handleUploadWallpaper = async (file: File) => {
-    if (!canManageProjectBoard) {
+  const handleUploadWallpaper = async (file: File, scope: WallpaperScope) => {
+    const allowed = scope === "workspace" ? canManageWorkspaceWallpaper : canManageProjectBoard;
+    if (!allowed) {
       return;
     }
     const validation = validateWallpaperFile(file);
@@ -825,13 +881,25 @@ export function ProjectWorkspace({
     setWallpaperUploading(true);
     setWallpaperError(null);
     try {
-      const response = await api.uploadProjectWallpaper(project.id, file, validation.mime);
-      setWallpaperMeta({
-        mime: response.wallpaper.mime,
-        size: response.wallpaper.size,
-        checksum: response.wallpaper.checksum,
-      });
-      onProjectUpdated?.(response.project, { wallpaperChecksum: response.wallpaper.checksum });
+      if (scope === "workspace") {
+        const response = await api.uploadWorkspaceWallpaper(workspace.id, file, validation.mime);
+        setWorkspaceWallpaperMeta({
+          mime: response.wallpaper.mime,
+          size: response.wallpaper.size,
+          checksum: response.wallpaper.checksum,
+        });
+        onWorkspaceUpdated?.(response.workspace, {
+          wallpaperChecksum: response.wallpaper.checksum,
+        });
+      } else {
+        const response = await api.uploadProjectWallpaper(project.id, file, validation.mime);
+        setWallpaperMeta({
+          mime: response.wallpaper.mime,
+          size: response.wallpaper.size,
+          checksum: response.wallpaper.checksum,
+        });
+        onProjectUpdated?.(response.project, { wallpaperChecksum: response.wallpaper.checksum });
+      }
     } catch (caught) {
       setWallpaperError(errorMessage(caught));
     } finally {
@@ -839,16 +907,23 @@ export function ProjectWorkspace({
     }
   };
 
-  const handleDeleteWallpaper = async () => {
-    if (!canManageProjectBoard) {
+  const handleDeleteWallpaper = async (scope: WallpaperScope) => {
+    const allowed = scope === "workspace" ? canManageWorkspaceWallpaper : canManageProjectBoard;
+    if (!allowed) {
       return;
     }
     setWallpaperSaving(true);
     setWallpaperError(null);
     try {
-      const updated = await api.deleteProjectWallpaper(project.id);
-      setWallpaperMeta(null);
-      onProjectUpdated?.(updated, { wallpaperChecksum: null });
+      if (scope === "workspace") {
+        const updated = await api.deleteWorkspaceWallpaper(workspace.id);
+        setWorkspaceWallpaperMeta(null);
+        onWorkspaceUpdated?.(updated, { wallpaperChecksum: null });
+      } else {
+        const updated = await api.deleteProjectWallpaper(project.id);
+        setWallpaperMeta(null);
+        onProjectUpdated?.(updated, { wallpaperChecksum: null });
+      }
     } catch (caught) {
       setWallpaperError(errorMessage(caught));
     } finally {
@@ -1201,16 +1276,23 @@ export function ProjectWorkspace({
       {wallpaperOpen ? (
         <WallpaperPanel
           currentId={currentWallpaperId}
+          workspaceCurrentId={workspace.background ?? null}
           theme={theme}
           canEdit={canManageProjectBoard}
+          canEditWorkspace={canManageWorkspaceWallpaper}
           saving={wallpaperSaving}
           uploading={wallpaperUploading}
           error={wallpaperError}
           projectId={project.id}
+          workspaceId={workspace.id}
           wallpaperVersion={wallpaperMeta?.checksum ?? wallpaperChecksum ?? null}
+          workspaceWallpaperVersion={
+            workspaceWallpaperMeta?.checksum ?? workspaceWallpaperChecksum ?? null
+          }
           uploadedMeta={wallpaperMeta}
-          onSelect={(id) => {
-            void handleSelectWallpaper(id);
+          workspaceUploadedMeta={workspaceWallpaperMeta}
+          onSelect={(id, scope) => {
+            void handleSelectWallpaper(id, scope);
           }}
           onUpload={handleUploadWallpaper}
           onDeleteUpload={handleDeleteWallpaper}

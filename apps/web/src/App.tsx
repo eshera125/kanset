@@ -70,11 +70,10 @@ import {
   type ThemePreference,
 } from "./lib/theme";
 import {
-  readWallpaperHidden,
   resolveActiveUploadWallpaperUrl,
+  resolveEffectiveWallpaper,
   wallpaperBackground,
   wallpaperUploadBackground,
-  writeWallpaperHidden,
 } from "./lib/wallpapers";
 import { SyncClient, type SyncStatus } from "./sync/client";
 import { projectDocumentName } from "./sync/documents";
@@ -169,9 +168,11 @@ export function App() {
     readThemePreference(),
   );
   const [systemDark, setSystemDark] = useState<boolean>(() => systemPrefersDark());
-  const [hideWallpaper, setHideWallpaper] = useState<boolean>(() => readWallpaperHidden());
   const [failedWallpaperUrl, setFailedWallpaperUrl] = useState<string | null>(null);
   const [wallpaperChecksums, setWallpaperChecksums] = useState<Record<string, string>>({});
+  const [workspaceWallpaperChecksums, setWorkspaceWallpaperChecksums] = useState<
+    Record<string, string>
+  >({});
   const resolvedTheme = resolveTheme(themePreference, systemDark);
   const authTokenRef = useRef<string | null>(null);
   const syncClientRef = useRef<SyncClient | null>(null);
@@ -399,11 +400,6 @@ export function App() {
     writeThemePreference(preference);
   };
 
-  const handleToggleHideWallpaper = (hidden: boolean) => {
-    setHideWallpaper(hidden);
-    writeWallpaperHidden(hidden);
-  };
-
   const loadWorkspaces = useCallback(async (preferredId?: string) => {
     setWorkspacesLoading(true);
     setWorkspaceError(null);
@@ -595,15 +591,23 @@ export function App() {
     }
     document.title = title;
   }, [user, inviteToken, navMode, selectedWorkspace?.kind, selectedProject?.name]);
+  const effectiveWallpaper = resolveEffectiveWallpaper(
+    navMode === "project" ? selectedProject?.background : null,
+    selectedWorkspace?.background ?? null,
+  );
   const uploadWallpaperUrl = resolveActiveUploadWallpaperUrl({
-    projectId: selectedProject?.id,
-    background: selectedProject?.background,
-    checksum: selectedProject ? (wallpaperChecksums[selectedProject.id] ?? null) : null,
-    hideWallpaper: hideWallpaper || navMode !== "project",
+    projectId: navMode === "project" ? selectedProject?.id : null,
+    workspaceId: selectedWorkspace?.id ?? null,
+    projectBackground: selectedProject?.background,
+    workspaceBackground: selectedWorkspace?.background,
+    projectChecksum: selectedProject ? (wallpaperChecksums[selectedProject.id] ?? null) : null,
+    workspaceChecksum: selectedWorkspace
+      ? (workspaceWallpaperChecksums[selectedWorkspace.id] ?? null)
+      : null,
   });
 
   useEffect(() => {
-    if (!uploadWallpaperUrl || hideWallpaper) {
+    if (!uploadWallpaperUrl) {
       return;
     }
     let cancelled = false;
@@ -624,18 +628,18 @@ export function App() {
       image.onload = null;
       image.onerror = null;
     };
-  }, [uploadWallpaperUrl, hideWallpaper]);
+  }, [uploadWallpaperUrl]);
 
   const presetWallpaperImage =
     navMode === "project" && selectedProject
-      ? wallpaperBackground(selectedProject.background, resolvedTheme)
+      ? wallpaperBackground(effectiveWallpaper.background, resolvedTheme)
       : undefined;
   const uploadBackground =
     uploadWallpaperUrl && failedWallpaperUrl !== uploadWallpaperUrl
-      ? wallpaperUploadBackground(uploadWallpaperUrl, resolvedTheme)
+      ? wallpaperUploadBackground(uploadWallpaperUrl)
       : undefined;
   const wallpaperImage =
-    navMode === "project" && selectedProject && !hideWallpaper
+    navMode === "project" && selectedProject
       ? (presetWallpaperImage ?? uploadBackground)
       : undefined;
   const teamWorkspaces = workspaces.filter((item) => item.kind === "team");
@@ -726,6 +730,7 @@ export function App() {
     setSelectedProjectId(null);
     setFailedWallpaperUrl(null);
     setWallpaperChecksums({});
+    setWorkspaceWallpaperChecksums({});
     setSelectedTaskId(null);
     setNotesFocus(null);
     notesDirtyRef.current = { dirty: false, noteId: null, draftVersion: 0 };
@@ -853,10 +858,26 @@ export function App() {
     applySelect();
   };
 
-  const handleWorkspaceUpdated = (updated: WorkspaceDto) => {
+  const handleWorkspaceUpdated = (
+    updated: WorkspaceDto,
+    options?: { readonly wallpaperChecksum?: string | null },
+  ) => {
     setWorkspaces((current) =>
       current.map((workspace) => (workspace.id === updated.id ? updated : workspace)),
     );
+    if (options && "wallpaperChecksum" in options) {
+      setWorkspaceWallpaperChecksums((current) => {
+        if (options.wallpaperChecksum) {
+          return { ...current, [updated.id]: options.wallpaperChecksum };
+        }
+        if (!(updated.id in current)) {
+          return current;
+        }
+        const next = { ...current };
+        delete next[updated.id];
+        return next;
+      });
+    }
   };
 
   const handleBeforeDeleteWorkspace = async (): Promise<boolean> => {
@@ -1467,6 +1488,7 @@ export function App() {
         refreshToken={refreshToken}
         theme={resolvedTheme}
         wallpaperChecksum={wallpaperChecksums[selectedProject.id] ?? null}
+        workspaceWallpaperChecksum={workspaceWallpaperChecksums[selectedWorkspace.id] ?? null}
         onOpenTask={handleOpenTask}
         action={actionForProject(projectAction, selectedWorkspace.id, selectedProject.id)}
         onActionHandled={() => setProjectAction(null)}
@@ -1474,6 +1496,7 @@ export function App() {
         onNotesDirtyChange={handleNotesDirtyChange}
         onColumnsChanged={handleColumnsChanged}
         onProjectUpdated={handleProjectUpdated}
+        onWorkspaceUpdated={handleWorkspaceUpdated}
       />
     );
   };
@@ -1606,8 +1629,6 @@ export function App() {
         }}
         themePreference={themePreference}
         onThemeChange={handleThemeChange}
-        hideWallpaper={hideWallpaper}
-        onToggleHideWallpaper={handleToggleHideWallpaper}
         installAffordance={pwa.installAffordance}
         onInstall={handleInstallApp}
       />
@@ -1640,8 +1661,6 @@ export function App() {
           user={user}
           themePreference={themePreference}
           onThemeChange={handleThemeChange}
-          hideWallpaper={hideWallpaper}
-          onToggleHideWallpaper={handleToggleHideWallpaper}
           installAffordance={pwa.installAffordance}
           onInstall={handleInstallApp}
           onLogout={() => {

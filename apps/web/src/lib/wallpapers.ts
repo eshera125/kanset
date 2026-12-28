@@ -1,13 +1,18 @@
 import {
   parseProjectWallpaperUploadMarker,
+  parseWorkspaceWallpaperUploadMarker,
+  PROJECT_BACKGROUND_NONE,
   PROJECT_WALLPAPER_MAX_SIZE_BYTES,
   PROJECT_WALLPAPER_MIME_TYPES,
   projectWallpaperUrl,
+  workspaceWallpaperUrl,
   type ProjectWallpaperMimeType,
 } from "@kanset/shared";
 import type { ResolvedTheme } from "./theme";
 
-export { projectWallpaperUrl };
+export { projectWallpaperUrl, workspaceWallpaperUrl };
+
+export type WallpaperScope = "project" | "workspace";
 
 export interface WallpaperPreset {
   readonly id: string;
@@ -15,8 +20,6 @@ export interface WallpaperPreset {
   readonly dark: string;
   readonly light: string;
 }
-
-export const WALLPAPER_HIDDEN_STORAGE_KEY = "kanset.hideWallpaper";
 
 export const WALLPAPERS: readonly WallpaperPreset[] = [
   {
@@ -87,12 +90,17 @@ export const wallpaperBackground = (
 export type WallpaperSelection =
   | { readonly kind: "none" }
   | { readonly kind: "preset"; readonly preset: WallpaperPreset }
-  | { readonly kind: "upload"; readonly projectId: string };
+  | { readonly kind: "upload"; readonly projectId: string }
+  | { readonly kind: "workspace-upload"; readonly workspaceId: string };
 
 export const resolveWallpaperSelection = (value: string | null | undefined): WallpaperSelection => {
   const preset = findWallpaper(value);
   if (preset) {
     return { kind: "preset", preset };
+  }
+  const workspaceId = parseWorkspaceWallpaperUploadMarker(value);
+  if (workspaceId) {
+    return { kind: "workspace-upload", workspaceId };
   }
   const projectId = parseProjectWallpaperUploadMarker(value);
   if (projectId) {
@@ -104,33 +112,83 @@ export const resolveWallpaperSelection = (value: string | null | undefined): Wal
 export const wallpaperUploadProjectId = (value: string | null | undefined): string | null =>
   parseProjectWallpaperUploadMarker(value);
 
+export const wallpaperUploadWorkspaceId = (value: string | null | undefined): string | null =>
+  parseWorkspaceWallpaperUploadMarker(value);
+
+export type WallpaperOrigin = "none" | "project" | "workspace";
+
+export interface EffectiveWallpaper {
+  readonly background: string | null;
+  readonly origin: WallpaperOrigin;
+}
+
+const normalizedBackground = (value: string | null | undefined): string | null => {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+};
+
+export const resolveEffectiveWallpaper = (
+  projectBackground: string | null | undefined,
+  workspaceBackground: string | null | undefined,
+): EffectiveWallpaper => {
+  const project = normalizedBackground(projectBackground);
+  if (project === PROJECT_BACKGROUND_NONE) {
+    return { background: null, origin: "none" };
+  }
+  if (project !== null) {
+    return { background: project, origin: "project" };
+  }
+  const workspace = normalizedBackground(workspaceBackground);
+  if (workspace === null || workspace === PROJECT_BACKGROUND_NONE) {
+    return { background: null, origin: "none" };
+  }
+  return { background: workspace, origin: "workspace" };
+};
+
 export interface ResolveActiveUploadWallpaperUrlInput {
   readonly projectId: string | null | undefined;
-  readonly background: string | null | undefined;
-  readonly checksum?: string | null;
-  readonly hideWallpaper?: boolean;
+  readonly workspaceId?: string | null | undefined;
+  readonly projectBackground?: string | null | undefined;
+  readonly workspaceBackground?: string | null | undefined;
+  readonly projectChecksum?: string | null;
+  readonly workspaceChecksum?: string | null;
 }
 
 export const resolveActiveUploadWallpaperUrl = ({
   projectId,
-  background,
-  checksum,
-  hideWallpaper = false,
+  workspaceId,
+  projectBackground,
+  workspaceBackground,
+  projectChecksum,
+  workspaceChecksum,
 }: ResolveActiveUploadWallpaperUrlInput): string | null => {
-  if (hideWallpaper || !projectId) {
+  if (!projectId) {
     return null;
   }
-  const selection = resolveWallpaperSelection(background);
-  if (selection.kind !== "upload" || selection.projectId !== projectId) {
-    return null;
+  const effective = resolveEffectiveWallpaper(projectBackground, workspaceBackground);
+  if (effective.origin === "project" && effective.background !== null) {
+    const selection = resolveWallpaperSelection(effective.background);
+    if (selection.kind !== "upload" || selection.projectId !== projectId) {
+      return null;
+    }
+    return projectWallpaperUrl(selection.projectId, projectChecksum ?? null);
   }
-  return projectWallpaperUrl(selection.projectId, checksum ?? null);
+  if (effective.origin === "workspace" && effective.background !== null && workspaceId) {
+    const selection = resolveWallpaperSelection(effective.background);
+    if (selection.kind !== "workspace-upload" || selection.workspaceId !== workspaceId) {
+      return null;
+    }
+    return workspaceWallpaperUrl(selection.workspaceId, workspaceChecksum ?? null);
+  }
+  return null;
 };
 
-export const wallpaperUploadBackground = (url: string, theme: ResolvedTheme = "dark"): string => {
-  const overlay = theme === "light" ? "rgba(248, 250, 252, 0.38)" : "rgba(15, 23, 42, 0.46)";
+export const wallpaperUploadBackground = (url: string): string => {
   const safeUrl = url.replace(/"/g, "%22");
-  return `linear-gradient(${overlay}, ${overlay}), url("${safeUrl}")`;
+  return `url("${safeUrl}")`;
 };
 
 const WALLPAPER_EXTENSION_MIMES: Record<string, ProjectWallpaperMimeType> = {
@@ -202,45 +260,4 @@ export const formatWallpaperSize = (bytes: number): string => {
     return `${rounded} КБ`;
   }
   return `${(kilobytes / 1024).toFixed(1).replace(".", ",")} МБ`;
-};
-
-export interface WallpaperStorage {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-}
-
-const getBrowserStorage = (): WallpaperStorage | null => {
-  if (typeof window === "undefined") {
-    return null;
-  }
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-};
-
-export const readWallpaperHidden = (storage?: WallpaperStorage | null): boolean => {
-  const target = storage ?? getBrowserStorage();
-  if (!target) {
-    return false;
-  }
-  try {
-    const stored = target.getItem(WALLPAPER_HIDDEN_STORAGE_KEY);
-    return stored === "1" || stored === "true";
-  } catch {
-    return false;
-  }
-};
-
-export const writeWallpaperHidden = (hidden: boolean, storage?: WallpaperStorage | null): void => {
-  const target = storage ?? getBrowserStorage();
-  if (!target) {
-    return;
-  }
-  try {
-    target.setItem(WALLPAPER_HIDDEN_STORAGE_KEY, hidden ? "1" : "0");
-  } catch {
-    // storage may be unavailable
-  }
 };

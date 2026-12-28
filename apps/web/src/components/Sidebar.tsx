@@ -59,8 +59,6 @@ interface SidebarProps {
   onToggleCollapsed?: () => void;
   themePreference: ThemePreference;
   onThemeChange: (preference: ThemePreference) => void;
-  hideWallpaper: boolean;
-  onToggleHideWallpaper: (hidden: boolean) => void;
   installAffordance: InstallAffordance;
   onInstall: () => void;
 }
@@ -104,8 +102,6 @@ export function Sidebar({
   onToggleCollapsed,
   themePreference,
   onThemeChange,
-  hideWallpaper,
-  onToggleHideWallpaper,
   installAffordance,
   onInstall,
 }: SidebarProps) {
@@ -502,21 +498,6 @@ export function Sidebar({
         </div>
       </section>
 
-      <section className="sidebar-section">
-        <div className="section-head">
-          <h2>Оформление</h2>
-        </div>
-        <ThemeSwitcher value={themePreference} onChange={onThemeChange} />
-        <label className="checkbox">
-          <input
-            type="checkbox"
-            checked={hideWallpaper}
-            onChange={(event) => onToggleHideWallpaper(event.target.checked)}
-          />
-          <span>Скрыть обои</span>
-        </label>
-      </section>
-
       {installAffordance ? (
         <section className="sidebar-section pwa-install-section">
           <div className="section-head">
@@ -547,6 +528,7 @@ export function Sidebar({
       ) : null}
 
       <footer className="sidebar-footer">
+        <ThemeSwitcher value={themePreference} onChange={onThemeChange} />
         {onOpenAccountSettings ? (
           <button
             type="button"

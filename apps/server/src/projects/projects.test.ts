@@ -2423,6 +2423,22 @@ describe("project wallpapers", () => {
     expect(existsSync(join(wallpapersDir, workspaceKey))).toBe(false);
   });
 
+  it("accepts an explicit none background to opt out of workspace wallpaper", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const team = await createTeam(app, owner.token);
+    const project = await createProject(app, owner.token, team.id, {
+      name: "OptOut",
+      prefix: "OPT",
+    });
+    const patch = await app.request(
+      `/api/projects/${project.id}`,
+      methodRequest("PATCH", owner.token, { background: "none" }),
+    );
+    expect(patch.status).toBe(200);
+    expect(((await patch.json()) as { project: ProjectDto }).project.background).toBe("none");
+  });
+
   it("rejects path traversal keys in ProjectWallpaperStore", () => {
     const root = mkdtempSync(join(tmpdir(), "kanset-wallpaper-store-"));
     try {

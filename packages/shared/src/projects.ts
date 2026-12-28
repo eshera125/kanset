@@ -7,6 +7,7 @@ export const PROJECT_ICON_MAX_LENGTH = 100;
 export const PROJECT_PREFIX_MAX_LENGTH = 10;
 export const PROJECT_DESCRIPTION_MAX_LENGTH = 2000;
 export const PROJECT_BACKGROUND_MAX_LENGTH = 500;
+export const PROJECT_BACKGROUND_NONE = "none";
 export const PROJECT_WALLPAPER_PRESET_IDS = [
   "aurora",
   "sunset",
@@ -360,6 +361,9 @@ export function validateProjectBackground(
   }
   if (value.length > PROJECT_BACKGROUND_MAX_LENGTH) {
     return { ok: false, error: "project_background_too_long" };
+  }
+  if (value === PROJECT_BACKGROUND_NONE) {
+    return { ok: true, value };
   }
   if (value.startsWith(PROJECT_WALLPAPER_UPLOAD_PREFIX)) {
     if (options.allowUploadMarker === false) {
