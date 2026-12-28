@@ -1,0 +1,36 @@
+# Self-hosted single-tenant deployment: one KanSet server process per SQLite
+# database and persistent volume (D46). Put the service behind a TLS proxy.
+services:
+  kanset:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kanset:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PORT: "3000"
+      KANSET_DATABASE_PATH: /var/lib/kanset/kanset.db
+      KANSET_ATTACHMENTS_DIR: /var/lib/kanset/attachments
+      KANSET_WALLPAPERS_DIR: /var/lib/kanset/wallpapers
+      KANSET_WEB_DIST_DIR: /app/apps/web/dist
+    ports:
+      - "${KANSET_HOST_PORT:-3000}:3000"
+    volumes:
+      - kanset-data:/var/lib/kanset
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - "-e"
+        - "fetch('http://127.0.0.1:3000/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  kanset-data:

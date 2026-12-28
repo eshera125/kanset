@@ -27,6 +27,9 @@ const app = createApp({
   notifications: notificationsService,
   syncAccessRevoker: registry,
   wallpapersDir: config.wallpapersDir,
+  webDistDir: config.webDistDir,
+  edition: config.edition,
+  tenantId: config.tenantId,
   mcpConfig: config.mcp,
   onTaskPlaceChanged: (documentName) => gateway.refreshTaskPlace(documentName),
 });
@@ -108,3 +111,44 @@ server.on("close", () => {
 server.on("upgrade", (request, socket, head) => {
   gateway.handleUpgrade(request, socket, head);
 });
+
+let shuttingDown = false;
+const shutdown = async (): Promise<void> => {
+  if (shuttingDown) {
+    return;
+  }
+  shuttingDown = true;
+  clearInterval(automationSweepTimer);
+  clearInterval(notificationSweepTimer);
+  if (backupTimer) {
+    clearInterval(backupTimer);
+  }
+  const serverClosed = new Promise<void>((resolve) => {
+    if (!server.listening) {
+      resolve();
+      return;
+    }
+    server.close(() => resolve());
+    server.closeIdleConnections?.();
+  });
+  try {
+    await gateway.destroy();
+    await serverClosed;
+  } catch (error) {
+    console.error("graceful shutdown failed", error instanceof Error ? error.message : error);
+  } finally {
+    try {
+      db.close();
+    } catch (error) {
+      console.error("database close failed", error instanceof Error ? error.message : error);
+    }
+    process.off("SIGTERM", handleSignal);
+    process.off("SIGINT", handleSignal);
+  }
+};
+
+function handleSignal(): void {
+  void shutdown();
+}
+process.on("SIGTERM", handleSignal);
+process.on("SIGINT", handleSignal);
