@@ -1,4 +1,11 @@
 import type {
+  AcceptInviteResponse,
+  AddProjectMemberRequest,
+  AddWorkspaceMemberRequest,
+  CreateInviteResponse,
+  CreateMcpTokenRequest,
+  CreateMcpTokenResponse,
+  CreateWorkspaceInviteRequest,
   ActivityEventDto,
   AuthResponse,
   AutomationRunListResponse,
@@ -32,6 +39,7 @@ import type {
   CreateNoteRequest,
   CreatePlaceRequest,
   CreateProjectRequest,
+  CreateProjectRoleRequest,
   CreateSavedViewRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
@@ -41,9 +49,15 @@ import type {
   GeocodeResultDto,
   GeocodeReverseResponse,
   GeocodeSearchResponse,
+  GroupDto,
+  GroupListResponse,
   LoginRequest,
   MapsConfigDto,
   MapsConfigResponse,
+  McpSettingsDto,
+  McpSettingsResponse,
+  McpTokenDto,
+  McpTokenListResponse,
   MeResponse,
   NoteDto,
   NoteLinkDto,
@@ -71,13 +85,20 @@ import type {
   ProjectFieldSettingsRequest,
   ProjectFieldSettingsResponse,
   ProjectListResponse,
+  ProjectMemberDto,
+  ProjectMemberResponse,
+  ProjectMembersResponse,
   ProjectPermissionsDto,
   ProjectPermissionsResponse,
   ProjectResponse,
+  ProjectRoleDto,
+  ProjectRoleListResponse,
+  ProjectRoleResponse,
   ProjectWallpaperResponse,
   RegisterRequest,
   ReorderColumnsRequest,
   RevokeCalendarFeedTokenResponse,
+  RevokeMcpTokenResponse,
   SavedViewDto,
   SavedViewListResponse,
   SavedViewResponse,
@@ -99,16 +120,25 @@ import type {
   UpdateChecklistItemRequest,
   UpdateColumnRequest,
   UpdateFieldRequest,
+  UpdateMcpSettingsRequest,
   UpdateNoteRequest,
   UpdateNotificationPreferencesRequest,
   UpdatePlaceRequest,
+  UpdateProjectMemberRequest,
   UpdateProjectRequest,
+  UpdateProjectRoleRequest,
   UpdateSavedViewRequest,
   UpdateTaskRequest,
+  UpdateWorkspaceMemberRoleRequest,
+  UpdateWorkspaceRequest,
   UserDto,
   WorkspaceDto,
   WorkspaceListResponse,
+  WorkspaceInviteDto,
+  WorkspaceInviteResponse,
+  WorkspaceInvitesResponse,
   WorkspaceMemberDto,
+  WorkspaceMemberResponse,
   WorkspaceMembersResponse,
   WorkspaceResponse,
 } from "@kanset/shared";
@@ -119,6 +149,7 @@ interface RequestOptions {
   readonly method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
   readonly body?: unknown;
   readonly query?: URLSearchParams;
+  readonly signal?: AbortSignal;
 }
 
 const parseResponse = async <T>(response: Response): Promise<T> => {
@@ -151,6 +182,7 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
     method: options.method ?? "GET",
     credentials: "include",
     headers,
+    ...(options.signal ? { signal: options.signal } : {}),
   };
   if (options.body !== undefined) {
     headers["content-type"] = "application/json";
@@ -159,7 +191,10 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
   let response: Response;
   try {
     response = await fetch(url, init);
-  } catch {
+  } catch (caught) {
+    if (options.signal?.aborted) {
+      throw caught;
+    }
     throw new ApiError(0, "network_error");
   }
   return parseResponse<T>(response);
@@ -205,25 +240,130 @@ export const api = {
     request<WorkspaceListResponse>("/api/workspaces").then((res) => res.workspaces),
   createWorkspace: (input: CreateWorkspaceRequest): Promise<WorkspaceDto> =>
     ok<WorkspaceResponse>("/api/workspaces", input).then((res) => res.workspace),
+  updateWorkspace: (workspaceId: string, input: UpdateWorkspaceRequest): Promise<WorkspaceDto> =>
+    patch<WorkspaceResponse>(`/api/workspaces/${segment(workspaceId)}`, input).then(
+      (res) => res.workspace,
+    ),
+  deleteWorkspace: (workspaceId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/workspaces/${segment(workspaceId)}`).then(() => undefined),
+  listGroups: (workspaceId: string): Promise<GroupDto[]> =>
+    request<GroupListResponse>(`/api/workspaces/${segment(workspaceId)}/groups`).then(
+      (res) => res.groups,
+    ),
   listWorkspaceMembers: (workspaceId: string): Promise<WorkspaceMemberDto[]> =>
     request<WorkspaceMembersResponse>(`/api/workspaces/${segment(workspaceId)}/members`).then(
       (res) => res.members,
     ),
+  addWorkspaceMember: (
+    workspaceId: string,
+    input: AddWorkspaceMemberRequest,
+  ): Promise<WorkspaceMemberDto> =>
+    ok<WorkspaceMemberResponse>(`/api/workspaces/${segment(workspaceId)}/members`, input).then(
+      (res) => res.member,
+    ),
+  updateWorkspaceMember: (
+    workspaceId: string,
+    userId: string,
+    input: UpdateWorkspaceMemberRoleRequest,
+  ): Promise<WorkspaceMemberDto> =>
+    patch<WorkspaceMemberResponse>(
+      `/api/workspaces/${segment(workspaceId)}/members/${segment(userId)}`,
+      input,
+    ).then((res) => res.member),
+  removeWorkspaceMember: (workspaceId: string, userId: string): Promise<void> =>
+    remove<{ ok: boolean }>(
+      `/api/workspaces/${segment(workspaceId)}/members/${segment(userId)}`,
+    ).then(() => undefined),
+  listWorkspaceInvites: (workspaceId: string): Promise<WorkspaceInviteDto[]> =>
+    request<WorkspaceInvitesResponse>(`/api/workspaces/${segment(workspaceId)}/invites`).then(
+      (res) => res.invites,
+    ),
+  createWorkspaceInvite: (
+    workspaceId: string,
+    input: CreateWorkspaceInviteRequest,
+  ): Promise<CreateInviteResponse> =>
+    ok<CreateInviteResponse>(`/api/workspaces/${segment(workspaceId)}/invites`, input),
+  revokeWorkspaceInvite: (workspaceId: string, inviteId: string): Promise<WorkspaceInviteDto> =>
+    remove<WorkspaceInviteResponse>(
+      `/api/workspaces/${segment(workspaceId)}/invites/${segment(inviteId)}`,
+    ).then((res) => res.invite),
+  acceptInvite: (token: string): Promise<AcceptInviteResponse> =>
+    ok<AcceptInviteResponse>("/api/invites/accept", { token }),
   listTags: (workspaceId: string): Promise<TagDto[]> =>
     request<TagListResponse>(`/api/workspaces/${segment(workspaceId)}/tags`).then(
       (res) => res.tags,
     ),
 
-  listProjects: (workspaceId: string): Promise<ProjectDto[]> =>
-    request<ProjectListResponse>(`/api/workspaces/${segment(workspaceId)}/projects`).then(
-      (res) => res.projects,
-    ),
+  listProjects: (
+    workspaceId: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ProjectDto[]> =>
+    request<ProjectListResponse>(
+      `/api/workspaces/${segment(workspaceId)}/projects`,
+      options?.signal ? { signal: options.signal } : {},
+    ).then((res) => res.projects),
   createProject: (workspaceId: string, input: CreateProjectRequest): Promise<ProjectDto> =>
     ok<ProjectResponse>(`/api/workspaces/${segment(workspaceId)}/projects`, input).then(
       (res) => res.project,
     ),
   updateProject: (projectId: string, input: UpdateProjectRequest): Promise<ProjectDto> =>
     patch<ProjectResponse>(`/api/projects/${segment(projectId)}`, input).then((res) => res.project),
+  archiveProject: (projectId: string): Promise<ProjectDto> =>
+    ok<ProjectResponse>(`/api/projects/${segment(projectId)}/archive`, {}).then(
+      (res) => res.project,
+    ),
+  restoreProject: (projectId: string): Promise<ProjectDto> =>
+    ok<ProjectResponse>(`/api/projects/${segment(projectId)}/restore`, {}).then(
+      (res) => res.project,
+    ),
+  listProjectMembers: (projectId: string): Promise<ProjectMemberDto[]> =>
+    request<ProjectMembersResponse>(`/api/projects/${segment(projectId)}/members`).then(
+      (res) => res.members,
+    ),
+  addProjectMember: (
+    projectId: string,
+    input: AddProjectMemberRequest,
+  ): Promise<ProjectMemberDto> =>
+    ok<ProjectMemberResponse>(`/api/projects/${segment(projectId)}/members`, input).then(
+      (res) => res.member,
+    ),
+  updateProjectMember: (
+    projectId: string,
+    memberId: string,
+    input: UpdateProjectMemberRequest,
+  ): Promise<ProjectMemberDto> =>
+    patch<ProjectMemberResponse>(
+      `/api/projects/${segment(projectId)}/members/${segment(memberId)}`,
+      input,
+    ).then((res) => res.member),
+  removeProjectMember: (projectId: string, memberId: string): Promise<void> =>
+    remove<{ ok: boolean }>(
+      `/api/projects/${segment(projectId)}/members/${segment(memberId)}`,
+    ).then(() => undefined),
+  listProjectRoles: (projectId: string): Promise<ProjectRoleDto[]> =>
+    request<ProjectRoleListResponse>(`/api/projects/${segment(projectId)}/roles`).then(
+      (res) => res.roles,
+    ),
+  createProjectRole: (
+    projectId: string,
+    input: CreateProjectRoleRequest,
+  ): Promise<ProjectRoleDto> =>
+    ok<ProjectRoleResponse>(`/api/projects/${segment(projectId)}/roles`, input).then(
+      (res) => res.role,
+    ),
+  updateProjectRole: (
+    projectId: string,
+    roleId: string,
+    input: UpdateProjectRoleRequest,
+  ): Promise<ProjectRoleDto> =>
+    patch<ProjectRoleResponse>(
+      `/api/projects/${segment(projectId)}/roles/${segment(roleId)}`,
+      input,
+    ).then((res) => res.role),
+  deleteProjectRole: (projectId: string, roleId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/projects/${segment(projectId)}/roles/${segment(roleId)}`).then(
+      () => undefined,
+    ),
   uploadProjectWallpaper: (
     projectId: string,
     file: Blob,
@@ -288,6 +428,15 @@ export const api = {
       (res) => res.task,
     ),
 
+  listWorkspaceTasks: (
+    workspaceId: string,
+    query: URLSearchParams,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<TaskListResponse> =>
+    request<TaskListResponse>(`/api/workspaces/${segment(workspaceId)}/tasks`, {
+      query,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    }),
   listTasks: (projectId: string, query: URLSearchParams): Promise<TaskListResponse> =>
     request<TaskListResponse>(`/api/projects/${segment(projectId)}/tasks`, { query }),
   getTask: (taskId: string): Promise<TaskDto> =>
@@ -524,11 +673,15 @@ export const api = {
       query,
     }),
 
-  listWorkspaceNotes: (workspaceId: string, query?: URLSearchParams): Promise<NoteListResponse> =>
-    request<NoteListResponse>(
-      `/api/workspaces/${segment(workspaceId)}/notes`,
-      query && query.toString().length > 0 ? { query } : {},
-    ),
+  listWorkspaceNotes: (
+    workspaceId: string,
+    query?: URLSearchParams,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<NoteListResponse> =>
+    request<NoteListResponse>(`/api/workspaces/${segment(workspaceId)}/notes`, {
+      ...(query && query.toString().length > 0 ? { query } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    }),
   createWorkspaceNote: (workspaceId: string, input: CreateNoteRequest): Promise<NoteDto> =>
     ok<NoteResponse>(`/api/workspaces/${segment(workspaceId)}/notes`, input).then(
       (res) => res.note,
@@ -666,4 +819,15 @@ export const api = {
     ),
   getCalendarEvents: (query: URLSearchParams): Promise<CalendarEventsResponse> =>
     request<CalendarEventsResponse>("/api/calendar/events", { query }),
+
+  getMcpSettings: (): Promise<McpSettingsDto> =>
+    request<McpSettingsResponse>("/api/mcp/settings").then((res) => res.settings),
+  updateMcpSettings: (input: UpdateMcpSettingsRequest): Promise<McpSettingsDto> =>
+    patch<McpSettingsResponse>("/api/mcp/settings", input).then((res) => res.settings),
+  listMcpTokens: (): Promise<McpTokenDto[]> =>
+    request<McpTokenListResponse>("/api/mcp/tokens").then((res) => res.tokens),
+  createMcpToken: (input: CreateMcpTokenRequest): Promise<CreateMcpTokenResponse> =>
+    ok<CreateMcpTokenResponse>("/api/mcp/tokens", input),
+  revokeMcpToken: (tokenId: string): Promise<McpTokenDto> =>
+    remove<RevokeMcpTokenResponse>(`/api/mcp/tokens/${segment(tokenId)}`).then((res) => res.token),
 };

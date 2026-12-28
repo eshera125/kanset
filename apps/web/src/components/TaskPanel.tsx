@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import {
   PLACE_ADDRESS_MAX_LENGTH,
   TASK_PRIORITIES,
@@ -2712,65 +2713,68 @@ export function TaskPanel({
           </footer>
         ) : null}
       </aside>
-      {dirtyGuardOpen ? (
-        <div
-          className="modal-backdrop dirty-guard-backdrop"
-          role="presentation"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) {
-              handleDirtyGuardCancel();
-            }
-          }}
-        >
-          <div
-            ref={dirtyDialogRef}
-            className="modal dirty-guard-dialog"
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby="task-dirty-guard-title"
-            aria-describedby="task-dirty-guard-desc"
-          >
-            <h3 id="task-dirty-guard-title">Есть несохранённые изменения</h3>
-            <p id="task-dirty-guard-desc" className="muted">
-              {saveError
-                ? `Не удалось сохранить задачу: ${saveError}`
-                : dirtyFieldErrorMessage
-                  ? `Не удалось сохранить поле: ${dirtyFieldErrorMessage}`
-                  : "Изменения задачи ещё не сохранены. Сохранить их перед закрытием?"}
-            </p>
-            <div className="button-row end">
-              <button
-                type="button"
-                className="ghost"
-                disabled={dirtyGuardBusy}
-                onClick={handleDirtyGuardCancel}
+      {dirtyGuardOpen && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              className="modal-backdrop dirty-guard-backdrop"
+              role="presentation"
+              onMouseDown={(event) => {
+                if (event.target === event.currentTarget) {
+                  handleDirtyGuardCancel();
+                }
+              }}
+            >
+              <div
+                ref={dirtyDialogRef}
+                className="modal dirty-guard-dialog"
+                role="alertdialog"
+                aria-modal="true"
+                aria-labelledby="task-dirty-guard-title"
+                aria-describedby="task-dirty-guard-desc"
               >
-                Отмена
-              </button>
-              <button
-                type="button"
-                className="danger"
-                disabled={dirtyGuardBusy}
-                onClick={handleDirtyGuardDiscard}
-              >
-                Не сохранять
-              </button>
-              <button
-                type="button"
-                className="primary dirty-guard-save"
-                disabled={dirtyGuardBusy}
-                onClick={handleDirtyGuardSave}
-              >
-                {dirtyGuardBusy
-                  ? "Сохранение…"
-                  : saveStatus === "error" || dirtyFieldErrorMessage
-                    ? "Повторить"
-                    : "Сохранить"}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+                <h3 id="task-dirty-guard-title">Есть несохранённые изменения</h3>
+                <p id="task-dirty-guard-desc" className="muted">
+                  {saveError
+                    ? `Не удалось сохранить задачу: ${saveError}`
+                    : dirtyFieldErrorMessage
+                      ? `Не удалось сохранить поле: ${dirtyFieldErrorMessage}`
+                      : "Изменения задачи ещё не сохранены. Сохранить их перед закрытием?"}
+                </p>
+                <div className="button-row end">
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={dirtyGuardBusy}
+                    onClick={handleDirtyGuardCancel}
+                  >
+                    Отмена
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    disabled={dirtyGuardBusy}
+                    onClick={handleDirtyGuardDiscard}
+                  >
+                    Не сохранять
+                  </button>
+                  <button
+                    type="button"
+                    className="primary dirty-guard-save"
+                    disabled={dirtyGuardBusy}
+                    onClick={handleDirtyGuardSave}
+                  >
+                    {dirtyGuardBusy
+                      ? "Сохранение…"
+                      : saveStatus === "error" || dirtyFieldErrorMessage
+                        ? "Повторить"
+                        : "Сохранить"}
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

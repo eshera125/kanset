@@ -69,6 +69,7 @@ import { DetailsMenu } from "./DetailsMenu";
 import { FieldSettingsPanel } from "./FieldSettingsPanel";
 import { NewTaskModal } from "./NewTaskModal";
 import { NotesPanel } from "./NotesPanel";
+import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import { SavedViewDialog, type SavedViewDialogData } from "./SavedViewDialog";
 import { TableView } from "./TableView";
 import { TaskFilterBar } from "./TaskFilterBar";
@@ -144,6 +145,7 @@ export function ProjectWorkspace({
   const [fieldsVersion, setFieldsVersion] = useState(0);
   const [fieldsOpen, setFieldsOpen] = useState(false);
   const [automationOpen, setAutomationOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [boardGroupBy, setBoardGroupBy] = useState<BoardGroupingField>(defaultGroupField);
   const [boardFilters, setBoardFilters] = useState<ViewFiltersDto>(defaultFilters);
   const [boardSort, setBoardSort] = useState<ViewSortDto[]>(defaultSort);
@@ -1500,12 +1502,29 @@ export function ProjectWorkspace({
           <p className="breadcrumb">
             {workspace.name} / {project.prefix}
           </p>
-          <h1 className="project-title">{project.name}</h1>
+          <h1 className="project-title">
+            {project.name}
+            {project.archivedAt ? (
+              <>
+                {" "}
+                <span className="chip archived">В архиве</span>
+              </>
+            ) : null}
+          </h1>
         </div>
         <div className="topbar-actions">
           <DetailsMenu className="project-actions-menu">
             <summary aria-label="Настройки проекта">⋯</summary>
             <div className="project-actions-list">
+              <button
+                type="button"
+                className="ghost"
+                aria-expanded={settingsOpen}
+                aria-controls="project-settings-dialog"
+                onClick={() => setSettingsOpen(true)}
+              >
+                Настройки проекта
+              </button>
               <button
                 type="button"
                 className="ghost"
@@ -1666,6 +1685,16 @@ export function ProjectWorkspace({
           canManageWorkspaceFields={canManageWorkspaceFieldsRole}
           onClose={() => setFieldsOpen(false)}
           onFieldsChanged={handleFieldsChanged}
+        />
+      ) : null}
+      {settingsOpen ? (
+        <ProjectSettingsDialog
+          key={project.id}
+          project={project}
+          workspace={workspace}
+          permissions={permissions}
+          onClose={() => setSettingsOpen(false)}
+          onProjectUpdated={(updated) => onProjectUpdated?.(updated)}
         />
       ) : null}
       {automationOpen && permissions ? (

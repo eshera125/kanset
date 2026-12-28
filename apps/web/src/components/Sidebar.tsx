@@ -3,8 +3,10 @@ import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { errorMessage } from "../lib/errors";
 import { displayWorkspaceName } from "../lib/format";
 import type { InstallAffordance } from "../lib/pwa";
+import { canDeleteWorkspace } from "../lib/settings";
 import type { ThemePreference } from "../lib/theme";
 import type { SyncStatus } from "../sync/client";
+import { DetailsMenu } from "./DetailsMenu";
 import { NotificationBell } from "./NotificationCenter";
 import { ThemeSwitcher } from "./ThemeSwitcher";
 
@@ -24,12 +26,16 @@ interface SidebarProps {
   selectedWorkspaceId: string | null;
   onSelectWorkspace: (workspaceId: string) => void;
   onCreateWorkspace: (name: string) => Promise<void>;
+  onManageMembers: () => void;
+  onOpenWorkspaceSettings?: () => void;
+  onOpenWorkspaceDelete?: () => void;
   projects: ProjectDto[];
   projectsLoading: boolean;
   projectsError: string | null;
   selectedProjectId: string | null;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
+  onOpenProjectSettings?: (projectId: string) => void;
   navMode: "project" | "my-tasks" | "notes" | "places" | "calendar";
   onSelectMyTasks: () => void;
   onSelectNotes: () => void;
@@ -38,6 +44,9 @@ interface SidebarProps {
   notificationUnreadCount: number;
   notificationsOpen: boolean;
   onToggleNotifications: () => void;
+  searchOpen?: boolean;
+  onOpenSearch?: () => void;
+  onOpenAccountSettings?: () => void;
   onLogout: () => void;
   open?: boolean;
   onClose?: () => void;
@@ -59,12 +68,16 @@ export function Sidebar({
   selectedWorkspaceId,
   onSelectWorkspace,
   onCreateWorkspace,
+  onManageMembers,
+  onOpenWorkspaceSettings,
+  onOpenWorkspaceDelete,
   projects,
   projectsLoading,
   projectsError,
   selectedProjectId,
   onSelectProject,
   onCreateProject,
+  onOpenProjectSettings,
   navMode,
   onSelectMyTasks,
   onSelectNotes,
@@ -73,6 +86,9 @@ export function Sidebar({
   notificationUnreadCount,
   notificationsOpen,
   onToggleNotifications,
+  searchOpen = false,
+  onOpenSearch,
+  onOpenAccountSettings,
   onLogout,
   open = false,
   onClose,
@@ -171,6 +187,35 @@ export function Sidebar({
         <span className="sync-dot" aria-hidden="true" />
         {SYNC_STATUS_LABELS[syncStatus]}
       </div>
+      {onOpenSearch ? (
+        <button
+          type="button"
+          className="ghost sidebar-search-trigger"
+          aria-label="Открыть поиск"
+          aria-haspopup="dialog"
+          aria-expanded={searchOpen}
+          aria-controls={searchOpen ? "global-search-dialog" : undefined}
+          onClick={onOpenSearch}
+        >
+          <svg
+            className="search-trigger-icon"
+            viewBox="0 0 24 24"
+            width="16"
+            height="16"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <path
+              d="M11 4a7 7 0 1 0 4.47 12.39l4.07 4.07a1 1 0 0 0 1.41-1.41l-4.07-4.07A7 7 0 0 0 11 4Zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z"
+              fill="currentColor"
+            />
+          </svg>
+          <span className="sidebar-search-label">Поиск</span>
+          <kbd className="search-shortcut-hint" aria-hidden="true">
+            Ctrl+K
+          </kbd>
+        </button>
+      ) : null}
 
       <section className="sidebar-section">
         <div className="section-head">
@@ -218,20 +263,62 @@ export function Sidebar({
         ) : null}
         {workspacesLoading ? <p className="muted small">Загрузка…</p> : null}
         {workspaceError ? <p className="form-error">{workspaceError}</p> : null}
+        {selectedWorkspace ? (
+          <button type="button" className="ghost" onClick={onManageMembers}>
+            Участники и приглашения
+          </button>
+        ) : null}
         <div className="item-list">
-          {workspaces.map((workspace) => (
-            <button
-              key={workspace.id}
-              type="button"
-              className={`sidebar-item ${workspace.id === selectedWorkspaceId ? "active" : ""}`}
-              onClick={() => onSelectWorkspace(workspace.id)}
-            >
-              <span className="item-title">{displayWorkspaceName(workspace)}</span>
-              <span className={`badge kind-${workspace.kind}`}>
-                {workspace.kind === "team" ? "команда" : "личное"}
-              </span>
-            </button>
-          ))}
+          {workspaces.map((workspace) => {
+            const isActive = workspace.id === selectedWorkspaceId;
+            return (
+              <div className="sidebar-item-row" key={workspace.id}>
+                <button
+                  type="button"
+                  className={`sidebar-item ${isActive ? "active" : ""}`}
+                  onClick={() => onSelectWorkspace(workspace.id)}
+                >
+                  <span className="item-title">{displayWorkspaceName(workspace)}</span>
+                  <span className={`badge kind-${workspace.kind}`}>
+                    {workspace.kind === "team" ? "команда" : "личное"}
+                  </span>
+                </button>
+                {isActive && (onOpenWorkspaceSettings || onOpenWorkspaceDelete) ? (
+                  <DetailsMenu className="sidebar-more-menu">
+                    <summary
+                      className="icon-button sidebar-more-btn"
+                      aria-label={`Действия с пространством ${displayWorkspaceName(workspace)}`}
+                    >
+                      ⋯
+                    </summary>
+                    <div className="project-actions-list sidebar-more-list">
+                      <button type="button" className="ghost small" onClick={onManageMembers}>
+                        Участники и приглашения
+                      </button>
+                      {onOpenWorkspaceSettings ? (
+                        <button
+                          type="button"
+                          className="ghost small"
+                          onClick={onOpenWorkspaceSettings}
+                        >
+                          Настройки пространства
+                        </button>
+                      ) : null}
+                      {onOpenWorkspaceDelete && canDeleteWorkspace(workspace) ? (
+                        <button
+                          type="button"
+                          className="ghost small danger"
+                          onClick={onOpenWorkspaceDelete}
+                        >
+                          Удалить пространство
+                        </button>
+                      ) : null}
+                    </div>
+                  </DetailsMenu>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       </section>
 
@@ -294,19 +381,36 @@ export function Sidebar({
         ) : null}
         <div className="item-list">
           {projects.map((project) => {
-            const isActive = project.id === selectedProjectId && navMode === "project";
+            const isSelected = project.id === selectedProjectId;
+            const isActive = isSelected && navMode === "project";
             const itemClass = isActive ? "sidebar-item active" : "sidebar-item";
             return (
-              <button
-                key={project.id}
-                type="button"
-                className={itemClass}
-                onClick={() => onSelectProject(project.id)}
-              >
-                <span className="project-dot" style={{ background: project.color ?? undefined }} />
-                <span className="item-title">{project.name}</span>
-                <span className="item-prefix">{project.prefix}</span>
-              </button>
+              <div className="sidebar-item-row" key={project.id}>
+                <button
+                  type="button"
+                  className={itemClass}
+                  onClick={() => onSelectProject(project.id)}
+                >
+                  <span
+                    className="project-dot"
+                    style={{ background: project.color ?? undefined }}
+                  />
+                  <span className="item-title">{project.name}</span>
+                  {project.archivedAt ? <span className="badge">архив</span> : null}
+                  <span className="item-prefix">{project.prefix}</span>
+                </button>
+                {isSelected && onOpenProjectSettings ? (
+                  <button
+                    type="button"
+                    className="icon-button sidebar-more-btn"
+                    aria-label={`Настройки проекта ${project.name}`}
+                    title="Настройки проекта"
+                    onClick={() => onOpenProjectSettings(project.id)}
+                  >
+                    ⋯
+                  </button>
+                ) : null}
+              </div>
             );
           })}
         </div>
@@ -401,10 +505,23 @@ export function Sidebar({
       ) : null}
 
       <footer className="sidebar-footer">
-        <div className="user-block">
-          <strong>{user.displayName}</strong>
-          <span className="muted small">{user.email}</span>
-        </div>
+        {onOpenAccountSettings ? (
+          <button
+            type="button"
+            className="user-block sidebar-profile-trigger"
+            aria-label="Открыть профиль и настройки"
+            title="Профиль и настройки"
+            onClick={onOpenAccountSettings}
+          >
+            <strong>{user.displayName}</strong>
+            <span className="muted small">{user.email}</span>
+          </button>
+        ) : (
+          <div className="user-block">
+            <strong>{user.displayName}</strong>
+            <span className="muted small">{user.email}</span>
+          </div>
+        )}
         <button type="button" className="ghost small" onClick={onLogout}>
           Выйти
         </button>

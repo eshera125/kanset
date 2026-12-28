@@ -2,6 +2,13 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { api } from "./api";
 import { AuthScreen } from "./components/AuthScreen";
+import { AccountSettingsDialog } from "./components/AccountSettingsDialog";
+import { GlobalSearchDialog } from "./components/GlobalSearchDialog";
+import { InviteAcceptScreen } from "./components/InviteAcceptScreen";
+import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
+import { WorkspaceMembersDialog } from "./components/WorkspaceMembersDialog";
+import { WorkspaceSettingsDialog } from "./components/WorkspaceSettingsDialog";
+import { inviteTokenFromLocation, inviteUrls, locationWithoutInvite } from "./lib/invites";
 import { MyTasksView } from "./components/MyTasksView";
 import { NotesPanel } from "./components/NotesPanel";
 import { NotificationBell, NotificationCenter } from "./components/NotificationCenter";
@@ -15,7 +22,9 @@ import { WorkspaceCalendar } from "./components/WorkspaceCalendar";
 import { errorMessage } from "./lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "./lib/escape-stack";
 import { attachFocusTrap } from "./lib/focus-trap";
+import { resolveGlobalSearchNavigationAction, type GlobalSearchResult } from "./lib/global-search";
 import {
+  createNoteFocusRequest,
   decideNoteNavigationGuard,
   resolveCreateWorkspaceTransition,
   resolveOpenNoteFromTaskTransition,
@@ -96,6 +105,19 @@ const removeStored = (key: string): void => {
 type NavMode = "project" | "my-tasks" | "notes" | "places" | "calendar";
 
 export function App() {
+  const [inviteToken, setInviteToken] = useState<string | null>(() =>
+    typeof window === "undefined"
+      ? null
+      : inviteTokenFromLocation(window.location.pathname, window.location.search),
+  );
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [membersOpen, setMembersOpen] = useState(false);
+  const [workspaceSettingsOpen, setWorkspaceSettingsOpen] = useState(false);
+  const [workspaceSettingsFocusDelete, setWorkspaceSettingsFocusDelete] = useState(false);
+  const [sidebarProjectSettingsId, setSidebarProjectSettingsId] = useState<string | null>(null);
+  const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [booting, setBooting] = useState(true);
   const [bootAttempt, setBootAttempt] = useState(0);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -329,6 +351,36 @@ export function App() {
       detachTrap();
     };
   }, [sidebarOpen]);
+
+  useEffect(() => {
+    if (!user || inviteToken) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.repeat ||
+        event.altKey ||
+        event.shiftKey
+      ) {
+        return;
+      }
+      if (!(event.metaKey || event.ctrlKey)) {
+        return;
+      }
+      if (event.code !== "KeyK" && event.key.toLowerCase() !== "k") {
+        return;
+      }
+      event.preventDefault();
+      setSidebarOpen(false);
+      setSearchOpen((current) => !current);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [user, inviteToken]);
 
   const handleThemeChange = (preference: ThemePreference) => {
     setThemePreference(preference);
@@ -580,7 +632,34 @@ export function App() {
     setBootError(null);
     setOffline(false);
     setBooting(false);
-    await loadWorkspaces();
+    if (inviteToken) {
+      await acceptPendingInvite();
+    } else {
+      await loadWorkspaces();
+    }
+  };
+
+  const acceptPendingInvite = async () => {
+    if (!inviteToken) {
+      return;
+    }
+    setInviteBusy(true);
+    setInviteError(null);
+    try {
+      const result = await api.acceptInvite(inviteToken);
+      window.history.replaceState(
+        window.history.state,
+        "",
+        locationWithoutInvite(window.location.href),
+      );
+      setInviteToken(null);
+      setNavMode("project");
+      await loadWorkspaces(result.workspaceId);
+    } catch (caught) {
+      setInviteError(errorMessage(caught));
+    } finally {
+      setInviteBusy(false);
+    }
   };
 
   const runWithTaskGuard = useCallback((action: () => void, onCancel?: () => void): void => {
@@ -599,6 +678,7 @@ export function App() {
       // local session cleanup still happens
     }
     authTokenRef.current = null;
+    inviteUrls.clear();
     const client = syncClientRef.current;
     if (client) {
       try {
@@ -623,6 +703,12 @@ export function App() {
     pendingStartupViewRef.current = null;
     setNavMode("project");
     setSidebarOpen(false);
+    setMembersOpen(false);
+    setWorkspaceSettingsOpen(false);
+    setWorkspaceSettingsFocusDelete(false);
+    setSidebarProjectSettingsId(null);
+    setAccountSettingsOpen(false);
+    setSearchOpen(false);
     setNotificationsOpen(false);
     setNotificationUnreadCount(0);
     setNotificationNotice(null);
@@ -728,6 +814,45 @@ export function App() {
       return;
     }
     applySelect();
+  };
+
+  const handleWorkspaceUpdated = (updated: WorkspaceDto) => {
+    setWorkspaces((current) =>
+      current.map((workspace) => (workspace.id === updated.id ? updated : workspace)),
+    );
+  };
+
+  const handleBeforeDeleteWorkspace = async (): Promise<boolean> => {
+    if (!confirmLeaveNotes(true, "Есть несохранённые изменения. Удалить пространство?")) {
+      return false;
+    }
+    if (selectedTaskId !== null) {
+      return new Promise<boolean>((resolve) => {
+        runWithTaskGuard(
+          () => resolve(true),
+          () => resolve(false),
+        );
+      });
+    }
+    return true;
+  };
+
+  const handleWorkspaceDeleted = (workspaceId: string) => {
+    setWorkspaceSettingsOpen(false);
+    setWorkspaceSettingsFocusDelete(false);
+    setSidebarProjectSettingsId(null);
+    setMembersOpen(false);
+    setSelectedTaskId(null);
+    setNotesFocus(null);
+    notesDirtyRef.current = { dirty: false, noteId: null, draftVersion: 0 };
+    pendingProjectRef.current = null;
+    pendingStartupViewRef.current = null;
+    removeStored(`${SELECTED_PROJECT_KEY}.${workspaceId}`);
+    if (selectedWorkspaceId === workspaceId) {
+      setSelectedProjectId(null);
+      setNavMode("project");
+    }
+    void loadWorkspaces();
   };
 
   const handleProjectUpdated = (
@@ -907,6 +1032,66 @@ export function App() {
     applyNav();
   };
 
+  const handleSelectGlobalSearchResult = (result: GlobalSearchResult) => {
+    const action = resolveGlobalSearchNavigationAction({
+      result,
+      workspaces,
+      selectedWorkspaceId,
+      projects,
+      selectedProjectId,
+      navMode,
+    });
+    if (action.kind === "ignore") {
+      setSearchOpen(false);
+      return;
+    }
+    if (action.kind === "unavailable") {
+      setSearchOpen(false);
+      setNotificationNotice(action.message);
+      setSidebarOpen(false);
+      return;
+    }
+    if (action.switchesHost && !confirmLeaveNotes(true, action.confirmMessage)) {
+      return;
+    }
+    setSearchOpen(false);
+    const applyNav = () => {
+      setNotificationNotice(null);
+      pendingStartupViewRef.current = null;
+      if (action.nextWorkspaceId !== null) {
+        pendingProjectRef.current = action.pendingProjectId;
+        setSelectedWorkspaceId(action.nextWorkspaceId);
+      } else if (action.nextProjectId !== null) {
+        pendingProjectRef.current = null;
+        setSelectedProjectId(action.nextProjectId);
+      }
+      if (action.nextNavMode !== null) {
+        setNavMode(action.nextNavMode);
+      }
+      if (action.noteId !== null) {
+        const focus = createNoteFocusRequest(
+          action.noteId,
+          notesFocusNonceRef.current,
+          action.switchesHost,
+        );
+        notesFocusNonceRef.current = focus.nonce;
+        setNotesFocus(focus);
+        setSelectedTaskId(null);
+      } else {
+        if (action.nextNavMode !== null) {
+          setNotesFocus(null);
+        }
+        setSelectedTaskId(action.taskId);
+      }
+      setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null && action.taskId !== selectedTaskId) {
+      runWithTaskGuard(applyNav);
+      return;
+    }
+    applyNav();
+  };
+
   const handleOpenNoteFromTask = (noteId: string) => {
     const applyOpen = () => {
       const action = resolveOpenNoteFromTaskTransition({
@@ -1020,7 +1205,31 @@ export function App() {
   }
 
   if (!user) {
-    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+    return (
+      <AuthScreen onAuthenticated={handleAuthenticated} invitePending={Boolean(inviteToken)} />
+    );
+  }
+
+  if (inviteToken) {
+    return (
+      <InviteAcceptScreen
+        user={user}
+        busy={inviteBusy}
+        error={inviteError}
+        onAccept={() => void acceptPendingInvite()}
+        onSwitchAccount={() => void performLogout()}
+        onCancel={() => {
+          window.history.replaceState(
+            window.history.state,
+            "",
+            locationWithoutInvite(window.location.href),
+          );
+          setInviteToken(null);
+          setInviteError(null);
+          void loadWorkspaces();
+        }}
+      />
+    );
   }
 
   const renderMain = () => {
@@ -1243,12 +1452,37 @@ export function App() {
           ☰
         </button>
         <strong>KanSet</strong>
-        <NotificationBell
-          className="mobile-topbar-bell"
-          unreadCount={notificationUnreadCount}
-          open={notificationsOpen}
-          onClick={() => setNotificationsOpen((current) => !current)}
-        />
+        <div className="mobile-topbar-actions">
+          <button
+            type="button"
+            className="icon-button mobile-topbar-search"
+            aria-label="Поиск"
+            aria-haspopup="dialog"
+            aria-expanded={searchOpen}
+            aria-controls={searchOpen ? "global-search-dialog" : undefined}
+            onClick={() => setSearchOpen(true)}
+          >
+            <svg
+              className="search-trigger-icon"
+              viewBox="0 0 24 24"
+              width="18"
+              height="18"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <path
+                d="M11 4a7 7 0 1 0 4.47 12.39l4.07 4.07a1 1 0 0 0 1.41-1.41l-4.07-4.07A7 7 0 0 0 11 4Zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z"
+                fill="currentColor"
+              />
+            </svg>
+          </button>
+          <NotificationBell
+            className="mobile-topbar-bell"
+            unreadCount={notificationUnreadCount}
+            open={notificationsOpen}
+            onClick={() => setNotificationsOpen((current) => !current)}
+          />
+        </div>
       </header>
       {sidebarOpen ? (
         <button
@@ -1266,12 +1500,30 @@ export function App() {
         selectedWorkspaceId={selectedWorkspaceId}
         onSelectWorkspace={handleSelectWorkspace}
         onCreateWorkspace={handleCreateWorkspace}
+        onManageMembers={() => {
+          setSidebarOpen(false);
+          setMembersOpen(true);
+        }}
+        onOpenWorkspaceSettings={() => {
+          setSidebarOpen(false);
+          setWorkspaceSettingsFocusDelete(false);
+          setWorkspaceSettingsOpen(true);
+        }}
+        onOpenWorkspaceDelete={() => {
+          setSidebarOpen(false);
+          setWorkspaceSettingsFocusDelete(true);
+          setWorkspaceSettingsOpen(true);
+        }}
         projects={projects}
         projectsLoading={projectsLoading}
         projectsError={projectsError}
         selectedProjectId={selectedProjectId}
         onSelectProject={handleSelectProject}
         onCreateProject={handleCreateProject}
+        onOpenProjectSettings={(projectId) => {
+          setSidebarOpen(false);
+          setSidebarProjectSettingsId(projectId);
+        }}
         navMode={navMode}
         syncStatus={syncStatus}
         onSelectMyTasks={handleSelectMyTasks}
@@ -1281,6 +1533,15 @@ export function App() {
         notificationUnreadCount={notificationUnreadCount}
         notificationsOpen={notificationsOpen}
         onToggleNotifications={() => setNotificationsOpen((current) => !current)}
+        searchOpen={searchOpen}
+        onOpenSearch={() => {
+          setSidebarOpen(false);
+          setSearchOpen(true);
+        }}
+        onOpenAccountSettings={() => {
+          setSidebarOpen(false);
+          setAccountSettingsOpen(true);
+        }}
         onLogout={() => {
           void handleLogout();
         }}
@@ -1294,6 +1555,62 @@ export function App() {
         installAffordance={pwa.installAffordance}
         onInstall={handleInstallApp}
       />
+      {membersOpen && selectedWorkspace ? (
+        <WorkspaceMembersDialog
+          key={selectedWorkspace.id}
+          workspace={selectedWorkspace}
+          userId={user.id}
+          onClose={() => setMembersOpen(false)}
+          onMembershipChange={() => void loadWorkspaces()}
+        />
+      ) : null}
+      {workspaceSettingsOpen && selectedWorkspace ? (
+        <WorkspaceSettingsDialog
+          key={selectedWorkspace.id}
+          workspace={selectedWorkspace}
+          initialFocusDelete={workspaceSettingsFocusDelete}
+          onClose={() => {
+            setWorkspaceSettingsOpen(false);
+            setWorkspaceSettingsFocusDelete(false);
+          }}
+          onUpdated={handleWorkspaceUpdated}
+          onOpenMembers={() => setMembersOpen(true)}
+          onBeforeDelete={handleBeforeDeleteWorkspace}
+          onDeleted={handleWorkspaceDeleted}
+        />
+      ) : null}
+      {sidebarProjectSettingsId && selectedWorkspace
+        ? (() => {
+            const targetProject = projects.find((item) => item.id === sidebarProjectSettingsId);
+            if (!targetProject) {
+              return null;
+            }
+            return (
+              <ProjectSettingsDialog
+                key={targetProject.id}
+                project={targetProject}
+                workspace={selectedWorkspace}
+                onClose={() => setSidebarProjectSettingsId(null)}
+                onProjectUpdated={(updated) => handleProjectUpdated(updated)}
+              />
+            );
+          })()
+        : null}
+      {accountSettingsOpen ? (
+        <AccountSettingsDialog
+          user={user}
+          themePreference={themePreference}
+          onThemeChange={handleThemeChange}
+          hideWallpaper={hideWallpaper}
+          onToggleHideWallpaper={handleToggleHideWallpaper}
+          installAffordance={pwa.installAffordance}
+          onInstall={handleInstallApp}
+          onLogout={() => {
+            void handleLogout();
+          }}
+          onClose={() => setAccountSettingsOpen(false)}
+        />
+      ) : null}
       <main className="app-main">
         {!online ? (
           <div className="banner pwa-banner pwa-offline-banner" role="status" aria-live="polite">
@@ -1351,6 +1668,19 @@ export function App() {
         ) : null}
         {renderMain()}
       </main>
+      {searchOpen ? (
+        <GlobalSearchDialog
+          workspaces={workspaces}
+          selectedWorkspaceId={selectedWorkspaceId}
+          currentProjects={
+            selectedWorkspace?.kind === "team" && !projectsLoading && !projectsError
+              ? projects
+              : undefined
+          }
+          onClose={() => setSearchOpen(false)}
+          onSelect={handleSelectGlobalSearchResult}
+        />
+      ) : null}
       <NotificationCenter
         showBell={false}
         open={notificationsOpen}
