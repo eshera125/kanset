@@ -1,10 +1,18 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   COLUMN_NAME_MAX_LENGTH,
   TASK_TITLE_MAX_LENGTH,
   isCustomFieldGroupField,
   type BoardGroupDto,
   type BoardGroupingField,
+  type BoardMoveRequest,
   type ColumnDto,
   type CreateColumnRequest,
   type ProjectFieldSettingDto,
@@ -24,9 +32,10 @@ import {
 } from "../lib/columns";
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
-import { buildCardFieldChips } from "../lib/fields";
+import { buildCardFieldChips, splitCardFieldChips } from "../lib/fields";
 import { cardChipLimits } from "../lib/filters";
 import { formatDueDate, isDueDateOverdue } from "../lib/format";
+import { applyQuickMoveKey, buildQuickMoveTargets, type QuickMoveTarget } from "../lib/quick-move";
 import {
   buildBoardMoveRequest,
   localizeBoardGroupTitle,
@@ -34,8 +43,13 @@ import {
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
 import { DeleteColumnDialog, RenameColumnDialog } from "./ColumnDialog";
-import { DetailsMenu } from "./DetailsMenu";
 import { FieldChips } from "./FieldChips";
+
+export interface BoardViewProjectOption {
+  readonly id: string;
+  readonly name: string;
+  readonly color?: string | null;
+}
 
 interface BoardViewProps {
   groups: BoardGroupDto[];
@@ -51,11 +65,20 @@ interface BoardViewProps {
   canManageColumns?: boolean;
   columnBusy?: boolean;
   canCreateTasks?: boolean;
+  projectOptions?: readonly BoardViewProjectOption[];
+  cardProjects?: readonly BoardViewProjectOption[];
+  resolveMoveRequest?: (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target: BoardGroupDto,
+  ) => BoardMoveRequest | null;
+  onMoveBlocked?: (task: TaskDto, target: BoardGroupDto) => void;
+  openComposerRequest?: { readonly groupKey: string; readonly nonce: number } | null;
   onCreateColumn?: (input: CreateColumnRequest) => Promise<void>;
   onUpdateColumn?: (columnId: string, input: UpdateColumnRequest) => Promise<void>;
   onDeleteColumn?: (columnId: string, moveTo?: string) => Promise<void>;
   onReorderColumns?: (columnIds: string[]) => Promise<void>;
-  onCreateTask?: (group: BoardGroupDto, title: string) => Promise<void>;
+  onCreateTask?: (group: BoardGroupDto, title: string, projectId?: string) => Promise<void>;
   onOpenFullCreate?: (group: BoardGroupDto, draftTitle: string) => void;
   onOpenTask: (taskId: string) => void;
   onMove: (task: TaskDto, source: BoardGroupDto, target: BoardGroupDto) => void;
@@ -82,6 +105,11 @@ export function BoardView({
   canManageColumns = false,
   columnBusy = false,
   canCreateTasks = false,
+  projectOptions,
+  cardProjects,
+  resolveMoveRequest,
+  onMoveBlocked,
+  openComposerRequest = null,
   onCreateColumn,
   onUpdateColumn,
   onDeleteColumn,
@@ -101,19 +129,26 @@ export function BoardView({
   const [newColumnName, setNewColumnName] = useState("");
   const [newColumnError, setNewColumnError] = useState<string | null>(null);
   const [composerGroupKey, setComposerGroupKey] = useState<string | null>(null);
+  const [composerProjectId, setComposerProjectId] = useState<string | null>(null);
   const [composerTitle, setComposerTitle] = useState("");
   const [composerSubmitting, setComposerSubmitting] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
+  const [quickMoveTaskId, setQuickMoveTaskId] = useState<string | null>(null);
+  const [quickMoveIndex, setQuickMoveIndex] = useState(0);
   const [renameTarget, setRenameTarget] = useState<ColumnDto | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{
     column: ColumnDto;
     visibleTaskCount: number;
   } | null>(null);
   const openMenuRef = useRef<HTMLDivElement | null>(null);
+  const quickMoveMenuRef = useRef<HTMLDivElement | null>(null);
+  const quickMoveTriggerRef = useRef<HTMLButtonElement | null>(null);
   const newColumnInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
+  const handledComposerRequestNonceRef = useRef<number | null>(null);
 
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
+  const cardProjectById = new Map((cardProjects ?? []).map((project) => [project.id, project]));
   const nameFor = (id: string): string => memberNames.get(id) ?? "Неизвестный участник";
   const fieldGrouping = isCustomFieldGroupField(groupBy);
   const manageColumnsEnabled =
@@ -156,6 +191,54 @@ export function BoardView({
     };
   }, [openMenuColumnId, manageColumnsEnabled, columnById]);
 
+  const closeQuickMove = (restoreFocus = false) => {
+    setQuickMoveTaskId(null);
+    setQuickMoveIndex(0);
+    if (restoreFocus) {
+      quickMoveTriggerRef.current?.focus();
+    }
+  };
+
+  useEffect(() => {
+    if (quickMoveTaskId === null) {
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        quickMoveMenuRef.current?.contains(target) ||
+        quickMoveTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setQuickMoveTaskId(null);
+      setQuickMoveIndex(0);
+    };
+    const unregisterEscape = registerEscapeLayer(() => {
+      setQuickMoveTaskId(null);
+      setQuickMoveIndex(0);
+      quickMoveTriggerRef.current?.focus();
+    }, ESCAPE_LAYER_PRIORITY.modal + 6);
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      unregisterEscape();
+    };
+  }, [quickMoveTaskId]);
+
+  useEffect(() => {
+    if (quickMoveTaskId === null) {
+      return;
+    }
+    const items =
+      quickMoveMenuRef.current?.querySelectorAll<HTMLButtonElement>("[data-quick-move-item]");
+    if (!items || items.length === 0) {
+      return;
+    }
+    const active = items[Math.min(quickMoveIndex, items.length - 1)];
+    active?.focus();
+  }, [quickMoveTaskId, quickMoveIndex]);
+
   useEffect(() => {
     if (addingColumn) {
       newColumnInputRef.current?.focus();
@@ -169,13 +252,35 @@ export function BoardView({
   }, [composerGroupKey]);
 
   useEffect(() => {
-    setComposerGroupKey(null);
+    if (
+      !openComposerRequest ||
+      handledComposerRequestNonceRef.current === openComposerRequest.nonce ||
+      !canCreateTasks ||
+      !onCreateTask ||
+      !groups.some((group) => group.key === openComposerRequest.groupKey)
+    ) {
+      return;
+    }
+    handledComposerRequestNonceRef.current = openComposerRequest.nonce;
+    closeMenu();
     setComposerTitle("");
     setComposerError(null);
+    setComposerProjectId(projectOptions?.[0]?.id ?? null);
+    setComposerGroupKey(openComposerRequest.groupKey);
+  }, [openComposerRequest, groups, canCreateTasks, onCreateTask, projectOptions]);
+
+  useEffect(() => {
+    setComposerGroupKey(null);
+    setComposerProjectId(null);
+    setComposerTitle("");
+    setComposerError(null);
+    setQuickMoveTaskId(null);
+    setQuickMoveIndex(0);
   }, [groupBy]);
 
   const closeComposer = () => {
     setComposerGroupKey(null);
+    setComposerProjectId(null);
     setComposerTitle("");
     setComposerError(null);
   };
@@ -184,6 +289,7 @@ export function BoardView({
     closeMenu();
     setComposerTitle("");
     setComposerError(null);
+    setComposerProjectId(projectOptions?.[0]?.id ?? null);
     setComposerGroupKey(groupKey);
   };
 
@@ -200,7 +306,7 @@ export function BoardView({
     setComposerSubmitting(true);
     setComposerError(null);
     try {
-      await onCreateTask(group, trimmed);
+      await onCreateTask(group, trimmed, composerProjectId ?? undefined);
       closeComposer();
     } catch (caught) {
       setComposerError(errorMessage(caught));
@@ -214,9 +320,49 @@ export function BoardView({
     !fieldGrouping &&
     resolveTaskFlagsByProject(permissionsByProject, task, userId).edit_tasks;
 
+  const resolveMove = (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target: BoardGroupDto,
+  ): BoardMoveRequest | null =>
+    resolveMoveRequest
+      ? resolveMoveRequest(task, source, target)
+      : buildBoardMoveRequest(task, groupBy, source.key, target, columnsByProject);
+
   const closeMenu = () => {
     setOpenMenuColumnId(null);
     setColorPickerColumnId(null);
+  };
+
+  const handleQuickMoveKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    task: TaskDto,
+    source: BoardGroupDto,
+    targets: readonly QuickMoveTarget<BoardGroupDto>[],
+  ) => {
+    if (event.key === "Tab") {
+      closeQuickMove(true);
+      return;
+    }
+    const result = applyQuickMoveKey(event.key, quickMoveIndex, targets.length);
+    if (!result) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (result.action === "close") {
+      closeQuickMove(true);
+      return;
+    }
+    if (result.action === "select") {
+      const target = targets[result.index];
+      if (target) {
+        closeQuickMove();
+        onMove(task, source, target.group);
+      }
+      return;
+    }
+    setQuickMoveIndex(result.index);
   };
 
   const handleMoveColumnStep = (columnId: string, direction: ColumnDirection) => {
@@ -349,15 +495,12 @@ export function BoardView({
               manageColumnsEnabled && group.kind === "column"
                 ? columnById.get(group.id)
                 : undefined;
+            const dragSourceGroup = drag
+              ? groups.find((item) => item.key === drag.sourceKey)
+              : undefined;
             const canDropTask =
-              drag && canEditTask(drag.task)
-                ? buildBoardMoveRequest(
-                    drag.task,
-                    groupBy,
-                    drag.sourceKey,
-                    group,
-                    columnsByProject,
-                  ) !== null
+              drag && dragSourceGroup && canEditTask(drag.task)
+                ? resolveMove(drag.task, dragSourceGroup, group) !== null
                 : false;
             const canDropColumn =
               dragColumnId !== null &&
@@ -395,10 +538,12 @@ export function BoardView({
                     setColumnDropTargetId(group.id);
                     return;
                   }
-                  if (canDropTask) {
+                  if (drag && canEditTask(drag.task)) {
                     event.preventDefault();
-                    event.dataTransfer.dropEffect = "move";
-                    setDropTargetKey(group.key);
+                    event.dataTransfer.dropEffect = canDropTask || onMoveBlocked ? "move" : "none";
+                    if (canDropTask) {
+                      setDropTargetKey(group.key);
+                    }
                   }
                 }}
                 onDragLeave={(event) => {
@@ -435,12 +580,13 @@ export function BoardView({
                   }
                   if (drag) {
                     const source = groups.find((item) => item.key === drag.sourceKey);
-                    if (
-                      canEditTask(drag.task) &&
-                      source &&
-                      buildBoardMoveRequest(drag.task, groupBy, source.key, group, columnsByProject)
-                    ) {
-                      onMove(drag.task, source, group);
+                    if (canEditTask(drag.task) && source) {
+                      const request = resolveMove(drag.task, source, group);
+                      if (request) {
+                        onMove(drag.task, source, group);
+                      } else if (source.key !== group.key) {
+                        onMoveBlocked?.(drag.task, group);
+                      }
                     }
                   }
                   setDrag(null);
@@ -656,17 +802,27 @@ export function BoardView({
                 <div className="column-cards">
                   {group.tasks.map((task) => {
                     const canEdit = canEditTask(task);
-                    const moveOptions = groups.filter(
-                      (target) =>
-                        target.key !== group.key &&
-                        buildBoardMoveRequest(
-                          task,
-                          groupBy,
-                          group.key,
-                          target,
-                          columnsByProject,
-                        ) !== null,
+                    const moveTargets = canEdit
+                      ? buildQuickMoveTargets({
+                          groups,
+                          sourceKey: group.key,
+                          labelFor: (target) => localizeBoardGroupTitle(target, groupBy, members),
+                          canMove: (target) => resolveMove(task, group, target) !== null,
+                        })
+                      : [];
+                    const quickMoveOpen =
+                      canEdit && moveTargets.length > 0 && quickMoveTaskId === task.id;
+                    const activeQuickMoveIndex = Math.min(
+                      quickMoveIndex,
+                      Math.max(moveTargets.length - 1, 0),
                     );
+                    const dueText = task.dueDate ? formatDueDate(task.dueDate, task.dueTime) : null;
+                    const dueLabel = dueText ? `Срок: ${dueText}` : null;
+                    const dueOverdue =
+                      task.dueDate !== null &&
+                      !task.completedAt &&
+                      isDueDateOverdue(task.dueDate, task.dueTime);
+                    const priorityLabel = `Приоритет: ${PRIORITY_LABELS[task.priority]}`;
                     const fieldChips = buildCardFieldChips(
                       fieldSettings,
                       fieldValuesByTask[task.id],
@@ -677,6 +833,8 @@ export function BoardView({
                       task.assignees.length > 0,
                       task.tags.length,
                     );
+                    const cardFieldChips = splitCardFieldChips(fieldChips, chipLimits.fields);
+                    const cardProject = cardProjectById.get(task.projectId);
                     const cardClass = [
                       "task-card",
                       movingTaskId === task.id ? "moving" : "",
@@ -696,6 +854,7 @@ export function BoardView({
                           }
                           event.dataTransfer.effectAllowed = "move";
                           event.dataTransfer.setData("text/plain", task.id);
+                          closeQuickMove();
                           setDrag({ task, sourceKey: group.key });
                         }}
                         onDragEnd={() => {
@@ -706,35 +865,174 @@ export function BoardView({
                         <button
                           type="button"
                           className="card-title"
+                          title={task.title}
                           onClick={() => onOpenTask(task.id)}
                         >
                           {task.title}
                         </button>
                         <div className="card-top">
                           <span className="human-id">{task.humanId}</span>
-                          {task.priority !== "none" ? (
-                            <span className={`chip priority-${task.priority}`}>
-                              {PRIORITY_LABELS[task.priority]}
+                          {cardProject ? (
+                            <span
+                              className="chip project-chip"
+                              title={`Проект: ${cardProject.name}`}
+                            >
+                              <span
+                                className="project-dot"
+                                style={{ background: cardProject.color ?? undefined }}
+                                aria-hidden="true"
+                              />
+                              <span>{cardProject.name}</span>
                             </span>
                           ) : null}
-                          {task.completedAt ? <span className="chip done">выполнено</span> : null}
-                          {task.archivedAt ? <span className="chip archived">архив</span> : null}
-                          {canEdit && moveOptions.length > 0 ? (
-                            <DetailsMenu className="card-menu">
-                              <summary aria-label={`Действия ${task.humanId}`}>⋯</summary>
-                              <div className="card-menu-options">
-                                <span>Переместить в…</span>
-                                {moveOptions.map((target) => (
-                                  <button
-                                    key={target.key}
-                                    type="button"
-                                    onClick={() => onMove(task, group, target)}
-                                  >
-                                    {localizeBoardGroupTitle(target, groupBy, members)}
-                                  </button>
-                                ))}
-                              </div>
-                            </DetailsMenu>
+                          {task.priority !== "none" ? (
+                            <span
+                              className={`chip priority-chip priority-${task.priority}`}
+                              title={priorityLabel}
+                              aria-label={priorityLabel}
+                              role="img"
+                            >
+                              <svg
+                                viewBox="0 0 24 24"
+                                width="12"
+                                height="12"
+                                aria-hidden="true"
+                                focusable="false"
+                              >
+                                <path d="M5 3h2v18H5V3Zm3 1h9l-2 4 2 4H8V4Z" fill="currentColor" />
+                              </svg>
+                            </span>
+                          ) : null}
+                          {task.completedAt ? (
+                            <span
+                              className="chip status-chip done"
+                              title="Выполнено"
+                              aria-label="Выполнено"
+                              role="img"
+                            >
+                              <svg
+                                viewBox="0 0 24 24"
+                                width="12"
+                                height="12"
+                                aria-hidden="true"
+                                focusable="false"
+                              >
+                                <path
+                                  d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2Z"
+                                  fill="currentColor"
+                                />
+                              </svg>
+                            </span>
+                          ) : null}
+                          {task.archivedAt ? (
+                            <span
+                              className="chip status-chip archived"
+                              title="В архиве"
+                              aria-label="В архиве"
+                              role="img"
+                            >
+                              <svg
+                                viewBox="0 0 24 24"
+                                width="12"
+                                height="12"
+                                aria-hidden="true"
+                                focusable="false"
+                              >
+                                <path
+                                  d="M4 4h16v4H4V4Zm1 6h14v10H5V10Zm4 2v2h6v-2H9Z"
+                                  fill="currentColor"
+                                />
+                              </svg>
+                            </span>
+                          ) : null}
+                          {canEdit && moveTargets.length > 0 ? (
+                            <div
+                              className="quick-move"
+                              ref={quickMoveOpen ? quickMoveMenuRef : undefined}
+                            >
+                              <button
+                                type="button"
+                                className={`icon-button quick-move-trigger ${
+                                  quickMoveOpen ? "is-open" : ""
+                                }`.trim()}
+                                aria-label={`Переместить задачу ${task.humanId} в другую колонку`}
+                                aria-haspopup="menu"
+                                aria-expanded={quickMoveOpen}
+                                aria-controls={
+                                  quickMoveOpen ? `quick-move-menu-${task.id}` : undefined
+                                }
+                                title="Переместить"
+                                onClick={(event) => {
+                                  if (quickMoveOpen) {
+                                    closeQuickMove();
+                                    return;
+                                  }
+                                  closeMenu();
+                                  quickMoveTriggerRef.current = event.currentTarget;
+                                  setQuickMoveIndex(0);
+                                  setQuickMoveTaskId(task.id);
+                                }}
+                              >
+                                <svg
+                                  viewBox="0 0 24 24"
+                                  width="16"
+                                  height="16"
+                                  aria-hidden="true"
+                                  focusable="false"
+                                >
+                                  <path
+                                    d="M4 11h13.17l-4.58-4.59L14 5l7 7-7 7-1.41-1.41L17.17 13H4v-2Z"
+                                    fill="currentColor"
+                                  />
+                                </svg>
+                              </button>
+                              {quickMoveOpen ? (
+                                <div
+                                  id={`quick-move-menu-${task.id}`}
+                                  className="quick-move-menu"
+                                  role="menu"
+                                  aria-label={`Колонки для задачи ${task.humanId}`}
+                                  onKeyDown={(event) =>
+                                    handleQuickMoveKeyDown(event, task, group, moveTargets)
+                                  }
+                                >
+                                  <span className="quick-move-heading">Переместить в…</span>
+                                  {cardProject ? (
+                                    <span
+                                      className="quick-move-project"
+                                      title={`Проект: ${cardProject.name}`}
+                                    >
+                                      <span
+                                        className="project-dot"
+                                        style={{ background: cardProject.color ?? undefined }}
+                                        aria-hidden="true"
+                                      />
+                                      <span>{cardProject.name}</span>
+                                    </span>
+                                  ) : null}
+                                  <div className="quick-move-options">
+                                    {moveTargets.map((option, index) => (
+                                      <button
+                                        key={option.key}
+                                        type="button"
+                                        role="menuitem"
+                                        data-quick-move-item=""
+                                        tabIndex={index === activeQuickMoveIndex ? 0 : -1}
+                                        className={`quick-move-option ${
+                                          index === activeQuickMoveIndex ? "active" : ""
+                                        }`.trim()}
+                                        onClick={() => {
+                                          closeQuickMove();
+                                          onMove(task, group, option.group);
+                                        }}
+                                      >
+                                        {option.label}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              ) : null}
+                            </div>
                           ) : null}
                         </div>
                         {task.dueDate ||
@@ -742,15 +1040,26 @@ export function BoardView({
                         task.tags.length > 0 ||
                         fieldChips.length > 0 ? (
                           <div className="card-meta">
-                            {task.dueDate ? (
+                            {dueText && dueLabel ? (
                               <span
-                                className={`chip due ${
-                                  !task.completedAt && isDueDateOverdue(task.dueDate, task.dueTime)
-                                    ? "due-overdue"
-                                    : ""
-                                }`}
+                                className={`chip due ${dueOverdue ? "due-overdue" : ""}`.trim()}
+                                title={dueLabel}
+                                aria-label={dueLabel}
                               >
-                                Срок: {formatDueDate(task.dueDate, task.dueTime)}
+                                <svg
+                                  className="chip-icon"
+                                  viewBox="0 0 24 24"
+                                  width="12"
+                                  height="12"
+                                  aria-hidden="true"
+                                  focusable="false"
+                                >
+                                  <path
+                                    d="M7 2h2v2h6V2h2v2h3v18H4V4h3V2Zm11 8H6v10h12V10Z"
+                                    fill="currentColor"
+                                  />
+                                </svg>
+                                <span>{dueText}</span>
                               </span>
                             ) : null}
                             {task.assignees.length > 0 ? (
@@ -767,7 +1076,21 @@ export function BoardView({
                                 {tag.name}
                               </span>
                             ))}
-                            <FieldChips chips={fieldChips.slice(0, chipLimits.fields)} />
+                            <FieldChips chips={cardFieldChips.visible} />
+                            {cardFieldChips.hidden.length > 0 ? (
+                              <span
+                                className="chip sticker-chip sticker-overflow-chip"
+                                title={`Ещё стикеры: ${cardFieldChips.hidden
+                                  .map((chip) =>
+                                    chip.hideFieldLabel
+                                      ? chip.text
+                                      : `${chip.fieldLabel}: ${chip.text}`,
+                                  )
+                                  .join(", ")}`}
+                              >
+                                +{cardFieldChips.hidden.length}
+                              </span>
+                            ) : null}
                           </div>
                         ) : null}
                       </article>
@@ -787,6 +1110,24 @@ export function BoardView({
                         }
                       }}
                     >
+                      {projectOptions && projectOptions.length > 0 ? (
+                        <select
+                          className="column-composer-project"
+                          value={composerProjectId ?? ""}
+                          disabled={composerSubmitting}
+                          aria-label={`Проект для новой задачи в колонке ${groupTitle}`}
+                          onChange={(event) => {
+                            setComposerProjectId(event.target.value);
+                            setComposerError(null);
+                          }}
+                        >
+                          {projectOptions.map((option) => (
+                            <option key={option.id} value={option.id}>
+                              {option.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : null}
                       <input
                         ref={composerInputRef}
                         type="text"

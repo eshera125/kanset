@@ -39,6 +39,9 @@ export interface FieldDefinitionDto {
   name: string;
   type: FieldType;
   options: FieldOptionDto[];
+  color?: string | null;
+  icon?: string | null;
+  usageCount?: number;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -57,12 +60,21 @@ export interface CreateFieldRequest {
   name: string;
   type: FieldType;
   options?: FieldOptionDto[] | null;
+  color?: string | null;
+  icon?: string | null;
+  projectId?: string;
 }
 
 export interface UpdateFieldRequest {
   name?: string;
   options?: FieldOptionDto[] | null;
+  color?: string | null;
+  icon?: string | null;
   archived?: boolean;
+}
+
+export interface DuplicateFieldRequest {
+  projectId?: string;
 }
 
 export interface ProjectFieldSettingDto {
@@ -213,6 +225,22 @@ const parseOption = (input: unknown): ValidationResult<FieldOptionDto> => {
     icon: iconResult.value,
   });
 };
+
+export function validateFieldColor(value: unknown): ValidationResult<string | null> {
+  if (value !== undefined && value !== null && typeof value !== "string") {
+    return fail("field_color_invalid");
+  }
+  const parsed = parseNullableLabel(value, FIELD_COLOR_MAX_LENGTH, "field_color_invalid");
+  return parsed;
+}
+
+export function validateFieldIcon(value: unknown): ValidationResult<string | null> {
+  if (value !== undefined && value !== null && typeof value !== "string") {
+    return fail("field_icon_invalid");
+  }
+  const parsed = parseNullableLabel(value, FIELD_ICON_MAX_LENGTH, "field_icon_invalid");
+  return parsed;
+}
 
 export function validateFieldOptions(
   input: unknown,
@@ -547,4 +575,43 @@ export function validateTaskFieldValuesMap(
     result[idResult.value] = value;
   }
   return ok(result);
+}
+
+export const FIELD_FILTER_EMPTY_TOKEN = "__empty__";
+
+export function matchesFieldFilterValue(value: unknown, tokens: readonly string[]): boolean {
+  if (tokens.length === 0) {
+    return true;
+  }
+  const normalized = new Set(
+    tokens.map((token) => token.trim()).filter((token) => token.length > 0),
+  );
+  if (normalized.size === 0) {
+    return true;
+  }
+  if (value === null || value === undefined) {
+    return normalized.has(FIELD_FILTER_EMPTY_TOKEN) || normalized.has("false");
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      return normalized.has(FIELD_FILTER_EMPTY_TOKEN);
+    }
+    return value.some((item) => matchesFieldFilterValue(item, tokens));
+  }
+  if (typeof value === "boolean") {
+    return (
+      normalized.has(value ? "true" : "false") ||
+      (!value && normalized.has(FIELD_FILTER_EMPTY_TOKEN))
+    );
+  }
+  if (typeof value === "string") {
+    if (value.trim().length === 0) {
+      return normalized.has(FIELD_FILTER_EMPTY_TOKEN) || normalized.has("false");
+    }
+    return normalized.has(value);
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) && normalized.has(String(value));
+  }
+  return false;
 }

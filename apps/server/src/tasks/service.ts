@@ -21,6 +21,7 @@ import {
   validateTaskPriority,
   validateTaskTitle,
   validateViewFilters,
+  matchesFieldFilterValue,
   validateViewSort,
   type ActivityChanges,
   type ActivityEventDto,
@@ -158,6 +159,7 @@ export interface TaskListFilterInput {
   readonly projectId?: unknown;
   readonly projectIds?: unknown;
   readonly projects?: unknown;
+  readonly fieldFilters?: unknown;
   readonly limit?: unknown;
   readonly offset?: unknown;
   readonly sort?: unknown;
@@ -1487,6 +1489,28 @@ export class TaskService {
       const taskTags = tags.get(row.id) ?? [];
       if (!filters.tagIds.some((tagId) => taskTags.includes(tagId))) {
         return false;
+      }
+    }
+    if (filters.fieldFilters !== undefined) {
+      for (const [fieldId, tokens] of Object.entries(filters.fieldFilters)) {
+        const valueRow = this.db
+          .prepare(
+            "SELECT v.value FROM task_field_values v " +
+              "JOIN sticker_definitions f ON f.id = v.field_id AND f.workspace_id = v.workspace_id " +
+              "WHERE v.task_id = ? AND v.field_id = ? AND f.archived_at IS NULL",
+          )
+          .get(row.id, fieldId) as { value: string } | undefined;
+        let fieldValue: unknown = null;
+        if (valueRow) {
+          try {
+            fieldValue = JSON.parse(valueRow.value) as unknown;
+          } catch {
+            fieldValue = null;
+          }
+        }
+        if (!matchesFieldFilterValue(fieldValue, tokens)) {
+          return false;
+        }
       }
     }
     if (filters.rootOnly === true && row.parent_id !== null) {

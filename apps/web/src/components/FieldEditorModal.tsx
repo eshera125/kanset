@@ -16,10 +16,15 @@ import {
   validateFieldDefinitionForm,
 } from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
+import { DEFAULT_STICKER_COLOR, DEFAULT_STICKER_ICON, stickerChipStyle } from "../lib/stickers";
+import { StickerDesignFields } from "./StickerDesignFields";
 
 interface FieldEditorModalProps {
   workspaceId: string;
+  projectId?: string;
   mode: "create" | "edit";
+  initialType?: FieldType;
+  attachToProject?: boolean;
   field?: FieldDefinitionDto;
   onSaved: (field: FieldDefinitionDto) => void;
   onClose: () => void;
@@ -42,13 +47,18 @@ const toOptionDrafts = (field: FieldDefinitionDto | undefined): OptionDraft[] =>
 
 export function FieldEditorModal({
   workspaceId,
+  projectId,
   mode,
+  initialType,
+  attachToProject = false,
   field,
   onSaved,
   onClose,
 }: FieldEditorModalProps) {
   const [name, setName] = useState(field?.name ?? "");
-  const [type, setType] = useState<FieldType>(field?.type ?? "text");
+  const [type, setType] = useState<FieldType>(field?.type ?? initialType ?? "text");
+  const [icon, setIcon] = useState(field ? (field.icon ?? "") : DEFAULT_STICKER_ICON);
+  const [color, setColor] = useState(field ? (field.color ?? "") : DEFAULT_STICKER_COLOR);
   const [options, setOptions] = useState<OptionDraft[]>(() => toOptionDrafts(field));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -106,7 +116,14 @@ export function FieldEditorModal({
           icon: option.icon.trim() || null,
         }))
       : [];
-    const validated = validateFieldDefinitionForm({ name, type, options: optionDtos });
+    const validated = validateFieldDefinitionForm({
+      name,
+      type,
+      options: optionDtos,
+      color,
+      icon,
+      ...(mode === "create" && attachToProject && projectId ? { projectId } : {}),
+    });
     if (!validated.ok) {
       setError(describeApiError(400, validated.error));
       return;
@@ -118,6 +135,8 @@ export function FieldEditorModal({
         mode === "edit" && field
           ? await api.updateField(field.id, {
               name: validated.value.name,
+              color: validated.value.color ?? null,
+              icon: validated.value.icon ?? null,
               ...(showOptions ? { options: validated.value.options ?? [] } : {}),
             })
           : await api.createField(workspaceId, validated.value);
@@ -187,6 +206,18 @@ export function FieldEditorModal({
               <span className="muted small">Тип созданного поля изменить нельзя.</span>
             ) : null}
           </label>
+          <fieldset className="sticker-appearance-fieldset">
+            <legend>Иконка, цвет и предпросмотр</legend>
+            <StickerDesignFields
+              name={name}
+              icon={icon}
+              color={color}
+              disabled={submitting}
+              showName={false}
+              onIconChange={setIcon}
+              onColorChange={setColor}
+            />
+          </fieldset>
           {showOptions ? (
             <fieldset className="field-options-editor">
               <legend>Варианты списка</legend>
@@ -196,6 +227,18 @@ export function FieldEditorModal({
                 <div className="field-option-list">
                   {options.map((option, index) => (
                     <div key={option.id} className="field-option-row">
+                      <div className="field-option-preview">
+                        <span className="chip sticker-chip" style={stickerChipStyle(option.color)}>
+                          {option.icon ? (
+                            <span className="sticker-chip-icon" aria-hidden="true">
+                              {option.icon}
+                            </span>
+                          ) : null}
+                          <span className="sticker-chip-text">
+                            {option.label.trim() || `Вариант ${index + 1}`}
+                          </span>
+                        </span>
+                      </div>
                       <label className="field">
                         <span>Название варианта {index + 1}</span>
                         <input

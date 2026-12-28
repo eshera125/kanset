@@ -126,6 +126,19 @@ export const registerViewRoutes = (app: Hono, options: ViewsRoutesOptions): void
     }
   });
 
+  app.get("/api/workspaces/:workspaceId/summary-board", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const board = requireService().getSummaryBoard(user.id, c.req.param("workspaceId"), {
+        archived: c.req.query("archived"),
+        includeArchived: c.req.query("includeArchived"),
+      });
+      return c.json({ board }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
   app.get("/api/workspaces/:workspaceId/tasks", (c) => {
     try {
       const { user } = requireUser(c, authService);

@@ -6,6 +6,7 @@ import {
   type ArchivedFilter,
   type BoardGroupingField,
   type ColumnDto,
+  type ProjectFieldSettingDto,
   type SortDirection,
   type TagDto,
   type TaskPriority,
@@ -15,6 +16,12 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import {
+  formatFieldFilterToken,
+  resolveFieldLabel,
+  setFieldFilterValues,
+  toggleFieldFilterValue,
+} from "../lib/fields";
 import { activeFilterKeys } from "../lib/filters";
 import { ARCHIVED_LABELS, PRIORITY_LABELS } from "../lib/view-utils";
 
@@ -28,11 +35,20 @@ export interface TaskGroupOption {
   readonly label: string;
 }
 
+export interface TaskFilterProjectOption {
+  readonly id: string;
+  readonly name: string;
+  readonly color?: string | null;
+}
+
 interface Props {
   filters: ViewFiltersDto;
   columns: ColumnDto[];
   members: WorkspaceMemberDto[];
   tags: TagDto[];
+  projects?: readonly TaskFilterProjectOption[];
+  fieldSettings?: readonly ProjectFieldSettingDto[];
+  showStatusFilter?: boolean;
   disabled?: boolean;
   onChange: (filters: ViewFiltersDto) => void;
   sort?: ViewSortDto;
@@ -63,6 +79,9 @@ export function TaskFilterBar({
   columns,
   members,
   tags,
+  projects,
+  fieldSettings = [],
+  showStatusFilter = true,
   disabled,
   onChange,
   sort,
@@ -81,6 +100,17 @@ export function TaskFilterBar({
   const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const keys = activeFilterKeys(filters);
+  const fieldFilterEntries = Object.entries(filters.fieldFilters ?? {});
+  const activeKeys = keys.filter((key) => key !== "fieldFilters");
+  const activeCount = activeKeys.length + fieldFilterEntries.length;
+  const filterableFields = fieldSettings.filter(
+    (setting) =>
+      setting.visible &&
+      setting.field.archivedAt === null &&
+      (setting.field.type === "select" ||
+        setting.field.type === "multi_select" ||
+        setting.field.type === "checkbox"),
+  );
   const hasSortControl = Boolean(sortOptions && sortOptions.length > 0 && onSortChange);
   const hasGroupControl = Boolean(groupOptions && groupOptions.length > 0 && onGroupByChange);
 
@@ -125,6 +155,7 @@ export function TaskFilterBar({
     ...columns.map((item) => [item.id, item.name] as const),
     ...members.map((item) => [item.userId, item.displayName] as const),
     ...tags.map((item) => [item.id, item.name] as const),
+    ...(projects ?? []).map((item) => [item.id, item.name] as const),
   ]);
   const labels: Record<keyof ViewFiltersDto, string> = {
     search: "Поиск",
@@ -140,6 +171,7 @@ export function TaskFilterBar({
     dueFrom: "Срок от",
     dueTo: "Срок до",
     projectIds: "Проект",
+    fieldFilters: "Поле",
   };
   const display = (key: keyof ViewFiltersDto) => {
     const value = filters[key];
@@ -156,12 +188,12 @@ export function TaskFilterBar({
         : "Да";
   };
 
-  const triggerLabel = keys.length > 0 ? `Фильтры (${keys.length})` : "Фильтры";
+  const triggerLabel = activeCount > 0 ? `Фильтры (${activeCount})` : "Фильтры";
   const triggerTooltip =
     hasSortControl || hasGroupControl ? "Фильтры, сортировка и группировка" : "Фильтры";
 
   const triggerClass =
-    `icon-button toolbar-icon-btn filter-trigger-btn ${keys.length > 0 ? "has-active" : ""}`.trim();
+    `icon-button toolbar-icon-btn filter-trigger-btn ${activeCount > 0 ? "has-active" : ""}`.trim();
   return (
     <>
       <button
@@ -185,15 +217,15 @@ export function TaskFilterBar({
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
           <path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z" fill="currentColor" />
         </svg>
-        {keys.length > 0 ? (
+        {activeCount > 0 ? (
           <span className="filter-badge" aria-hidden="true">
-            {keys.length}
+            {activeCount}
           </span>
         ) : null}
       </button>
-      {keys.length > 0 ? (
+      {activeCount > 0 ? (
         <div className="active-filter-chips" aria-label="Активные фильтры">
-          {keys.map((key) => (
+          {activeKeys.map((key) => (
             <button
               key={key}
               type="button"
@@ -207,6 +239,25 @@ export function TaskFilterBar({
               {labels[key]}: {display(key)} ×
             </button>
           ))}
+          {fieldFilterEntries.map(([fieldId, tokens]) => {
+            const setting = fieldSettings.find((item) => item.fieldId === fieldId);
+            const label = setting ? resolveFieldLabel(setting) : "Поле";
+            const value = tokens
+              .map((token) => (setting ? formatFieldFilterToken(setting, token) : token))
+              .join(", ");
+            return (
+              <button
+                key={`field:${fieldId}`}
+                type="button"
+                className="chip"
+                disabled={disabled}
+                onClick={() => onChange(setFieldFilterValues(filters, fieldId, undefined))}
+                aria-label={`Убрать фильтр ${label}`}
+              >
+                {label}: {value} ×
+              </button>
+            );
+          })}
           {!disabled ? (
             <button
               type="button"
@@ -254,22 +305,42 @@ export function TaskFilterBar({
                     onChange={(event) => patch({ search: event.target.value })}
                   />
                 </label>
-                <label>
-                  Статус
-                  <select
-                    value={draft.statusIds?.[0] ?? ""}
-                    onChange={(event) =>
-                      patch({ statusIds: event.target.value ? [event.target.value] : undefined })
-                    }
-                  >
-                    <option value="">Все</option>
-                    {columns.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                {showStatusFilter ? (
+                  <label>
+                    Статус
+                    <select
+                      value={draft.statusIds?.[0] ?? ""}
+                      onChange={(event) =>
+                        patch({ statusIds: event.target.value ? [event.target.value] : undefined })
+                      }
+                    >
+                      <option value="">Все</option>
+                      {columns.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+                {projects && projects.length > 0 ? (
+                  <label>
+                    Проект
+                    <select
+                      value={draft.projectIds?.[0] ?? ""}
+                      onChange={(event) =>
+                        patch({ projectIds: event.target.value ? [event.target.value] : undefined })
+                      }
+                    >
+                      <option value="">Все проекты</option>
+                      {projects.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
                 <label>
                   Приоритет
                   <select
@@ -354,6 +425,44 @@ export function TaskFilterBar({
                     ))}
                   </select>
                 </label>
+                {filterableFields.length > 0 ? (
+                  <div className="filter-section-group">
+                    <strong>Поля и стикеры</strong>
+                    {filterableFields.map((setting) => {
+                      const selectedValues = draft.fieldFilters?.[setting.fieldId] ?? [];
+                      const label = resolveFieldLabel(setting);
+                      const choices =
+                        setting.field.type === "checkbox"
+                          ? [
+                              { id: "true", label: "Отмечено" },
+                              { id: "false", label: "Не отмечено" },
+                            ]
+                          : setting.field.options.map((option) => ({
+                              id: option.id,
+                              label: `${option.icon ? `${option.icon} ` : ""}${option.label}`,
+                            }));
+                      return (
+                        <fieldset key={setting.fieldId} className="filter-field-multi">
+                          <legend>{label}</legend>
+                          {choices.map((choice) => (
+                            <label key={choice.id} className="filter-check-option">
+                              <input
+                                type="checkbox"
+                                checked={selectedValues.includes(choice.id)}
+                                onChange={() =>
+                                  setDraft((current) =>
+                                    toggleFieldFilterValue(current, setting.fieldId, choice.id),
+                                  )
+                                }
+                              />
+                              <span>{choice.label}</span>
+                            </label>
+                          ))}
+                        </fieldset>
+                      );
+                    })}
+                  </div>
+                ) : null}
                 {hasSortControl && sortOptions ? (
                   <div className="filter-section-group">
                     <label>

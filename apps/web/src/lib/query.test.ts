@@ -4,6 +4,7 @@ import {
   buildBoardParams,
   buildMyTasksParams,
   buildPaginationParams,
+  buildSummaryBoardParams,
   buildTaskListParams,
   defaultBoardGroupField,
   fetchAllPaginatedTasks,
@@ -49,6 +50,7 @@ describe("query helpers", () => {
         dueFrom: "2026-01-01",
         dueTo: "2026-01-31",
         parentId: "task-0",
+        fieldFilters: { "f-1": ["a"] },
       },
       [
         { field: "priority", direction: "desc" },
@@ -68,6 +70,7 @@ describe("query helpers", () => {
     expect(params.get("dueFrom")).toBe("2026-01-01");
     expect(params.get("dueTo")).toBe("2026-01-31");
     expect(params.get("parentId")).toBe("task-0");
+    expect(params.get("fieldFilters")).toBe('{"f-1":["a"]}');
     expect(params.get("parent")).toBeNull();
     expect(params.get("rootOnly")).toBeNull();
     expect(params.get("sort")).toBe("priority:desc,dueDate:asc");
@@ -83,16 +86,29 @@ describe("query helpers", () => {
   });
 
   it("omits empty filter lists and sets workspaceId for my tasks", () => {
-    const params = buildMyTasksParams("ws-1", { statusIds: [], search: "" }, [], 50, 0);
+    const params = buildMyTasksParams(
+      "ws-1",
+      { statusIds: [], search: "", fieldFilters: {} },
+      [],
+      50,
+      0,
+    );
     expect(params.get("workspaceId")).toBe("ws-1");
     expect(params.get("status")).toBeNull();
     expect(params.get("search")).toBeNull();
     expect(params.get("sort")).toBeNull();
+    expect(params.get("fieldFilters")).toBeNull();
     expect(params.get("limit")).toBe("50");
     expect(params.get("offset")).toBe("0");
 
     const globalParams = buildMyTasksParams(undefined, {}, [], 25, 0);
     expect(globalParams.get("workspaceId")).toBeNull();
+  });
+
+  it("builds summary board params from archived filter", () => {
+    expect(buildSummaryBoardParams().toString()).toBe("");
+    expect(buildSummaryBoardParams("active").toString()).toBe("archived=active");
+    expect(buildSummaryBoardParams("archived").toString()).toBe("archived=archived");
   });
 
   it("builds board params and normalizes default group field", () => {

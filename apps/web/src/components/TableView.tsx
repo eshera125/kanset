@@ -3,6 +3,7 @@ import {
   TASK_SORT_FIELDS,
   type ColumnDto,
   type ProjectDto,
+  type ProjectFieldSettingDto,
   type SortDirection,
   type TagDto,
   type TaskDto,
@@ -35,6 +36,7 @@ interface TableViewProps {
   columnOrder: string[];
   columns: ColumnDto[];
   projects?: ProjectDto[];
+  fieldSettings?: readonly ProjectFieldSettingDto[];
   multiProject?: boolean;
   members: WorkspaceMemberDto[];
   tags: TagDto[];
@@ -62,6 +64,7 @@ export function TableView({
   columnOrder,
   columns,
   projects = [],
+  fieldSettings = [],
   multiProject = false,
   members,
   tags,
@@ -157,6 +160,7 @@ export function TableView({
           columns={columns}
           members={members}
           tags={tags}
+          fieldSettings={fieldSettings}
           disabled={multiProject}
           onChange={onFiltersChange}
           sort={activeSort}

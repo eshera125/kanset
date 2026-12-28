@@ -1,0 +1,79 @@
+import {
+  resolveSummaryCreateColumnId,
+  resolveSummaryMoveColumnId,
+  type BoardMoveRequest,
+  type CreateTaskRequest,
+  type ProjectPermissionsDto,
+  type SummaryBoardProjectDto,
+  type TaskDto,
+} from "@kanset/shared";
+
+export interface SummaryProjectOption {
+  readonly id: string;
+  readonly name: string;
+  readonly color: string | null;
+}
+
+export const summaryBoardPermissionsByProject = (
+  projects: readonly SummaryBoardProjectDto[],
+): Record<string, ProjectPermissionsDto> =>
+  Object.fromEntries(projects.map((project) => [project.id, project.permissions]));
+
+export const summaryBoardProjectOptions = (
+  projects: readonly SummaryBoardProjectDto[],
+): SummaryProjectOption[] =>
+  [...projects]
+    .sort(
+      (left, right) =>
+        Number(right.permissions.projectFlags.edit_tasks) -
+          Number(left.permissions.projectFlags.edit_tasks) ||
+        left.name.localeCompare(right.name, "ru") ||
+        left.id.localeCompare(right.id),
+    )
+    .map((project) => ({ id: project.id, name: project.name, color: project.color }));
+
+export const summaryBoardCardProjects = (
+  projects: readonly SummaryBoardProjectDto[],
+): SummaryProjectOption[] =>
+  projects.map((project) => ({ id: project.id, name: project.name, color: project.color }));
+
+export const resolveSummaryCreateTask = (input: {
+  readonly projects: readonly SummaryBoardProjectDto[];
+  readonly projectId: string | undefined;
+  readonly columnKey: string;
+  readonly title: string;
+}): { readonly projectId: string; readonly payload: CreateTaskRequest } | null => {
+  const project = input.projects.find((item) => item.id === input.projectId);
+  if (!project) {
+    return null;
+  }
+  const columnId = resolveSummaryCreateColumnId(project.columns, input.columnKey);
+  return {
+    projectId: project.id,
+    payload: {
+      title: input.title,
+      ...(columnId ? { columnId } : {}),
+    },
+  };
+};
+
+export const resolveSummaryMoveRequest = (
+  projects: readonly SummaryBoardProjectDto[],
+  task: TaskDto,
+  targetColumnKey: string,
+): BoardMoveRequest | null => {
+  const project = projects.find((item) => item.id === task.projectId);
+  if (!project) {
+    return null;
+  }
+  const columnId = resolveSummaryMoveColumnId(project.columns, targetColumnKey);
+  if (!columnId) {
+    return null;
+  }
+  return { taskId: task.id, groupBy: "status", columnId };
+};
+
+export const summaryBoardProjectName = (
+  projects: readonly SummaryBoardProjectDto[],
+  projectId: string,
+): string => projects.find((project) => project.id === projectId)?.name ?? "Недоступный проект";

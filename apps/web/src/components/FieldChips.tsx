@@ -1,18 +1,12 @@
 import type { FieldChip } from "../lib/fields";
+import { stickerChipStyle, type StickerChipStyle } from "../lib/stickers";
 
 interface FieldChipsProps {
   chips: readonly FieldChip[];
   className?: string;
 }
 
-const chipStyle = (chip: FieldChip): { borderColor?: string; color?: string } => {
-  const style: { borderColor?: string; color?: string } = {};
-  if (chip.color) {
-    style.borderColor = chip.color;
-    style.color = chip.color;
-  }
-  return style;
-};
+const chipStyle = (chip: FieldChip): StickerChipStyle => stickerChipStyle(chip.color);
 
 export function FieldChips({ chips, className }: FieldChipsProps) {
   if (chips.length === 0) {
@@ -22,7 +16,7 @@ export function FieldChips({ chips, className }: FieldChipsProps) {
   return (
     <span className={containerClass}>
       {chips.map((chip) => {
-        const label = `${chip.fieldLabel}: ${chip.text}`;
+        const label = chip.hideFieldLabel ? chip.text : `${chip.fieldLabel}: ${chip.text}`;
         const content = (
           <>
             {chip.icon ? (
@@ -30,7 +24,9 @@ export function FieldChips({ chips, className }: FieldChipsProps) {
                 {chip.icon}
               </span>
             ) : null}
-            <span className="sticker-chip-label">{chip.fieldLabel}</span>
+            {chip.hideFieldLabel ? null : (
+              <span className="sticker-chip-label">{chip.fieldLabel}</span>
+            )}
             <span className="sticker-chip-text">{chip.text}</span>
           </>
         );

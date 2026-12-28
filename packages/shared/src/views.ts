@@ -1,5 +1,7 @@
 import type { ValidationResult } from "./auth";
+import { validateFieldId } from "./fields";
 import type { TaskPriority } from "./index";
+import type { ProjectPermissionsDto } from "./projects";
 import {
   validateDueDate,
   validateTaskPriority,
@@ -63,6 +65,7 @@ export interface ViewFiltersDto {
   dueTo?: string;
   search?: string;
   projectIds?: string[];
+  fieldFilters?: Record<string, string[]>;
 }
 
 export interface SavedViewDto {
@@ -146,6 +149,198 @@ export interface BoardDto {
 export interface BoardResponse {
   board: BoardDto;
 }
+
+/**
+ * Summary board model: project columns are merged by normalized (trim + lowercase) name.
+ * A merged column uses the first display name, minimum position, first non-null color,
+ * isDone if any source column is done, and is hidden only when all source columns are hidden.
+ * Done columns are placed after regular columns; tasks without a known column go to "none".
+ */
+export const SUMMARY_COLUMN_KEY_PREFIX = "name:";
+export const SUMMARY_COLUMN_NONE_KEY = "none";
+export const SUMMARY_COLUMN_NONE_TITLE = "Без статуса";
+
+export interface SummaryBoardColumnDto {
+  id: string;
+  key: string;
+  title: string;
+  color: string | null;
+  position: number;
+  isDone: boolean;
+  hidden: boolean;
+  tasks: TaskDto[];
+}
+
+export interface SummaryBoardProjectColumnDto {
+  id: string;
+  name: string;
+  color: string | null;
+  position: number;
+  isDoneColumn: boolean;
+  hidden: boolean;
+}
+
+export interface SummaryBoardProjectDto {
+  id: string;
+  name: string;
+  color: string | null;
+  icon: string | null;
+  prefix: string;
+  archivedAt: string | null;
+  columns: SummaryBoardProjectColumnDto[];
+  permissions: ProjectPermissionsDto;
+}
+
+export interface WorkspaceSummaryBoardDto {
+  workspaceId: string;
+  columns: SummaryBoardColumnDto[];
+  projects: SummaryBoardProjectDto[];
+}
+
+export interface WorkspaceSummaryBoardResponse {
+  board: WorkspaceSummaryBoardDto;
+}
+
+export const normalizeSummaryColumnName = (name: string): string => name.trim().toLowerCase();
+
+export const summaryColumnKeyForName = (name: string): string =>
+  `${SUMMARY_COLUMN_KEY_PREFIX}${normalizeSummaryColumnName(name)}`;
+
+const compareSummaryText = (left: string, right: string): number =>
+  left < right ? -1 : left > right ? 1 : 0;
+
+const sortSummaryProjectColumns = (
+  columns: readonly SummaryBoardProjectColumnDto[],
+): SummaryBoardProjectColumnDto[] =>
+  [...columns].sort(
+    (left, right) => left.position - right.position || compareSummaryText(left.id, right.id),
+  );
+
+export const resolveSummaryProjectColumn = (
+  columns: readonly SummaryBoardProjectColumnDto[],
+  targetColumnKey: string,
+): SummaryBoardProjectColumnDto | null => {
+  if (targetColumnKey === SUMMARY_COLUMN_NONE_KEY) {
+    return null;
+  }
+  return (
+    sortSummaryProjectColumns(columns).find(
+      (column) => summaryColumnKeyForName(column.name) === targetColumnKey,
+    ) ?? null
+  );
+};
+
+export const resolveSummaryCreateColumnId = (
+  columns: readonly SummaryBoardProjectColumnDto[],
+  targetColumnKey: string,
+): string | null => {
+  const matched = resolveSummaryProjectColumn(columns, targetColumnKey);
+  if (matched) {
+    return matched.id;
+  }
+  return sortSummaryProjectColumns(columns)[0]?.id ?? null;
+};
+
+export const resolveSummaryMoveColumnId = (
+  columns: readonly SummaryBoardProjectColumnDto[],
+  targetColumnKey: string,
+): string | null => resolveSummaryProjectColumn(columns, targetColumnKey)?.id ?? null;
+
+export interface BuildSummaryBoardColumnsInput {
+  readonly projects: readonly SummaryBoardProjectDto[];
+  readonly tasks: readonly TaskDto[];
+}
+
+interface SummaryColumnAccumulator {
+  key: string;
+  title: string;
+  color: string | null;
+  position: number;
+  isDone: boolean;
+  hidden: boolean;
+  tasks: TaskDto[];
+}
+
+export const buildSummaryBoardColumns = (
+  input: BuildSummaryBoardColumnsInput,
+): SummaryBoardColumnDto[] => {
+  const { projects, tasks } = input;
+  const columnsByKey = new Map<string, SummaryColumnAccumulator>();
+  const projectColumnKeys = new Map<string, Map<string, string>>();
+
+  for (const project of projects) {
+    const columnKeys = new Map<string, string>();
+    for (const column of project.columns) {
+      const key = summaryColumnKeyForName(column.name);
+      columnKeys.set(column.id, key);
+      const existing = columnsByKey.get(key);
+      if (existing) {
+        existing.color = existing.color ?? column.color;
+        existing.position = Math.min(existing.position, column.position);
+        existing.isDone = existing.isDone || column.isDoneColumn;
+        existing.hidden = existing.hidden && column.hidden;
+      } else {
+        columnsByKey.set(key, {
+          key,
+          title: column.name.trim(),
+          color: column.color,
+          position: column.position,
+          isDone: column.isDoneColumn,
+          hidden: column.hidden,
+          tasks: [],
+        });
+      }
+    }
+    projectColumnKeys.set(project.id, columnKeys);
+  }
+
+  const noneBucket: SummaryColumnAccumulator = {
+    key: SUMMARY_COLUMN_NONE_KEY,
+    title: SUMMARY_COLUMN_NONE_TITLE,
+    color: null,
+    position: Number.MAX_SAFE_INTEGER,
+    isDone: false,
+    hidden: false,
+    tasks: [],
+  };
+
+  for (const task of tasks) {
+    const columnKeys = projectColumnKeys.get(task.projectId);
+    const key = task.columnId ? columnKeys?.get(task.columnId) : undefined;
+    const target = key ? columnsByKey.get(key) : undefined;
+    if (target) {
+      target.tasks.push(task);
+    } else {
+      noneBucket.tasks.push(task);
+    }
+  }
+
+  const ordered = [...columnsByKey.values()].sort((left, right) => {
+    if (left.isDone !== right.isDone) {
+      return left.isDone ? 1 : -1;
+    }
+    return (
+      left.position - right.position ||
+      compareSummaryText(left.title.toLowerCase(), right.title.toLowerCase()) ||
+      compareSummaryText(left.key, right.key)
+    );
+  });
+
+  if (noneBucket.tasks.length > 0) {
+    ordered.push(noneBucket);
+  }
+
+  return ordered.map((column) => ({
+    id: column.key,
+    key: column.key,
+    title: column.title,
+    color: column.color,
+    position: column.position,
+    isDone: column.isDone,
+    hidden: column.hidden,
+    tasks: column.tasks,
+  }));
+};
 
 export interface BoardMoveRequest {
   taskId: string;
@@ -715,6 +910,7 @@ export function validateViewFilters(input: unknown): ValidationResult<ViewFilter
     "projectId",
     "projectIds",
     "projects",
+    "fieldFilters",
   ]);
   for (const key of Object.keys(input)) {
     if (!allowedKeys.has(key)) {
@@ -925,6 +1121,57 @@ export function validateViewFilters(input: unknown): ValidationResult<ViewFilter
       if (!set.ok) {
         return set;
       }
+    }
+  }
+
+  if (hasOwn(input, "fieldFilters") && input.fieldFilters !== undefined) {
+    if (!isRecord(input.fieldFilters)) {
+      return fail("filters_invalid");
+    }
+    const fieldFilters: Record<string, string[]> = {};
+    for (const [rawFieldId, rawValues] of Object.entries(input.fieldFilters)) {
+      const fieldIdResult = validateFieldId(rawFieldId);
+      if (!fieldIdResult.ok) {
+        return fail("filters_invalid");
+      }
+      const rawItems = splitListValue(rawValues);
+      if (rawItems === null) {
+        return fail("filters_invalid");
+      }
+      const values: string[] = [];
+      const seen = new Set<string>();
+      for (const item of rawItems) {
+        if (typeof item !== "string" && typeof item !== "number" && typeof item !== "boolean") {
+          return fail("filters_invalid");
+        }
+        const trimmed = String(item).trim();
+        if (trimmed.length === 0) {
+          continue;
+        }
+        if (trimmed.length > VIEW_ID_MAX_LENGTH) {
+          return fail("filters_invalid");
+        }
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          values.push(trimmed);
+        }
+        if (values.length > VIEW_FILTER_MAX_IDS) {
+          return fail("filters_invalid");
+        }
+      }
+      if (values.length > 0) {
+        fieldFilters[fieldIdResult.value] = values;
+      }
+      if (Object.keys(fieldFilters).length > VIEW_FILTER_MAX_IDS) {
+        return fail("filters_invalid");
+      }
+    }
+    const set = setField(
+      "fieldFilters",
+      Object.keys(fieldFilters).length > 0 ? fieldFilters : undefined,
+    );
+    if (!set.ok) {
+      return set;
     }
   }
 

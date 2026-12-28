@@ -4,6 +4,8 @@ import {
   TASK_FIELDS_BATCH_MAX_IDS,
   customFieldIdFromGroupField,
   isCustomFieldGroupField,
+  validateFieldColor,
+  validateFieldIcon,
   validateFieldName,
   validateFieldOptions,
   validateFieldValue,
@@ -18,6 +20,7 @@ import {
   type ProjectFieldSettingInput,
   type ProjectPermissionsDto,
   type ValidationResult,
+  type ViewFiltersDto,
   type WorkspaceMemberDto,
   type WorkspaceRole,
 } from "@kanset/shared";
@@ -61,8 +64,12 @@ export const resolveFieldPresentation = (
   option?: FieldOptionDto | null,
 ): FieldPresentation => ({
   label: resolveFieldLabel(setting),
-  color: trimmedOrNull(option?.color) ?? trimmedOrNull(setting.color),
-  icon: trimmedOrNull(option?.icon) ?? trimmedOrNull(setting.icon),
+  color:
+    trimmedOrNull(option?.color) ??
+    trimmedOrNull(setting.color) ??
+    trimmedOrNull(setting.field.color),
+  icon:
+    trimmedOrNull(option?.icon) ?? trimmedOrNull(setting.icon) ?? trimmedOrNull(setting.field.icon),
 });
 
 export interface FieldChipContext {
@@ -77,6 +84,7 @@ export interface FieldChip {
   readonly color: string | null;
   readonly icon: string | null;
   readonly href: string | null;
+  readonly hideFieldLabel?: boolean;
 }
 
 export const formatFieldDate = (value: string): string => {
@@ -96,6 +104,7 @@ const makeChip = (
   text: string,
   option?: FieldOptionDto | null,
   href: string | null = null,
+  options: { readonly hideFieldLabel?: boolean } = {},
 ): FieldChip => {
   const presentation = resolveFieldPresentation(setting, option);
   return {
@@ -106,6 +115,7 @@ const makeChip = (
     color: presentation.color,
     icon: presentation.icon,
     href,
+    ...(options.hideFieldLabel ? { hideFieldLabel: true } : {}),
   };
 };
 
@@ -163,7 +173,16 @@ export const buildFieldChips = (
       return optionChips(setting, ids);
     }
     case "checkbox": {
-      return value === true ? [makeChip(setting, "value", "Да")] : [];
+      if (value !== true) {
+        return [];
+      }
+      const presentation = resolveFieldPresentation(setting);
+      if (presentation.color !== null || presentation.icon !== null) {
+        return [
+          makeChip(setting, "value", presentation.label, null, null, { hideFieldLabel: true }),
+        ];
+      }
+      return [makeChip(setting, "value", "Да")];
     }
     case "link": {
       if (typeof value !== "string") {
@@ -341,6 +360,9 @@ export const validateFieldDefinitionForm = (input: {
   readonly name: string;
   readonly type: FieldType;
   readonly options?: readonly FieldOptionDto[] | null;
+  readonly color?: string | null;
+  readonly icon?: string | null;
+  readonly projectId?: string;
 }): ValidationResult<CreateFieldRequest> => {
   const name = validateFieldName(input.name);
   if (!name.ok) {
@@ -350,7 +372,26 @@ export const validateFieldDefinitionForm = (input: {
   if (!options.ok) {
     return options;
   }
-  return { ok: true, value: { name: name.value, type: input.type, options: options.value } };
+  const color = validateFieldColor(input.color ?? null);
+  if (!color.ok) {
+    return color;
+  }
+  const icon = validateFieldIcon(input.icon ?? null);
+  if (!icon.ok) {
+    return icon;
+  }
+  const projectId = input.projectId?.trim() || undefined;
+  return {
+    ok: true,
+    value: {
+      name: name.value,
+      type: input.type,
+      options: options.value,
+      color: color.value,
+      icon: icon.value,
+      ...(projectId ? { projectId } : {}),
+    },
+  };
 };
 
 export const nextFieldOptionId = (existing: Iterable<string>): string => {
@@ -574,3 +615,58 @@ export const loadTaskFieldValuesBatch = async (
 };
 
 export const FIELD_TYPES_LIST = FIELD_TYPES;
+
+export const splitCardFieldChips = (
+  chips: readonly FieldChip[],
+  limit: number,
+): { readonly visible: FieldChip[]; readonly hidden: FieldChip[] } => {
+  const safeLimit = Math.max(0, Math.floor(limit));
+  return {
+    visible: chips.slice(0, safeLimit),
+    hidden: chips.slice(safeLimit),
+  };
+};
+
+export const formatFieldFilterToken = (setting: ProjectFieldSettingDto, token: string): string => {
+  if (setting.field.type === "checkbox") {
+    if (token === "true") {
+      return "Отмечено";
+    }
+    if (token === "false") {
+      return "Не отмечено";
+    }
+  }
+  if (token === "__empty__") {
+    return "Не заполнено";
+  }
+  const option = setting.field.options.find((item) => item.id === token);
+  return option?.label ?? token;
+};
+
+export const setFieldFilterValues = (
+  filters: ViewFiltersDto,
+  fieldId: string,
+  values: readonly string[] | undefined,
+): ViewFiltersDto => {
+  const next: Record<string, string[]> = { ...(filters.fieldFilters ?? {}) };
+  if (values === undefined || values.length === 0) {
+    delete next[fieldId];
+  } else {
+    next[fieldId] = [...values];
+  }
+  const rest: ViewFiltersDto = { ...filters };
+  delete rest.fieldFilters;
+  return Object.keys(next).length > 0 ? { ...rest, fieldFilters: next } : rest;
+};
+
+export const toggleFieldFilterValue = (
+  filters: ViewFiltersDto,
+  fieldId: string,
+  value: string,
+): ViewFiltersDto => {
+  const current = filters.fieldFilters?.[fieldId] ?? [];
+  const nextValues = current.includes(value)
+    ? current.filter((item) => item !== value)
+    : [...current, value];
+  return setFieldFilterValues(filters, fieldId, nextValues.length > 0 ? nextValues : undefined);
+};

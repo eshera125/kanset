@@ -1,27 +1,42 @@
 import { useEffect, useRef, useState } from "react";
-import { TASK_PRIORITIES, type ColumnDto, type TaskDto, type TaskPriority } from "@kanset/shared";
+import {
+  TASK_PRIORITIES,
+  type ColumnDto,
+  type ProjectFieldSettingDto,
+  type TaskDto,
+  type TaskPriority,
+} from "@kanset/shared";
 import { api } from "../api";
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import { resolveFieldLabel } from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
+import { stickerChipStyle } from "../lib/stickers";
 import { PRIORITY_LABELS } from "../lib/view-utils";
+import { StickerQuickModal } from "./StickerQuickModal";
 
 interface NewTaskModalProps {
   projectId: string;
   columns: ColumnDto[];
+  workspaceId?: string;
+  canManageStickers?: boolean;
   initialTitle?: string;
   initialColumnId?: string;
   onClose: () => void;
   onCreated: (task: TaskDto) => void;
+  onFieldsChanged?: () => void;
 }
 
 export function NewTaskModal({
   projectId,
   columns,
+  workspaceId,
+  canManageStickers = false,
   initialTitle = "",
   initialColumnId,
   onClose,
   onCreated,
+  onFieldsChanged,
 }: NewTaskModalProps) {
   const [title, setTitle] = useState(initialTitle);
   const [description, setDescription] = useState("");
@@ -29,6 +44,9 @@ export function NewTaskModal({
   const [columnId, setColumnId] = useState(initialColumnId ?? columns[0]?.id ?? "");
   const [dueDate, setDueDate] = useState("");
   const [dueTime, setDueTime] = useState("");
+  const [fieldSettings, setFieldSettings] = useState<ProjectFieldSettingDto[]>([]);
+  const [selectedStickers, setSelectedStickers] = useState<Record<string, boolean>>({});
+  const [stickerModalOpen, setStickerModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -42,6 +60,36 @@ export function NewTaskModal({
   useEffect(() => {
     return registerEscapeLayer(() => onCloseRef.current(), ESCAPE_LAYER_PRIORITY.modal);
   }, []);
+
+  const loadStickerFields = async (): Promise<ProjectFieldSettingDto[]> => {
+    const settings = await api.listProjectFields(projectId);
+    const stickerSettings = settings.filter(
+      (setting) => setting.visible && setting.field.type === "checkbox",
+    );
+    setFieldSettings(stickerSettings);
+    return stickerSettings;
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .listProjectFields(projectId)
+      .then((settings) => {
+        if (!cancelled) {
+          setFieldSettings(
+            settings.filter((setting) => setting.visible && setting.field.type === "checkbox"),
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFieldSettings([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -67,6 +115,12 @@ export function NewTaskModal({
     setSubmitting(true);
     setError(null);
     try {
+      const fieldValues: Record<string, unknown> = {};
+      for (const setting of fieldSettings) {
+        if (selectedStickers[setting.fieldId] === true) {
+          fieldValues[setting.fieldId] = true;
+        }
+      }
       const task = await api.createTask(projectId, {
         title: title.trim(),
         description: description.trim() || undefined,
@@ -74,6 +128,7 @@ export function NewTaskModal({
         columnId: columnId || undefined,
         dueDate: dueDate || null,
         dueTime: dueTime || null,
+        ...(Object.keys(fieldValues).length > 0 ? { fieldValues } : {}),
       });
       onCreated(task);
     } catch (caught) {
@@ -174,6 +229,54 @@ export function NewTaskModal({
               />
             </label>
           </div>
+          <div className="field sticker-picker-field">
+            <span>Стикеры</span>
+            {fieldSettings.length === 0 ? (
+              <span className="muted small">Стикеров пока нет.</span>
+            ) : (
+              <div className="sticker-picker-list">
+                {fieldSettings.map((setting) => {
+                  const checked = selectedStickers[setting.fieldId] === true;
+                  const label = resolveFieldLabel(setting);
+                  const color = setting.color ?? setting.field.color ?? null;
+                  const icon = setting.icon ?? setting.field.icon ?? null;
+                  return (
+                    <label
+                      key={setting.fieldId}
+                      className={`sticker-picker-option ${checked ? "active" : ""}`.trim()}
+                      style={stickerChipStyle(color)}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={submitting}
+                        onChange={(event) =>
+                          setSelectedStickers((current) => ({
+                            ...current,
+                            [setting.fieldId]: event.target.checked,
+                          }))
+                        }
+                      />
+                      {icon ? <span aria-hidden="true">{icon}</span> : null}
+                      <span>{label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+            {canManageStickers && workspaceId ? (
+              <div className="button-row">
+                <button
+                  type="button"
+                  className="ghost small"
+                  disabled={submitting}
+                  onClick={() => setStickerModalOpen(true)}
+                >
+                  + Стикер
+                </button>
+              </div>
+            ) : null}
+          </div>
           {error ? (
             <p className="banner error" role="alert">
               {error}
@@ -189,6 +292,26 @@ export function NewTaskModal({
           </div>
         </form>
       </section>
+      {stickerModalOpen && workspaceId ? (
+        <StickerQuickModal
+          workspaceId={workspaceId}
+          projectId={projectId}
+          onCreated={async (created) => {
+            onFieldsChanged?.();
+            try {
+              const settings = await loadStickerFields();
+              if (settings.some((setting) => setting.fieldId === created.id)) {
+                setSelectedStickers((current) => ({ ...current, [created.id]: true }));
+              }
+            } catch (caught) {
+              setError(errorMessage(caught));
+            } finally {
+              setStickerModalOpen(false);
+            }
+          }}
+          onClose={() => setStickerModalOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }

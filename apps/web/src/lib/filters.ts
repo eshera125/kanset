@@ -8,6 +8,11 @@ export const activeFilterKeys = (filters: ViewFiltersDto): (keyof ViewFiltersDto
   (Object.keys(filters) as (keyof ViewFiltersDto)[]).filter((key) => {
     const value = filters[key];
     if (key === "archived") return value !== undefined && value !== "active";
+    if (key === "fieldFilters") {
+      return typeof value === "object" && value !== null && !Array.isArray(value)
+        ? Object.keys(value).length > 0
+        : false;
+    }
     if (typeof value === "string") return value.trim().length > 0;
     return Array.isArray(value) ? value.length > 0 : Boolean(value);
   });

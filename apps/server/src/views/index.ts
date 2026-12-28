@@ -6,6 +6,7 @@ export {
   type CreateSavedViewInput,
   type MyTasksInput,
   type SavedViewTasksInput,
+  type SummaryBoardInput,
   type UpdateSavedViewInput,
   type ViewErrorCode,
   type ViewsServiceOptions,

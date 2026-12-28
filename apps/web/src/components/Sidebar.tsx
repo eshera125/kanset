@@ -40,7 +40,8 @@ interface SidebarProps {
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
   onProjectAction: (projectId: string, action: ProjectMenuAction) => void;
-  navMode: "project" | "my-tasks" | "notes" | "places" | "calendar";
+  navMode: "summary" | "project" | "my-tasks" | "notes" | "places" | "calendar";
+  onSelectSummary: () => void;
   onSelectMyTasks: () => void;
   onSelectNotes: () => void;
   onSelectPlaces: () => void;
@@ -84,6 +85,7 @@ export function Sidebar({
   onCreateProject,
   onProjectAction,
   navMode,
+  onSelectSummary,
   onSelectMyTasks,
   onSelectNotes,
   onSelectPlaces,
@@ -321,6 +323,25 @@ export function Sidebar({
             +
           </button>
         </div>
+        {selectedWorkspace?.kind === "team" ? (
+          <div className="item-list sidebar-summary-list">
+            <button
+              type="button"
+              className={`sidebar-item sidebar-summary-item ${
+                navMode === "summary" ? "active" : ""
+              }`.trim()}
+              aria-label="Сводная"
+              title="Сводная доска workspace"
+              aria-current={navMode === "summary" ? "page" : undefined}
+              onClick={onSelectSummary}
+            >
+              <span className="sidebar-nav-icon" aria-hidden="true">
+                ◫
+              </span>
+              <span className="item-title">Сводная</span>
+            </button>
+          </div>
+        ) : null}
         {projectFormOpen ? (
           <form
             className="compact-form"

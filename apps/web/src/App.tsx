@@ -14,7 +14,9 @@ import { NotificationBell, NotificationCenter } from "./components/NotificationC
 import { EmptyProjectNotice, PersonalNotice } from "./components/PersonalNotice";
 import { PlacesPanel } from "./components/PlacesPanel";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
+import { SummaryBoardWorkspace } from "./components/SummaryBoardWorkspace";
 import { Sidebar } from "./components/Sidebar";
+import { WorkspaceMobileTabs } from "./components/WorkspaceMobileTabs";
 import {
   actionForProject,
   type PendingProjectAction,
@@ -106,7 +108,7 @@ const removeStored = (key: string): void => {
   }
 };
 
-type NavMode = "project" | "my-tasks" | "notes" | "places" | "calendar";
+type NavMode = "summary" | "project" | "my-tasks" | "notes" | "places" | "calendar";
 
 export function App() {
   const [inviteToken, setInviteToken] = useState<string | null>(() =>
@@ -577,7 +579,9 @@ export function App() {
   useEffect(() => {
     let title = APP_DOCUMENT_TITLE;
     if (user && !inviteToken) {
-      if (navMode === "calendar") {
+      if (navMode === "summary") {
+        title = sectionDocumentTitle("Сводная");
+      } else if (navMode === "calendar") {
         title = sectionDocumentTitle("Календарь");
       } else if (navMode === "notes") {
         title = sectionDocumentTitle("Заметки");
@@ -762,7 +766,7 @@ export function App() {
   const handleSelectWorkspace = (workspaceId: string) => {
     const targetWorkspace = workspaces.find((item) => item.id === workspaceId) ?? null;
     const navTransition = resolveWorkspaceSelectNav({
-      currentNavMode: navMode,
+      currentNavMode: navMode === "summary" ? "project" : navMode,
       pendingStartupView: pendingStartupViewRef.current,
       targetWorkspaceKind: targetWorkspace?.kind ?? null,
     });
@@ -812,7 +816,8 @@ export function App() {
     }
     const workspace = await api.createWorkspace({ name });
     const navTransition = resolveWorkspaceSelectNav({
-      currentNavMode: selectedWorkspace?.kind === "personal" ? "project" : navMode,
+      currentNavMode:
+        selectedWorkspace?.kind === "personal" || navMode === "summary" ? "project" : navMode,
       pendingStartupView: pendingStartupViewRef.current,
       targetWorkspaceKind: workspace.kind,
     });
@@ -847,6 +852,29 @@ export function App() {
           : null,
       );
       setNavMode("project");
+      setSelectedTaskId(null);
+      setNotesFocus(null);
+      setSidebarOpen(false);
+    };
+    if (selectedTaskId !== null) {
+      runWithTaskGuard(applySelect);
+      return;
+    }
+    applySelect();
+  };
+
+  const handleSelectSummary = () => {
+    const switchesHost = navMode !== "summary";
+    if (
+      switchesHost &&
+      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к сводной доске?")
+    ) {
+      return;
+    }
+    const applySelect = () => {
+      pendingStartupViewRef.current = null;
+      setProjectAction(null);
+      setNavMode("summary");
       setSelectedTaskId(null);
       setNotesFocus(null);
       setSidebarOpen(false);
@@ -1057,7 +1085,7 @@ export function App() {
       selectedWorkspaceId,
       projects,
       selectedProjectId,
-      navMode,
+      navMode: navMode === "summary" ? "my-tasks" : navMode,
     });
     if (action.kind === "ignore") {
       return;
@@ -1102,7 +1130,7 @@ export function App() {
       selectedWorkspaceId,
       projects,
       selectedProjectId,
-      navMode,
+      navMode: navMode === "summary" ? "my-tasks" : navMode,
     });
     if (action.kind === "ignore") {
       setSearchOpen(false);
@@ -1160,7 +1188,7 @@ export function App() {
     const applyOpen = () => {
       const action = resolveOpenNoteFromTaskTransition({
         workspaceKind: selectedWorkspace?.kind ?? null,
-        navMode,
+        navMode: navMode === "summary" ? "my-tasks" : navMode,
         noteId,
         lastNonce: notesFocusNonceRef.current,
         isDirty: notesDirtyRef.current.dirty,
@@ -1298,6 +1326,35 @@ export function App() {
   }
 
   const renderMain = () => {
+    if (navMode === "summary") {
+      if (!selectedWorkspace) {
+        return (
+          <div className="state-wrap">
+            <div className="state-card">Выберите пространство.</div>
+          </div>
+        );
+      }
+      if (selectedWorkspace.kind === "personal") {
+        return (
+          <PersonalNotice
+            workspace={selectedWorkspace}
+            teamWorkspaces={teamWorkspaces}
+            onSelectWorkspace={handleSelectWorkspace}
+            onCreateWorkspace={handleCreateWorkspace}
+            heading="Сводная"
+          />
+        );
+      }
+      return (
+        <SummaryBoardWorkspace
+          key={selectedWorkspace.id}
+          workspace={selectedWorkspace}
+          refreshToken={refreshToken}
+          onOpenTask={handleOpenTask}
+          onCreateProject={handleCreateProject}
+        />
+      );
+    }
     if (navMode === "calendar") {
       if (!selectedWorkspace) {
         return (
@@ -1503,10 +1560,18 @@ export function App() {
 
   const showUpdateBanner =
     shouldShowUpdateBanner(pwa.updateStatus, pwa.updateId, dismissedUpdateId) || pwa.pendingReload;
+  const shellClassName = [
+    "app-shell",
+    wallpaperImage ? "has-wallpaper" : "",
+    sidebarCollapsed ? "sidebar-is-collapsed" : "",
+    selectedWorkspace?.kind === "team" ? "has-mobile-workspace-tabs" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
     <div
-      className={`app-shell ${wallpaperImage ? "has-wallpaper" : ""} ${sidebarCollapsed ? "sidebar-is-collapsed" : ""}`}
+      className={shellClassName}
       style={wallpaperImage ? { backgroundImage: wallpaperImage } : undefined}
     >
       <header className="mobile-topbar">
@@ -1554,6 +1619,16 @@ export function App() {
           />
         </div>
       </header>
+      {selectedWorkspace?.kind === "team" ? (
+        <WorkspaceMobileTabs
+          projects={projects}
+          summaryActive={navMode === "summary"}
+          projectActive={navMode === "project"}
+          selectedProjectId={selectedProjectId}
+          onSelectSummary={handleSelectSummary}
+          onSelectProject={handleSelectProject}
+        />
+      ) : null}
       {sidebarOpen ? (
         <button
           type="button"
@@ -1595,6 +1670,7 @@ export function App() {
         onProjectAction={(projectId, action) => handleSelectProject(projectId, { action })}
         navMode={navMode}
         syncStatus={syncStatus}
+        onSelectSummary={handleSelectSummary}
         onSelectMyTasks={handleSelectMyTasks}
         onSelectNotes={handleSelectNotes}
         onSelectPlaces={handleSelectPlaces}

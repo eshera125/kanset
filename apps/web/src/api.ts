@@ -43,6 +43,7 @@ import type {
   CreateSavedViewRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
+  DuplicateFieldRequest,
   FieldDefinitionDto,
   FieldDefinitionListResponse,
   FieldDefinitionResponse,
@@ -141,6 +142,8 @@ import type {
   WorkspaceMemberResponse,
   WorkspaceMembersResponse,
   WorkspaceResponse,
+  WorkspaceSummaryBoardDto,
+  WorkspaceSummaryBoardResponse,
   WorkspaceWallpaperResponse,
 } from "@kanset/shared";
 import { projectWallpaperUrl, workspaceWallpaperUrl } from "@kanset/shared";
@@ -440,6 +443,14 @@ export const api = {
     request<{ board: BoardDto }>(`/api/projects/${segment(projectId)}/board`, {
       query: params,
     }).then((res) => res.board),
+  getSummaryBoard: (
+    workspaceId: string,
+    params?: URLSearchParams,
+  ): Promise<WorkspaceSummaryBoardDto> =>
+    request<WorkspaceSummaryBoardResponse>(
+      `/api/workspaces/${segment(workspaceId)}/summary-board`,
+      params && params.toString().length > 0 ? { query: params } : {},
+    ).then((res) => res.board),
   moveBoardTask: (projectId: string, body: BoardMoveRequest): Promise<TaskDto> =>
     ok<TaskResponse>(`/api/projects/${segment(projectId)}/board/move`, body).then(
       (res) => res.task,
@@ -586,6 +597,13 @@ export const api = {
     ),
   deleteField: (fieldId: string): Promise<void> =>
     remove<{ ok: boolean }>(`/api/fields/${segment(fieldId)}`).then(() => undefined),
+  duplicateField: (
+    fieldId: string,
+    input: DuplicateFieldRequest = {},
+  ): Promise<FieldDefinitionDto> =>
+    ok<FieldDefinitionResponse>(`/api/fields/${segment(fieldId)}/duplicate`, input).then(
+      (res) => res.field,
+    ),
   listProjectFields: (projectId: string): Promise<ProjectFieldSettingDto[]> =>
     request<ProjectFieldSettingsResponse>(`/api/projects/${segment(projectId)}/fields`).then(
       (res) => res.fields,
