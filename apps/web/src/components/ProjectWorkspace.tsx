@@ -62,6 +62,7 @@ import {
 import { AutomationDialog } from "./AutomationDialog";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
+import { ColumnsManagerMenu } from "./ColumnsManagerMenu";
 import { DetailsMenu } from "./DetailsMenu";
 import { FieldSettingsPanel } from "./FieldSettingsPanel";
 import { NewTaskModal } from "./NewTaskModal";
@@ -197,7 +198,6 @@ export function ProjectWorkspace({
   const [board, setBoard] = useState<BoardDto | null>(null);
   const [boardLoading, setBoardLoading] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
-  const [showHiddenColumns, setShowHiddenColumns] = useState(false);
   const [tableFilters, setTableFilters] = useState<ViewFiltersDto>(defaultFilters);
   const [tableSort, setTableSort] = useState<ViewSortDto[]>(defaultSort);
   const [tableLimit, setTableLimit] = useState(25);
@@ -978,12 +978,24 @@ export function ProjectWorkspace({
   };
 
   const displayedGroups = board
-    ? applyViewToBoard(board, null, showHiddenColumns, {
+    ? applyViewToBoard(board, null, false, {
         filters: boardFilters,
         sort: boardSort,
         fieldValuesByTask,
       })
     : [];
+  const columnTaskCounts = useMemo<Record<string, number>>(() => {
+    if (!board) {
+      return {};
+    }
+    const counts: Record<string, number> = {};
+    for (const group of board.columns) {
+      if (group.kind === "column") {
+        counts[group.id] = group.tasks.length;
+      }
+    }
+    return counts;
+  }, [board]);
 
   const boardGroupTriggerClass =
     `icon-button toolbar-icon-btn ${boardGroupActive ? "has-active" : ""}`.trim();
@@ -1008,6 +1020,17 @@ export function ProjectWorkspace({
           defaultGroupBy={defaultGroupField}
           onGroupByChange={setBoardGroupBy}
         />
+        {canManageProjectBoard && boardGroupBy === "status" ? (
+          <ColumnsManagerMenu
+            columns={columns}
+            taskCountByColumn={columnTaskCounts}
+            busy={columnBusy}
+            onCreate={handleCreateColumn}
+            onUpdate={handleUpdateColumn}
+            onDelete={handleDeleteColumn}
+            onReorder={handleReorderColumns}
+          />
+        ) : null}
         <DetailsMenu className="toolbar-menu board-sort-menu">
           <summary
             className={boardSortTriggerClass}
@@ -1105,14 +1128,6 @@ export function ProjectWorkspace({
             </svg>
           </summary>
           <div className="toolbar-menu-content">
-            <label className="checkbox">
-              <input
-                type="checkbox"
-                checked={showHiddenColumns}
-                onChange={(event) => setShowHiddenColumns(event.target.checked)}
-              />
-              Показать скрытые колонки
-            </label>
             <button
               type="button"
               className="ghost small toolbar-menu-option"

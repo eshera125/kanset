@@ -9,6 +9,7 @@ import { canDeleteWorkspace } from "../lib/settings";
 import type { ThemePreference } from "../lib/theme";
 import type { SyncStatus } from "../sync/client";
 import { DetailsMenu } from "./DetailsMenu";
+import { NavIcon } from "./NavIcons";
 import { NotificationBell } from "./NotificationCenter";
 import { ThemeSwitcher } from "./ThemeSwitcher";
 import { SidebarProjectMenu } from "./SidebarProjectMenu";
@@ -201,7 +202,7 @@ export function Sidebar({
           title={collapsed ? "Развернуть боковую панель" : "Свернуть боковую панель"}
           onClick={onToggleCollapsed}
         >
-          {collapsed ? "›" : "‹"}
+          <NavIcon name={collapsed ? "chevron-right" : "chevron-left"} size={18} />
         </button>
         {onClose ? (
           <button
@@ -210,7 +211,7 @@ export function Sidebar({
             aria-label="Закрыть боковую панель"
             onClick={onClose}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         ) : null}
       </div>
@@ -229,19 +230,7 @@ export function Sidebar({
           aria-controls={searchOpen ? "global-search-dialog" : undefined}
           onClick={onOpenSearch}
         >
-          <svg
-            className="search-trigger-icon"
-            viewBox="0 0 24 24"
-            width="16"
-            height="16"
-            aria-hidden="true"
-            focusable="false"
-          >
-            <path
-              d="M11 4a7 7 0 1 0 4.47 12.39l4.07 4.07a1 1 0 0 0 1.41-1.41l-4.07-4.07A7 7 0 0 0 11 4Zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z"
-              fill="currentColor"
-            />
-          </svg>
+          <NavIcon className="search-trigger-icon" name="search" size={18} />
           <span className="sidebar-search-label">Поиск</span>
           <kbd className="search-shortcut-hint" aria-hidden="true">
             Ctrl+K
@@ -258,7 +247,7 @@ export function Sidebar({
           onClick={onSelectMyTasks}
         >
           <span className="sidebar-nav-icon" aria-hidden="true">
-            ☑
+            <NavIcon name="my-tasks" size={20} />
           </span>
           <span className="item-title">Мои задачи</span>
         </button>
@@ -272,7 +261,7 @@ export function Sidebar({
               onClick={onSelectNotes}
             >
               <span className="sidebar-nav-icon" aria-hidden="true">
-                ▤
+                <NavIcon name="notes" size={20} />
               </span>
               <span className="item-title">Заметки</span>
             </button>
@@ -284,7 +273,7 @@ export function Sidebar({
               onClick={onSelectPlaces}
             >
               <span className="sidebar-nav-icon" aria-hidden="true">
-                ⌖
+                <NavIcon name="places" size={20} />
               </span>
               <span className="item-title">Места</span>
             </button>
@@ -296,7 +285,7 @@ export function Sidebar({
               onClick={onSelectCalendar}
             >
               <span className="sidebar-nav-icon" aria-hidden="true">
-                ▦
+                <NavIcon name="calendar" size={20} />
               </span>
               <span className="item-title">Календарь</span>
             </button>
@@ -311,7 +300,7 @@ export function Sidebar({
             onClick={onManageMembers}
           >
             <span className="sidebar-nav-icon" aria-hidden="true">
-              ♙
+              <NavIcon name="members" size={20} />
             </span>
             <span className="item-title">Участники и приглашения</span>
           </button>
@@ -338,7 +327,7 @@ export function Sidebar({
             +
           </button>
         </div>
-        {selectedWorkspace?.kind === "team" ? (
+        {workspaces.some((workspace) => workspace.kind === "team") ? (
           <div className="item-list sidebar-summary-list">
             <button
               type="button"
@@ -351,7 +340,7 @@ export function Sidebar({
               onClick={onSelectSummary}
             >
               <span className="sidebar-nav-icon" aria-hidden="true">
-                ◫
+                <NavIcon name="summary" size={20} />
               </span>
               <span className="item-title">Сводная</span>
             </button>
