@@ -20,27 +20,51 @@ import {
   mcpTokenStatus,
 } from "../lib/settings";
 
-interface McpIntegrationsSectionProps {
-  readonly selectedWorkspace?: WorkspaceDto | null;
+export interface McpIntegrationsInitialState {
+  readonly settings: McpSettingsDto | null;
+  readonly tokens: readonly McpTokenDto[];
+  readonly createdToken?: CreateMcpTokenResponse | null;
+  readonly unavailable?: boolean;
 }
 
-export function McpIntegrationsSection({ selectedWorkspace = null }: McpIntegrationsSectionProps) {
-  const [mcpLoading, setMcpLoading] = useState(true);
-  const [mcpLoaded, setMcpLoaded] = useState(false);
-  const [mcpUnavailable, setMcpUnavailable] = useState(false);
+export interface McpIntegrationsSectionProps {
+  readonly selectedWorkspace?: WorkspaceDto | null;
+  readonly onOpenCalendar?: () => void;
+  readonly initialMcpState?: McpIntegrationsInitialState;
+}
+
+export function McpIntegrationsSection({
+  selectedWorkspace = null,
+  onOpenCalendar,
+  initialMcpState,
+}: McpIntegrationsSectionProps) {
+  const [mcpLoading, setMcpLoading] = useState(initialMcpState === undefined);
+  const [mcpLoaded, setMcpLoaded] = useState(
+    initialMcpState !== undefined && !initialMcpState.unavailable,
+  );
+  const [mcpUnavailable, setMcpUnavailable] = useState(Boolean(initialMcpState?.unavailable));
   const [mcpError, setMcpError] = useState<string | null>(null);
   const [mcpNotice, setMcpNotice] = useState<string | null>(null);
   const [mcpBusy, setMcpBusy] = useState(false);
   const [mcpReload, setMcpReload] = useState(0);
-  const [mcpSettings, setMcpSettings] = useState<McpSettingsDto | null>(null);
-  const [tokens, setTokens] = useState<McpTokenDto[]>([]);
+  const [mcpSettings, setMcpSettings] = useState<McpSettingsDto | null>(
+    initialMcpState?.settings ?? null,
+  );
+  const [tokens, setTokens] = useState<McpTokenDto[]>(() =>
+    initialMcpState ? [...initialMcpState.tokens] : [],
+  );
   const [tokenLabel, setTokenLabel] = useState("");
   const [tokenScope, setTokenScope] = useState<McpTokenScope>("read");
   const [tokenExpiresDays, setTokenExpiresDays] = useState("");
-  const [createdToken, setCreatedToken] = useState<CreateMcpTokenResponse | null>(null);
+  const [createdToken, setCreatedToken] = useState<CreateMcpTokenResponse | null>(
+    initialMcpState?.createdToken ?? null,
+  );
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    if (initialMcpState !== undefined && mcpReload === 0) {
+      return;
+    }
     let cancelled = false;
     setMcpLoading(true);
     setMcpError(null);
@@ -73,7 +97,7 @@ export function McpIntegrationsSection({ selectedWorkspace = null }: McpIntegrat
     return () => {
       cancelled = true;
     };
-  }, [mcpReload]);
+  }, [initialMcpState, mcpReload]);
 
   const handleToggleUserWrite = async (writeEnabled: boolean) => {
     if (mcpBusy || !mcpSettings) {
@@ -185,12 +209,6 @@ export function McpIntegrationsSection({ selectedWorkspace = null }: McpIntegrat
           Подключите AI-агента к KanSet по протоколу MCP. Токены создаются здесь и показывают секрет
           только один раз.
         </p>
-        {selectedWorkspace?.kind === "team" ? (
-          <p className="muted small">
-            Календарные подписки пространства «{selectedWorkspace.name}» доступны в разделе
-            «Календарь» → «Настройки».
-          </p>
-        ) : null}
       </section>
 
       {mcpLoading ? (
@@ -316,6 +334,8 @@ export function McpIntegrationsSection({ selectedWorkspace = null }: McpIntegrat
                     <input
                       type="text"
                       readOnly
+                      autoComplete="off"
+                      spellCheck={false}
                       value={createdToken.plaintext}
                       aria-label="Секрет нового токена MCP"
                       onFocus={(event) => event.currentTarget.select()}
@@ -388,6 +408,23 @@ export function McpIntegrationsSection({ selectedWorkspace = null }: McpIntegrat
           ) : null}
         </>
       )}
+
+      {selectedWorkspace?.kind === "team" ? (
+        <section className="settings-section-block">
+          <h3>Календарные подписки</h3>
+          <p className="muted small">
+            Внешние iCal-подписки и экспортная лента пространства «{selectedWorkspace.name}»
+            настраиваются в разделе «Календарь» → «Настройки календаря».
+          </p>
+          {onOpenCalendar ? (
+            <div className="button-row">
+              <button type="button" className="ghost small" onClick={onOpenCalendar}>
+                Открыть календарь
+              </button>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
     </div>
   );
 }

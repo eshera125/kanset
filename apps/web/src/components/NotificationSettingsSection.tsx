@@ -14,10 +14,20 @@ import {
   type NotificationSettingsDraft,
 } from "../lib/notifications";
 
-export function NotificationSettingsSection() {
-  const [baseline, setBaseline] = useState<NotificationPreferencesDto | null>(null);
-  const [draft, setDraft] = useState<NotificationSettingsDraft | null>(null);
-  const [loading, setLoading] = useState(true);
+export interface NotificationSettingsSectionProps {
+  readonly initialPreferences?: NotificationPreferencesDto;
+}
+
+export function NotificationSettingsSection({
+  initialPreferences,
+}: NotificationSettingsSectionProps) {
+  const [baseline, setBaseline] = useState<NotificationPreferencesDto | null>(
+    initialPreferences ?? null,
+  );
+  const [draft, setDraft] = useState<NotificationSettingsDraft | null>(() =>
+    initialPreferences ? notificationSettingsDraftFromDto(initialPreferences) : null,
+  );
+  const [loading, setLoading] = useState(initialPreferences === undefined);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadVersion, setReloadVersion] = useState(0);
   const [saving, setSaving] = useState(false);
@@ -25,6 +35,9 @@ export function NotificationSettingsSection() {
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    if (initialPreferences !== undefined && reloadVersion === 0) {
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setLoadError(null);
@@ -50,7 +63,7 @@ export function NotificationSettingsSection() {
     return () => {
       cancelled = true;
     };
-  }, [reloadVersion]);
+  }, [initialPreferences, reloadVersion]);
 
   const setFlag = (field: NotificationFlagField, value: boolean) => {
     setDraft((current) => {
@@ -149,7 +162,12 @@ export function NotificationSettingsSection() {
         <tbody>
           {NOTIFICATION_EVENT_DEFINITIONS.map((event) => (
             <tr key={event.key}>
-              <th scope="row">{event.label}</th>
+              <th scope="row">
+                <div className="notification-settings-event-title">{event.label}</div>
+                <div className="notification-settings-event-desc muted small">
+                  {event.description}
+                </div>
+              </th>
               <td>
                 <label className="checkbox notification-settings-check">
                   <input

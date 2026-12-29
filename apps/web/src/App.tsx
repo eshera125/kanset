@@ -2141,6 +2141,7 @@ export function App() {
           activeProjects={activeProjects}
           startPagePreference={startPagePreference}
           onStartPageChange={handleStartPageChange}
+          onOpenCalendar={handleSelectCalendar}
           onLogout={() => {
             void handleLogout();
           }}

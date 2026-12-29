@@ -42,6 +42,7 @@ interface SettingsDialogProps {
   activeProjects?: readonly ProjectDto[];
   startPagePreference?: StartPagePreference | null;
   onStartPageChange?: (preference: StartPagePreference | null) => void;
+  onOpenCalendar?: () => void;
   onLogout: () => void;
   onClose: () => void;
 }
@@ -58,6 +59,7 @@ export function SettingsDialog({
   activeProjects = [],
   startPagePreference = null,
   onStartPageChange,
+  onOpenCalendar,
   onLogout,
   onClose,
 }: SettingsDialogProps) {
@@ -212,7 +214,17 @@ export function SettingsDialog({
             ) : null}
 
             {section === "integrations" ? (
-              <McpIntegrationsSection selectedWorkspace={selectedWorkspace} />
+              <McpIntegrationsSection
+                selectedWorkspace={selectedWorkspace}
+                onOpenCalendar={
+                  onOpenCalendar
+                    ? () => {
+                        onClose();
+                        onOpenCalendar();
+                      }
+                    : undefined
+                }
+              />
             ) : null}
 
             {section === "appearance" ? (

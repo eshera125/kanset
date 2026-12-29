@@ -5301,14 +5301,6 @@ button.places-map-tile:not(:disabled):hover {
   border-top: 1px solid var(--border);
 }
 
-.notification-settings-backdrop {
-  z-index: 50;
-}
-
-.notification-settings-modal {
-  width: min(620px, 100%);
-}
-
 .notification-settings {
   display: grid;
   gap: 12px;
@@ -5338,6 +5330,11 @@ button.places-map-tile:not(:disabled):hover {
 
 .notification-settings-matrix tbody th {
   font-weight: 600;
+}
+
+.notification-settings-event-desc {
+  font-weight: 400;
+  margin-top: 2px;
 }
 
 .notification-settings-matrix td {

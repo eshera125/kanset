@@ -803,6 +803,7 @@ export type NotificationFlagField = (typeof NOTIFICATION_FLAG_FIELDS)[number];
 export interface NotificationEventDefinition {
   readonly key: NotificationKind;
   readonly label: string;
+  readonly description: string;
   readonly inAppField: NotificationFlagField;
   readonly emailField: NotificationFlagField;
 }
@@ -811,14 +812,28 @@ export const NOTIFICATION_EVENT_DEFINITIONS: readonly NotificationEventDefinitio
   {
     key: "assignment",
     label: "Назначение",
+    description: "Вас назначили исполнителем или ответственным",
     inAppField: "inAppAssignment",
     emailField: "emailAssignment",
   },
-  { key: "mention", label: "Упоминание", inAppField: "inAppMention", emailField: "emailMention" },
-  { key: "comment", label: "Комментарий", inAppField: "inAppComment", emailField: "emailComment" },
+  {
+    key: "mention",
+    label: "Упоминание",
+    description: "Вас упомянули через @ в комментарии",
+    inAppField: "inAppMention",
+    emailField: "emailMention",
+  },
+  {
+    key: "comment",
+    label: "Комментарий",
+    description: "Новый комментарий в вашей задаче",
+    inAppField: "inAppComment",
+    emailField: "emailComment",
+  },
   {
     key: "due_reminder",
     label: "Напоминание о сроке",
+    description: "Приближается или наступил срок задачи",
     inAppField: "inAppDueReminder",
     emailField: "emailDueReminder",
   },
