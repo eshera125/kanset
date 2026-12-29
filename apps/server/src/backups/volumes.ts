@@ -19,17 +19,25 @@ export function provisionBackupVolumes(
         throw new Error("Backup volume path changed; administrator intervention required");
       if (!prior) {
         // Existing referenced wallpapers must never be treated as an empty new volume.
-        if (
-          kind === "wallpapers" &&
-          Number(
-            (
-              db.prepare("SELECT COUNT(*) AS count FROM project_wallpapers").get() as {
-                count: number;
-              }
-            ).count,
-          ) > 0
-        ) {
-          lstatSync(path);
+        if (kind === "wallpapers") {
+          const wallpaperTables = (
+            db
+              .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' " +
+                  "AND name IN ('project_wallpapers', 'workspace_wallpapers', 'user_wallpapers')",
+              )
+              .all() as Array<{ name: string }>
+          ).map((row) => row.name);
+          const hasReferencedWallpapers = wallpaperTables.some(
+            (table) =>
+              Number(
+                (db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number })
+                  .count,
+              ) > 0,
+          );
+          if (hasReferencedWallpapers) {
+            lstatSync(path);
+          }
         }
         if (!newInstance) lstatSync(path);
         mkdirSync(path, { recursive: true, mode: 0o700 });

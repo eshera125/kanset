@@ -5,14 +5,17 @@ import {
   normalizeWallpaperId,
   projectWallpaperUrl,
   resolveActiveUploadWallpaperUrl,
+  resolveEffectiveGlobalWallpaper,
   resolveEffectiveWallpaper,
   resolveWallpaperScreenState,
   resolveWallpaperSelection,
+  userWallpaperUrl,
   validateWallpaperFile,
   WALLPAPERS,
   wallpaperBackground,
   wallpaperUploadBackground,
   wallpaperUploadProjectId,
+  wallpaperUploadUserId,
   wallpaperUploadWorkspaceId,
   workspaceWallpaperUrl,
 } from "./wallpapers";
@@ -53,6 +56,10 @@ describe("wallpaper helpers", () => {
   it("resolves preset, upload and invalid wallpaper selections", () => {
     const preset = WALLPAPERS[0]!;
     expect(resolveWallpaperSelection(preset.id)).toEqual({ kind: "preset", preset });
+    expect(resolveWallpaperSelection("upload:user:u-1")).toEqual({
+      kind: "user-upload",
+      userId: "u-1",
+    });
     expect(resolveWallpaperSelection("upload:project-1")).toEqual({
       kind: "upload",
       projectId: "project-1",
@@ -63,8 +70,10 @@ describe("wallpaper helpers", () => {
     });
     expect(resolveWallpaperSelection("none")).toEqual({ kind: "none" });
     expect(resolveWallpaperSelection("upload:../evil")).toEqual({ kind: "none" });
-    expect(resolveWallpaperSelection(null)).toEqual({ kind: "none" });
+    expect(resolveWallpaperSelection(null)).toEqual({ kind: "inherit" });
     expect(resolveWallpaperSelection("unknown")).toEqual({ kind: "none" });
+    expect(wallpaperUploadUserId(" upload:user:u-1 ")).toBe("u-1");
+    expect(wallpaperUploadUserId("aurora")).toBeNull();
     expect(wallpaperUploadProjectId(" upload:project-1 ")).toBe("project-1");
     expect(wallpaperUploadProjectId("aurora")).toBeNull();
     expect(wallpaperUploadProjectId("upload:workspace:ws-1")).toBeNull();
@@ -80,6 +89,8 @@ describe("wallpaper helpers", () => {
     expect(projectWallpaperUrl("p1", "def")).not.toBe(projectWallpaperUrl("p1", "abc"));
     expect(workspaceWallpaperUrl("w 1")).toBe("/api/workspaces/w%201/wallpaper");
     expect(workspaceWallpaperUrl("w1", "abc")).toBe("/api/workspaces/w1/wallpaper?v=abc");
+    expect(userWallpaperUrl()).toBe("/api/auth/wallpaper");
+    expect(userWallpaperUrl("u-sha")).toBe("/api/auth/wallpaper?v=u-sha");
     expect(wallpaperUploadBackground("/api/projects/p1/wallpaper?v=abc")).toBe(
       'url("/api/projects/p1/wallpaper?v=abc")',
     );
@@ -106,6 +117,52 @@ describe("wallpaper helpers", () => {
       background: null,
       origin: "none",
     });
+  });
+
+  it("prioritizes global user wallpaper and explicit none over legacy project/workspace", () => {
+    expect(resolveEffectiveGlobalWallpaper("aurora", "sunset", "ocean")).toEqual({
+      background: "aurora",
+      origin: "user",
+    });
+    expect(resolveEffectiveGlobalWallpaper("none", "sunset", "ocean")).toEqual({
+      background: null,
+      origin: "none",
+    });
+    expect(resolveEffectiveGlobalWallpaper(null, "sunset", "ocean")).toEqual({
+      background: "sunset",
+      origin: "project",
+    });
+    expect(resolveEffectiveGlobalWallpaper(null, null, "ocean")).toEqual({
+      background: "ocean",
+      origin: "workspace",
+    });
+    expect(
+      resolveActiveUploadWallpaperUrl({
+        userId: "u1",
+        userBackground: "upload:user:u1",
+        userChecksum: "sha-user",
+        projectId: "p1",
+        projectBackground: "upload:p1",
+        projectChecksum: "sha-proj",
+      }),
+    ).toBe("/api/auth/wallpaper?v=sha-user");
+    expect(
+      resolveActiveUploadWallpaperUrl({
+        userId: "u1",
+        userBackground: "upload:user:u2",
+        userChecksum: "sha-user",
+        projectId: "p1",
+      }),
+    ).toBeNull();
+    expect(
+      resolveActiveUploadWallpaperUrl({
+        userId: "u1",
+        userBackground: "none",
+        projectId: "p1",
+        projectBackground: "upload:p1",
+        projectChecksum: "sha-proj",
+      }),
+    ).toBeNull();
   });
 
   it("resolves active upload wallpaper URL for project and workspace scopes", () => {
@@ -226,6 +283,21 @@ describe("wallpaper helpers", () => {
     expect(
       resolveWallpaperScreenState({ isProjectView: false, project: null, workspace: null }).enabled,
     ).toBe(false);
+    expect(
+      resolveWallpaperScreenState({
+        isProjectView: false,
+        userBackground: "dusk",
+        project: null,
+        workspace: null,
+      }),
+    ).toEqual({
+      enabled: true,
+      projectId: null,
+      projectBackground: null,
+      workspaceId: null,
+      workspaceBackground: null,
+      effective: { background: "dusk", origin: "user" },
+    });
   });
 
   it("validates uploaded wallpaper files on the client", () => {

@@ -8,16 +8,19 @@ import {
   profileInitials,
   validateProfilePasswordDraft,
 } from "../lib/profile";
+import type { UserRequestField, UserRequestToken } from "../lib/user-request";
 
 interface ProfileSettingsSectionProps {
   readonly user: UserDto;
-  readonly onUserUpdated: (user: UserDto) => void;
+  readonly onUserUpdated: (user: UserDto, request: UserRequestToken) => void;
+  readonly beginUserRequest: (field: UserRequestField) => UserRequestToken;
   readonly onLogout: () => void;
 }
 
 export function ProfileSettingsSection({
   user,
   onUserUpdated,
+  beginUserRequest,
   onLogout,
 }: ProfileSettingsSectionProps) {
   const [displayName, setDisplayName] = useState(user.displayName);
@@ -59,9 +62,10 @@ export function ProfileSettingsSection({
     setNameBusy(true);
     setNameError(null);
     setNameNotice(null);
+    const request = beginUserRequest("displayName");
     try {
       const updated = await api.updateProfile(update.value);
-      onUserUpdated(updated);
+      onUserUpdated(updated, request);
       setDisplayName(updated.displayName);
       setNameNotice("Имя сохранено.");
     } catch (caught) {
@@ -90,9 +94,10 @@ export function ProfileSettingsSection({
     setEmailBusy(true);
     setEmailError(null);
     setEmailNotice(null);
+    const request = beginUserRequest("email");
     try {
       const updated = await api.updateProfile(update.value);
-      onUserUpdated(updated);
+      onUserUpdated(updated, request);
       setEmail(updated.email);
       setEmailNotice("Email изменён. Текущая сессия сохранена.");
     } catch (caught) {

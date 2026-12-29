@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
+import {
+  USER_BACKGROUND_NONE,
+  type ProjectDto,
+  type UserDto,
+  type WorkspaceDto,
+} from "@kanset/shared";
+import { api } from "../api";
+import { PANEL_APPEARANCES, type PanelAppearance } from "../lib/appearance";
+import { describeApiError, errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { attachFocusTrap } from "../lib/focus-trap";
 import {
@@ -10,12 +18,21 @@ import {
   type StartPageView,
 } from "../lib/navigation";
 import type { InstallAffordance } from "../lib/pwa";
-import type { ThemePreference } from "../lib/theme";
+import type { ResolvedTheme, ThemePreference } from "../lib/theme";
+import type { UserRequestField, UserRequestToken } from "../lib/user-request";
+import { validateWallpaperFile } from "../lib/wallpapers";
 import { McpIntegrationsSection } from "./McpIntegrationsSection";
 import { NavIcon, type NavIconName } from "./NavIcons";
 import { NotificationSettingsSection } from "./NotificationSettingsSection";
 import { ProfileSettingsSection } from "./ProfileSettingsSection";
 import { ThemeSwitcher } from "./ThemeSwitcher";
+import { WallpaperPanel, type WallpaperUploadMeta } from "./WallpaperPanel";
+
+const PANEL_APPEARANCE_LABELS: Record<PanelAppearance, string> = {
+  solid: "Сплошная",
+  translucent: "Полупрозрачная",
+  transparent: "Прозрачная",
+};
 
 export type SettingsSection = "profile" | "notifications" | "integrations" | "appearance";
 
@@ -33,9 +50,17 @@ export const SETTINGS_SECTIONS: readonly {
 interface SettingsDialogProps {
   user: UserDto;
   initialSection?: SettingsSection;
-  onUserUpdated: (user: UserDto) => void;
+  onUserUpdated: (user: UserDto, request: UserRequestToken, checksum?: string | null) => void;
+  beginUserRequest: (field: UserRequestField) => UserRequestToken;
+  enqueueWallpaper: <T>(operation: (request: UserRequestToken) => Promise<T>) => Promise<T>;
   themePreference: ThemePreference;
+  resolvedTheme?: ResolvedTheme;
   onThemeChange: (preference: ThemePreference) => void;
+  panelAppearance?: PanelAppearance;
+  onPanelAppearanceChange?: (mode: PanelAppearance) => void;
+  columnColorsEnabled?: boolean;
+  onColumnColorsChange?: (enabled: boolean) => void;
+  userWallpaperChecksum?: string | null;
   installAffordance: InstallAffordance;
   onInstall: () => void;
   selectedWorkspace?: WorkspaceDto | null;
@@ -51,8 +76,16 @@ export function SettingsDialog({
   user,
   initialSection = "profile",
   onUserUpdated,
+  beginUserRequest,
+  enqueueWallpaper,
   themePreference,
+  resolvedTheme,
   onThemeChange,
+  panelAppearance = "translucent",
+  onPanelAppearanceChange,
+  columnColorsEnabled = true,
+  onColumnColorsChange,
+  userWallpaperChecksum = null,
   installAffordance,
   onInstall,
   selectedWorkspace = null,
@@ -65,9 +98,135 @@ export function SettingsDialog({
 }: SettingsDialogProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [iosHintOpen, setIosHintOpen] = useState(false);
+  const [wallpaperSaving, setWallpaperSaving] = useState(false);
+  const [wallpaperUploading, setWallpaperUploading] = useState(false);
+  const [wallpaperError, setWallpaperError] = useState<string | null>(null);
+  const [wallpaperMeta, setWallpaperMeta] = useState<WallpaperUploadMeta | null>(null);
   const dialogRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const mountedRef = useRef(true);
+  const activeUserIdRef = useRef(user.id);
+  activeUserIdRef.current = user.id;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const activeTheme: ResolvedTheme =
+    resolvedTheme ?? (themePreference === "light" ? "light" : "dark");
+
+  const handleSelectWallpaper = async (background: string | null) => {
+    const nextBackground = background ?? USER_BACKGROUND_NONE;
+    if (wallpaperSaving || wallpaperUploading) {
+      return;
+    }
+    const requestUserId = user.id;
+    setWallpaperSaving(true);
+    setWallpaperError(null);
+    try {
+      const updated = await enqueueWallpaper(async (request) => {
+        const nextUser = await api.updateProfile({ background: nextBackground });
+        if (activeUserIdRef.current === requestUserId && nextUser.id === requestUserId) {
+          onUserUpdated(nextUser, request, null);
+        }
+        return nextUser;
+      });
+      if (
+        mountedRef.current &&
+        activeUserIdRef.current === requestUserId &&
+        updated.id === requestUserId
+      ) {
+        setWallpaperMeta(null);
+      }
+    } catch (caught) {
+      if (mountedRef.current && activeUserIdRef.current === requestUserId) {
+        setWallpaperError(errorMessage(caught));
+      }
+    } finally {
+      if (mountedRef.current && activeUserIdRef.current === requestUserId) {
+        setWallpaperSaving(false);
+      }
+    }
+  };
+
+  const handleUploadWallpaper = async (file: File) => {
+    if (wallpaperSaving || wallpaperUploading) {
+      return;
+    }
+    const validation = validateWallpaperFile(file);
+    if (!validation.ok) {
+      setWallpaperError(describeApiError(400, validation.error));
+      return;
+    }
+    const requestUserId = user.id;
+    setWallpaperUploading(true);
+    setWallpaperError(null);
+    try {
+      const response = await enqueueWallpaper(async (request) => {
+        const uploaded = await api.uploadUserWallpaper(file, validation.mime);
+        if (activeUserIdRef.current === requestUserId && uploaded.user.id === requestUserId) {
+          onUserUpdated(uploaded.user, request, uploaded.wallpaper.checksum);
+        }
+        return uploaded;
+      });
+      if (
+        mountedRef.current &&
+        activeUserIdRef.current === requestUserId &&
+        response.user.id === requestUserId
+      ) {
+        setWallpaperMeta({
+          mime: response.wallpaper.mime,
+          size: response.wallpaper.size,
+          fileName: file.name,
+        });
+      }
+    } catch (caught) {
+      if (mountedRef.current && activeUserIdRef.current === requestUserId) {
+        setWallpaperError(errorMessage(caught));
+      }
+    } finally {
+      if (mountedRef.current && activeUserIdRef.current === requestUserId) {
+        setWallpaperUploading(false);
+      }
+    }
+  };
+
+  const handleDeleteWallpaper = async () => {
+    if (wallpaperSaving || wallpaperUploading) {
+      return;
+    }
+    const requestUserId = user.id;
+    setWallpaperSaving(true);
+    setWallpaperError(null);
+    try {
+      const updated = await enqueueWallpaper(async (request) => {
+        const nextUser = await api.deleteUserWallpaper();
+        if (activeUserIdRef.current === requestUserId && nextUser.id === requestUserId) {
+          onUserUpdated(nextUser, request, null);
+        }
+        return nextUser;
+      });
+      if (
+        mountedRef.current &&
+        activeUserIdRef.current === requestUserId &&
+        updated.id === requestUserId
+      ) {
+        setWallpaperMeta(null);
+      }
+    } catch (caught) {
+      if (mountedRef.current && activeUserIdRef.current === requestUserId) {
+        setWallpaperError(errorMessage(caught));
+      }
+    } finally {
+      if (mountedRef.current && activeUserIdRef.current === requestUserId) {
+        setWallpaperSaving(false);
+      }
+    }
+  };
 
   useEffect(() => {
     setSection(initialSection);
@@ -200,6 +359,7 @@ export function SettingsDialog({
               <ProfileSettingsSection
                 user={user}
                 onUserUpdated={onUserUpdated}
+                beginUserRequest={beginUserRequest}
                 onLogout={onLogout}
               />
             ) : null}
@@ -236,6 +396,68 @@ export function SettingsDialog({
                     устройстве.
                   </p>
                   <ThemeSwitcher value={themePreference} onChange={onThemeChange} />
+                </section>
+
+                <section className="settings-section-block">
+                  <h3>Левая и верхняя панели</h3>
+                  <p className="muted small">
+                    Настройте прозрачность боковой и верхней панелей. Режим сохраняется на этом
+                    устройстве.
+                  </p>
+                  <div
+                    className="appearance-mode-group"
+                    role="group"
+                    aria-label="Прозрачность левой и верхней панелей"
+                  >
+                    {PANEL_APPEARANCES.map((mode) => {
+                      const active = panelAppearance === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          className={`appearance-mode-option ${active ? "active" : ""}`.trim()}
+                          aria-pressed={active}
+                          disabled={!onPanelAppearanceChange}
+                          onClick={() => onPanelAppearanceChange?.(mode)}
+                        >
+                          {PANEL_APPEARANCE_LABELS[mode]}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                <section className="settings-section-block">
+                  <h3>Колонки доски</h3>
+                  <label className="checkbox">
+                    <input
+                      type="checkbox"
+                      checked={columnColorsEnabled}
+                      disabled={!onColumnColorsChange}
+                      onChange={(event) => onColumnColorsChange?.(event.target.checked)}
+                    />
+                    <span>Включить цвет у колонок</span>
+                  </label>
+                  <p className="muted small">
+                    Если выключено, цветовые метки колонок скрываются на всех досках и в Сводной.
+                  </p>
+                </section>
+
+                <section className="settings-section-block">
+                  <WallpaperPanel
+                    currentId={user.background}
+                    theme={activeTheme}
+                    saving={wallpaperSaving}
+                    uploading={wallpaperUploading}
+                    error={wallpaperError}
+                    wallpaperVersion={userWallpaperChecksum}
+                    uploadedMeta={wallpaperMeta}
+                    onSelect={(id) => {
+                      void handleSelectWallpaper(id);
+                    }}
+                    onUpload={handleUploadWallpaper}
+                    onDeleteUpload={handleDeleteWallpaper}
+                  />
                 </section>
 
                 <section className="settings-section-block">

@@ -144,6 +144,10 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
     if (c.req.method === "POST") await initializeEntitlements();
     await next();
   });
+  app.use("/api/auth/wallpaper", async (c, next) => {
+    if (c.req.method === "PUT") await initializeEntitlements();
+    await next();
+  });
   app.use("/api/projects/:projectId/wallpaper", async (c, next) => {
     if (c.req.method === "POST") await initializeEntitlements();
     await next();
@@ -157,6 +161,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         db: options.db,
         now: options.now,
         revoker: options.syncAccessRevoker,
+        wallpapersDir: options.wallpapersDir ?? loadWallpapersDir(process.env),
         entitlements: entitlements ?? undefined,
       })
     : null;

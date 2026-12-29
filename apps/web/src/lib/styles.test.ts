@@ -128,3 +128,57 @@ describe("dark theme, mobile typography, and motion regressions", () => {
     expect(styles).toMatch(/\.board-scroll\s*\{[^}]*overscroll-behavior-x:\s*auto;/s);
   });
 });
+
+describe("panel appearance, column colors toggle, and global wallpaper css", () => {
+  it("defines solid, translucent, and transparent panel modes for dark and light themes", () => {
+    expect(styles).toMatch(
+      /:root\[data-theme="light"\]\[data-panel-appearance="translucent"\]\s*\{[^}]*--panel-bg:\s*rgba\(255, 255, 255, 0\.88\)/s,
+    );
+    expect(styles).toMatch(
+      /:root\[data-panel-appearance="transparent"\]\s*\{[^}]*--panel-bg:\s*rgba\(15, 23, 42, 0\.74\)/s,
+    );
+    expect(styles).toMatch(
+      /:root\[data-theme="light"\]\[data-panel-appearance="transparent"\]\s*\{[^}]*--panel-bg:\s*rgba\(255, 255, 255, 0\.8\)/s,
+    );
+    for (const mode of ["solid", "translucent", "transparent"] as const) {
+      expect(styles).toContain(`:root[data-panel-appearance="${mode}"]`);
+      expect(styles).toContain(`:root[data-theme="light"][data-panel-appearance="${mode}"]`);
+    }
+    expect(styles).toMatch(
+      /\.sidebar\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(styles).toMatch(
+      /\.topbar\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(styles).toMatch(
+      /\.summary-compact-header\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(styles).toMatch(
+      /\.mobile-topbar\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(styles).toMatch(
+      /\.mobile-workspace-tabs\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(styles).toContain(':root[data-panel-appearance="translucent"] .sidebar');
+    expect(styles).toContain(':root[data-panel-appearance="transparent"] .sidebar');
+    expect(styles).toContain(
+      ':root[data-theme="light"][data-panel-appearance="translucent"] .sidebar',
+    );
+    expect(styles).toContain(
+      ':root[data-theme="light"][data-panel-appearance="transparent"] .sidebar',
+    );
+    expect(styles).toContain("--muted: #cbd5e1;");
+    expect(styles).toContain("--muted: #475569;");
+  });
+
+  it("hides column color badges when column colors are disabled", () => {
+    expect(styles).toMatch(
+      /:root\[data-column-colors="off"\]\s+\.column-color\s*\{\s*display:\s*none;\s*\}/s,
+    );
+  });
+
+  it("removes legacy wallpaper scope styling and supports embedded global wallpaper panel", () => {
+    expect(styles).not.toContain("wallpaper-scope");
+    expect(styles).toContain(".wallpaper-panel-embedded");
+  });
+});

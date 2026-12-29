@@ -76,6 +76,19 @@ import {
   subscribePwa,
 } from "./lib/pwa-runtime";
 import {
+  applyAppearance,
+  readColumnColorsEnabled,
+  readPanelAppearance,
+  writeColumnColorsEnabled,
+  writePanelAppearance,
+  type PanelAppearance,
+} from "./lib/appearance";
+import {
+  createUserRequestSequence,
+  mergeUpdatedUserField,
+  type UserRequestToken,
+} from "./lib/user-request";
+import {
   applyTheme,
   readThemePreference,
   resolveTheme,
@@ -193,6 +206,9 @@ export function App() {
   const [workspacesUserId, setWorkspacesUserId] = useState<string | null>(null);
   const workspacesUserIdRef = useRef<string | null>(null);
   const workspacesRequestRef = useRef(0);
+  const sessionEpochRef = useRef(0);
+  const userRequestSequenceRef = useRef(createUserRequestSequence());
+  const wallpaperQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [projects, setProjects] = useState<ProjectDto[]>([]);
@@ -229,11 +245,14 @@ export function App() {
     readThemePreference(),
   );
   const [systemDark, setSystemDark] = useState<boolean>(() => systemPrefersDark());
+  const [panelAppearance, setPanelAppearance] = useState<PanelAppearance>(() =>
+    readPanelAppearance(),
+  );
+  const [columnColorsEnabled, setColumnColorsEnabled] = useState<boolean>(() =>
+    readColumnColorsEnabled(),
+  );
   const [failedWallpaperUrl, setFailedWallpaperUrl] = useState<string | null>(null);
-  const [wallpaperChecksums, setWallpaperChecksums] = useState<Record<string, string>>({});
-  const [workspaceWallpaperChecksums, setWorkspaceWallpaperChecksums] = useState<
-    Record<string, string>
-  >({});
+  const [userWallpaperChecksum, setUserWallpaperChecksum] = useState<string | null>(null);
   const resolvedTheme = resolveTheme(themePreference, systemDark);
   const authTokenRef = useRef<string | null>(null);
   const syncClientRef = useRef<SyncClient | null>(null);
@@ -318,6 +337,10 @@ export function App() {
   useEffect(() => {
     applyTheme(resolvedTheme);
   }, [resolvedTheme]);
+
+  useEffect(() => {
+    applyAppearance({ panelAppearance, columnColorsEnabled });
+  }, [panelAppearance, columnColorsEnabled]);
 
   useEffect(() => subscribeSystemTheme((prefersDark) => setSystemDark(prefersDark)), []);
 
@@ -474,6 +497,16 @@ export function App() {
     writeThemePreference(preference);
   };
 
+  const handlePanelAppearanceChange = (mode: PanelAppearance) => {
+    setPanelAppearance(mode);
+    writePanelAppearance(mode);
+  };
+
+  const handleColumnColorsChange = (enabled: boolean) => {
+    setColumnColorsEnabled(enabled);
+    writeColumnColorsEnabled(enabled);
+  };
+
   useEffect(() => {
     if (!inviteToken) {
       setInvitePreview(null);
@@ -562,6 +595,7 @@ export function App() {
     const boot = async () => {
       if (isBrowserOffline()) {
         if (!cancelled) {
+          sessionEpochRef.current += 1;
           setUser(null);
           setBootError(null);
           setOffline(true);
@@ -574,6 +608,7 @@ export function App() {
         if (cancelled) {
           return;
         }
+        sessionEpochRef.current += 1;
         workspacesUserIdRef.current = me.id;
         setUser(me);
         const storedNav = parseNavState(readSession(navStateKey(me.id)), me.id);
@@ -590,6 +625,7 @@ export function App() {
           return;
         }
         const failure = resolveBootFailure(error);
+        sessionEpochRef.current += 1;
         setUser(null);
         if (failure.kind === "unauthorized") {
           setBootError(null);
@@ -823,21 +859,19 @@ export function App() {
   }, [user, inviteToken, navMode, selectedWorkspace?.kind, selectedProject?.name]);
   const wallpaperScreen = resolveWallpaperScreenState({
     isProjectView: navMode === "project",
+    userBackground: user?.background ?? null,
     project: selectedProject,
     workspace: selectedWorkspace,
   });
   const effectiveWallpaper = wallpaperScreen.effective;
   const uploadWallpaperUrl = resolveActiveUploadWallpaperUrl({
+    userId: user?.id ?? null,
+    userBackground: user?.background ?? null,
+    userChecksum: userWallpaperChecksum,
     projectId: wallpaperScreen.projectId,
     workspaceId: wallpaperScreen.workspaceId,
     projectBackground: wallpaperScreen.projectBackground,
     workspaceBackground: wallpaperScreen.workspaceBackground,
-    projectChecksum: wallpaperScreen.projectId
-      ? (wallpaperChecksums[wallpaperScreen.projectId] ?? null)
-      : null,
-    workspaceChecksum: wallpaperScreen.workspaceId
-      ? (workspaceWallpaperChecksums[wallpaperScreen.workspaceId] ?? null)
-      : null,
   });
 
   useEffect(() => {
@@ -892,6 +926,7 @@ export function App() {
   }, [user?.id, navMode, selectedWorkspace?.id, selectedWorkspace?.kind, selectedProject?.id]);
 
   const handleAuthenticated = async (nextUser: UserDto, token?: string) => {
+    sessionEpochRef.current += 1;
     authTokenRef.current = token ?? null;
     workspacesUserIdRef.current = nextUser.id;
     setUser(nextUser);
@@ -971,6 +1006,7 @@ export function App() {
   }, []);
 
   const performLogout = async () => {
+    sessionEpochRef.current += 1;
     workspacesUserIdRef.current = null;
     workspacesRequestRef.current += 1;
     setWorkspacesUserId(null);
@@ -1004,8 +1040,7 @@ export function App() {
     setProjectsError(null);
     setSelectedProjectId(null);
     setFailedWallpaperUrl(null);
-    setWallpaperChecksums({});
-    setWorkspaceWallpaperChecksums({});
+    setUserWallpaperChecksum(null);
     setSelectedTaskId(null);
     setNotesFocus(null);
     notesDirtyRef.current = { dirty: false, noteId: null, draftVersion: 0 };
@@ -1160,26 +1195,10 @@ export function App() {
     applySelect();
   };
 
-  const handleWorkspaceUpdated = (
-    updated: WorkspaceDto,
-    options?: { readonly wallpaperChecksum?: string | null },
-  ) => {
+  const handleWorkspaceUpdated = (updated: WorkspaceDto) => {
     setWorkspaces((current) =>
       current.map((workspace) => (workspace.id === updated.id ? updated : workspace)),
     );
-    if (options && "wallpaperChecksum" in options) {
-      setWorkspaceWallpaperChecksums((current) => {
-        if (options.wallpaperChecksum) {
-          return { ...current, [updated.id]: options.wallpaperChecksum };
-        }
-        if (!(updated.id in current)) {
-          return current;
-        }
-        const next = { ...current };
-        delete next[updated.id];
-        return next;
-      });
-    }
   };
 
   const handleBeforeDeleteWorkspace = async (): Promise<boolean> => {
@@ -1214,27 +1233,11 @@ export function App() {
     void loadWorkspaces();
   };
 
-  const handleProjectUpdated = (
-    updated: ProjectDto,
-    options?: { readonly wallpaperChecksum?: string | null },
-  ) => {
+  const handleProjectUpdated = (updated: ProjectDto) => {
     const previous = projects.find((project) => project.id === updated.id);
     setProjects((current) =>
       current.map((project) => (project.id === updated.id ? updated : project)),
     );
-    if (options && "wallpaperChecksum" in options) {
-      setWallpaperChecksums((current) => {
-        if (options.wallpaperChecksum) {
-          return { ...current, [updated.id]: options.wallpaperChecksum };
-        }
-        if (!(updated.id in current)) {
-          return current;
-        }
-        const next = { ...current };
-        delete next[updated.id];
-        return next;
-      });
-    }
     if (previous && previous.archivedAt !== updated.archivedAt) {
       setRefreshToken((value) => value + 1);
     }
@@ -1268,14 +1271,6 @@ export function App() {
     const wasSelected = selectedProjectId === project.id;
     setDeleteProjectTarget(null);
     setProjects((current) => current.filter((item) => item.id !== project.id));
-    setWallpaperChecksums((current) => {
-      if (!(project.id in current)) {
-        return current;
-      }
-      const next = { ...current };
-      delete next[project.id];
-      return next;
-    });
     if (wasSelected && selectedWorkspaceId) {
       removeStored(`${SELECTED_PROJECT_KEY}.${selectedWorkspaceId}`);
     }
@@ -1939,9 +1934,6 @@ export function App() {
         projects={activeProjects}
         workspace={selectedWorkspace}
         refreshToken={refreshToken}
-        theme={resolvedTheme}
-        wallpaperChecksum={wallpaperChecksums[selectedProject.id] ?? null}
-        workspaceWallpaperChecksum={workspaceWallpaperChecksums[selectedWorkspace.id] ?? null}
         onOpenTask={handleOpenTask}
         action={actionForProject(projectAction, selectedWorkspace.id, selectedProject.id)}
         onActionHandled={() => setProjectAction(null)}
@@ -1950,7 +1942,6 @@ export function App() {
         onComposerDirtyChange={handleComposerDirtyChange}
         onColumnsChanged={handleColumnsChanged}
         onProjectUpdated={handleProjectUpdated}
-        onWorkspaceUpdated={handleWorkspaceUpdated}
         onRequestDeleteProject={setDeleteProjectTarget}
       />
     );
@@ -1958,6 +1949,47 @@ export function App() {
 
   const showUpdateBanner =
     shouldShowUpdateBanner(pwa.updateStatus, pwa.updateId, dismissedUpdateId) || pwa.pendingReload;
+  const renderSessionEpoch = sessionEpochRef.current;
+  const renderUserId = user.id;
+  const enqueueWallpaper = <T,>(
+    operation: (request: UserRequestToken) => Promise<T>,
+  ): Promise<T> => {
+    const result = wallpaperQueueRef.current.then(() => {
+      if (
+        sessionEpochRef.current !== renderSessionEpoch ||
+        workspacesUserIdRef.current !== renderUserId
+      ) {
+        throw new Error("Session changed");
+      }
+      const request = userRequestSequenceRef.current.begin("background");
+      return operation(request);
+    });
+    wallpaperQueueRef.current = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  };
+  const handleSessionUserUpdated = (
+    updated: UserDto,
+    request: UserRequestToken,
+    checksum?: string | null,
+  ) => {
+    if (
+      sessionEpochRef.current !== renderSessionEpoch ||
+      workspacesUserIdRef.current !== renderUserId ||
+      updated.id !== renderUserId ||
+      !userRequestSequenceRef.current.isCurrent(request)
+    ) {
+      return;
+    }
+    setUser((current) =>
+      current ? mergeUpdatedUserField(current, updated, request.field) : current,
+    );
+    if (request.field === "background" && checksum !== undefined) {
+      setUserWallpaperChecksum(checksum);
+    }
+  };
   const shellClassName = [
     "app-shell",
     wallpaperImage ? "has-wallpaper" : "",
@@ -2132,9 +2164,17 @@ export function App() {
         <SettingsDialog
           user={user}
           initialSection={settingsSection}
-          onUserUpdated={setUser}
+          onUserUpdated={handleSessionUserUpdated}
+          beginUserRequest={userRequestSequenceRef.current.begin}
+          enqueueWallpaper={enqueueWallpaper}
           themePreference={themePreference}
+          resolvedTheme={resolvedTheme}
           onThemeChange={handleThemeChange}
+          panelAppearance={panelAppearance}
+          onPanelAppearanceChange={handlePanelAppearanceChange}
+          columnColorsEnabled={columnColorsEnabled}
+          onColumnColorsChange={handleColumnColorsChange}
+          userWallpaperChecksum={userWallpaperChecksum}
           installAffordance={pwa.installAffordance}
           onInstall={handleInstallApp}
           selectedWorkspace={selectedWorkspace}

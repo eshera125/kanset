@@ -1,8 +1,13 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { PASSWORD_MAX_LENGTH } from "@kanset/shared";
+import {
+  PASSWORD_MAX_LENGTH,
+  USER_WALLPAPER_MAX_SIZE_BYTES,
+  type UserDto,
+  type UserWallpaperResponse,
+} from "@kanset/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../app";
 import { openDatabase, runMigrations } from "../db";
@@ -12,14 +17,20 @@ const openDatabases: { db: DatabaseSync; dir: string }[] = [];
 
 const setup = (
   now?: () => Date,
-): { app: ReturnType<typeof createApp>; db: DatabaseSync; clock: { current: Date } } => {
+): {
+  app: ReturnType<typeof createApp>;
+  db: DatabaseSync;
+  clock: { current: Date };
+  wallpapersDir: string;
+} => {
   const dir = mkdtempSync(join(tmpdir(), "kanset-auth-"));
   const db = openDatabase(join(dir, "kanset.db"));
+  const wallpapersDir = join(dir, "wallpapers");
   openDatabases.push({ db, dir });
   runMigrations(db);
   const clock = { current: new Date("2026-01-01T00:00:00.000Z") };
-  const app = createApp({ db, now: now ?? (() => clock.current) });
-  return { app, db, clock };
+  const app = createApp({ db, now: now ?? (() => clock.current), wallpapersDir });
+  return { app, db, clock, wallpapersDir };
 };
 
 afterEach(() => {
@@ -510,5 +521,237 @@ describe("invite endpoints", () => {
     const { app } = setup();
     const response = await app.request("/api/invites/accept", jsonRequest({ token: "anything" }));
     expect(response.status).toBe(401);
+  });
+});
+
+const PNG_FIXTURE = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+]);
+const JPEG_FIXTURE = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+const WEBP_FIXTURE = new Uint8Array([
+  0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+]);
+
+const userWallpaperKey = (db: DatabaseSync, userId: string): string | null => {
+  const row = db
+    .prepare("SELECT storage_key FROM user_wallpapers WHERE user_id = ?")
+    .get(userId) as { storage_key: string } | undefined;
+  return row?.storage_key ?? null;
+};
+
+describe("global user wallpapers", () => {
+  it("persists preset and none backgrounds on profile and rejects invalid values", async () => {
+    const { app } = setup();
+    const { body } = await register(app, "owner@example.com");
+    expect((body.user as UserDto).background).toBeNull();
+
+    const preset = await app.request(
+      "/api/auth/profile",
+      authRequest("PATCH", { background: " aurora " }, body.token),
+    );
+    expect(preset.status).toBe(200);
+    expect(await preset.json()).toMatchObject({
+      user: { id: body.user.id, background: "aurora" },
+    });
+
+    const me = await app.request("/api/auth/me", {
+      headers: { authorization: `Bearer ${body.token}` },
+    });
+    expect(me.status).toBe(200);
+    expect(await me.json()).toMatchObject({
+      user: { id: body.user.id, background: "aurora" },
+    });
+
+    const noneRes = await app.request(
+      "/api/auth/profile",
+      authRequest("PATCH", { background: "none" }, body.token),
+    );
+    expect(noneRes.status).toBe(200);
+    expect(await noneRes.json()).toMatchObject({
+      user: { id: body.user.id, background: "none" },
+    });
+
+    const forged = await app.request(
+      "/api/auth/profile",
+      authRequest("PATCH", { background: `upload:user:${body.user.id}` }, body.token),
+    );
+    expect(forged.status).toBe(400);
+    expect(await forged.json()).toEqual({ error: "invalid_input" });
+
+    const invalid = await app.request(
+      "/api/auth/profile",
+      authRequest("PATCH", { background: "unknown" }, body.token),
+    );
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toEqual({ error: "invalid_input" });
+  });
+
+  it("uploads PNG/JPEG/WebP, serves with ETag/304, switches to preset, and deletes", async () => {
+    const { app, db, wallpapersDir } = setup();
+    const { body: first } = await register(app, "first@example.com");
+    const { body: second } = await register(app, "second@example.com");
+
+    expect((await app.request("/api/auth/wallpaper")).status).toBe(401);
+    expect(
+      (
+        await app.request("/api/auth/wallpaper", {
+          method: "PUT",
+          headers: { "content-type": "image/png" },
+          body: PNG_FIXTURE,
+        })
+      ).status,
+    ).toBe(401);
+
+    const pngResponse = await app.request("/api/auth/wallpaper", {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${first.token}`,
+        "content-type": "image/png",
+      },
+      body: PNG_FIXTURE,
+    });
+    expect(pngResponse.status).toBe(200);
+    const pngBody = (await pngResponse.json()) as UserWallpaperResponse;
+    expect(pngBody.user.background).toBe(`upload:user:${first.user.id}`);
+    expect(pngBody.wallpaper).toMatchObject({
+      mime: "image/png",
+      size: PNG_FIXTURE.length,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(pngBody.wallpaper.url).toBe(`/api/auth/wallpaper?v=${pngBody.wallpaper.checksum}`);
+    const pngKey = userWallpaperKey(db, first.user.id);
+    expect(pngKey).toBeTruthy();
+    expect(existsSync(join(wallpapersDir, pngKey!))).toBe(true);
+    expect(readdirSync(wallpapersDir)).toHaveLength(1);
+
+    // Other user does not get first user's wallpaper
+    const otherGet = await app.request("/api/auth/wallpaper", {
+      headers: { authorization: `Bearer ${second.token}` },
+    });
+    expect(otherGet.status).toBe(404);
+
+    const getResponse = await app.request("/api/auth/wallpaper", {
+      headers: { authorization: `Bearer ${first.token}` },
+    });
+    expect(getResponse.status).toBe(200);
+    expect(getResponse.headers.get("content-type")).toBe("image/png");
+    expect(getResponse.headers.get("etag")).toBe(`"${pngBody.wallpaper.checksum}"`);
+    expect(getResponse.headers.get("cache-control")).toContain("private");
+    expect(getResponse.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(new Uint8Array(await getResponse.arrayBuffer())).toEqual(PNG_FIXTURE);
+
+    const cached = await app.request("/api/auth/wallpaper", {
+      headers: {
+        authorization: `Bearer ${first.token}`,
+        "if-none-match": `"${pngBody.wallpaper.checksum}"`,
+      },
+    });
+    expect(cached.status).toBe(304);
+
+    // Replace with JPEG and WebP
+    const jpegResponse = await app.request("/api/auth/wallpaper", {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${first.token}`,
+        "content-type": "image/jpeg",
+      },
+      body: JPEG_FIXTURE,
+    });
+    expect(jpegResponse.status).toBe(200);
+    const jpegKey = userWallpaperKey(db, first.user.id);
+    expect(jpegKey).not.toBe(pngKey);
+    expect(existsSync(join(wallpapersDir, pngKey!))).toBe(false);
+    expect(existsSync(join(wallpapersDir, jpegKey!))).toBe(true);
+
+    const webpResponse = await app.request("/api/auth/wallpaper", {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${first.token}`,
+        "content-type": "image/webp",
+      },
+      body: WEBP_FIXTURE,
+    });
+    expect(webpResponse.status).toBe(200);
+    expect(existsSync(join(wallpapersDir, jpegKey!))).toBe(false);
+    expect(readdirSync(wallpapersDir)).toHaveLength(1);
+
+    // Delete endpoint removes the file and keeps an explicit no-wallpaper choice.
+    const deleted = await app.request("/api/auth/wallpaper", {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${first.token}` },
+    });
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toMatchObject({
+      user: { id: first.user.id, background: "none" },
+    });
+    const afterDelete = await app.request("/api/auth/me", {
+      headers: { authorization: `Bearer ${first.token}` },
+    });
+    expect(await afterDelete.json()).toMatchObject({ user: { background: "none" } });
+    expect(userWallpaperKey(db, first.user.id)).toBeNull();
+    expect(readdirSync(wallpapersDir)).toHaveLength(0);
+
+    const repeatDelete = await app.request("/api/auth/wallpaper", {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${first.token}` },
+    });
+    expect(repeatDelete.status).toBe(404);
+    expect(await repeatDelete.json()).toEqual({ error: "wallpaper_not_found" });
+
+    // Switching from upload to preset via profile cleans up the upload file
+    const reupload = await app.request("/api/auth/wallpaper", {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${first.token}`,
+        "content-type": "image/png",
+      },
+      body: PNG_FIXTURE,
+    });
+    expect(reupload.status).toBe(200);
+    expect(readdirSync(wallpapersDir)).toHaveLength(1);
+
+    const switched = await app.request(
+      "/api/auth/profile",
+      authRequest("PATCH", { background: "ocean" }, first.token),
+    );
+    expect(switched.status).toBe(200);
+    expect(await switched.json()).toMatchObject({
+      user: { id: first.user.id, background: "ocean" },
+    });
+    expect(userWallpaperKey(db, first.user.id)).toBeNull();
+    expect(readdirSync(wallpapersDir)).toHaveLength(0);
+  });
+
+  it("rejects invalid wallpaper types and oversized payloads", async () => {
+    const { app, db, wallpapersDir } = setup();
+    const { body } = await register(app, "bad@example.com");
+
+    const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+    for (const [bytes, contentType] of [
+      [svg, "image/svg+xml"],
+      [svg, "image/png"],
+      [PNG_FIXTURE, "image/jpeg"],
+      [new Uint8Array(), "image/png"],
+    ] as const) {
+      const response = await app.request("/api/auth/wallpaper", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${body.token}`, "content-type": contentType },
+        body: bytes,
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "wallpaper_type_invalid" });
+    }
+
+    const oversized = new Uint8Array(USER_WALLPAPER_MAX_SIZE_BYTES + 1);
+    oversized.set(PNG_FIXTURE);
+    const tooLarge = await app.request("/api/auth/wallpaper", {
+      method: "PUT",
+      headers: { authorization: `Bearer ${body.token}`, "content-type": "image/png" },
+      body: oversized,
+    });
+    expect(tooLarge.status).toBe(413);
+    expect(await tooLarge.json()).toEqual({ error: "wallpaper_too_large" });
+    expect(userWallpaperKey(db, body.user.id)).toBeNull();
+    expect(existsSync(wallpapersDir) ? readdirSync(wallpapersDir) : []).toHaveLength(0);
   });
 });

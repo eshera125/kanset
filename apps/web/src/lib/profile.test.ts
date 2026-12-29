@@ -11,6 +11,7 @@ const user: UserDto = {
   id: "u1",
   email: "anna@example.com",
   displayName: "Анна Иванова",
+  background: null,
   createdAt: "2026-01-01T00:00:00.000Z",
 };
 

@@ -2438,4 +2438,21 @@ export const migrations: readonly Migration[] = [
         );
     `,
   },
+  {
+    version: 31,
+    name: "user_wallpapers",
+    sql: `
+      ALTER TABLE users ADD COLUMN background TEXT;
+      CREATE TABLE user_wallpapers (
+        user_id TEXT PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+        storage_key TEXT NOT NULL UNIQUE,
+        filename TEXT NOT NULL CHECK (length(filename) BETWEEN 1 AND 200),
+        mime TEXT NOT NULL CHECK (mime IN ('image/png', 'image/jpeg', 'image/webp')),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+        checksum TEXT NOT NULL CHECK (length(checksum) BETWEEN 1 AND 128),
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+    `,
+  },
 ];

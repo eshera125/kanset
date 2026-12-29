@@ -130,7 +130,11 @@ export type {
   UpdateProfileRequest,
   UpdateProfileResponse,
   UserDto,
+  UserWallpaperDto,
+  UserWallpaperMimeType,
+  UserWallpaperResponse,
   ValidatedProfileUpdate,
+  ValidateUserBackgroundOptions,
   ValidationResult,
 } from "./auth";
 export {
@@ -141,9 +145,17 @@ export {
   INVITE_MIN_TTL_HOURS,
   INVITE_ROLES,
   inviteRoleAllowsProjectBinding,
+  makeUserWallpaperMarker,
   normalizeEmail,
+  parseUserWallpaperUploadMarker,
   PASSWORD_MAX_LENGTH,
   PASSWORD_MIN_LENGTH,
+  USER_BACKGROUND_MAX_LENGTH,
+  USER_BACKGROUND_NONE,
+  USER_WALLPAPER_MAX_SIZE_BYTES,
+  USER_WALLPAPER_MIME_TYPES,
+  USER_WALLPAPER_UPLOAD_PREFIX,
+  userWallpaperUrl,
   validateChangePasswordInput,
   validateCurrentPassword,
   validateDisplayName,
@@ -153,6 +165,7 @@ export {
   validateInviteTtlHours,
   validatePassword,
   validateProfileUpdate,
+  validateUserBackground,
 } from "./auth";
 
 export type {

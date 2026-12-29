@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  isProjectWallpaperMime,
+  makeUserWallpaperMarker,
+  parseUserWallpaperUploadMarker,
   PASSWORD_MAX_LENGTH,
+  USER_BACKGROUND_NONE,
+  USER_WALLPAPER_MAX_SIZE_BYTES,
+  userWallpaperUrl,
   validateChangePasswordInput,
   validateDisplayName,
   validateEmail,
@@ -16,10 +22,20 @@ import {
   type InviteRole,
   type ProjectRolePreset,
   type UserDto,
+  type UserWallpaperDto,
+  type UserWallpaperMimeType,
+  type UserWallpaperResponse,
   type WorkspaceInviteDto,
   type WorkspaceRole,
 } from "@kanset/shared";
+import { loadWallpapersDir } from "../config";
 import { HttpError } from "../errors";
+import {
+  detectProjectWallpaperMime,
+  projectWallpaperChecksum,
+  ProjectWallpaperStore,
+  sanitizeProjectWallpaperFilename,
+} from "../projects/wallpaper-store";
 import type { SyncAccessRevoker } from "../sync/registry";
 import {
   dummyPasswordCheck,
@@ -46,6 +62,9 @@ export type AuthErrorCode =
   | "invite_expired"
   | "invite_used"
   | "invite_revoked"
+  | "wallpaper_type_invalid"
+  | "wallpaper_too_large"
+  | "wallpaper_not_found"
   | "service_unavailable";
 
 export class AuthError extends HttpError {
@@ -62,7 +81,22 @@ export interface AuthServiceOptions {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
   readonly revoker?: SyncAccessRevoker;
+  readonly wallpapersDir?: string;
   readonly entitlements?: import("../entitlements/service").EntitlementsService;
+}
+
+export interface UploadUserWallpaperInput {
+  readonly filename?: string | null;
+  readonly contentType?: string | null;
+  readonly bytes: Uint8Array;
+}
+
+export interface UserWallpaperFile {
+  readonly bytes: Buffer;
+  readonly mime: UserWallpaperMimeType;
+  readonly checksum: string;
+  readonly updatedAt: string;
+  readonly size: number;
 }
 
 interface UserRow {
@@ -71,7 +105,19 @@ interface UserRow {
   display_name: string;
   password_hash: string;
   state: string;
+  background: string | null;
   created_at: string;
+}
+
+interface UserWallpaperRow {
+  user_id: string;
+  storage_key: string;
+  filename: string;
+  mime: UserWallpaperMimeType;
+  size_bytes: number;
+  checksum: string;
+  created_at: string;
+  updated_at: string;
 }
 
 interface SessionUserRow extends UserRow {
@@ -133,10 +179,19 @@ interface IdRow {
   id: string;
 }
 
+const USER_SELECT =
+  "SELECT id, email, display_name, password_hash, state, background, created_at FROM users ";
+
+const USER_SESSION_SELECT =
+  "SELECT u.id, u.email, u.display_name, u.password_hash, u.state, u.background, u.created_at, " +
+  "s.id AS session_id, s.expires_at AS session_expires_at " +
+  "FROM sessions s JOIN users u ON u.id = s.user_id ";
+
 const toUserDto = (row: UserRow): UserDto => ({
   id: row.id,
   email: row.email,
   displayName: row.display_name,
+  background: row.background ?? null,
   createdAt: row.created_at,
 });
 
@@ -177,12 +232,16 @@ export class AuthService {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
   private readonly revoker?: SyncAccessRevoker;
+  private readonly wallpaperStore: ProjectWallpaperStore;
   private readonly entitlements?: import("../entitlements/service").EntitlementsService;
 
-  constructor({ db, now, revoker, entitlements }: AuthServiceOptions) {
+  constructor({ db, now, revoker, wallpapersDir, entitlements }: AuthServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
+    this.wallpaperStore = new ProjectWallpaperStore(
+      wallpapersDir ?? loadWallpapersDir(process.env),
+    );
     this.entitlements = entitlements;
   }
 
@@ -259,7 +318,13 @@ export class AuthService {
     }
 
     return {
-      user: { id, email: email.value, displayName: displayName.value, createdAt },
+      user: {
+        id,
+        email: email.value,
+        displayName: displayName.value,
+        background: null,
+        createdAt,
+      },
       token,
     };
   }
@@ -274,11 +339,8 @@ export class AuthService {
       throw new AuthError("invalid_credentials", 401);
     }
 
-    const row = this.db
-      .prepare(
-        "SELECT id, email, display_name, password_hash, state, created_at FROM users WHERE email = ?",
-      )
-      .get(email.value) as UserRow | undefined;
+    const row = this.db.prepare(`${USER_SELECT}WHERE email = ?`).get(email.value) as
+      UserRow | undefined;
 
     if (!row) {
       await dummyPasswordCheck(password);
@@ -297,15 +359,30 @@ export class AuthService {
     return { user: toUserDto(row), token };
   }
 
-  updateProfile(input: { userId: string; displayName?: unknown; email?: unknown }): UserDto {
+  private getWallpaperRow(userId: string): UserWallpaperRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT user_id, storage_key, filename, mime, size_bytes, checksum, " +
+          "created_at, updated_at FROM user_wallpapers WHERE user_id = ?",
+      )
+      .get(userId) as unknown as UserWallpaperRow | undefined;
+  }
+
+  updateProfile(input: {
+    userId: string;
+    displayName?: unknown;
+    email?: unknown;
+    background?: unknown;
+  }): UserDto {
     const validated = validateProfileUpdate({
       displayName: input.displayName,
       email: input.email,
+      background: input.background,
     });
     if (!validated.ok) {
       throw new AuthError("invalid_input", 400);
     }
-    const { displayName, email } = validated.value;
+    const { displayName, email, background } = validated.value;
     if (email !== undefined) {
       const existing = this.db
         .prepare("SELECT id FROM users WHERE email = ? AND id <> ?")
@@ -314,33 +391,190 @@ export class AuthService {
         throw new AuthError("email_taken", 409);
       }
     }
+
+    const updates: string[] = [];
+    const params: (string | null)[] = [];
+    if (displayName !== undefined) {
+      updates.push("display_name = ?");
+      params.push(displayName);
+    }
+    if (email !== undefined) {
+      updates.push("email = ?");
+      params.push(email);
+    }
+    if (background !== undefined) {
+      updates.push("background = ?");
+      params.push(background);
+    }
+
+    let removedWallpaperKey: string | null = null;
+    this.db.exec("BEGIN IMMEDIATE");
     try {
-      if (displayName !== undefined && email !== undefined) {
-        this.db
-          .prepare("UPDATE users SET display_name = ?, email = ? WHERE id = ?")
-          .run(displayName, email, input.userId);
-      } else if (displayName !== undefined) {
-        this.db
-          .prepare("UPDATE users SET display_name = ? WHERE id = ?")
-          .run(displayName, input.userId);
-      } else if (email !== undefined) {
-        this.db.prepare("UPDATE users SET email = ? WHERE id = ?").run(email, input.userId);
+      this.db
+        .prepare(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`)
+        .run(...params, input.userId);
+      if (background !== undefined) {
+        const wallpaper = this.getWallpaperRow(input.userId);
+        if (wallpaper) {
+          removedWallpaperKey = wallpaper.storage_key;
+          this.db.prepare("DELETE FROM user_wallpapers WHERE user_id = ?").run(input.userId);
+        }
       }
+      this.db.exec("COMMIT");
     } catch (error) {
+      this.db.exec("ROLLBACK");
       if (isUniqueConstraintError(error)) {
         throw new AuthError("email_taken", 409);
       }
       throw error;
     }
-    const row = this.db
-      .prepare(
-        "SELECT id, email, display_name, password_hash, state, created_at FROM users WHERE id = ?",
-      )
-      .get(input.userId) as UserRow | undefined;
+    if (removedWallpaperKey) {
+      this.wallpaperStore.remove(removedWallpaperKey);
+    }
+    const row = this.db.prepare(`${USER_SELECT}WHERE id = ?`).get(input.userId) as
+      UserRow | undefined;
     if (!row) {
       throw new AuthError("unauthorized", 401);
     }
     return toUserDto(row);
+  }
+
+  uploadWallpaper(userId: string, input: UploadUserWallpaperInput): UserWallpaperResponse {
+    const rawContentType = (input.contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!isProjectWallpaperMime(rawContentType)) {
+      throw new AuthError("wallpaper_type_invalid", 400);
+    }
+    const mime = rawContentType;
+    const bytes = input.bytes ?? new Uint8Array();
+    if (bytes.length === 0 || bytes.length > USER_WALLPAPER_MAX_SIZE_BYTES) {
+      throw new AuthError(
+        bytes.length > USER_WALLPAPER_MAX_SIZE_BYTES
+          ? "wallpaper_too_large"
+          : "wallpaper_type_invalid",
+        bytes.length > USER_WALLPAPER_MAX_SIZE_BYTES ? 413 : 400,
+      );
+    }
+    if (detectProjectWallpaperMime(bytes) !== mime) {
+      throw new AuthError("wallpaper_type_invalid", 400);
+    }
+    const checksum = projectWallpaperChecksum(bytes);
+    let storageKey: string | null = null;
+    let committed: { result: UserWallpaperResponse; previousStorageKey: string | null };
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const userRow = this.db.prepare(`${USER_SELECT}WHERE id = ?`).get(userId) as
+        UserRow | undefined;
+      if (!userRow) {
+        throw new AuthError("unauthorized", 401);
+      }
+      if (userRow.state !== "active") {
+        throw new AuthError("account_disabled", 403);
+      }
+      const existing = this.getWallpaperRow(userId);
+      this.entitlements?.assertCanUseStorage(bytes.length - (existing?.size_bytes ?? 0));
+      storageKey = this.wallpaperStore.write(bytes, mime);
+      const now = this.nowIso();
+      this.db
+        .prepare(
+          "INSERT INTO user_wallpapers (user_id, storage_key, filename, mime, " +
+            "size_bytes, checksum, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+            "ON CONFLICT(user_id) DO UPDATE SET storage_key = excluded.storage_key, " +
+            "filename = excluded.filename, mime = excluded.mime, " +
+            "size_bytes = excluded.size_bytes, checksum = excluded.checksum, " +
+            "updated_at = excluded.updated_at",
+        )
+        .run(
+          userId,
+          storageKey,
+          sanitizeProjectWallpaperFilename(input.filename, mime),
+          mime,
+          bytes.length,
+          checksum,
+          now,
+          now,
+        );
+      const background = makeUserWallpaperMarker(userId);
+      this.db.prepare("UPDATE users SET background = ? WHERE id = ?").run(background, userId);
+      const wallpaper: UserWallpaperDto = {
+        url: userWallpaperUrl(checksum),
+        mime,
+        size: bytes.length,
+        checksum,
+        updatedAt: now,
+      };
+      committed = {
+        result: { user: { ...toUserDto(userRow), background }, wallpaper },
+        previousStorageKey: existing?.storage_key ?? null,
+      };
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      if (storageKey !== null) {
+        this.wallpaperStore.remove(storageKey);
+      }
+      throw error;
+    }
+    if (committed.previousStorageKey && committed.previousStorageKey !== storageKey) {
+      this.wallpaperStore.remove(committed.previousStorageKey);
+    }
+    return committed.result;
+  }
+
+  getWallpaper(userId: string): UserWallpaperFile {
+    const row = this.getWallpaperRow(userId);
+    if (!row) {
+      throw new AuthError("wallpaper_not_found", 404);
+    }
+    const bytes = this.wallpaperStore.read(row.storage_key);
+    if (!bytes) {
+      throw new AuthError("wallpaper_not_found", 404);
+    }
+    return {
+      bytes,
+      mime: row.mime,
+      checksum: row.checksum,
+      updatedAt: row.updated_at,
+      size: Number(row.size_bytes),
+    };
+  }
+
+  deleteWallpaper(userId: string): UserDto {
+    let committed: { user: UserDto; previousStorageKey: string | null };
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const userRow = this.db.prepare(`${USER_SELECT}WHERE id = ?`).get(userId) as
+        UserRow | undefined;
+      if (!userRow) {
+        throw new AuthError("unauthorized", 401);
+      }
+      if (userRow.state !== "active") {
+        throw new AuthError("account_disabled", 403);
+      }
+      const row = this.getWallpaperRow(userId);
+      const hasMarker = parseUserWallpaperUploadMarker(userRow.background) === userId;
+      if (!row && !hasMarker) {
+        throw new AuthError("wallpaper_not_found", 404);
+      }
+      if (row) {
+        this.db.prepare("DELETE FROM user_wallpapers WHERE user_id = ?").run(userId);
+      }
+      this.db
+        .prepare("UPDATE users SET background = ? WHERE id = ?")
+        .run(USER_BACKGROUND_NONE, userId);
+      committed = {
+        user: { ...toUserDto(userRow), background: USER_BACKGROUND_NONE },
+        previousStorageKey: row?.storage_key ?? null,
+      };
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    if (committed.previousStorageKey) {
+      this.wallpaperStore.remove(committed.previousStorageKey);
+    }
+    return committed.user;
   }
 
   async changePassword(input: {
@@ -362,11 +596,8 @@ export class AuthService {
       }
       throw new AuthError("invalid_input", 400);
     }
-    const row = this.db
-      .prepare(
-        "SELECT id, email, display_name, password_hash, state, created_at FROM users WHERE id = ?",
-      )
-      .get(input.userId) as UserRow | undefined;
+    const row = this.db.prepare(`${USER_SELECT}WHERE id = ?`).get(input.userId) as
+      UserRow | undefined;
     if (!row) {
       throw new AuthError("unauthorized", 401);
     }
@@ -454,11 +685,7 @@ export class AuthService {
       return null;
     }
     const row = this.db
-      .prepare(
-        "SELECT u.id, u.email, u.display_name, u.password_hash, u.state, u.created_at, " +
-          "s.id AS session_id, s.expires_at AS session_expires_at " +
-          "FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
-      )
+      .prepare(`${USER_SESSION_SELECT}WHERE s.token_hash = ?`)
       .get(hashToken(token)) as SessionUserRow | undefined;
     return this.validateSessionRow(row);
   }
@@ -478,13 +705,8 @@ export class AuthService {
     if (!sessionId) {
       return null;
     }
-    const row = this.db
-      .prepare(
-        "SELECT u.id, u.email, u.display_name, u.password_hash, u.state, u.created_at, " +
-          "s.id AS session_id, s.expires_at AS session_expires_at " +
-          "FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?",
-      )
-      .get(sessionId) as SessionUserRow | undefined;
+    const row = this.db.prepare(`${USER_SESSION_SELECT}WHERE s.id = ?`).get(sessionId) as
+      SessionUserRow | undefined;
     const active = this.validateSessionRow(row);
     if (!active) {
       return null;

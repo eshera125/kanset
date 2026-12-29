@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { validateChangePasswordInput, validateProfileUpdate } from "./auth";
+import {
+  makeUserWallpaperMarker,
+  parseUserWallpaperUploadMarker,
+  userWallpaperUrl,
+  validateChangePasswordInput,
+  validateProfileUpdate,
+  validateUserBackground,
+} from "./auth";
 
 describe("profile validation", () => {
-  it("validates and normalizes display name and email updates", () => {
+  it("validates and normalizes display name, email, and background updates", () => {
     expect(validateProfileUpdate({ displayName: "  Анна Иванова  " })).toEqual({
       ok: true,
       value: { displayName: "Анна Иванова" },
@@ -10,6 +17,18 @@ describe("profile validation", () => {
     expect(validateProfileUpdate({ email: "  Anna@Example.COM " })).toEqual({
       ok: true,
       value: { email: "anna@example.com" },
+    });
+    expect(validateProfileUpdate({ background: " aurora " })).toEqual({
+      ok: true,
+      value: { background: "aurora" },
+    });
+    expect(validateProfileUpdate({ background: "none" })).toEqual({
+      ok: true,
+      value: { background: "none" },
+    });
+    expect(validateProfileUpdate({ background: null })).toEqual({
+      ok: true,
+      value: { background: null },
     });
     expect(validateProfileUpdate({ displayName: "Анна", email: "a@b.co" })).toEqual({
       ok: true,
@@ -35,6 +54,43 @@ describe("profile validation", () => {
       ok: false,
       error: "email_too_long",
     });
+    expect(validateProfileUpdate({ background: "unknown-preset" })).toEqual({
+      ok: false,
+      error: "user_background_invalid",
+    });
+    expect(validateProfileUpdate({ background: "upload:user:u1" })).toEqual({
+      ok: false,
+      error: "user_background_invalid",
+    });
+  });
+
+  it("validates user backgrounds and wallpaper markers", () => {
+    expect(validateUserBackground(null)).toEqual({ ok: true, value: null });
+    expect(validateUserBackground("  ")).toEqual({ ok: true, value: null });
+    expect(validateUserBackground("none")).toEqual({ ok: true, value: "none" });
+    expect(validateUserBackground("sunset")).toEqual({ ok: true, value: "sunset" });
+    expect(validateUserBackground("upload:user:u-1", { userId: "u-1" })).toEqual({
+      ok: true,
+      value: "upload:user:u-1",
+    });
+    expect(validateUserBackground("upload:user:u-2", { userId: "u-1" })).toEqual({
+      ok: false,
+      error: "user_background_invalid",
+    });
+    expect(validateUserBackground(123)).toEqual({
+      ok: false,
+      error: "user_background_invalid",
+    });
+    expect(validateUserBackground("a".repeat(501))).toEqual({
+      ok: false,
+      error: "user_background_too_long",
+    });
+    expect(makeUserWallpaperMarker("u-1")).toBe("upload:user:u-1");
+    expect(parseUserWallpaperUploadMarker(" upload:user:u-1 ")).toBe("u-1");
+    expect(parseUserWallpaperUploadMarker("upload:user:../bad")).toBeNull();
+    expect(parseUserWallpaperUploadMarker("aurora")).toBeNull();
+    expect(userWallpaperUrl()).toBe("/api/auth/wallpaper");
+    expect(userWallpaperUrl("sha-1")).toBe("/api/auth/wallpaper?v=sha-1");
   });
 
   it("validates current and new passwords for password changes", () => {

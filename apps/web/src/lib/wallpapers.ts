@@ -1,18 +1,19 @@
 import {
   parseProjectWallpaperUploadMarker,
+  parseUserWallpaperUploadMarker,
   parseWorkspaceWallpaperUploadMarker,
   PROJECT_BACKGROUND_NONE,
   PROJECT_WALLPAPER_MAX_SIZE_BYTES,
   PROJECT_WALLPAPER_MIME_TYPES,
   projectWallpaperUrl,
+  USER_BACKGROUND_NONE,
+  userWallpaperUrl,
   workspaceWallpaperUrl,
   type ProjectWallpaperMimeType,
 } from "@kanset/shared";
 import type { ResolvedTheme } from "./theme";
 
-export { projectWallpaperUrl, workspaceWallpaperUrl };
-
-export type WallpaperScope = "project" | "workspace";
+export { projectWallpaperUrl, userWallpaperUrl, workspaceWallpaperUrl };
 
 export interface WallpaperPreset {
   readonly id: string;
@@ -88,15 +89,24 @@ export const wallpaperBackground = (
 };
 
 export type WallpaperSelection =
+  | { readonly kind: "inherit" }
   | { readonly kind: "none" }
   | { readonly kind: "preset"; readonly preset: WallpaperPreset }
+  | { readonly kind: "user-upload"; readonly userId: string }
   | { readonly kind: "upload"; readonly projectId: string }
   | { readonly kind: "workspace-upload"; readonly workspaceId: string };
 
 export const resolveWallpaperSelection = (value: string | null | undefined): WallpaperSelection => {
+  if (value == null) {
+    return { kind: "inherit" };
+  }
   const preset = findWallpaper(value);
   if (preset) {
     return { kind: "preset", preset };
+  }
+  const userId = parseUserWallpaperUploadMarker(value);
+  if (userId) {
+    return { kind: "user-upload", userId };
   }
   const workspaceId = parseWorkspaceWallpaperUploadMarker(value);
   if (workspaceId) {
@@ -109,13 +119,16 @@ export const resolveWallpaperSelection = (value: string | null | undefined): Wal
   return { kind: "none" };
 };
 
+export const wallpaperUploadUserId = (value: string | null | undefined): string | null =>
+  parseUserWallpaperUploadMarker(value);
+
 export const wallpaperUploadProjectId = (value: string | null | undefined): string | null =>
   parseProjectWallpaperUploadMarker(value);
 
 export const wallpaperUploadWorkspaceId = (value: string | null | undefined): string | null =>
   parseWorkspaceWallpaperUploadMarker(value);
 
-export type WallpaperOrigin = "none" | "project" | "workspace";
+export type WallpaperOrigin = "none" | "user" | "project" | "workspace";
 
 export interface EffectiveWallpaper {
   readonly background: string | null;
@@ -148,6 +161,21 @@ export const resolveEffectiveWallpaper = (
   return { background: workspace, origin: "workspace" };
 };
 
+export const resolveEffectiveGlobalWallpaper = (
+  userBackground: string | null | undefined,
+  projectBackground: string | null | undefined,
+  workspaceBackground: string | null | undefined,
+): EffectiveWallpaper => {
+  const user = normalizedBackground(userBackground);
+  if (user === USER_BACKGROUND_NONE) {
+    return { background: null, origin: "none" };
+  }
+  if (user !== null) {
+    return { background: user, origin: "user" };
+  }
+  return resolveEffectiveWallpaper(projectBackground, workspaceBackground);
+};
+
 export interface WallpaperScreenState {
   readonly enabled: boolean;
   readonly projectId: string | null;
@@ -159,6 +187,7 @@ export interface WallpaperScreenState {
 
 export const resolveWallpaperScreenState = (input: {
   readonly isProjectView: boolean;
+  readonly userBackground?: string | null;
   readonly project?: {
     readonly id: string;
     readonly background: string | null;
@@ -172,17 +201,25 @@ export const resolveWallpaperScreenState = (input: {
   const workspace = input.workspace ?? null;
   const projectBackground = project?.background ?? null;
   const workspaceBackground = workspace?.background ?? null;
+  const userBackground = normalizedBackground(input.userBackground);
   return {
-    enabled: project !== null || workspace !== null,
+    enabled: project !== null || workspace !== null || userBackground !== null,
     projectId: project?.id ?? null,
     projectBackground,
     workspaceId: workspace?.id ?? null,
     workspaceBackground,
-    effective: resolveEffectiveWallpaper(projectBackground, workspaceBackground),
+    effective: resolveEffectiveGlobalWallpaper(
+      userBackground,
+      projectBackground,
+      workspaceBackground,
+    ),
   };
 };
 
 export interface ResolveActiveUploadWallpaperUrlInput {
+  readonly userId?: string | null | undefined;
+  readonly userBackground?: string | null | undefined;
+  readonly userChecksum?: string | null;
   readonly projectId: string | null | undefined;
   readonly workspaceId?: string | null | undefined;
   readonly projectBackground?: string | null | undefined;
@@ -192,6 +229,9 @@ export interface ResolveActiveUploadWallpaperUrlInput {
 }
 
 export const resolveActiveUploadWallpaperUrl = ({
+  userId,
+  userBackground,
+  userChecksum,
   projectId,
   workspaceId,
   projectBackground,
@@ -199,7 +239,21 @@ export const resolveActiveUploadWallpaperUrl = ({
   projectChecksum,
   workspaceChecksum,
 }: ResolveActiveUploadWallpaperUrlInput): string | null => {
-  const effective = resolveEffectiveWallpaper(projectBackground, workspaceBackground);
+  const effective = resolveEffectiveGlobalWallpaper(
+    userBackground,
+    projectBackground,
+    workspaceBackground,
+  );
+  if (effective.origin === "user" && effective.background !== null) {
+    const selection = resolveWallpaperSelection(effective.background);
+    if (selection.kind !== "user-upload") {
+      return null;
+    }
+    if (userId && selection.userId !== userId) {
+      return null;
+    }
+    return userWallpaperUrl(userChecksum ?? null);
+  }
   if (effective.origin === "project" && effective.background !== null) {
     if (!projectId) {
       return null;

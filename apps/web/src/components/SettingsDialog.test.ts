@@ -17,6 +17,7 @@ const user: UserDto = {
   id: "u1",
   email: "anna@example.com",
   displayName: "Анна Иванова",
+  background: null,
   createdAt: "2026-01-01T00:00:00.000Z",
 };
 
@@ -48,6 +49,8 @@ const renderDialog = (
       user,
       initialSection,
       onUserUpdated: () => {},
+      beginUserRequest: (field) => ({ field, sequence: 1 }),
+      enqueueWallpaper: (operation) => operation({ field: "background", sequence: 1 }),
       themePreference: "system",
       onThemeChange: () => {},
       installAffordance: null,
@@ -250,12 +253,30 @@ describe("SettingsDialog sections", () => {
     expect(unavailableHtml).toContain("Открыть календарь");
   });
 
-  it("renders appearance theme choices and start page", () => {
-    const appearance = renderDialog("appearance");
+  it("renders appearance controls, global wallpapers, and start page", () => {
+    const appearance = renderDialog("appearance", {
+      panelAppearance: "transparent",
+      onPanelAppearanceChange: () => {},
+      columnColorsEnabled: false,
+      onColumnColorsChange: () => {},
+      user: { ...user, background: "aurora" },
+    });
     expect(appearance).toContain("Тема оформления");
     expect(appearance).toContain('aria-label="Светлая"');
     expect(appearance).toContain('aria-label="Тёмная"');
     expect(appearance).toContain('aria-label="Системная"');
+    expect(appearance).toContain("Левая и верхняя панели");
+    expect(appearance).toContain('aria-label="Прозрачность левой и верхней панелей"');
+    expect(appearance).toContain("Сплошная");
+    expect(appearance).toContain("Полупрозрачная");
+    expect(appearance).toContain("Прозрачная");
+    expect(appearance).toMatch(
+      /<button[^>]*class="appearance-mode-option active"[^>]*aria-pressed="true"[^>]*>Прозрачная<\/button>/,
+    );
+    expect(appearance).toContain("Включить цвет у колонок");
+    expect(appearance).toContain('id="global-wallpaper-panel"');
+    expect(appearance).toContain("Загрузить обои");
+    expect(appearance).not.toContain("wallpaper-scope");
     expect(appearance).toContain("Стартовая страница");
   });
 });

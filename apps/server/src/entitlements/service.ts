@@ -116,7 +116,13 @@ export class EntitlementsService {
       .prepare("SELECT COUNT(*) AS count FROM users WHERE state = 'active'")
       .get();
     const storage = this.db
-      .prepare("SELECT COALESCE(SUM(size_bytes), 0) AS count FROM project_wallpapers")
+      .prepare(
+        "SELECT (" +
+          "(SELECT COALESCE(SUM(size_bytes), 0) FROM project_wallpapers) + " +
+          "(SELECT COALESCE(SUM(size_bytes), 0) FROM workspace_wallpapers) + " +
+          "(SELECT COALESCE(SUM(size_bytes), 0) FROM user_wallpapers)" +
+          ") AS count",
+      )
       .get();
     return {
       entitlements: this.getEntitlements(),

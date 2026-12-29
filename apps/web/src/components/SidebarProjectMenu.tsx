@@ -85,7 +85,6 @@ export function SidebarProjectMenu({
     { action: "settings", label: "Настройки проекта" },
     { action: "fields", label: "Поля" },
     { action: "automations", label: "Автоматизации" },
-    { action: "wallpaper", label: "Обои" },
     { action: "delete", label: "Удалить проект" },
   ];
 

@@ -37,6 +37,8 @@ const ERROR_MESSAGES: Record<string, string> = {
   workspace_not_team: "Личное пространство недоступно для задач. Переключитесь на командное.",
   project_not_found: "Проект не найден или недоступен.",
   project_background_invalid: "Некорректные обои проекта.",
+  user_background_invalid: "Некорректные обои профиля.",
+  user_background_too_long: "Значение обоев профиля слишком длинное.",
   workspace_background_invalid: "Некорректные обои пространства.",
   workspace_background_too_long: "Значение обоев пространства слишком длинное.",
   wallpaper_type_invalid: "Поддерживаются только PNG, JPEG и WebP.",

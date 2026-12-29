@@ -1,6 +1,6 @@
 import type { ProjectPermissionsDto } from "@kanset/shared";
 
-export type ProjectMenuAction = "settings" | "fields" | "automations" | "wallpaper" | "delete";
+export type ProjectMenuAction = "settings" | "fields" | "automations" | "delete";
 
 export interface PendingProjectAction {
   projectId: string;
@@ -29,8 +29,6 @@ export const canOpenProjectAction = (
       return flags.manage_fields || canManageWorkspaceFields;
     case "automations":
       return flags.manage_automations;
-    case "wallpaper":
-      return flags.manage_board;
     case "delete":
       return flags.manage_members;
   }
