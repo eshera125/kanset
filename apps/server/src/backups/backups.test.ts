@@ -134,6 +134,20 @@ describe("encrypted remote backups", () => {
           .prepare("SELECT storage_key FROM project_wallpapers WHERE project_id = ?")
           .get(project.id) as { storage_key: string }
       ).storage_key;
+      const userWallpaper = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0e,
+      ]);
+      const userWallpaperResponse = await app.request("/api/auth/wallpaper", {
+        method: "PUT",
+        headers: { ...headers, "content-type": "image/png" },
+        body: userWallpaper,
+      });
+      expect(userWallpaperResponse.status).toBe(200);
+      const userWallpaperKey = (
+        db.prepare("SELECT storage_key FROM user_wallpapers WHERE user_id = ?").get(user.id) as {
+          storage_key: string;
+        }
+      ).storage_key;
       const drive = new MockDrive();
       await new BackupService({
         db,
@@ -159,6 +173,9 @@ describe("encrypted remote backups", () => {
         });
         expect(readFileSync(join(attachments, "note.txt"), "utf8")).toBe(attachment);
         expect(readFileSync(join(wallpapers, wallpaperKey))).toEqual(Buffer.from(wallpaper));
+        expect(readFileSync(join(wallpapers, userWallpaperKey))).toEqual(
+          Buffer.from(userWallpaper),
+        );
       };
       const wrong = join(dir, "wrong");
       await expect(restoreRemote(drive, id, wrong, "wrong phrase")).rejects.toThrow();
@@ -185,6 +202,9 @@ describe("encrypted remote backups", () => {
       expect(readFileSync(join(destination, "attachments", "note.txt"), "utf8")).toBe(attachment);
       expect(readFileSync(join(destination, "wallpapers", wallpaperKey))).toEqual(
         Buffer.from(wallpaper),
+      );
+      expect(readFileSync(join(destination, "wallpapers", userWallpaperKey))).toEqual(
+        Buffer.from(userWallpaper),
       );
       restored = openDatabase(join(destination, "database.sqlite"));
       expect(restored.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
@@ -234,6 +254,9 @@ describe("encrypted remote backups", () => {
       );
       expect(recoveredWallpaper.status).toBe(200);
       expect(new Uint8Array(await recoveredWallpaper.arrayBuffer())).toEqual(wallpaper);
+      const recoveredUserWallpaper = await recoveredApp.request("/api/auth/wallpaper", { headers });
+      expect(recoveredUserWallpaper.status).toBe(200);
+      expect(new Uint8Array(await recoveredUserWallpaper.arrayBuffer())).toEqual(userWallpaper);
       checkLive();
     } finally {
       restored?.close();

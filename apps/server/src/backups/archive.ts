@@ -130,6 +130,22 @@ export function createEncryptedArchive(
         if (!available.has(`wallpapers/${row.storage_key}`))
           throw new Error("Backup missing wallpaper");
       }
+      if (schemaVersion >= 27) {
+        for (const row of snapDb
+          .prepare("SELECT storage_key FROM workspace_wallpapers")
+          .all() as Array<{ storage_key: string }>) {
+          if (!available.has(`wallpapers/${row.storage_key}`))
+            throw new Error("Backup missing wallpaper");
+        }
+      }
+      if (schemaVersion >= 31) {
+        for (const row of snapDb.prepare("SELECT storage_key FROM user_wallpapers").all() as Array<{
+          storage_key: string;
+        }>) {
+          if (!available.has(`wallpapers/${row.storage_key}`))
+            throw new Error("Backup missing wallpaper");
+        }
+      }
     } finally {
       snapDb.close();
     }
@@ -293,6 +309,22 @@ export function restoreEncryptedArchive(
       }>;
       for (const row of wallpapers)
         if (!seen.has(`wallpapers/${row.storage_key}`)) throw new Error("Backup missing wallpaper");
+      if (Number(metadata.schemaVersion) >= 27) {
+        const workspaceWallpapers = db
+          .prepare("SELECT storage_key FROM workspace_wallpapers")
+          .all() as Array<{ storage_key: string }>;
+        for (const row of workspaceWallpapers)
+          if (!seen.has(`wallpapers/${row.storage_key}`))
+            throw new Error("Backup missing wallpaper");
+      }
+      if (Number(metadata.schemaVersion) >= 31) {
+        const userWallpapers = db
+          .prepare("SELECT storage_key FROM user_wallpapers")
+          .all() as Array<{ storage_key: string }>;
+        for (const row of userWallpapers)
+          if (!seen.has(`wallpapers/${row.storage_key}`))
+            throw new Error("Backup missing wallpaper");
+      }
     } finally {
       db.close();
     }

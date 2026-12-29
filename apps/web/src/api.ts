@@ -16,6 +16,7 @@ import type {
   BoardMoveRequest,
   CalendarEventsResponse,
   CalendarFeedTokenDto,
+  ChangePasswordRequest,
   CalendarFeedTokenListResponse,
   CalendarSubscriptionDto,
   CalendarSubscriptionListResponse,
@@ -126,6 +127,7 @@ import type {
   UpdateNoteRequest,
   UpdateNotificationPreferencesRequest,
   UpdatePlaceRequest,
+  UpdateProfileRequest,
   UpdateProjectMemberRequest,
   UpdateProjectRequest,
   UpdateProjectRoleRequest,
@@ -134,6 +136,7 @@ import type {
   UpdateWorkspaceMemberRoleRequest,
   UpdateWorkspaceRequest,
   UserDto,
+  UserWallpaperResponse,
   WorkspaceAccessMatrixResponse,
   WorkspaceDto,
   WorkspaceListResponse,
@@ -148,7 +151,7 @@ import type {
   WorkspaceSummaryBoardResponse,
   WorkspaceWallpaperResponse,
 } from "@kanset/shared";
-import { projectWallpaperUrl, workspaceWallpaperUrl } from "@kanset/shared";
+import { projectWallpaperUrl, userWallpaperUrl, workspaceWallpaperUrl } from "@kanset/shared";
 import { ApiError } from "./lib/errors";
 
 interface RequestOptions {
@@ -206,11 +209,16 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
   return parseResponse<T>(response);
 };
 
-const uploadBinary = async <T>(path: string, blob: Blob, contentType: string): Promise<T> => {
+const uploadBinary = async <T>(
+  path: string,
+  blob: Blob,
+  contentType: string,
+  method: "POST" | "PUT" = "POST",
+): Promise<T> => {
   let response: Response;
   try {
     response = await fetch(path, {
-      method: "POST",
+      method,
       credentials: "include",
       headers: { accept: "application/json", "content-type": contentType },
       body: blob,
@@ -241,6 +249,20 @@ export const api = {
   login: (input: LoginRequest): Promise<AuthResponse> => ok<AuthResponse>("/api/auth/login", input),
   logout: (): Promise<void> =>
     request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }).then(() => undefined),
+  updateProfile: (input: UpdateProfileRequest): Promise<UserDto> =>
+    patch<MeResponse>("/api/auth/profile", input).then((res) => res.user),
+  changePassword: (input: ChangePasswordRequest): Promise<void> =>
+    patch<{ ok: boolean }>("/api/auth/password", input).then(() => undefined),
+  uploadUserWallpaper: (file: Blob, mime?: string): Promise<UserWallpaperResponse> =>
+    uploadBinary<UserWallpaperResponse>(
+      "/api/auth/wallpaper",
+      file,
+      mime ?? (file.type || "application/octet-stream"),
+      "PUT",
+    ),
+  deleteUserWallpaper: (): Promise<UserDto> =>
+    remove<MeResponse>("/api/auth/wallpaper").then((res) => res.user),
+  userWallpaperUrl: (version?: string | null): string => userWallpaperUrl(version),
 
   listWorkspaces: (): Promise<WorkspaceDto[]> =>
     request<WorkspaceListResponse>("/api/workspaces").then((res) => res.workspaces),

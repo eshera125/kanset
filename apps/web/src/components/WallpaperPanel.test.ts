@@ -7,10 +7,8 @@ const renderPanel = (overrides: Partial<Parameters<typeof WallpaperPanel>[0]> = 
   renderToStaticMarkup(
     createElement(WallpaperPanel, {
       currentId: null,
-      workspaceCurrentId: null,
       saving: false,
       error: null,
-      canEdit: true,
       onSelect: () => {},
       onDeleteUpload: () => {},
       onClose: () => {},
@@ -18,56 +16,58 @@ const renderPanel = (overrides: Partial<Parameters<typeof WallpaperPanel>[0]> = 
     }),
   );
 
-describe("WallpaperPanel inheritance", () => {
-  it("marks the inherited workspace wallpaper as active instead of no wallpaper", () => {
-    const html = renderPanel({ currentId: null, workspaceCurrentId: "aurora" });
+describe("WallpaperPanel global mode", () => {
+  it("renders presets without project/workspace scope selector", () => {
+    const html = renderPanel({ currentId: "aurora" });
     expect(html).toMatch(/<button[^>]*class="wallpaper-swatch active"[^>]*aria-pressed="true"/);
     expect(html).toContain("Северное сияние");
-    expect(html).toMatch(
-      /<button[^>]*class="wallpaper-swatch wallpaper-none[^"]*"[^>]*aria-pressed="false"/,
-    );
+    expect(html).not.toContain("wallpaper-scope");
+    expect(html).not.toContain("Только этот проект");
+    expect(html).not.toContain("Применить ко всем проектам");
   });
 
-  it("keeps an explicit project opt-out active over the workspace wallpaper", () => {
-    const html = renderPanel({ currentId: "none", workspaceCurrentId: "aurora" });
-    expect(html).toMatch(
+  it("marks none only for an explicit choice, not inherited legacy wallpaper", () => {
+    expect(renderPanel({ currentId: "none" })).toMatch(
       /<button[^>]*class="wallpaper-swatch wallpaper-none active"[^>]*aria-pressed="true"/,
     );
-    expect(html).not.toMatch(/<button[^>]*class="wallpaper-swatch active"[^>]*aria-pressed="true"/);
+    expect(renderPanel({ currentId: null })).toMatch(
+      /<button[^>]*class="wallpaper-swatch wallpaper-none "[^>]*aria-pressed="false"/,
+    );
   });
 
-  it("previews an inherited workspace upload in project scope", () => {
+  it("previews an uploaded user wallpaper and allows deleting it", () => {
     const html = renderPanel({
-      currentId: null,
-      workspaceCurrentId: "upload:workspace:ws-1",
-      workspaceId: "ws-1",
-      workspaceWallpaperVersion: "sha256-1",
+      currentId: "upload:user:u-1",
+      wallpaperVersion: "sha256-1",
+      uploadedMeta: { mime: "image/png", size: 2048, fileName: "sunset.png" },
     });
-    expect(html).toContain('src="/api/workspaces/ws-1/wallpaper?v=sha256-1"');
-    expect(html).toContain('alt="Загруженные обои пространства"');
+    expect(html).toContain('src="/api/auth/wallpaper?v=sha256-1"');
+    expect(html).toContain('alt="Загруженные обои"');
+    expect(html).toContain("PNG · 2,0 КБ");
+    expect(html).toContain('title="sunset.png"');
+    expect(html).toContain("Файл: sunset.png");
+    expect(html).toContain("Удалить свои обои");
     expect(html).not.toContain("Свои обои не загружены.");
   });
 
-  it("gates deletion of an inherited workspace upload by workspace permission", () => {
-    const projectManager = renderPanel({
-      currentId: null,
-      workspaceCurrentId: "upload:workspace:ws-1",
-      workspaceId: "ws-1",
-      canEdit: true,
-      canEditWorkspace: false,
+  it("hides uploaded filename when wallpaper is reset, preset, or metadata lacks a name", () => {
+    const staleMeta = { mime: "image/png", size: 2048, fileName: "sunset.png" };
+    for (const currentId of ["aurora", "none", null]) {
+      const html = renderPanel({ currentId, uploadedMeta: staleMeta });
+      expect(html).not.toContain("wallpaper-upload-filename");
+      expect(html).not.toContain("sunset.png");
+    }
+    const blankName = renderPanel({
+      currentId: "upload:user:u-1",
+      wallpaperVersion: "sha256-1",
+      uploadedMeta: { mime: "image/png", size: 2048, fileName: "   " },
     });
-    expect(projectManager).not.toContain("Удалить свои обои");
+    expect(blankName).not.toContain("wallpaper-upload-filename");
+  });
 
-    const workspaceAdmin = renderPanel({
-      currentId: null,
-      workspaceCurrentId: "upload:workspace:ws-1",
-      workspaceId: "ws-1",
-      canEdit: false,
-      canEditWorkspace: true,
-    });
-    const deleteButton =
-      workspaceAdmin.match(/<button[^>]*>Удалить свои обои<\/button>/)?.[0] ?? "";
-    expect(deleteButton).toContain("Удалить свои обои");
-    expect(deleteButton).not.toContain("disabled");
+  it("omits close button when embedded in settings", () => {
+    const html = renderPanel({ onClose: undefined });
+    expect(html).toContain("wallpaper-panel-embedded");
+    expect(html).not.toContain("Закрыть выбор обоев");
   });
 });

@@ -26,7 +26,6 @@ describe("project sidebar action permissions", () => {
     expect(canOpenProjectAction("fields", permissions, false)).toBe(false);
     expect(canOpenProjectAction("fields", permissions, true)).toBe(true);
     expect(canOpenProjectAction("automations", permissions, false)).toBe(false);
-    expect(canOpenProjectAction("wallpaper", permissions, false)).toBe(false);
     expect(canOpenProjectAction("delete", permissions, false)).toBe(false);
     const manager: ProjectPermissionsDto = {
       ...permissions,
@@ -37,7 +36,7 @@ describe("project sidebar action permissions", () => {
         "manage_members",
       ]),
     };
-    for (const action of ["settings", "fields", "automations", "wallpaper", "delete"] as const) {
+    for (const action of ["settings", "fields", "automations", "delete"] as const) {
       expect(canOpenProjectAction(action, manager, false)).toBe(true);
     }
     const memberManager: ProjectPermissionsDto = {
@@ -45,7 +44,6 @@ describe("project sidebar action permissions", () => {
       projectFlags: makeProjectPermissionFlags(["manage_members"]),
     };
     expect(canOpenProjectAction("settings", memberManager, false)).toBe(true);
-    expect(canOpenProjectAction("wallpaper", memberManager, false)).toBe(false);
     expect(canOpenProjectAction("delete", memberManager, false)).toBe(true);
   });
 });

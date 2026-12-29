@@ -40,7 +40,15 @@ import {
   type ExpandedComposerTarget,
 } from "../lib/composer";
 import { removeDeletedColumnFromFilters } from "../lib/columns";
-import { ApiError, describeApiError, errorMessage, isAccessError } from "../lib/errors";
+import {
+  columnPreferencesStorageKey,
+  emptyColumnPreferences,
+  readStoredColumnPreferences,
+  setColumnColorPreference,
+  writeStoredColumnPreferences,
+  type ColumnPreferences,
+} from "../lib/column-preferences";
+import { ApiError, errorMessage, isAccessError } from "../lib/errors";
 import { TASK_SORT_LABELS } from "../lib/format";
 import {
   buildBoardGroupingOptions,
@@ -63,12 +71,6 @@ import {
   buildBoardMoveRequest,
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
-import type { ResolvedTheme } from "../lib/theme";
-import {
-  validateWallpaperFile,
-  wallpaperUploadWorkspaceId,
-  type WallpaperScope,
-} from "../lib/wallpapers";
 import { AutomationDialog } from "./AutomationDialog";
 import { createPortal } from "react-dom";
 import { useMobileLayout } from "./BottomSheet";
@@ -84,7 +86,6 @@ import { NotesPanel } from "./NotesPanel";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import { TableView } from "./TableView";
 import { TaskFilterBar } from "./TaskFilterBar";
-import { WallpaperPanel } from "./WallpaperPanel";
 import { canOpenProjectAction, type ProjectMenuAction } from "../lib/project-menu";
 
 type WorkspaceTab = "board" | "table" | "calendar" | "notes";
@@ -122,22 +123,12 @@ interface ProjectWorkspaceProps {
   refreshToken: number;
   action: { projectId: string; action: ProjectMenuAction } | null;
   onActionHandled: () => void;
-  theme?: ResolvedTheme;
-  wallpaperChecksum?: string | null;
-  workspaceWallpaperChecksum?: string | null;
   onOpenTask: (taskId: string) => void;
   onOpenProject?: (projectId: string, options?: { readonly discardConfirmed?: boolean }) => void;
   onNotesDirtyChange?: (dirty: boolean, noteId?: string | null, draftVersion?: number) => void;
   onComposerDirtyChange?: (dirty: boolean) => void;
   onColumnsChanged?: () => void;
-  onProjectUpdated?: (
-    project: ProjectDto,
-    options?: { readonly wallpaperChecksum?: string | null },
-  ) => void;
-  onWorkspaceUpdated?: (
-    workspace: WorkspaceDto,
-    options?: { readonly wallpaperChecksum?: string | null },
-  ) => void;
+  onProjectUpdated?: (project: ProjectDto) => void;
   onRequestDeleteProject?: (project: ProjectDto) => void;
 }
 
@@ -152,16 +143,12 @@ export function ProjectWorkspace({
   refreshToken,
   action,
   onActionHandled,
-  theme = "dark",
-  wallpaperChecksum = null,
-  workspaceWallpaperChecksum = null,
   onOpenTask,
   onOpenProject,
   onNotesDirtyChange,
   onComposerDirtyChange,
   onColumnsChanged,
   onProjectUpdated,
-  onWorkspaceUpdated,
   onRequestDeleteProject,
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
@@ -186,6 +173,9 @@ export function ProjectWorkspace({
   const [boardGroupBy, setBoardGroupBy] = useState<BoardGroupingField>(defaultGroupField);
   const [boardFilters, setBoardFilters] = useState<ViewFiltersDto>(defaultFilters);
   const [boardSort, setBoardSort] = useState<ViewSortDto[]>(defaultSort);
+  const [columnPreferences, setColumnPreferences] =
+    useState<ColumnPreferences>(emptyColumnPreferences);
+  const columnPreferencesKeyRef = useRef<string | null>(null);
   const [board, setBoard] = useState<BoardDto | null>(null);
   const [boardLoading, setBoardLoading] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
@@ -240,20 +230,6 @@ export function ProjectWorkspace({
   const [newTaskInitialColumnId, setNewTaskInitialColumnId] = useState<string | undefined>(
     undefined,
   );
-  const [wallpaperOpen, setWallpaperOpen] = useState(false);
-  const [wallpaperSaving, setWallpaperSaving] = useState(false);
-  const [wallpaperUploading, setWallpaperUploading] = useState(false);
-  const [wallpaperError, setWallpaperError] = useState<string | null>(null);
-  const [wallpaperMeta, setWallpaperMeta] = useState<{
-    readonly mime: string;
-    readonly size: number;
-    readonly checksum: string;
-  } | null>(null);
-  const [workspaceWallpaperMeta, setWorkspaceWallpaperMeta] = useState<{
-    readonly mime: string;
-    readonly size: number;
-    readonly checksum: string;
-  } | null>(null);
 
   useEffect(() => {
     setShowNewTask(false);
@@ -606,6 +582,34 @@ export function ProjectWorkspace({
   }, [project.id, columns, board]);
 
   const currentUserId = permissions?.userId ?? "";
+  const columnPreferencesKey = currentUserId
+    ? columnPreferencesStorageKey(currentUserId, `project:${project.id}`)
+    : null;
+
+  useEffect(() => {
+    if (!columnPreferencesKey) {
+      columnPreferencesKeyRef.current = null;
+      setColumnPreferences(emptyColumnPreferences());
+      return;
+    }
+    if (columnPreferencesKeyRef.current === columnPreferencesKey) {
+      return;
+    }
+    columnPreferencesKeyRef.current = columnPreferencesKey;
+    setColumnPreferences(readStoredColumnPreferences(columnPreferencesKey));
+  }, [columnPreferencesKey]);
+
+  const updateColumnPreferences = (next: ColumnPreferences) => {
+    setColumnPreferences(next);
+    if (columnPreferencesKey) {
+      writeStoredColumnPreferences(columnPreferencesKey, next);
+    }
+  };
+
+  const sortProjects = useMemo(
+    () => projectList.map((item) => ({ id: item.id, name: item.name, color: item.color })),
+    [projectList],
+  );
 
   const handleMoveTask = async (
     task: TaskDto,
@@ -664,6 +668,74 @@ export function ProjectWorkspace({
       setBoard((current) => (current === optimisticBoard ? previousBoard : current));
       setActionError(errorMessage(caught));
       setLocalRefresh((value) => value + 1);
+    } finally {
+      setMovingTaskId(null);
+    }
+  };
+
+  const handleCompleteTask = async (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target: BoardGroupDto,
+  ): Promise<string | void> => {
+    if (!board || source.key === target.key) {
+      return;
+    }
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для выполнения этой задачи.";
+    }
+    if (movingTaskId !== null) {
+      return "Дождитесь завершения предыдущего действия.";
+    }
+    if (target.kind !== "column") {
+      return "Колонка «Выполнено» недоступна.";
+    }
+    const doneColumnId = target.id;
+    const optimisticTask: TaskDto = {
+      ...task,
+      completedAt: new Date().toISOString(),
+      columnId: doneColumnId,
+      status: doneColumnId,
+    };
+    setActionError(null);
+    setMovingTaskId(task.id);
+    const previousBoard = board;
+    const optimisticBoard = {
+      ...board,
+      columns: board.columns.map((group) => {
+        if (group.key === source.key) {
+          return { ...group, tasks: group.tasks.filter((item) => item.id !== task.id) };
+        }
+        if (group.key === target.key) {
+          return {
+            ...group,
+            tasks: [...group.tasks.filter((item) => item.id !== task.id), optimisticTask],
+          };
+        }
+        return group;
+      }),
+    };
+    setBoard(optimisticBoard);
+    try {
+      const completed = await api.completeTask(task.id);
+      if (completed.columnId !== doneColumnId) {
+        const moveRequest = buildBoardMoveRequest(
+          completed,
+          board.groupBy,
+          completed.columnId,
+          target,
+          columnsByProject,
+        );
+        if (!moveRequest) {
+          throw new Error("Не удалось определить колонку «Выполнено».");
+        }
+        await api.moveBoardTask(task.projectId, moveRequest);
+      }
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      setBoard((current) => (current === optimisticBoard ? previousBoard : current));
+      setLocalRefresh((value) => value + 1);
+      return `Не удалось выполнить задачу: ${errorMessage(caught)}`;
     } finally {
       setMovingTaskId(null);
     }
@@ -895,9 +967,6 @@ export function ProjectWorkspace({
       } else if (action.action === "automations") {
         setActionError(null);
         setAutomationOpen(true);
-      } else if (action.action === "wallpaper") {
-        setWallpaperError(null);
-        setWallpaperOpen(true);
       }
     }
     onActionHandled();
@@ -913,131 +982,6 @@ export function ProjectWorkspace({
     () => buildBoardGroupingOptions(fieldSettings, boardGroupBy),
     [fieldSettings, boardGroupBy],
   );
-  const currentWallpaperId = project.background ?? null;
-  const canManageWorkspaceWallpaper =
-    workspace.kind === "team" && (workspace.role === "owner" || workspace.role === "admin");
-
-  const handleSelectWallpaper = async (background: string | null, scope: WallpaperScope) => {
-    if (scope === "workspace") {
-      if (!canManageWorkspaceWallpaper) {
-        return;
-      }
-      const currentWorkspaceBackground = workspace.background ?? null;
-      if (background !== null && currentWorkspaceBackground === background) {
-        setWallpaperOpen(false);
-        return;
-      }
-      if (background === null && currentWorkspaceBackground === null) {
-        setWallpaperOpen(false);
-        return;
-      }
-      setWallpaperSaving(true);
-      setWallpaperError(null);
-      try {
-        if (
-          background === null &&
-          wallpaperUploadWorkspaceId(currentWorkspaceBackground) !== null
-        ) {
-          const updated = await api.deleteWorkspaceWallpaper(workspace.id);
-          setWorkspaceWallpaperMeta(null);
-          onWorkspaceUpdated?.(updated, { wallpaperChecksum: null });
-        } else {
-          const updated = await api.updateWorkspace(workspace.id, { background });
-          setWorkspaceWallpaperMeta(null);
-          onWorkspaceUpdated?.(updated, { wallpaperChecksum: null });
-        }
-        setWallpaperOpen(false);
-      } catch (caught) {
-        setWallpaperError(errorMessage(caught));
-      } finally {
-        setWallpaperSaving(false);
-      }
-      return;
-    }
-    if (!canManageProjectBoard) {
-      return;
-    }
-    const nextBackground = background ?? "none";
-    if (currentWallpaperId === nextBackground) {
-      setWallpaperOpen(false);
-      return;
-    }
-    setWallpaperSaving(true);
-    setWallpaperError(null);
-    try {
-      const updated = await api.updateProject(project.id, { background: nextBackground });
-      setWallpaperMeta(null);
-      onProjectUpdated?.(updated, { wallpaperChecksum: null });
-      setWallpaperOpen(false);
-    } catch (caught) {
-      setWallpaperError(errorMessage(caught));
-    } finally {
-      setWallpaperSaving(false);
-    }
-  };
-
-  const handleUploadWallpaper = async (file: File, scope: WallpaperScope) => {
-    const allowed = scope === "workspace" ? canManageWorkspaceWallpaper : canManageProjectBoard;
-    if (!allowed) {
-      return;
-    }
-    const validation = validateWallpaperFile(file);
-    if (!validation.ok) {
-      setWallpaperError(describeApiError(400, validation.error));
-      return;
-    }
-    setWallpaperUploading(true);
-    setWallpaperError(null);
-    try {
-      if (scope === "workspace") {
-        const response = await api.uploadWorkspaceWallpaper(workspace.id, file, validation.mime);
-        setWorkspaceWallpaperMeta({
-          mime: response.wallpaper.mime,
-          size: response.wallpaper.size,
-          checksum: response.wallpaper.checksum,
-        });
-        onWorkspaceUpdated?.(response.workspace, {
-          wallpaperChecksum: response.wallpaper.checksum,
-        });
-      } else {
-        const response = await api.uploadProjectWallpaper(project.id, file, validation.mime);
-        setWallpaperMeta({
-          mime: response.wallpaper.mime,
-          size: response.wallpaper.size,
-          checksum: response.wallpaper.checksum,
-        });
-        onProjectUpdated?.(response.project, { wallpaperChecksum: response.wallpaper.checksum });
-      }
-    } catch (caught) {
-      setWallpaperError(errorMessage(caught));
-    } finally {
-      setWallpaperUploading(false);
-    }
-  };
-
-  const handleDeleteWallpaper = async (scope: WallpaperScope) => {
-    const allowed = scope === "workspace" ? canManageWorkspaceWallpaper : canManageProjectBoard;
-    if (!allowed) {
-      return;
-    }
-    setWallpaperSaving(true);
-    setWallpaperError(null);
-    try {
-      if (scope === "workspace") {
-        const updated = await api.deleteWorkspaceWallpaper(workspace.id);
-        setWorkspaceWallpaperMeta(null);
-        onWorkspaceUpdated?.(updated, { wallpaperChecksum: null });
-      } else {
-        const updated = await api.deleteProjectWallpaper(project.id);
-        setWallpaperMeta(null);
-        onProjectUpdated?.(updated, { wallpaperChecksum: null });
-      }
-    } catch (caught) {
-      setWallpaperError(errorMessage(caught));
-    } finally {
-      setWallpaperSaving(false);
-    }
-  };
 
   const handleTabKeyDown = (
     event: ReactKeyboardEvent<HTMLButtonElement>,
@@ -1339,6 +1283,13 @@ export function ProjectWorkspace({
           members={members}
           permissionsByProject={permissionsByProject}
           columnsByProject={columnsByProject}
+          sortProjects={sortProjects}
+          columnPreferences={columnPreferences}
+          onColumnPreferencesChange={updateColumnPreferences}
+          onSetGroupColor={(group, color) =>
+            updateColumnPreferences(setColumnColorPreference(columnPreferences, group.key, color))
+          }
+          onCompleteTask={handleCompleteTask}
           userId={permissions?.userId ?? ""}
           movingTaskId={movingTaskId}
           fieldSettings={fieldSettings}
@@ -1478,33 +1429,6 @@ export function ProjectWorkspace({
           </div>
         </div>
       </header>
-
-      {wallpaperOpen ? (
-        <WallpaperPanel
-          currentId={currentWallpaperId}
-          workspaceCurrentId={workspace.background ?? null}
-          theme={theme}
-          canEdit={canManageProjectBoard}
-          canEditWorkspace={canManageWorkspaceWallpaper}
-          saving={wallpaperSaving}
-          uploading={wallpaperUploading}
-          error={wallpaperError}
-          projectId={project.id}
-          workspaceId={workspace.id}
-          wallpaperVersion={wallpaperMeta?.checksum ?? wallpaperChecksum ?? null}
-          workspaceWallpaperVersion={
-            workspaceWallpaperMeta?.checksum ?? workspaceWallpaperChecksum ?? null
-          }
-          uploadedMeta={wallpaperMeta}
-          workspaceUploadedMeta={workspaceWallpaperMeta}
-          onSelect={(id, scope) => {
-            void handleSelectWallpaper(id, scope);
-          }}
-          onUpload={handleUploadWallpaper}
-          onDeleteUpload={handleDeleteWallpaper}
-          onClose={() => setWallpaperOpen(false)}
-        />
-      ) : null}
 
       {metaLoading && !permissions ? (
         <div className="state-wrap">

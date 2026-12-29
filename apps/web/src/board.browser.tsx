@@ -5,6 +5,7 @@ import {
   type ProjectDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
+  type TaskDto,
   type WorkspaceDto,
   type WorkspaceSummaryBoardDto,
 } from "@kanset/shared";
@@ -23,6 +24,7 @@ import {
 } from "./components/SummaryBoardWorkspace";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { TaskPanel } from "./components/TaskPanel";
+import type { ColumnPreferences } from "./lib/column-preferences";
 import { summaryBoardProjectOptions } from "./lib/summary-board";
 import { SyncClient } from "./sync/client";
 import "./styles.css";
@@ -40,6 +42,56 @@ const find = (selector: string) => {
   const element = document.querySelector<HTMLElement>(selector);
   if (!element) throw new Error(selector);
   return element;
+};
+
+const SIDEBAR_TOOL_LABELS = [
+  "Сводная",
+  "Мои задачи",
+  "Заметки",
+  "Места",
+  "Календарь",
+  "Участники и приглашения",
+] as const;
+
+const assertSidebarOrder = () => {
+  const sidebar = find(".sidebar");
+  const toolLabels = Array.from(
+    sidebar.querySelectorAll<HTMLButtonElement>('nav[aria-label="Навигация"] .sidebar-item'),
+  ).map((button) => button.getAttribute("aria-label"));
+  assert(
+    JSON.stringify(toolLabels) === JSON.stringify(SIDEBAR_TOOL_LABELS),
+    `sidebar tool order: ${toolLabels.join(", ")}`,
+  );
+  const nav = find(".sidebar-tools");
+  const workspacesSection = find(".sidebar-workspaces");
+  const projectsSection = find(".sidebar-projects");
+  assert(
+    Boolean(nav.compareDocumentPosition(workspacesSection) & Node.DOCUMENT_POSITION_FOLLOWING),
+    "workspaces section not after tools",
+  );
+  assert(
+    Boolean(
+      workspacesSection.compareDocumentPosition(projectsSection) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ),
+    "projects section not after workspaces",
+  );
+  const headings = Array.from(
+    sidebar.querySelectorAll<HTMLElement>(".sidebar-section > .section-head h2"),
+  ).map((heading) => heading.textContent?.trim());
+  assert(
+    headings[0] === "Пространства" && headings[1] === "Проекты",
+    `sidebar section order: ${headings.join(", ")}`,
+  );
+  assert(!projectsSection.querySelector('[aria-label="Сводная"]'), "summary left in projects");
+  assert(
+    !sidebar.textContent?.includes("Личное пространство не поддерживает"),
+    "personal workspace explanation kept",
+  );
+  for (const label of SIDEBAR_TOOL_LABELS) {
+    const item = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
+    assert(Boolean(item), `missing sidebar item ${label}`);
+  }
+  return sidebar;
 };
 
 const goBack = async () => {
@@ -377,20 +429,142 @@ async function run() {
     },
   };
   const originalFetch = window.fetch;
+  const originalImage = window.Image;
+  const imageSrc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")!;
+  const hadOwnImageSetAttribute = Object.prototype.hasOwnProperty.call(
+    HTMLImageElement.prototype,
+    "setAttribute",
+  );
+  const originalImageSetAttribute = HTMLImageElement.prototype.setAttribute;
+  const fixtureImage =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  let wallpaperImageLoads = 0;
+  let wallpaperPreviewLoads = 0;
+  const isWallpaperUrl = (value: string) => value.startsWith("/api/auth/wallpaper");
+  const trackedPreloadImages = new WeakSet<HTMLImageElement>();
+  const trackedPreviewImages = new WeakSet<HTMLImageElement>();
+  const previewSrcByImage = new WeakMap<HTMLImageElement, string>();
+  const trackWallpaperPreview = (image: HTMLImageElement, value: string) => {
+    previewSrcByImage.set(image, value);
+    if (!trackedPreviewImages.has(image)) {
+      trackedPreviewImages.add(image);
+      image.addEventListener("load", () => {
+        if (previewSrcByImage.has(image)) wallpaperPreviewLoads += 1;
+      });
+    }
+  };
+  Object.defineProperty(HTMLImageElement.prototype, "src", {
+    configurable: true,
+    enumerable: imageSrc.enumerable,
+    get: imageSrc.get,
+    set(this: HTMLImageElement, value: string) {
+      const nextValue = String(value);
+      if (isWallpaperUrl(nextValue)) {
+        if (!trackedPreloadImages.has(this)) trackWallpaperPreview(this, nextValue);
+        imageSrc.set!.call(this, fixtureImage);
+        return;
+      }
+      previewSrcByImage.delete(this);
+      imageSrc.set!.call(this, value);
+    },
+  });
+  HTMLImageElement.prototype.setAttribute = function (
+    this: HTMLImageElement,
+    qualifiedName: string,
+    value: string,
+  ) {
+    if (qualifiedName.toLowerCase() === "src") {
+      const nextValue = String(value);
+      if (isWallpaperUrl(nextValue)) {
+        if (!trackedPreloadImages.has(this)) trackWallpaperPreview(this, nextValue);
+        originalImageSetAttribute.call(this, qualifiedName, fixtureImage);
+        return;
+      }
+      previewSrcByImage.delete(this);
+    }
+    originalImageSetAttribute.call(this, qualifiedName, value);
+  };
+  window.Image = function (width?: number, height?: number) {
+    const image = new originalImage(width, height);
+    trackedPreloadImages.add(image);
+    let isWallpaper = false;
+    image.addEventListener("load", () => {
+      if (isWallpaper) wallpaperImageLoads += 1;
+    });
+    Object.defineProperty(image, "src", {
+      configurable: true,
+      get: () => imageSrc.get!.call(image) as string,
+      set: (value: string) => {
+        isWallpaper = isWallpaperUrl(value);
+        imageSrc.set!.call(image, isWallpaper ? fixtureImage : value);
+      },
+    });
+    return image;
+  } as unknown as typeof Image;
   const confirm = window.confirm;
   const openDocument = SyncClient.prototype.openDocument;
   SyncClient.prototype.openDocument = async () => {
     throw new Error("Sync disabled in board fixture");
   };
-  window.fetch = async (url) => {
+  let userBackground: string | null = null;
+  let releaseOldWallpaper = () => {};
+  let releaseWallpaperUpload = () => {};
+  let wallpaperUploadStarted = false;
+  let wallpaperUploadCount = 0;
+  let failNextWallpaperPatch = false;
+  let wallpaperPatchFailed = false;
+  window.fetch = async (url, init) => {
     const path = String(url).split("?")[0];
     const user = {
       id: "u",
       email: "u@example.test",
       displayName: "User",
+      background: userBackground,
       createdAt: task.createdAt,
     };
     if (path === "/api/auth/me") return Response.json({ user });
+    if (path === "/api/auth/wallpaper" && init?.method === "PUT") {
+      wallpaperUploadStarted = true;
+      wallpaperUploadCount += 1;
+      const checksum = wallpaperUploadCount === 1 ? "fixture" : `fixture-${wallpaperUploadCount}`;
+      return new Promise<Response>((resolve) => {
+        releaseWallpaperUpload = () => {
+          userBackground = "upload:user:u";
+          resolve(
+            Response.json({
+              user: { ...user, background: userBackground },
+              wallpaper: {
+                url: "/api/auth/wallpaper",
+                mime: "image/png",
+                size: 1,
+                checksum,
+                updatedAt: task.createdAt,
+              },
+            }),
+          );
+        };
+      });
+    }
+    if (path === "/api/auth/wallpaper" && init?.method === "DELETE") {
+      userBackground = "none";
+      return Response.json({ user: { ...user, background: userBackground } });
+    }
+    if (path === "/api/auth/profile" && init?.method === "PATCH") {
+      const input = JSON.parse(String(init.body)) as { background: string };
+      if (failNextWallpaperPatch) {
+        failNextWallpaperPatch = false;
+        wallpaperPatchFailed = true;
+        return Response.json({ error: "server_error" }, { status: 500 });
+      }
+      userBackground = input.background;
+      if (input.background === "sunset") {
+        return new Promise<Response>((resolve) => {
+          releaseOldWallpaper = () =>
+            resolve(Response.json({ user: { ...user, background: "sunset" } }));
+        });
+      }
+      return Response.json({ user: { ...user, background: userBackground } });
+    }
     if (path === "/api/workspaces") return Response.json({ workspaces });
     if (path === "/api/workspaces/ws/projects") return Response.json({ projects });
     if (path === "/api/workspaces/other/projects") return Response.json({ projects: [] });
@@ -408,12 +582,439 @@ async function run() {
   const projectTab = ".mobile-workspace-tab:last-child";
   try {
     root.render(<App />);
+    for (let i = 0; i < 60 && !document.querySelector(".summary-board-workspace"); i++) {
+      await frame();
+    }
+    if (mobile) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    find('[aria-label="Открыть профиль и настройки"]').click();
+    await settle();
+    find("#settings-nav-appearance").click();
+    await settle();
+    for (const [label, theme] of [
+      ["Светлая", "light"],
+      ["Тёмная", "dark"],
+      ["Системная", window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"],
+      ["Светлая", "light"],
+    ] as const) {
+      find(`.theme-switcher [aria-label="${label}"]`).click();
+      await settle();
+      assert(document.documentElement.dataset.theme === theme, `theme ${label} not applied`);
+    }
+    const panelButtons = document.querySelectorAll<HTMLButtonElement>(".appearance-mode-option");
+    for (const [index, mode] of ["solid", "translucent", "transparent"].entries()) {
+      panelButtons[index]!.click();
+      await settle();
+      assert(
+        document.documentElement.dataset.panelAppearance === mode,
+        `panel ${mode} not applied`,
+      );
+    }
+    for (const [label, expected] of [
+      ["Светлая", "rgba(255, 255, 255, 0.8)"],
+      ["Тёмная", "rgba(15, 23, 42, 0.74)"],
+    ] as const) {
+      find(`.theme-switcher [aria-label="${label}"]`).click();
+      await settle();
+      for (const selector of mobile
+        ? [".sidebar", ".mobile-topbar", ".mobile-workspace-tabs"]
+        : [".sidebar", ".summary-compact-header"]) {
+        assert(
+          getComputedStyle(find(selector)).backgroundColor === expected,
+          `${selector} background in ${label}`,
+        );
+      }
+    }
+    find('.theme-switcher [aria-label="Светлая"]').click();
+    await settle();
+    const colorToggle = find('.settings-section-block input[type="checkbox"]') as HTMLInputElement;
+    colorToggle.click();
+    await settle();
+    assert(document.documentElement.dataset.columnColors === "off", "column colors not disabled");
+    const oldPreset = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".wallpaper-swatch"),
+    ).find((button) => button.textContent?.includes("Закат"));
+    assert(Boolean(oldPreset), "old wallpaper preset missing");
+    oldPreset!.click();
+    await settle();
+    find('[aria-label="Закрыть настройки"]').click();
+    await settle();
+    if (mobile) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    find('[aria-label="Открыть профиль и настройки"]').click();
+    await settle();
+    find("#settings-nav-appearance").click();
+    await settle();
+    const preset = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".wallpaper-swatch"),
+    ).find((button) => button.textContent?.includes("Северное сияние"));
+    assert(Boolean(preset), "wallpaper preset missing");
+    preset!.click();
+    await settle();
+    releaseOldWallpaper();
+    for (let i = 0; i < 60 && userBackground !== "aurora"; i++) {
+      await frame();
+    }
+    await settle();
+    assert(preset!.getAttribute("aria-pressed") === "true", "stale wallpaper response applied");
+    const fileInput = find('[aria-label="Выбрать файл обоев"]') as HTMLInputElement;
+    const files = new DataTransfer();
+    files.items.add(new File(["a"], "wallpaper.png", { type: "image/png" }));
+    fileInput.files = files.files;
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+    assert(wallpaperUploadStarted, "wallpaper PUT did not start");
+    find('[aria-label="Закрыть настройки"]').click();
+    await settle();
+    if (mobile) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    find('[aria-label="Открыть профиль и настройки"]').click();
+    await settle();
+    find("#settings-nav-appearance").click();
+    await settle();
+    const latestPreset = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".wallpaper-swatch"),
+    ).find((button) => button.textContent?.includes("Северное сияние"));
+    assert(Boolean(latestPreset), "latest wallpaper preset missing");
+    latestPreset!.click();
+    await settle();
+    assert(userBackground === "aurora", "wallpaper PUT wrote before release");
+    releaseWallpaperUpload();
+    for (let i = 0; i < 60 && userBackground !== "aurora"; i++) {
+      await frame();
+    }
+    await settle();
+    assert(userBackground === "aurora", "latest wallpaper not saved on server");
+    assert(latestPreset!.getAttribute("aria-pressed") === "true", "latest wallpaper not applied");
+    find('[aria-label="Закрыть настройки"]').click();
+    await settle();
+    const summaryWallpaper = find(".app-shell").style.backgroundImage;
+    assert(Boolean(summaryWallpaper), "summary wallpaper missing");
+    find(projectTab).click();
+    for (let i = 0; i < 60 && !document.querySelector("#workspace-tabpanel .task-card"); i++) {
+      await frame();
+    }
+    assert(Boolean(document.querySelector("#workspace-tabpanel .task-card")), "board did not open");
+    assert(
+      find(".app-shell").style.backgroundImage === summaryWallpaper,
+      "board wallpaper differs",
+    );
+    root.render(null);
+    await settle();
+    root.render(<App />);
+    for (let i = 0; i < 60 && !document.querySelector(".app-shell.has-wallpaper"); i++) {
+      await frame();
+    }
+    await settle();
+    assert(document.documentElement.dataset.theme === "light", "theme lost after remount");
+    assert(
+      document.documentElement.dataset.panelAppearance === "transparent",
+      "panel lost after remount",
+    );
+    assert(
+      document.documentElement.dataset.columnColors === "off",
+      "column colors lost after remount",
+    );
+    assert(
+      find(".app-shell").style.backgroundImage === summaryWallpaper,
+      "wallpaper lost after remount",
+    );
+    assert(userBackground === "aurora", "latest wallpaper lost on server after remount");
+    if (mobile) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    find('[aria-label="Открыть профиль и настройки"]').click();
+    await settle();
+    find("#settings-nav-appearance").click();
+    await settle();
+    const failUploadInput = find('[aria-label="Выбрать файл обоев"]') as HTMLInputElement;
+    const failUploadFiles = new DataTransfer();
+    failUploadFiles.items.add(new File(["b"], "wallpaper-2.png", { type: "image/png" }));
+    failUploadInput.files = failUploadFiles.files;
+    failUploadInput.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+    assert(wallpaperUploadCount === 2, "second wallpaper PUT did not start");
+    find('[aria-label="Закрыть настройки"]').click();
+    await settle();
+    if (mobile) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    find('[aria-label="Открыть профиль и настройки"]').click();
+    await settle();
+    find("#settings-nav-appearance").click();
+    await settle();
+    failNextWallpaperPatch = true;
+    const failingPreset = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".wallpaper-swatch"),
+    ).find((button) => button.textContent?.includes("Закат"));
+    assert(Boolean(failingPreset), "failing wallpaper preset missing");
+    failingPreset!.click();
+    await settle();
+    assert(userBackground === "aurora", "second wallpaper PUT wrote before release");
+    releaseWallpaperUpload();
+    for (let i = 0; i < 60 && !wallpaperPatchFailed; i++) {
+      await frame();
+    }
+    await settle();
+    for (let i = 0; i < 60 && wallpaperImageLoads < 1; i++) {
+      await frame();
+    }
+    assert(wallpaperImageLoads >= 1, "uploaded wallpaper image did not load");
+    const assertUploadedWallpaperActive = async (phase: string, expectedUrl: string) => {
+      assert(userBackground === "upload:user:u", `uploaded wallpaper lost on server ${phase}`);
+      const deleteUploadButton = Array.from(
+        document.querySelectorAll<HTMLButtonElement>("#global-wallpaper-panel button"),
+      ).find((button) => button.textContent?.includes("Удалить свои обои"));
+      assert(Boolean(deleteUploadButton), `uploaded wallpaper not applied ${phase}`);
+      const anyActivePreset = Array.from(
+        document.querySelectorAll<HTMLButtonElement>(".wallpaper-swatch"),
+      ).some((button) => button.getAttribute("aria-pressed") === "true");
+      assert(!anyActivePreset, `preset remained active ${phase}`);
+      assert(
+        find(".app-shell").style.backgroundImage === `url("${expectedUrl}")`,
+        `uploaded wallpaper URL incorrect ${phase}`,
+      );
+      const previewSelector = '.wallpaper-upload-preview img[alt="Загруженные обои"]';
+      for (let i = 0; i < 60; i++) {
+        const image = document.querySelector<HTMLImageElement>(previewSelector);
+        if (image && image.complete && image.naturalWidth > 0) {
+          break;
+        }
+        await frame();
+      }
+      const preview = find(previewSelector) as HTMLImageElement;
+      assert(preview.complete && preview.naturalWidth > 0, `wallpaper preview not loaded ${phase}`);
+      assert(
+        previewSrcByImage.get(preview) === expectedUrl,
+        `wallpaper preview URL incorrect ${phase}`,
+      );
+      assert(
+        preview.offsetWidth > 0 && preview.offsetHeight > 0,
+        `wallpaper preview hidden ${phase}`,
+      );
+      assert(
+        !find("#global-wallpaper-panel").textContent?.includes(
+          "Не удалось загрузить превью обоев.",
+        ),
+        `wallpaper preview error shown ${phase}`,
+      );
+    };
+    assert(wallpaperPatchFailed, "wallpaper PATCH failure did not run");
+    assert(
+      Boolean(find("#global-wallpaper-panel .banner.error")),
+      "failed wallpaper PATCH error missing",
+    );
+    await assertUploadedWallpaperActive("after failed PATCH", "/api/auth/wallpaper?v=fixture-2");
+    assert(wallpaperPreviewLoads >= 1, "uploaded wallpaper preview did not load");
+    const previousImageLoads = wallpaperImageLoads;
+    const previousPreviewLoads = wallpaperPreviewLoads;
+    root.render(null);
+    await settle();
+    root.render(<App />);
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector("#workspace-tabpanel .task-card, .summary-board-workspace");
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    for (let i = 0; i < 60 && wallpaperImageLoads === previousImageLoads; i++) {
+      await frame();
+    }
+    assert(wallpaperImageLoads > previousImageLoads, "wallpaper image did not load after remount");
+    if (mobile) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    find('[aria-label="Открыть профиль и настройки"]').click();
+    await settle();
+    find("#settings-nav-appearance").click();
+    await settle();
+    for (const [label, theme] of [
+      ["Тёмная", "dark"],
+      ["Светлая", "light"],
+    ] as const) {
+      find(`.theme-switcher [aria-label="${label}"]`).click();
+      await settle();
+      assert(document.documentElement.dataset.theme === theme, `theme ${label} not applied`);
+      await assertUploadedWallpaperActive(`after remount in ${theme}`, "/api/auth/wallpaper");
+    }
+    assert(
+      wallpaperPreviewLoads > previousPreviewLoads,
+      "wallpaper preview did not load after remount",
+    );
+    const invalidFileInput = find('[aria-label="Выбрать файл обоев"]') as HTMLInputElement;
+    const invalidFiles = new DataTransfer();
+    invalidFiles.items.add(new File(["x"], "bad.gif", { type: "image/gif" }));
+    invalidFileInput.files = invalidFiles.files;
+    invalidFileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+    assert(wallpaperUploadCount === 2, "invalid wallpaper started PUT");
+    assert(
+      Boolean(find("#global-wallpaper-panel .banner.error")),
+      "invalid wallpaper error missing",
+    );
+    assert(
+      !find("#global-wallpaper-panel").textContent?.includes("bad.gif"),
+      "invalid wallpaper filename shown",
+    );
+    const validFileInput = find('[aria-label="Выбрать файл обоев"]') as HTMLInputElement;
+    const validFiles = new DataTransfer();
+    validFiles.items.add(new File(["c"], "good.png", { type: "image/png" }));
+    validFileInput.files = validFiles.files;
+    validFileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+    assert(wallpaperUploadCount === 3, "third wallpaper PUT did not start");
+    assert(
+      !find("#global-wallpaper-panel").textContent?.includes("good.png"),
+      "filename shown before upload succeeded",
+    );
+    releaseWallpaperUpload();
+    for (let i = 0; i < 60 && !document.querySelector(".wallpaper-upload-filename"); i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      find(".wallpaper-upload-filename").textContent?.includes("good.png") === true,
+      "uploaded filename missing",
+    );
+    await assertUploadedWallpaperActive("after valid upload", "/api/auth/wallpaper?v=fixture-3");
+    const deleteTrigger = Array.from(
+      document.querySelectorAll<HTMLButtonElement>("#global-wallpaper-panel button"),
+    ).find((button) => button.textContent?.includes("Удалить свои обои"));
+    assert(Boolean(deleteTrigger), "delete uploaded wallpaper button missing");
+    deleteTrigger!.click();
+    await settle();
+    const confirmDelete = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".wallpaper-upload-confirm button"),
+    ).find((button) => button.textContent?.trim() === "Удалить");
+    assert(Boolean(confirmDelete), "confirm delete wallpaper button missing");
+    confirmDelete!.click();
+    for (let i = 0; i < 60 && userBackground !== "none"; i++) {
+      await frame();
+    }
+    await settle();
+    assert(userBackground === "none", "deleted wallpaper not saved as none");
+    assert(
+      !document.querySelector(".wallpaper-upload-filename"),
+      "uploaded filename remained after delete",
+    );
+    assert(
+      !document.querySelector(".wallpaper-upload-preview"),
+      "uploaded preview remained after delete",
+    );
+    find('[aria-label="Закрыть настройки"]').click();
+    await settle();
+    find(summaryTab).click();
+    await settle();
+    root.render(null);
+    await settle();
+    for (const key of ["kanset.theme", "kanset.panelAppearance", "kanset.columnColors"]) {
+      localStorage.removeItem(key);
+    }
+    userBackground = null;
+    root.render(<App />);
     for (const isSummary of [true, false]) {
       const selector = isSummary ? ".summary-board-workspace" : "#workspace-tabpanel";
       for (let i = 0; i < 60 && !document.querySelector(`${selector} .task-card`); i++) {
         await frame();
       }
       await settle();
+      if (isSummary) {
+        const sidebar = assertSidebarOrder();
+        if (mobile) {
+          find('[aria-label="Открыть боковую панель"]').click();
+          await settle();
+          assert(sidebar.classList.contains("open"), "mobile sidebar drawer did not open");
+          assert(getComputedStyle(sidebar).visibility === "visible", "mobile sidebar hidden");
+          for (const label of SIDEBAR_TOOL_LABELS) {
+            const item = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
+            assert(
+              Boolean(item && item.offsetWidth > 0 && item.offsetHeight > 0),
+              `mobile sidebar item hidden: ${label}`,
+            );
+          }
+          const summarySettings = sidebar.querySelector<HTMLElement>(
+            '[aria-label="Настройки сводной"]',
+          );
+          assert(Boolean(summarySettings?.offsetWidth), "mobile summary settings hidden");
+          find(".sidebar-close").click();
+          await settle();
+          assert(!sidebar.classList.contains("open"), "mobile sidebar drawer did not close");
+        } else {
+          const summarySettings = sidebar.querySelector<HTMLElement>(
+            '[aria-label="Настройки сводной"]',
+          );
+          assert(Boolean(summarySettings?.offsetWidth), "expanded summary settings hidden");
+          assert(
+            Boolean(
+              sidebar.querySelector<HTMLElement>(
+                '.sidebar-projects [aria-label^="Действия проекта"]',
+              )?.offsetWidth,
+            ),
+            "expanded project menu hidden",
+          );
+          find(".sidebar-collapse").click();
+          await settle();
+          assert(sidebar.classList.contains("collapsed"), "sidebar did not collapse");
+          const visibleMore = Array.from(
+            sidebar.querySelectorAll<HTMLElement>(".sidebar-more-btn, .sidebar-more-menu"),
+          ).filter((element) => element.offsetWidth > 0 || element.offsetHeight > 0);
+          assert(visibleMore.length === 0, "collapsed sidebar shows secondary menus");
+          for (const label of SIDEBAR_TOOL_LABELS) {
+            const item = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
+            assert(
+              Boolean(item && item.getAttribute("title") && item.offsetWidth === 40),
+              `collapsed sidebar item broken: ${label}`,
+            );
+          }
+          const collapsedProject = sidebar.querySelector<HTMLElement>(
+            ".sidebar-projects .sidebar-item-row > .sidebar-item",
+          );
+          assert(
+            Boolean(collapsedProject && collapsedProject.offsetWidth === 40),
+            "collapsed project item width",
+          );
+          find(".sidebar-collapse").click();
+          await settle();
+          assert(!sidebar.classList.contains("collapsed"), "sidebar did not expand");
+          assert(
+            Boolean(
+              sidebar.querySelector<HTMLElement>('[aria-label="Настройки сводной"]')?.offsetWidth,
+            ),
+            "summary settings not restored after expand",
+          );
+          assert(
+            Boolean(
+              sidebar.querySelector<HTMLElement>(
+                '.sidebar-projects [aria-label^="Действия проекта"]',
+              )?.offsetWidth,
+            ),
+            "project menu not restored after expand",
+          );
+        }
+      }
+      assert(
+        getComputedStyle(find(".sidebar")).scrollbarWidth === "none",
+        "sidebar scrollbar visible",
+      );
+      const boardScroll = find(`${selector} .board-scroll`);
+      assert(getComputedStyle(boardScroll).scrollbarWidth === "none", "board scrollbar visible");
+      assert(getComputedStyle(boardScroll).overflowX === "auto", "board scroll broken");
+      assert(!document.querySelector(`${selector} .column-add-task-trigger`), "add trigger kept");
+      assert(
+        !document.querySelector(`${selector} [aria-label^="Добавить задачу в колонку"]`),
+        "duplicate add button kept",
+      );
       const column = find(`${selector} .board-column`).getBoundingClientRect();
       const card = find(`${selector} .task-card`).getBoundingClientRect();
       const visibleCards = Array.from(
@@ -673,7 +1274,133 @@ async function run() {
     await settle();
     SyncClient.prototype.openDocument = openDocument;
     window.fetch = originalFetch;
+    window.Image = originalImage;
+    Object.defineProperty(HTMLImageElement.prototype, "src", imageSrc);
+    if (hadOwnImageSetAttribute) {
+      HTMLImageElement.prototype.setAttribute = originalImageSetAttribute;
+    } else {
+      delete (
+        HTMLImageElement.prototype as {
+          setAttribute?: HTMLImageElement["setAttribute"];
+        }
+      ).setAttribute;
+    }
     window.confirm = confirm;
+  }
+  for (const key of [
+    "kanset.selectedWorkspace",
+    "kanset.selectedProject",
+    "kanset.selectedProject.ws",
+    "kanset.navState.u",
+    "kanset.startPage.u",
+    "kanset.summarySelection.u",
+    "kanset.sidebarCollapsed",
+  ]) {
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
+  }
+  const personalWorkspace: WorkspaceDto = {
+    id: "personal",
+    name: "Personal",
+    kind: "personal",
+    role: "owner",
+    ownerId: "u",
+    createdAt: task.createdAt,
+    color: null,
+    icon: null,
+    background: null,
+  };
+  window.fetch = async (url) => {
+    const path = String(url).split("?")[0];
+    if (path === "/api/auth/me") {
+      return Response.json({
+        user: {
+          id: "u",
+          email: "u@example.test",
+          displayName: "User",
+          background: null,
+          createdAt: task.createdAt,
+        },
+      });
+    }
+    if (path === "/api/workspaces") return Response.json({ workspaces: [personalWorkspace] });
+    if (path === "/api/workspaces/personal/projects") return Response.json({ projects: [] });
+    if (path === "/api/workspaces/personal/summary-board") {
+      return Response.json({
+        board: {
+          workspaceId: "personal",
+          columns: [],
+          projects: [],
+          tags: [],
+          fieldSettingsByProject: {},
+          fieldValuesByTask: {},
+        },
+      });
+    }
+    if (path === "/api/workspaces/personal/access-matrix") {
+      return Response.json({
+        workspaceId: "personal",
+        canManage: false,
+        projects: [],
+        members: [],
+      });
+    }
+    return new Response(null, { status: 503 });
+  };
+  const clickPersonalTool = async (label: string) => {
+    if (mobile) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    find(`.sidebar [aria-label="${label}"]`).click();
+    await settle();
+    await settle();
+    if (mobile) {
+      assert(!find(".sidebar").classList.contains("open"), `mobile drawer stayed open: ${label}`);
+    }
+  };
+  try {
+    root.render(<App />);
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector('.sidebar-workspaces [aria-label="Личное"]');
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assertSidebarOrder();
+    for (const heading of ["Заметки", "Места", "Календарь", "Мои задачи"]) {
+      await clickPersonalTool(heading);
+      const title = find(".state-card h1").textContent?.trim();
+      assert(title === heading, `personal ${heading} empty state: ${title ?? "none"}`);
+    }
+    await clickPersonalTool("Участники и приглашения");
+    assert(
+      find(".members-workspace-page .project-title").textContent?.trim() ===
+        "Участники и приглашения",
+      "personal members did not open",
+    );
+    for (
+      let i = 0;
+      i < 30 &&
+      !document.body.textContent?.includes("В личном пространстве приглашения недоступны.");
+      i++
+    ) {
+      await frame();
+    }
+    assert(
+      Boolean(document.body.textContent?.includes("В личном пространстве приглашения недоступны.")),
+      "personal members empty state missing",
+    );
+    await clickPersonalTool("Сводная");
+    assert(
+      document.querySelector(".summary-board-workspace") !== null,
+      "personal summary did not open",
+    );
+  } finally {
+    root.render(null);
+    await settle();
   }
   localStorage.setItem(
     "kanset.summarySelection.u",
@@ -2415,6 +3142,323 @@ async function run() {
   await goBack();
   assert(document.activeElement === triggers[1], "quick move focus not restored");
 
+  const completionCalls: string[] = [];
+  let completionOpened = 0;
+  const CompletionFixture = () => {
+    const [tasks, setTasks] = useState([{ ...task, id: "complete-task", humanId: "P-20" }]);
+    return (
+      <BoardView
+        groups={[
+          makeGroup({ tasks }),
+          makeGroup({ id: "done", key: "done", title: "Выполнено", isDone: true, tasks: [] }),
+        ]}
+        groupBy="status"
+        members={[]}
+        permissionsByProject={{ [task.projectId]: permissions }}
+        columnsByProject={{ [task.projectId]: [{ id: "col-1" }, { id: "done" }] }}
+        userId="u"
+        movingTaskId={null}
+        onOpenTask={() => {
+          completionOpened += 1;
+        }}
+        onMove={() => {}}
+        onCompleteTask={async (clicked, _source, target) => {
+          completionCalls.push(target.key);
+          if (completionCalls.length === 1) {
+            return "Не удалось выполнить задачу: Offline";
+          }
+          setTasks((current) => current.filter((item) => item.id !== clicked.id));
+        }}
+      />
+    );
+  };
+  root.render(<CompletionFixture />);
+  await settle();
+  find('[aria-label="Выполнить задачу P-20"]').click();
+  await settle();
+  assert(completionCalls.length === 1 && completionCalls[0] === "done", "completion target wrong");
+  assert(
+    find(".banner.error").textContent?.includes("Не удалось выполнить задачу") === true,
+    "completion error missing",
+  );
+  assert(completionOpened === 0, "complete opened card");
+  assert(Boolean(document.querySelector('[aria-label="Выполнить задачу P-20"]')), "task lost");
+  find('[aria-label="Выполнить задачу P-20"]').click();
+  await settle();
+  assert(completionCalls.length === 2, "completion retry failed");
+  assert(!document.querySelector('[aria-label="Выполнить задачу P-20"]'), "completed button kept");
+  assert(!document.querySelector(".task-card"), "completed card not removed");
+  root.render(null);
+  await settle();
+
+  const sortFixtureProjects = [
+    { id: "p-1", name: "Первый" },
+    { id: "p-2", name: "Второй" },
+  ];
+  const SortFixture = () => {
+    const [preferences, setPreferences] = useState<ColumnPreferences>({ sort: {}, colors: {} });
+    const tasks = [
+      { ...task, id: "sort-1", projectId: "p-1", title: "Задача P1" },
+      { ...task, id: "sort-2", projectId: "p-2", title: "Задача P2" },
+    ];
+    return (
+      <BoardView
+        groups={[makeGroup({ tasks })]}
+        groupBy="status"
+        members={[]}
+        permissionsByProject={{ "p-1": permissions, "p-2": permissions }}
+        columnsByProject={{ "p-1": [{ id: "col-1" }], "p-2": [{ id: "col-1" }] }}
+        sortProjects={sortFixtureProjects}
+        columnPreferences={preferences}
+        onColumnPreferencesChange={setPreferences}
+        onSetGroupColor={(group, color) =>
+          setPreferences((current) => ({
+            ...current,
+            colors: { ...current.colors, [group.key]: color },
+          }))
+        }
+        userId="u"
+        movingTaskId={null}
+        onOpenTask={() => {}}
+        onMove={() => {}}
+      />
+    );
+  };
+  root.render(<SortFixture />);
+  await settle();
+  find(".column-menu-trigger").click();
+  await settle();
+  const sortButton = Array.from(
+    document.querySelectorAll<HTMLButtonElement>(".column-sort-option"),
+  ).find((button) => button.textContent?.trim() === "По проектам");
+  assert(Boolean(sortButton), "missing project sort option");
+  sortButton!.click();
+  await settle();
+  assert(Boolean(document.querySelector(".column-project-order")), "missing project order");
+  (find('[aria-label="Опустить проект Первый"]') as HTMLButtonElement).click();
+  await settle();
+  const sortedTitles = Array.from(document.querySelectorAll(".column-cards .card-title")).map(
+    (element) => element.textContent?.trim(),
+  );
+  assert(
+    sortedTitles[0] === "Задача P2" && sortedTitles[1] === "Задача P1",
+    "project sort order wrong",
+  );
+  find(".column-menu-item[aria-expanded]").click();
+  await settle();
+  find('[aria-label="Зелёный"]').click();
+  await settle();
+  assert(
+    getComputedStyle(find(".column-color")).backgroundColor === "rgb(48, 164, 108)",
+    "summary column color not applied",
+  );
+  find(".column-menu-trigger").click();
+  await settle();
+  find(".column-menu-item[aria-expanded]").click();
+  await settle();
+  assert(Boolean(document.querySelector(".column-color-row")), "column color picker did not open");
+  document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  await settle();
+  assert(!document.querySelector(".column-menu"), "column menu survived outside click");
+  find(".column-menu-trigger").click();
+  await settle();
+  assert(
+    !document.querySelector(".column-color-row"),
+    "column color picker kept after outside close",
+  );
+  find(".column-menu-item[aria-expanded]").click();
+  await settle();
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await settle();
+  assert(!document.querySelector(".column-menu"), "column menu survived Escape");
+  find(".column-menu-trigger").click();
+  await settle();
+  assert(!document.querySelector(".column-color-row"), "column color picker kept after Escape");
+  root.render(null);
+  await settle();
+
+  const localPreferencesKey = "kanset.columnPreferences.u.project:9";
+  localStorage.removeItem(localPreferencesKey);
+  const completionTask: TaskDto = {
+    ...task,
+    id: "api-complete-task",
+    projectId: project.id,
+    humanId: "P-30",
+    title: "Complete via API",
+    columnId: "col-1",
+    status: "col-1",
+  };
+  const completionColumns = columns.slice(0, 2).map((column, index) => ({
+    ...column,
+    isDoneColumn: index === 1,
+  }));
+  const completionBoard: BoardDto = {
+    ...projectBoard,
+    boardSettings: { defaultGroupField: "status", doneColumnId: "col-2" },
+    columns: [
+      makeGroup({
+        id: "col-1",
+        key: "col-1",
+        title: "Column 1",
+        position: 0,
+        tasks: [completionTask],
+      }),
+      makeGroup({
+        id: "col-2",
+        key: "col-2",
+        title: "Done",
+        position: 1,
+        isDone: true,
+        tasks: [],
+      }),
+    ],
+  };
+  let completionApiAttempts = 0;
+  window.fetch = async (input, init) => {
+    const path = String(input).split("?")[0];
+    const method = init?.method ?? "GET";
+    if (path === "/api/projects/9/permissions") return Response.json({ permissions: editor });
+    if (path === "/api/workspaces/ws/members") return Response.json({ members: [] });
+    if (path === "/api/workspaces/ws/tags") return Response.json({ tags: [] });
+    if (path === "/api/projects/9/columns") return Response.json({ columns: completionColumns });
+    if (path === "/api/projects/9/fields") return Response.json({ fields: [] });
+    if (path === "/api/task-fields/batch") return Response.json({ fieldValuesByTask: {} });
+    if (path === "/api/projects/9/board") return Response.json({ board: completionBoard });
+    if (path === "/api/tasks/api-complete-task/complete" && method === "POST") {
+      completionApiAttempts += 1;
+      return new Response(null, { status: 503 });
+    }
+    return new Response(null, { status: 503 });
+  };
+  const rolloutSlot = document.createElement("div");
+  document.body.append(rolloutSlot);
+  let completionApiOpened = 0;
+  const renderRolloutWorkspace = () => (
+    <ProjectWorkspace
+      columnsSlot={rolloutSlot}
+      project={project}
+      projects={projects}
+      workspace={workspaces[0]!}
+      refreshToken={0}
+      action={null}
+      onActionHandled={() => {}}
+      onOpenTask={() => {
+        completionApiOpened += 1;
+      }}
+    />
+  );
+  try {
+    root.render(renderRolloutWorkspace());
+    for (let i = 0; i < 60 && !document.querySelector("#workspace-tabpanel .task-card"); i++) {
+      await frame();
+    }
+    await settle();
+    find(".column-menu-trigger").click();
+    await settle();
+    const projectSortButton = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".column-sort-option"),
+    ).find((button) => button.textContent?.trim() === "По проектам");
+    assert(Boolean(projectSortButton), "missing project sort option in project board");
+    projectSortButton!.click();
+    await settle();
+    const moveProjectDown = find(
+      '[aria-label="Опустить проект Project with a long title 0"]',
+    ) as HTMLButtonElement;
+    moveProjectDown.click();
+    await settle();
+    find(".column-menu-item[aria-expanded]").click();
+    await settle();
+    find('[aria-label="Зелёный"]').click();
+    await settle();
+    assert(
+      getComputedStyle(find("#workspace-tabpanel .column-color")).backgroundColor ===
+        "rgb(48, 164, 108)",
+      "project column color not applied",
+    );
+    const storedPreferences = localStorage.getItem(localPreferencesKey);
+    assert(Boolean(storedPreferences), "column preferences not persisted");
+    const parsedPreferences = JSON.parse(storedPreferences ?? "{}") as {
+      sort?: Record<string, { mode?: string; projectOrder?: string[] }>;
+      colors?: Record<string, string | null>;
+    };
+    assert(
+      parsedPreferences.sort?.["col-1"]?.mode === "project" &&
+        parsedPreferences.sort?.["col-1"]?.projectOrder?.[0] === "1" &&
+        parsedPreferences.colors?.["col-1"] === "#30a46c",
+      "persisted column preferences wrong",
+    );
+    root.render(null);
+    await settle();
+    root.render(renderRolloutWorkspace());
+    for (let i = 0; i < 60 && !document.querySelector("#workspace-tabpanel .task-card"); i++) {
+      await frame();
+    }
+    for (
+      let i = 0;
+      i < 60 &&
+      getComputedStyle(find("#workspace-tabpanel .column-color")).backgroundColor !==
+        "rgb(48, 164, 108)";
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(
+      getComputedStyle(find("#workspace-tabpanel .column-color")).backgroundColor ===
+        "rgb(48, 164, 108)",
+      "project column color lost after reload",
+    );
+    find(".column-menu-trigger").click();
+    await settle();
+    const restoredSort = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".column-sort-option"),
+    ).find((button) => button.textContent?.trim() === "По проектам");
+    assert(restoredSort?.getAttribute("aria-checked") === "true", "column sort lost after reload");
+    assert(
+      find(".column-project-order-name").textContent?.trim() === "Project with a long title 1",
+      "project order lost after reload",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".column-menu"), "column menu did not close");
+    find('[aria-label="Выполнить задачу P-30"]').click();
+    for (
+      let i = 0;
+      i < 60 &&
+      !(
+        completionApiAttempts === 1 &&
+        document.querySelector("#workspace-tabpanel .banner.error") &&
+        document.querySelector('[aria-label="Выполнить задачу P-30"]')
+      );
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(completionApiAttempts === 1, "completion API not called");
+    assert(
+      find("#workspace-tabpanel .banner.error").textContent?.includes(
+        "Не удалось выполнить задачу",
+      ) === true,
+      "completion API error missing",
+    );
+    assert(
+      Boolean(
+        document.querySelector(
+          "#workspace-tabpanel .board-column:first-child .task-card [aria-label='Выполнить задачу P-30']",
+        ),
+      ),
+      "optimistic completion not rolled back",
+    );
+    assert(completionApiOpened === 0, "completion error opened task");
+  } finally {
+    root.render(null);
+    await settle();
+    rolloutSlot.remove();
+    localStorage.removeItem(localPreferencesKey);
+    window.fetch = originalFetch;
+  }
+
   root.render(
     <PopoverMenu label="outer" triggerContent="outer">
       {() => (
@@ -2474,6 +3518,7 @@ if (window === window.parent) {
   // Frames share browser history, so finish the first Back sequence before the next.
   const sizes = [
     [360, 800],
+    [375, 812],
     [390, 844],
     [1024, 768],
     [1280, 800],

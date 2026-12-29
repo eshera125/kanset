@@ -546,6 +546,13 @@ describe("entitlements", () => {
       expect(await exceeded.json()).toEqual({ error: "storage_limit_reached" });
       expect((await upload(png)).status).toBe(200);
       expect((await upload(new Uint8Array([...png, 1, 2, 3, 4]))).status).toBe(200);
+      const exceededUserWallpaper = await app.request("/api/auth/wallpaper", {
+        method: "PUT",
+        headers: { ...headers, "content-type": "image/png" },
+        body: png,
+      });
+      expect(exceededUserWallpaper.status).toBe(413);
+      expect(await exceededUserWallpaper.json()).toEqual({ error: "storage_limit_reached" });
       expect(
         (
           await app.request("/api/me/e2ee/key", {

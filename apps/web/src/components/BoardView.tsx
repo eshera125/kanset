@@ -40,6 +40,15 @@ import {
   type ComposerDraftSnapshot,
   type ComposerFocusTarget,
 } from "../lib/composer";
+import {
+  emptyColumnPreferences,
+  moveColumnProject,
+  resolveColumnColor,
+  resolveColumnSortPreference,
+  setColumnSortMode,
+  sortColumnTasks,
+  type ColumnPreferences,
+} from "../lib/column-preferences";
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import { buildCardFieldChips } from "../lib/fields";
@@ -102,6 +111,15 @@ interface BoardViewProps {
   canCreateTasks?: boolean;
   projectOptions?: readonly BoardViewProjectOption[];
   cardProjects?: readonly BoardViewProjectOption[];
+  sortProjects?: readonly BoardViewProjectOption[];
+  columnPreferences?: ColumnPreferences;
+  onColumnPreferencesChange?: (preferences: ColumnPreferences) => void;
+  onSetGroupColor?: (group: BoardGroupDto, color: string | null) => void;
+  onCompleteTask?: (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target: BoardGroupDto,
+  ) => Promise<string | void> | string | void;
   resolveMoveRequest?: (
     task: TaskDto,
     source: BoardGroupDto,
@@ -187,6 +205,11 @@ export function BoardView({
   canCreateTasks = false,
   projectOptions,
   cardProjects,
+  sortProjects,
+  columnPreferences,
+  onColumnPreferencesChange,
+  onSetGroupColor,
+  onCompleteTask,
   resolveMoveRequest,
   onMoveBlocked,
   openComposerRequest = null,
@@ -319,6 +342,8 @@ export function BoardView({
   }, [composerReset, composer, composerTitle]);
   const [quickMove, setQuickMove] = useState<{ taskId: string; sourceKey: string } | null>(null);
   const [moveError, setMoveError] = useState<string | null>(null);
+  const [completingTaskId, setCompletingTaskId] = useState<string | null>(null);
+  const [completeError, setCompleteError] = useState<string | null>(null);
   const [quickMoveIndex, setQuickMoveIndex] = useState(0);
   const [renameTarget, setRenameTarget] = useState<ColumnDto | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -423,6 +448,12 @@ export function BoardView({
 
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
   const cardProjectById = new Map((cardProjects ?? []).map((project) => [project.id, project]));
+  const sortProjectList = sortProjects ?? cardProjects ?? projectOptions ?? [];
+  const knownSortProjectIds = sortProjectList.map((project) => project.id);
+  const sortProjectIds =
+    knownSortProjectIds.length > 0
+      ? knownSortProjectIds
+      : Array.from(new Set(groups.flatMap((group) => group.tasks.map((item) => item.projectId))));
   const nameFor = (id: string): string => memberNames.get(id) ?? "Неизвестный участник";
   const fieldGrouping = isCustomFieldGroupField(groupBy);
 
@@ -471,10 +502,12 @@ export function BoardView({
     const handlePointerDown = (event: MouseEvent) => {
       if (summaryMenuRef.current && !summaryMenuRef.current.contains(event.target as Node | null)) {
         setOpenSummaryMenuKey(null);
+        setColorPickerColumnId(null);
       }
     };
     const unregisterEscape = registerBackLayer(() => {
       setOpenSummaryMenuKey(null);
+      setColorPickerColumnId(null);
       summaryMenuTriggerRef.current?.focus();
     }, ESCAPE_LAYER_PRIORITY.modal + 5);
     document.addEventListener("mousedown", handlePointerDown);
@@ -698,6 +731,172 @@ export function BoardView({
     setColorPickerColumnId(null);
   };
 
+  const updateManagedColumnColor = (columnId: string, color: string | null) => {
+    closeMenu();
+    if (!onUpdateColumn) {
+      return;
+    }
+    void onUpdateColumn(columnId, { color }).catch(() => {
+      // error is reported by the parent workspace banner
+    });
+  };
+
+  const renderSortSection = (columnKey: string) => {
+    const updatePreferences = onColumnPreferencesChange;
+    if (!updatePreferences) {
+      return null;
+    }
+    const preferences = columnPreferences ?? emptyColumnPreferences();
+    const preference = resolveColumnSortPreference(preferences, columnKey, sortProjectIds);
+    return (
+      <div className="column-sort-section" role="group" aria-label="Сортировка задач в колонке">
+        <span className="column-menu-label">Сортировка</span>
+        <button
+          type="button"
+          role="menuitemradio"
+          aria-checked={preference.mode === "default"}
+          className={`column-menu-item column-sort-option ${
+            preference.mode === "default" ? "active" : ""
+          }`.trim()}
+          onClick={() => {
+            updatePreferences(setColumnSortMode(preferences, columnKey, "default", sortProjectIds));
+          }}
+        >
+          По умолчанию
+        </button>
+        <button
+          type="button"
+          role="menuitemradio"
+          aria-checked={preference.mode === "project"}
+          className={`column-menu-item column-sort-option ${
+            preference.mode === "project" ? "active" : ""
+          }`.trim()}
+          onClick={() => {
+            updatePreferences(setColumnSortMode(preferences, columnKey, "project", sortProjectIds));
+          }}
+        >
+          По проектам
+        </button>
+        {preference.mode === "project" && sortProjectList.length > 0 ? (
+          <div className="column-project-order" role="group" aria-label="Порядок проектов">
+            {preference.projectOrder.map((projectId, index) => {
+              const project = sortProjectList.find((item) => item.id === projectId);
+              if (!project) {
+                return null;
+              }
+              return (
+                <div className="column-project-order-row" key={projectId}>
+                  <span className="column-project-order-name" title={project.name}>
+                    {project.name}
+                  </span>
+                  <div className="column-project-order-actions">
+                    <button
+                      type="button"
+                      className="icon-button column-project-order-btn"
+                      aria-label={`Поднять проект ${project.name}`}
+                      title="Выше"
+                      disabled={index === 0}
+                      onClick={() => {
+                        updatePreferences(
+                          moveColumnProject(
+                            preferences,
+                            columnKey,
+                            projectId,
+                            "up",
+                            sortProjectIds,
+                          ),
+                        );
+                      }}
+                    >
+                      <span aria-hidden="true">↑</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button column-project-order-btn"
+                      aria-label={`Опустить проект ${project.name}`}
+                      title="Ниже"
+                      disabled={index === preference.projectOrder.length - 1}
+                      onClick={() => {
+                        updatePreferences(
+                          moveColumnProject(
+                            preferences,
+                            columnKey,
+                            projectId,
+                            "down",
+                            sortProjectIds,
+                          ),
+                        );
+                      }}
+                    >
+                      <span aria-hidden="true">↓</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const renderGroupColorSection = (group: BoardGroupDto, effectiveColor: string | null) => {
+    const updateColor = onSetGroupColor;
+    if (!updateColor) {
+      return null;
+    }
+    const open = colorPickerColumnId === group.key;
+    return (
+      <>
+        <button
+          type="button"
+          role="menuitem"
+          className="column-menu-item"
+          aria-expanded={open}
+          ref={colorPickerTriggerRef}
+          onClick={() =>
+            setColorPickerColumnId((current) => (current === group.key ? null : group.key))
+          }
+        >
+          Цвет
+        </button>
+        {open ? (
+          <div className="column-color-row" role="group" aria-label="Цвет колонки">
+            {COLUMN_COLOR_PRESETS.map((preset) => (
+              <button
+                key={preset.value}
+                type="button"
+                className={`column-color-swatch ${
+                  effectiveColor === preset.value ? "active" : ""
+                }`.trim()}
+                style={{ background: preset.value }}
+                aria-label={preset.label}
+                title={preset.label}
+                onClick={() => {
+                  closeMenu();
+                  setOpenSummaryMenuKey(null);
+                  updateColor(group, preset.value);
+                }}
+              />
+            ))}
+            <button
+              type="button"
+              className="column-color-clear"
+              title="Сбросить цвет"
+              onClick={() => {
+                closeMenu();
+                setOpenSummaryMenuKey(null);
+                updateColor(group, null);
+              }}
+            >
+              Без
+            </button>
+          </div>
+        ) : null}
+      </>
+    );
+  };
+
   const submitMove = async (task: TaskDto, source: BoardGroupDto, target: BoardGroupDto) => {
     if (movingTaskId) return;
     setMoveError(null);
@@ -853,6 +1052,8 @@ export function BoardView({
     );
   };
 
+  const completedColumn = groups.find((group) => group.kind === "column" && group.isDone);
+
   if (groups.length === 0) {
     return (
       <div className="board-empty state-card">
@@ -888,6 +1089,14 @@ export function BoardView({
 
   return (
     <>
+      {completeError ? (
+        <div className="banner error" role="alert">
+          <span>{completeError}</span>
+          <button type="button" className="ghost small" onClick={() => setCompleteError(null)}>
+            Понятно
+          </button>
+        </div>
+      ) : null}
       <div
         ref={scrollRef}
         className={`board-scroll ${fieldGrouping ? "field-grouping-board" : ""}`.trim()}
@@ -949,13 +1158,27 @@ export function BoardView({
               .filter(Boolean)
               .join(" ");
             const groupTitle = localizeBoardGroupTitle(group, groupBy, members);
+            const effectiveColor = resolveColumnColor(
+              columnPreferences,
+              group.key,
+              managedColumn ? managedColumn.color : group.color,
+            );
+            const sortPreference = resolveColumnSortPreference(
+              columnPreferences,
+              group.key,
+              sortProjectIds,
+            );
+            const sortedTasks = sortColumnTasks(group.tasks, sortPreference);
             const menuOpen = managedColumn !== undefined && openMenuColumnId === managedColumn.id;
             const colorPickerOpen =
               managedColumn !== undefined && colorPickerColumnId === managedColumn.id;
             const summaryMenuAvailable =
               managedColumn === undefined &&
               group.kind === "column" &&
-              (onSetGroupCollapsed !== undefined || onHideGroup !== undefined);
+              (onColumnPreferencesChange !== undefined ||
+                onSetGroupColor !== undefined ||
+                onSetGroupCollapsed !== undefined ||
+                onHideGroup !== undefined);
             const summaryMenuOpen = summaryMenuAvailable && openSummaryMenuKey === group.key;
             const canMoveLeft = managedColumn
               ? canMoveColumn(orderedColumns, managedColumn.id, "left")
@@ -989,7 +1212,7 @@ export function BoardView({
                   >
                     <span
                       className="column-color"
-                      style={{ background: group.color ?? undefined }}
+                      style={{ background: effectiveColor ?? undefined }}
                       aria-hidden="true"
                     />
                     <span className="collapsed-column-title">{groupTitle}</span>
@@ -1093,7 +1316,7 @@ export function BoardView({
                   ) : null}
                   <span
                     className="column-color"
-                    style={{ background: group.color ?? undefined }}
+                    style={{ background: effectiveColor ?? undefined }}
                     aria-hidden="true"
                   />
                   <h3>{groupTitle}</h3>
@@ -1152,66 +1375,61 @@ export function BoardView({
                           >
                             Переименовать
                           </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="column-menu-item"
-                            disabled={columnBusy}
-                            aria-expanded={colorPickerOpen}
-                            ref={colorPickerTriggerRef}
-                            onClick={() =>
-                              setColorPickerColumnId((current) =>
-                                current === managedColumn.id ? null : managedColumn.id,
-                              )
-                            }
-                          >
-                            Цвет
-                          </button>
-                          {colorPickerOpen ? (
-                            <div
-                              className="column-color-row"
-                              role="group"
-                              aria-label="Цвет колонки"
-                            >
-                              {COLUMN_COLOR_PRESETS.map((preset) => (
-                                <button
-                                  key={preset.value}
-                                  type="button"
-                                  className={`column-color-swatch ${
-                                    managedColumn.color === preset.value ? "active" : ""
-                                  }`.trim()}
-                                  style={{ background: preset.value }}
-                                  aria-label={preset.label}
-                                  title={preset.label}
-                                  disabled={columnBusy}
-                                  onClick={() => {
-                                    closeMenu();
-                                    void onUpdateColumn?.(managedColumn.id, {
-                                      color: preset.value,
-                                    }).catch(() => {
-                                      // error is reported by the parent workspace banner
-                                    });
-                                  }}
-                                />
-                              ))}
+                          {onSetGroupColor ? (
+                            renderGroupColorSection(group, effectiveColor)
+                          ) : (
+                            <>
                               <button
                                 type="button"
-                                className="column-color-clear"
+                                role="menuitem"
+                                className="column-menu-item"
                                 disabled={columnBusy}
-                                title="Сбросить цвет"
-                                onClick={() => {
-                                  closeMenu();
-                                  void onUpdateColumn?.(managedColumn.id, { color: null }).catch(
-                                    () => {
-                                      // error is reported by the parent workspace banner
-                                    },
-                                  );
-                                }}
+                                aria-expanded={colorPickerOpen}
+                                ref={colorPickerTriggerRef}
+                                onClick={() =>
+                                  setColorPickerColumnId((current) =>
+                                    current === managedColumn.id ? null : managedColumn.id,
+                                  )
+                                }
                               >
-                                Без
+                                Цвет
                               </button>
-                            </div>
-                          ) : null}
+                              {colorPickerOpen ? (
+                                <div
+                                  className="column-color-row"
+                                  role="group"
+                                  aria-label="Цвет колонки"
+                                >
+                                  {COLUMN_COLOR_PRESETS.map((preset) => (
+                                    <button
+                                      key={preset.value}
+                                      type="button"
+                                      className={`column-color-swatch ${
+                                        managedColumn.color === preset.value ? "active" : ""
+                                      }`.trim()}
+                                      style={{ background: preset.value }}
+                                      aria-label={preset.label}
+                                      title={preset.label}
+                                      disabled={columnBusy}
+                                      onClick={() =>
+                                        updateManagedColumnColor(managedColumn.id, preset.value)
+                                      }
+                                    />
+                                  ))}
+                                  <button
+                                    type="button"
+                                    className="column-color-clear"
+                                    disabled={columnBusy}
+                                    title="Сбросить цвет"
+                                    onClick={() => updateManagedColumnColor(managedColumn.id, null)}
+                                  >
+                                    Без
+                                  </button>
+                                </div>
+                              ) : null}
+                            </>
+                          )}
+                          {renderSortSection(group.key)}
                           <button
                             type="button"
                             role="menuitem"
@@ -1298,6 +1516,7 @@ export function BoardView({
                         onClick={(event) => {
                           closeMenu();
                           summaryMenuTriggerRef.current = event.currentTarget;
+                          setColorPickerColumnId(null);
                           setOpenSummaryMenuKey((current) =>
                             current === group.key ? null : group.key,
                           );
@@ -1307,6 +1526,8 @@ export function BoardView({
                       </button>
                       {summaryMenuOpen ? (
                         <div className="column-menu" role="menu">
+                          {renderGroupColorSection(group, effectiveColor)}
+                          {renderSortSection(group.key)}
                           {onSetGroupCollapsed ? (
                             <button
                               type="button"
@@ -1456,7 +1677,7 @@ export function BoardView({
                   </form>
                 ) : null}
                 <div className="column-cards">
-                  {group.tasks.map((task) => {
+                  {sortedTasks.map((task) => {
                     const canEdit = canEditTask(task);
                     const moveTargets = canEdit
                       ? buildQuickMoveTargets({
@@ -1468,6 +1689,15 @@ export function BoardView({
                           canMove: (target) => resolveMove(task, group, target) !== null,
                         })
                       : [];
+                    const completeHandler = onCompleteTask;
+                    const completeTarget = completedColumn;
+                    const canComplete =
+                      completeHandler !== undefined &&
+                      completeTarget !== undefined &&
+                      completeTarget.key !== group.key &&
+                      !task.completedAt &&
+                      canEdit &&
+                      resolveMove(task, group, completeTarget) !== null;
                     const quickMoveOpen =
                       canEdit &&
                       moveTargets.length > 0 &&
@@ -1539,6 +1769,49 @@ export function BoardView({
                           >
                             {task.title}
                           </button>
+                          {canComplete && completeTarget && completeHandler ? (
+                            <button
+                              type="button"
+                              className={`card-complete ${
+                                completingTaskId === task.id ? "is-busy" : ""
+                              }`.trim()}
+                              aria-label={`Выполнить задачу ${task.humanId}`}
+                              title="Выполнить задачу"
+                              aria-busy={completingTaskId === task.id}
+                              disabled={completingTaskId !== null}
+                              draggable={false}
+                              onClick={(event) => {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                if (completingTaskId !== null) {
+                                  return;
+                                }
+                                const complete = completeHandler;
+                                const target = completeTarget;
+                                if (!complete || !target) {
+                                  return;
+                                }
+                                setCompleteError(null);
+                                setCompletingTaskId(task.id);
+                                void Promise.resolve(complete(task, group, target))
+                                  .then((error) => {
+                                    if (typeof error === "string" && error) {
+                                      setCompleteError(error);
+                                    }
+                                  })
+                                  .catch((caught: unknown) => {
+                                    setCompleteError(errorMessage(caught));
+                                  })
+                                  .finally(() => {
+                                    setCompletingTaskId((current) =>
+                                      current === task.id ? null : current,
+                                    );
+                                  });
+                              }}
+                            >
+                              <NavIcon name="check" size={14} />
+                            </button>
+                          ) : null}
                           {canEdit && moveTargets.length > 0 ? (
                             <div className="quick-move">
                               <button
@@ -1727,16 +2000,6 @@ export function BoardView({
                   })}
                   {group.tasks.length === 0 ? <p className="column-empty">Нет задач</p> : null}
                 </div>
-                {canCreateTasks && onCreateTask && composerGroupKey !== group.key ? (
-                  <button
-                    type="button"
-                    className="ghost column-add-task-trigger"
-                    aria-label={`Добавить задачу в колонку ${groupTitle}`}
-                    onClick={() => openComposer(group.key)}
-                  >
-                    + Добавить задачу
-                  </button>
-                ) : null}
               </section>
             );
           })}

@@ -5,6 +5,8 @@ describe("api error helpers", () => {
   it("maps known server error codes to Russian messages", () => {
     expect(describeApiError(400, "workspace_not_team")).toContain("Личное пространство");
     expect(describeApiError(401, "invalid_credentials")).toBe("Неверный email или пароль.");
+    expect(describeApiError(400, "invalid_current_password")).toBe("Неверный текущий пароль.");
+    expect(describeApiError(400, "current_password_required")).toBe("Укажите текущий пароль.");
     expect(describeApiError(403, "forbidden")).toBe("Недостаточно прав для этого действия.");
     expect(describeApiError(404, "task_not_found")).toBe("Задача не найдена или недоступна.");
     expect(describeApiError(400, "automation_delay_invalid")).toContain("3650");
@@ -17,6 +19,7 @@ describe("api error helpers", () => {
     expect(describeApiError(400, "wallpaper_type_invalid")).toContain("PNG");
     expect(describeApiError(413, "wallpaper_too_large")).toContain("5 МБ");
     expect(describeApiError(404, "wallpaper_not_found")).toContain("обои");
+    expect(describeApiError(400, "user_background_invalid")).toContain("обои");
     expect(describeApiError(403, "role_immutable")).toContain("Встроенную роль");
     expect(describeApiError(409, "role_in_use")).toContain("назначена участникам");
     expect(describeApiError(409, "token_limit_exceeded")).toContain("токенов MCP");

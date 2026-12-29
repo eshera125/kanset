@@ -186,3 +186,48 @@ describe("project deletion API", () => {
     expect(error).toMatchObject({ status: 404, code: "project_not_found" });
   });
 });
+
+describe("global user wallpaper API", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("uploads, updates via profile, and deletes global user wallpaper", async () => {
+    const user = {
+      id: "u1",
+      email: "u@example.com",
+      displayName: "User",
+      background: "upload:user:u1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    const wallpaper = {
+      url: "/api/auth/wallpaper?v=chk",
+      mime: "image/png" as const,
+      size: 8,
+      checksum: "chk",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ user, wallpaper }))
+      .mockResolvedValueOnce(jsonResponse({ user: { ...user, background: "aurora" } }))
+      .mockResolvedValueOnce(jsonResponse({ user: { ...user, background: "none" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const blob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" });
+    await expect(api.uploadUserWallpaper(blob, "image/png")).resolves.toEqual({ user, wallpaper });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/auth/wallpaper");
+    expect((fetchMock.mock.calls[0]?.[1] as RequestInit | undefined)?.method).toBe("PUT");
+
+    await expect(api.updateProfile({ background: "aurora" })).resolves.toMatchObject({
+      background: "aurora",
+    });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/auth/profile");
+    expect((fetchMock.mock.calls[1]?.[1] as RequestInit | undefined)?.method).toBe("PATCH");
+
+    await expect(api.deleteUserWallpaper()).resolves.toMatchObject({ background: "none" });
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/auth/wallpaper");
+    expect((fetchMock.mock.calls[2]?.[1] as RequestInit | undefined)?.method).toBe("DELETE");
+    expect(api.userWallpaperUrl("chk")).toBe("/api/auth/wallpaper?v=chk");
+  });
+});

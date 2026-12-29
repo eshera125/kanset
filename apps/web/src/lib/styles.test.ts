@@ -26,6 +26,42 @@ describe("board layout css regressions", () => {
     expect(styles).toMatch(
       /\.sidebar\.collapsed\s+\.sidebar-collapse,\s*\.sidebar\.collapsed\s+\.sidebar-search-trigger,\s*\.sidebar\.collapsed\s+\.sidebar-item\s*\{[^}]*width:\s*40px;[^}]*height:\s*40px;[^}]*justify-content:\s*center;/s,
     );
+    expect(styles).toMatch(
+      /\.sidebar\.collapsed\s+\.sidebar-more-menu,\s*\.sidebar\.collapsed\s+\.sidebar-more-btn[\s\S]*?\{[^}]*display:\s*none;/s,
+    );
+    expect(styles).not.toMatch(
+      /\.sidebar\.collapsed\s+\.sidebar-item-row\s*\{[^}]*flex-direction:\s*column;/s,
+    );
+    expect(styles).toMatch(
+      /\.sidebar\.collapsed\s+\.sidebar-item-row\s*\{[^}]*justify-content:\s*center;/s,
+    );
+    expect(styles).toMatch(
+      /\.sidebar\.collapsed\s+\.sidebar-summary-settings\s*\{[^}]*display:\s*none;/s,
+    );
+  });
+
+  it("hides board, summary, and sidebar scrollbars while keeping scrolling containers", () => {
+    expect(styles).toMatch(
+      /\.board-scroll,\s*\.sidebar,\s*\.summary-scope-list,\s*\.summary-columns-list,\s*\.columns-manager-list\s*\{[^}]*scrollbar-width:\s*none;[^}]*\}/s,
+    );
+    expect(styles).toMatch(
+      /\.board-scroll::-webkit-scrollbar,\s*\.sidebar::-webkit-scrollbar,\s*\.summary-scope-list::-webkit-scrollbar,\s*\.summary-columns-list::-webkit-scrollbar,\s*\.columns-manager-list::-webkit-scrollbar\s*\{[^}]*display:\s*none;[^}]*\}/s,
+    );
+    expect(styles).toMatch(/\.board-scroll\s*\{[^}]*overflow-x:\s*auto;/s);
+    expect(styles).toMatch(/\.sidebar\s*\{[^}]*overflow-y:\s*auto;/s);
+  });
+
+  it("does not style the removed duplicate add-task trigger below cards", () => {
+    expect(styles).not.toContain("column-add-task-trigger");
+  });
+
+  it("keeps the card completion button compact with a separate hit area", () => {
+    expect(styles).toMatch(
+      /\.card-complete\s*\{[^}]*width:\s*26px;[^}]*height:\s*26px;[^}]*border-radius:\s*50%;/s,
+    );
+    expect(styles).toMatch(
+      /@media \(max-width: 900px\)[\s\S]*\.card-complete\s*\{[^}]*width:\s*44px;/,
+    );
   });
 });
 
@@ -90,5 +126,59 @@ describe("dark theme, mobile typography, and motion regressions", () => {
       /@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*animation:\s*none !important;\s*transition:\s*none !important;\s*scroll-behavior:\s*auto !important;/s,
     );
     expect(styles).toMatch(/\.board-scroll\s*\{[^}]*overscroll-behavior-x:\s*auto;/s);
+  });
+});
+
+describe("panel appearance, column colors toggle, and global wallpaper css", () => {
+  it("defines solid, translucent, and transparent panel modes for dark and light themes", () => {
+    expect(styles).toMatch(
+      /:root\[data-theme="light"\]\[data-panel-appearance="translucent"\]\s*\{[^}]*--panel-bg:\s*rgba\(255, 255, 255, 0\.88\)/s,
+    );
+    expect(styles).toMatch(
+      /:root\[data-panel-appearance="transparent"\]\s*\{[^}]*--panel-bg:\s*rgba\(15, 23, 42, 0\.74\)/s,
+    );
+    expect(styles).toMatch(
+      /:root\[data-theme="light"\]\[data-panel-appearance="transparent"\]\s*\{[^}]*--panel-bg:\s*rgba\(255, 255, 255, 0\.8\)/s,
+    );
+    for (const mode of ["solid", "translucent", "transparent"] as const) {
+      expect(styles).toContain(`:root[data-panel-appearance="${mode}"]`);
+      expect(styles).toContain(`:root[data-theme="light"][data-panel-appearance="${mode}"]`);
+    }
+    expect(styles).toMatch(
+      /\.sidebar\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(styles).toMatch(
+      /\.topbar\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(styles).toMatch(
+      /\.summary-compact-header\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(styles).toMatch(
+      /\.mobile-topbar\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(styles).toMatch(
+      /\.mobile-workspace-tabs\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(styles).toContain(':root[data-panel-appearance="translucent"] .sidebar');
+    expect(styles).toContain(':root[data-panel-appearance="transparent"] .sidebar');
+    expect(styles).toContain(
+      ':root[data-theme="light"][data-panel-appearance="translucent"] .sidebar',
+    );
+    expect(styles).toContain(
+      ':root[data-theme="light"][data-panel-appearance="transparent"] .sidebar',
+    );
+    expect(styles).toContain("--muted: #cbd5e1;");
+    expect(styles).toContain("--muted: #475569;");
+  });
+
+  it("hides column color badges when column colors are disabled", () => {
+    expect(styles).toMatch(
+      /:root\[data-column-colors="off"\]\s+\.column-color\s*\{\s*display:\s*none;\s*\}/s,
+    );
+  });
+
+  it("removes legacy wallpaper scope styling and supports embedded global wallpaper panel", () => {
+    expect(styles).not.toContain("wallpaper-scope");
+    expect(styles).toContain(".wallpaper-panel-embedded");
   });
 });
