@@ -35,6 +35,7 @@ import {
   type ProjectSettingsDraft,
   type ProjectSettingsSnapshot,
 } from "../lib/settings";
+import { NavIcon } from "./NavIcons";
 
 type ProjectSettingsTab = "general" | "access";
 
@@ -358,10 +359,11 @@ export function ProjectSettingsDialog({
             type="button"
             className="icon-button project-settings-close"
             aria-label="Закрыть настройки проекта"
+            title="Закрыть настройки проекта"
             disabled={busy}
             onClick={requestClose}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </header>
 

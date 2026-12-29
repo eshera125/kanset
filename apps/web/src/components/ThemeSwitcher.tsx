@@ -1,4 +1,5 @@
 import { THEME_PREFERENCES, type ThemePreference } from "../lib/theme";
+import { NavIcon, type NavIconName } from "./NavIcons";
 
 const THEME_LABELS: Record<ThemePreference, string> = {
   light: "Светлая",
@@ -6,10 +7,10 @@ const THEME_LABELS: Record<ThemePreference, string> = {
   system: "Системная",
 };
 
-const THEME_ICONS: Record<ThemePreference, string> = {
-  light: "☀",
-  dark: "☾",
-  system: "◐",
+const THEME_ICONS: Record<ThemePreference, NavIconName> = {
+  light: "sun",
+  dark: "moon",
+  system: "system",
 };
 
 interface ThemeSwitcherProps {
@@ -32,7 +33,7 @@ export function ThemeSwitcher({ value, onChange }: ThemeSwitcherProps) {
             aria-pressed={active}
             onClick={() => onChange(preference)}
           >
-            <span aria-hidden="true">{THEME_ICONS[preference]}</span>
+            <NavIcon name={THEME_ICONS[preference]} size={16} />
           </button>
         );
       })}

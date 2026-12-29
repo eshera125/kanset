@@ -5,6 +5,7 @@ import { api } from "../api";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { canOpenProjectAction, type ProjectMenuAction } from "../lib/project-menu";
+import { NavIcon } from "./NavIcons";
 
 interface Props {
   projectId: string;
@@ -100,7 +101,7 @@ export function SidebarProjectMenu({
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
-        ⋯
+        <NavIcon name="more" size={16} />
       </button>
       {open
         ? createPortal(

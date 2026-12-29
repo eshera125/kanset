@@ -24,6 +24,7 @@ import {
   type PlaceFormDraft,
   type PlaceFormField,
 } from "../lib/places";
+import { NavIcon } from "./NavIcons";
 import { PlaceLocationPicker } from "./PlaceLocationPicker";
 
 interface PlaceEditorDialogProps {
@@ -178,10 +179,11 @@ export function PlaceEditorDialog({
             type="button"
             className="icon-button"
             aria-label="Закрыть"
+            title="Закрыть"
             disabled={saving}
             onClick={onClose}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </header>
         <form

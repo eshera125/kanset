@@ -846,9 +846,7 @@ export function BoardView({
               setAddingColumn(true);
             }}
           >
-            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">
-              <path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5Z" fill="currentColor" />
-            </svg>
+            <NavIcon name="plus" size={18} />
           </button>
         )}
       </div>
@@ -1090,7 +1088,7 @@ export function BoardView({
                         setColumnDropTargetId(null);
                       }}
                     >
-                      ⋮⋮
+                      <NavIcon name="grip" size={16} />
                     </button>
                   ) : null}
                   <span
@@ -1108,7 +1106,7 @@ export function BoardView({
                       title="Добавить задачу"
                       onClick={() => openComposer(group.key)}
                     >
-                      +
+                      <NavIcon name="plus" size={16} />
                     </button>
                   ) : null}
                   {group.isDone ? <span className="chip done">готовая</span> : null}
@@ -1134,7 +1132,7 @@ export function BoardView({
                           }
                         }}
                       >
-                        ⋯
+                        <NavIcon name="more" size={16} />
                       </button>
                       {menuOpen ? (
                         <div
@@ -1305,7 +1303,7 @@ export function BoardView({
                           );
                         }}
                       >
-                        ⋯
+                        <NavIcon name="more" size={16} />
                       </button>
                       {summaryMenuOpen ? (
                         <div className="column-menu" role="menu">
@@ -1441,18 +1439,7 @@ export function BoardView({
                             );
                           }}
                         >
-                          <svg
-                            viewBox="0 0 24 24"
-                            width="15"
-                            height="15"
-                            aria-hidden="true"
-                            focusable="false"
-                          >
-                            <path
-                              d="M14 3h7v7h-2V6.41l-5.29 5.3-1.42-1.42L17.59 5H14V3ZM10 21H3v-7h2v3.59l5.29-5.3 1.42 1.42L6.41 19H10v2Z"
-                              fill="currentColor"
-                            />
-                          </svg>
+                          <NavIcon name="expand" size={16} />
                         </button>
                       ) : null}
                       <button
@@ -1463,7 +1450,7 @@ export function BoardView({
                         disabled={composerSubmitting}
                         onClick={cancelComposer}
                       >
-                        ×
+                        <NavIcon name="close" size={16} />
                       </button>
                     </div>
                   </form>
@@ -1578,18 +1565,7 @@ export function BoardView({
                                   setQuickMove({ taskId: task.id, sourceKey: group.key });
                                 }}
                               >
-                                <svg
-                                  viewBox="0 0 24 24"
-                                  width="16"
-                                  height="16"
-                                  aria-hidden="true"
-                                  focusable="false"
-                                >
-                                  <path
-                                    d="M4 11h13.17l-4.58-4.59L14 5l7 7-7 7-1.41-1.41L17.17 13H4v-2Z"
-                                    fill="currentColor"
-                                  />
-                                </svg>
+                                <NavIcon name="arrow-right" size={16} />
                               </button>
                               {quickMoveOpen ? (
                                 <MoveMenu
@@ -1674,15 +1650,7 @@ export function BoardView({
                               aria-label={priorityLabel}
                               role="img"
                             >
-                              <svg
-                                viewBox="0 0 24 24"
-                                width="12"
-                                height="12"
-                                aria-hidden="true"
-                                focusable="false"
-                              >
-                                <path d="M5 3h2v18H5V3Zm3 1h9l-2 4 2 4H8V4Z" fill="currentColor" />
-                              </svg>
+                              <NavIcon name="priority" size={16} />
                             </span>
                           ) : null}
                           {task.completedAt ? (
@@ -1692,18 +1660,7 @@ export function BoardView({
                               aria-label="Выполнено"
                               role="img"
                             >
-                              <svg
-                                viewBox="0 0 24 24"
-                                width="12"
-                                height="12"
-                                aria-hidden="true"
-                                focusable="false"
-                              >
-                                <path
-                                  d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2Z"
-                                  fill="currentColor"
-                                />
-                              </svg>
+                              <NavIcon name="check" size={16} />
                             </span>
                           ) : null}
                           {task.archivedAt ? (
@@ -1713,18 +1670,7 @@ export function BoardView({
                               aria-label="В архиве"
                               role="img"
                             >
-                              <svg
-                                viewBox="0 0 24 24"
-                                width="12"
-                                height="12"
-                                aria-hidden="true"
-                                focusable="false"
-                              >
-                                <path
-                                  d="M4 4h16v4H4V4Zm1 6h14v10H5V10Zm4 2v2h6v-2H9Z"
-                                  fill="currentColor"
-                                />
-                              </svg>
+                              <NavIcon name="archive" size={16} />
                             </span>
                           ) : null}
                         </div>
@@ -1739,19 +1685,7 @@ export function BoardView({
                                 title={dueLabel}
                                 aria-label={dueLabel}
                               >
-                                <svg
-                                  className="chip-icon"
-                                  viewBox="0 0 24 24"
-                                  width="12"
-                                  height="12"
-                                  aria-hidden="true"
-                                  focusable="false"
-                                >
-                                  <path
-                                    d="M7 2h2v2h6V2h2v2h3v18H4V4h3V2Zm11 8H6v10h12V10Z"
-                                    fill="currentColor"
-                                  />
-                                </svg>
+                                <NavIcon className="chip-icon" name="calendar" size={16} />
                                 <span>{dueText}</span>
                               </span>
                             ) : null}

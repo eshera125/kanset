@@ -32,6 +32,7 @@ import {
   mcpTokenStatus,
 } from "../lib/settings";
 import type { ThemePreference } from "../lib/theme";
+import { NavIcon } from "./NavIcons";
 import { NotificationSettingsDialog } from "./NotificationSettingsDialog";
 import { ThemeSwitcher } from "./ThemeSwitcher";
 
@@ -311,9 +312,10 @@ export function AccountSettingsDialog({
             type="button"
             className="icon-button account-settings-close"
             aria-label="Закрыть настройки аккаунта"
+            title="Закрыть настройки аккаунта"
             onClick={onClose}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </header>
 

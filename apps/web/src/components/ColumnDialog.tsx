@@ -5,6 +5,7 @@ import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { attachViewportFit, lockScroll } from "./BottomSheet";
+import { NavIcon } from "./NavIcons";
 
 interface RenameColumnDialogProps {
   column: ColumnDto;
@@ -103,10 +104,11 @@ export function RenameColumnDialog({
             type="button"
             className="icon-button"
             aria-label="Закрыть"
+            title="Закрыть"
             disabled={busy}
             onClick={requestClose}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </div>
         <form className="form-stack" onSubmit={(event) => void handleSubmit(event)}>
@@ -236,10 +238,11 @@ export function DeleteColumnDialog({
             type="button"
             className="icon-button"
             aria-label="Закрыть"
+            title="Закрыть"
             disabled={busy}
             onClick={onClose}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </div>
         <div className="form-stack">

@@ -4,6 +4,7 @@ import type { FieldChip } from "../lib/fields";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import { stickerChipStyle, type StickerChipStyle } from "../lib/stickers";
 import { BottomSheet, useMobileLayout } from "./BottomSheet";
+import { NavIcon } from "./NavIcons";
 
 interface FieldChipsProps {
   chips: readonly FieldChip[];
@@ -196,12 +197,13 @@ export function FieldChips({
                     type="button"
                     className="icon-button small"
                     aria-label="Закрыть список стикеров"
+                    title="Закрыть список стикеров"
                     onClick={() => {
                       setListOpen(false);
                       triggerRef.current?.focus();
                     }}
                   >
-                    ×
+                    <NavIcon name="close" size={16} />
                   </button>
                 </div>
                 <div className="field-chips sticker-overflow-list">

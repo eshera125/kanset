@@ -16,6 +16,7 @@ import {
   type NotificationFlagField,
   type NotificationSettingsDraft,
 } from "../lib/notifications";
+import { NavIcon } from "./NavIcons";
 
 interface NotificationSettingsDialogProps {
   onClose: () => void;
@@ -161,9 +162,10 @@ export function NotificationSettingsDialog({ onClose }: NotificationSettingsDial
             type="button"
             className="icon-button notification-settings-close"
             aria-label="Закрыть настройки уведомлений"
+            title="Закрыть настройки уведомлений"
             onClick={onClose}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </header>
         {loading ? (

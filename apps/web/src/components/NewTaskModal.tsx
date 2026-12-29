@@ -17,6 +17,7 @@ import { attachFocusTrap } from "../lib/focus-trap";
 import { stickerChipStyle } from "../lib/stickers";
 import { PRIORITY_LABELS } from "../lib/view-utils";
 import { attachViewportFit, lockScroll } from "./BottomSheet";
+import { NavIcon } from "./NavIcons";
 import { StickerQuickModal } from "./StickerQuickModal";
 
 interface NewTaskModalProps {
@@ -268,8 +269,14 @@ export function NewTaskModal({
       >
         <header className="modal-header">
           <h2>Новая задача</h2>
-          <button type="button" className="icon-button" aria-label="Закрыть" onClick={requestClose}>
-            ×
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Закрыть"
+            title="Закрыть"
+            onClick={requestClose}
+          >
+            <NavIcon name="close" size={18} />
           </button>
         </header>
         <form

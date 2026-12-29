@@ -35,6 +35,7 @@ import { describeApiError, errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { formatDateTime } from "../lib/format";
+import { NavIcon } from "./NavIcons";
 
 interface CalendarSettingsDialogProps {
   workspace: WorkspaceDto;
@@ -389,8 +390,14 @@ export function CalendarSettingsDialog({
               {workspace.name} · персональные ICS-токены и внешние подписки
             </p>
           </div>
-          <button type="button" className="icon-button" aria-label="Закрыть" onClick={onClose}>
-            ×
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Закрыть"
+            title="Закрыть"
+            onClick={onClose}
+          >
+            <NavIcon name="close" size={18} />
           </button>
         </header>
         {loading ? (

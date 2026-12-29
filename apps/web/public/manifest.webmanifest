@@ -10,8 +10,8 @@
   "display_override": ["standalone", "minimal-ui"],
   "prefer_related_applications": false,
   "orientation": "any",
-  "theme_color": "#0f172a",
-  "background_color": "#0f172a",
+  "theme_color": "#232833",
+  "background_color": "#232833",
   "categories": ["productivity", "business"],
   "icons": [
     {

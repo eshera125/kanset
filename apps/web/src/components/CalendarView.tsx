@@ -12,6 +12,7 @@ import {
   type CalendarMonth,
 } from "../lib/calendar";
 import { formatDueDate, formatDueTime, isDueDateOverdue } from "../lib/format";
+import { NavIcon } from "./NavIcons";
 
 interface CalendarViewProps {
   tasks: TaskDto[];
@@ -110,12 +111,13 @@ export function CalendarView({
             type="button"
             className="icon-button"
             aria-label="Предыдущий месяц"
+            title="Предыдущий месяц"
             onClick={() => {
               setSelectedDate(null);
               setMonth((current) => addMonths(current, -1));
             }}
           >
-            ‹
+            <NavIcon name="chevron-left" size={16} />
           </button>
           <h2 className="calendar-month-label" aria-live="polite">
             {formatMonthLabel(month)}
@@ -124,12 +126,13 @@ export function CalendarView({
             type="button"
             className="icon-button"
             aria-label="Следующий месяц"
+            title="Следующий месяц"
             onClick={() => {
               setSelectedDate(null);
               setMonth((current) => addMonths(current, 1));
             }}
           >
-            ›
+            <NavIcon name="chevron-right" size={16} />
           </button>
           <button type="button" className="ghost small" onClick={goToToday}>
             Сегодня

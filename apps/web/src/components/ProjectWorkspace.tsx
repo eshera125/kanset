@@ -78,6 +78,7 @@ import { CalendarView } from "./CalendarView";
 import { ColumnsManagerMenu } from "./ColumnsManagerMenu";
 import { DetailsMenu } from "./DetailsMenu";
 import { FieldSettingsPanel } from "./FieldSettingsPanel";
+import { NavIcon } from "./NavIcons";
 import { NewTaskModal } from "./NewTaskModal";
 import { NotesPanel } from "./NotesPanel";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
@@ -103,41 +104,13 @@ const SORT_OPTIONS = TASK_SORT_FIELDS.map((field) => ({
 const renderTabIcon = (tab: WorkspaceTab) => {
   switch (tab) {
     case "board":
-      return (
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-          <path
-            d="M4 5a1 1 0 0 1 1-1h4v16H5a1 1 0 0 1-1-1V5Zm6-1h4v11h-4V4Zm6 0h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3V4Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon name="board" size={16} />;
     case "table":
-      return (
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-          <path
-            d="M4 5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5Zm2 4h5v4H6V9Zm7 0h5v4h-5V9Zm-7 6h5v3H6v-3Zm7 0h5v3h-5v-3Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon name="table" size={16} />;
     case "calendar":
-      return (
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-          <path
-            d="M7 2h2v2h6V2h2v2h2a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2V2Zm12 8H5v9h14v-9Zm-9 2h3v3h-3v-3Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon name="calendar" size={16} />;
     case "notes":
-      return (
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-          <path
-            d="M6 3h9l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Zm8 2v3h3l-3-3ZM8 11v2h8v-2H8Zm0 4v2h6v-2H8Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon name="notes" size={16} />;
   }
 };
 
@@ -1193,7 +1166,11 @@ export function ProjectWorkspace({
   const mobileActions = (
     <>
       {tab === "board" && boardFilter}
-      <PopoverMenu label="Действия проекта" triggerClassName="icon-button" triggerContent="⋯">
+      <PopoverMenu
+        label="Действия проекта"
+        triggerClassName="icon-button"
+        triggerContent={<NavIcon name="more" size={16} />}
+      >
         {(close) => (
           <div className="project-mobile-actions">
             {tab === "board" && columnsMenu}
@@ -1241,12 +1218,7 @@ export function ProjectWorkspace({
             title="Сортировка"
             data-tooltip="Сортировка"
           >
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-              <path
-                d="M7 4v14l-3-3-1.4 1.4L8 21.8l5.4-5.4L12 15l-3 3V4H7Zm10 16V6l3 3 1.4-1.4L16 2.2l-5.4 5.4L12 9l3-3v14h2Z"
-                fill="currentColor"
-              />
-            </svg>
+            <NavIcon name="sort" size={16} />
             {boardSortActive ? <span className="toolbar-active-dot" aria-hidden="true" /> : null}
           </summary>
           <div className="toolbar-menu-content">
@@ -1290,12 +1262,7 @@ export function ProjectWorkspace({
             title="Группировка"
             data-tooltip="Группировка"
           >
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-              <path
-                d="M4 5h6v6H4V5Zm10 0h6v6h-6V5ZM4 13h6v6H4v-6Zm10 0h6v6h-6v-6Z"
-                fill="currentColor"
-              />
-            </svg>
+            <NavIcon name="group" size={16} />
             {boardGroupActive ? <span className="toolbar-active-dot" aria-hidden="true" /> : null}
           </summary>
           <div className="toolbar-menu-content toolbar-group-options" role="menu">
@@ -1323,12 +1290,7 @@ export function ProjectWorkspace({
             title="Дополнительные действия"
             data-tooltip="Дополнительные действия"
           >
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-              <path
-                d="M6 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z"
-                fill="currentColor"
-              />
-            </svg>
+            <NavIcon name="more" size={16} />
           </summary>
           <div className="toolbar-menu-content">
             <button

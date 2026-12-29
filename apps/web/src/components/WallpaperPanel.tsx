@@ -9,6 +9,7 @@ import {
   workspaceWallpaperUrl,
   type WallpaperScope,
 } from "../lib/wallpapers";
+import { NavIcon } from "./NavIcons";
 
 export interface WallpaperUploadMeta {
   readonly mime: string;
@@ -131,9 +132,10 @@ export function WallpaperPanel({
           type="button"
           className="icon-button"
           aria-label="Закрыть выбор обоев"
+          title="Закрыть выбор обоев"
           onClick={onClose}
         >
-          ×
+          <NavIcon name="close" size={18} />
         </button>
       </header>
       {error ? (

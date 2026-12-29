@@ -16,6 +16,7 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { attachViewportFit, lockScroll, useMobileLayout } from "./BottomSheet";
+import { NavIcon } from "./NavIcons";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import {
@@ -97,117 +98,22 @@ const renderFilterIcon = (pageId: string, customIcon?: string | null) => {
   }
   switch (pageId) {
     case "status":
-      return (
-        <svg
-          className="filter-row-icon"
-          viewBox="0 0 24 24"
-          width="16"
-          height="16"
-          aria-hidden="true"
-        >
-          <path d="M4 5h4v14H4V5Zm6 0h4v10h-4V5Zm6 0h4v12h-4V5Z" fill="currentColor" />
-        </svg>
-      );
+      return <NavIcon className="filter-row-icon" name="board" size={16} />;
     case "project":
-      return (
-        <svg
-          className="filter-row-icon"
-          viewBox="0 0 24 24"
-          width="16"
-          height="16"
-          aria-hidden="true"
-        >
-          <path
-            d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon className="filter-row-icon" name="folder" size={16} />;
     case "priority":
-      return (
-        <svg
-          className="filter-row-icon"
-          viewBox="0 0 24 24"
-          width="16"
-          height="16"
-          aria-hidden="true"
-        >
-          <path d="M5 3h2v18H5V3Zm3 1h9l-2 4 2 4H8V4Z" fill="currentColor" />
-        </svg>
-      );
+      return <NavIcon className="filter-row-icon" name="priority" size={16} />;
     case "assigneeIds":
     case "responsibleIds":
-      return (
-        <svg
-          className="filter-row-icon"
-          viewBox="0 0 24 24"
-          width="16"
-          height="16"
-          aria-hidden="true"
-        >
-          <path
-            d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-7 8a7 7 0 0 1 14 0H5Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon className="filter-row-icon" name="user" size={16} />;
     case "tags":
-      return (
-        <svg
-          className="filter-row-icon"
-          viewBox="0 0 24 24"
-          width="16"
-          height="16"
-          aria-hidden="true"
-        >
-          <path
-            d="M3 12V4h8l9 9-8 8-9-9Zm4.5-4.5A1.5 1.5 0 1 0 7.5 10.5 1.5 1.5 0 0 0 7.5 7.5Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon className="filter-row-icon" name="tag" size={16} />;
     case "archived":
-      return (
-        <svg
-          className="filter-row-icon"
-          viewBox="0 0 24 24"
-          width="16"
-          height="16"
-          aria-hidden="true"
-        >
-          <path d="M4 4h16v4H4V4Zm1 6h14v10H5V10Zm4 2v2h6v-2H9Z" fill="currentColor" />
-        </svg>
-      );
+      return <NavIcon className="filter-row-icon" name="archive" size={16} />;
     case "sort":
-      return (
-        <svg
-          className="filter-row-icon"
-          viewBox="0 0 24 24"
-          width="16"
-          height="16"
-          aria-hidden="true"
-        >
-          <path
-            d="M7 4v14l-3-3-1.4 1.4L8 21.8l5.4-5.4L12 15l-3 3V4H7Zm10 16V6l3 3 1.4-1.4L16 2.2l-5.4 5.4L12 9l3-3v14h2Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon className="filter-row-icon" name="sort" size={16} />;
     default:
-      return (
-        <svg
-          className="filter-row-icon"
-          viewBox="0 0 24 24"
-          width="16"
-          height="16"
-          aria-hidden="true"
-        >
-          <path
-            d="M12 2 14.9 8.6 22 9.3l-5.4 4.7 1.6 7-6.2-3.7L5.8 21l1.6-7L2 9.3l7.1-.7L12 2Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon className="filter-row-icon" name="star" size={16} />;
   }
 };
 
@@ -595,9 +501,7 @@ export function TaskFilterBar({
             setOpenState(true);
           }}
         >
-          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-            <path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z" fill="currentColor" />
-          </svg>
+          <NavIcon name="filter" size={16} />
           {activeCount > 0 ? (
             <span className="filter-badge" aria-hidden="true">
               {activeCount}
@@ -685,9 +589,10 @@ export function TaskFilterBar({
                     type="button"
                     className="icon-button"
                     aria-label={currentPage ? "Назад" : "Закрыть фильтры"}
+                    title={currentPage ? "Назад" : "Закрыть фильтры"}
                     onClick={currentPage ? () => setPage(null) : close}
                   >
-                    {currentPage ? "←" : "×"}
+                    <NavIcon name={currentPage ? "arrow-left" : "close"} size={18} />
                   </button>
                   <strong>{currentPage?.title ?? triggerTooltip}</strong>
                   {mobile && (
@@ -902,7 +807,9 @@ export function TaskFilterBar({
                               {renderFilterIcon(item.id, item.icon)}
                               <span>{item.title}</span>
                               <small>{summaryText}</small>
-                              <b aria-hidden="true">›</b>
+                              <b aria-hidden="true">
+                                <NavIcon name="chevron-right" size={16} />
+                              </b>
                             </button>
                           );
                         })}

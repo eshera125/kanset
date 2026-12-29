@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode, type RefObject } from "rea
 import { createPortal } from "react-dom";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import { attachFocusTrap } from "../lib/focus-trap";
+import { NavIcon } from "./NavIcons";
 
 interface BottomSheetProps {
   readonly label: string;
@@ -53,8 +54,32 @@ const findScrollableDialogAncestor = (target: EventTarget | null): HTMLElement |
   return null;
 };
 
+export const SYSTEM_EDGE_GESTURE_MARGIN_PX = 24;
+
+export const isSystemEdgeGesture = (
+  event: Event | null | undefined,
+  viewportWidth = typeof window !== "undefined" ? window.innerWidth : 0,
+): boolean => {
+  if (!event || viewportWidth <= 0) {
+    return false;
+  }
+  const touchEvent = event as Partial<TouchEvent>;
+  const touches = touchEvent.touches ?? touchEvent.changedTouches;
+  if (!touches || touches.length !== 1) {
+    return false;
+  }
+  const clientX = touches[0]?.clientX;
+  if (typeof clientX !== "number" || !Number.isFinite(clientX)) {
+    return false;
+  }
+  return (
+    clientX <= SYSTEM_EDGE_GESTURE_MARGIN_PX ||
+    clientX >= viewportWidth - SYSTEM_EDGE_GESTURE_MARGIN_PX
+  );
+};
+
 const blockBackgroundScroll = (event: WheelEvent | TouchEvent) => {
-  if (!event.cancelable) {
+  if (!event.cancelable || isSystemEdgeGesture(event)) {
     return;
   }
   if (!findScrollableDialogAncestor(event.target)) {
@@ -205,6 +230,10 @@ export function BottomSheet({
           className="bottom-sheet-handle"
           aria-hidden="true"
           onTouchStart={(event) => {
+            if (isSystemEdgeGesture(event.nativeEvent)) {
+              touchStartRef.current = null;
+              return;
+            }
             if (panelRef.current?.scrollTop === 0) {
               touchStartRef.current = event.touches[0]?.clientY ?? null;
             }
@@ -223,9 +252,10 @@ export function BottomSheet({
           type="button"
           className="sheet-close icon-button"
           aria-label="Закрыть"
+          title="Закрыть"
           onClick={onClose}
         >
-          ×
+          <NavIcon name="close" size={18} />
         </button>
         {children}
       </div>

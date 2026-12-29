@@ -211,6 +211,7 @@ export function Sidebar({
             type="button"
             className="icon-button sidebar-close"
             aria-label="Закрыть боковую панель"
+            title="Закрыть боковую панель"
             onClick={onClose}
           >
             <NavIcon name="close" size={18} />
@@ -326,7 +327,7 @@ export function Sidebar({
             disabled={!selectedWorkspace}
             onClick={() => setProjectFormOpen((open) => !open)}
           >
-            +
+            <NavIcon name="plus" size={16} />
           </button>
         </div>
         {workspaces.some((workspace) => workspace.kind === "team") ? (
@@ -354,7 +355,7 @@ export function Sidebar({
               aria-haspopup="dialog"
               onClick={onSummarySettings}
             >
-              ⋮
+              <NavIcon name="more" size={18} />
             </button>
           </div>
         ) : null}
@@ -487,7 +488,7 @@ export function Sidebar({
             title="Новое пространство"
             onClick={() => setWorkspaceFormOpen((open) => !open)}
           >
-            +
+            <NavIcon name="plus" size={16} />
           </button>
         </div>
         {workspaceFormOpen ? (
@@ -543,8 +544,9 @@ export function Sidebar({
                     <summary
                       className="icon-button sidebar-more-btn"
                       aria-label={`Действия с пространством ${displayWorkspaceName(workspace)}`}
+                      title="Действия с пространством"
                     >
-                      ⋯
+                      <NavIcon name="more" size={16} />
                     </summary>
                     <div className="project-actions-list sidebar-more-list">
                       <button type="button" className="ghost small" onClick={onManageMembers}>

@@ -66,6 +66,7 @@ import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack"
 import { fieldEditorValue, resolveFieldLabel, toggleMultiSelectValue } from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { formatDateTime } from "../lib/format";
+import { NavIcon } from "./NavIcons";
 
 const AUTOMATION_TABS: readonly AutomationTab[] = ["settings", "transfer", "onDrop", "runs"];
 const RUNS_PAGE_SIZE = 25;
@@ -1503,8 +1504,14 @@ export function AutomationDialog({
               {workspace.name} · {project.name}
             </p>
           </div>
-          <button type="button" className="icon-button" aria-label="Закрыть" onClick={onClose}>
-            ×
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Закрыть"
+            title="Закрыть"
+            onClick={onClose}
+          >
+            <NavIcon name="close" size={18} />
           </button>
         </header>
         {!canView ? (

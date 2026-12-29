@@ -7,6 +7,7 @@ import { validateFieldDefinitionForm } from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { DEFAULT_STICKER_COLOR, DEFAULT_STICKER_ICON } from "../lib/stickers";
 import { attachViewportFit, lockScroll } from "./BottomSheet";
+import { NavIcon } from "./NavIcons";
 import { StickerDesignFields } from "./StickerDesignFields";
 
 interface StickerQuickModalProps {
@@ -107,8 +108,14 @@ export function StickerQuickModal({
       >
         <header className="modal-header">
           <h2>Новый стикер</h2>
-          <button type="button" className="icon-button" aria-label="Закрыть" onClick={requestClose}>
-            ×
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Закрыть"
+            title="Закрыть"
+            onClick={requestClose}
+          >
+            <NavIcon name="close" size={18} />
           </button>
         </header>
         <form

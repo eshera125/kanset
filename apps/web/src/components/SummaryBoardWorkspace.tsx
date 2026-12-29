@@ -937,15 +937,7 @@ export function SummaryBoardWorkspace({
                 title={filterLabel}
                 onClick={() => setFiltersOpenState(!resolvedFiltersOpen)}
               >
-                <svg
-                  viewBox="0 0 24 24"
-                  width="16"
-                  height="16"
-                  aria-hidden="true"
-                  focusable="false"
-                >
-                  <path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z" fill="currentColor" />
-                </svg>
+                <NavIcon name="filter" size={16} />
                 {filterCount > 0 ? (
                   <span className="filter-badge" aria-hidden="true">
                     {filterCount}
@@ -959,7 +951,7 @@ export function SummaryBoardWorkspace({
               label="Действия сводной"
               title="Действия сводной"
               triggerClassName="icon-button"
-              triggerContent="⋯"
+              triggerContent={<NavIcon name="more" size={16} />}
             >
               {(close) => (
                 <div className="project-mobile-actions">
@@ -1088,15 +1080,7 @@ export function SummaryBoardWorkspace({
                 data-tooltip={filterLabel}
                 onClick={() => setFiltersOpenState(!resolvedFiltersOpen)}
               >
-                <svg
-                  viewBox="0 0 24 24"
-                  width="16"
-                  height="16"
-                  aria-hidden="true"
-                  focusable="false"
-                >
-                  <path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z" fill="currentColor" />
-                </svg>
+                <NavIcon name="filter" size={16} />
                 {filterCount > 0 ? (
                   <span className="filter-badge" aria-hidden="true">
                     {filterCount}

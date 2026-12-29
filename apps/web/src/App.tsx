@@ -1977,6 +1977,7 @@ export function App() {
           type="button"
           className="icon-button"
           aria-label="Открыть боковую панель"
+          title="Открыть боковую панель"
           aria-expanded={sidebarOpen}
           aria-controls="app-sidebar"
           onClick={() => setSidebarOpen(true)}
@@ -1998,24 +1999,13 @@ export function App() {
             type="button"
             className="icon-button mobile-topbar-search"
             aria-label="Поиск"
+            title="Поиск"
             aria-haspopup="dialog"
             aria-expanded={searchOpen}
             aria-controls={searchOpen ? "global-search-dialog" : undefined}
             onClick={() => setSearchOpen(true)}
           >
-            <svg
-              className="search-trigger-icon"
-              viewBox="0 0 24 24"
-              width="18"
-              height="18"
-              aria-hidden="true"
-              focusable="false"
-            >
-              <path
-                d="M11 4a7 7 0 1 0 4.47 12.39l4.07 4.07a1 1 0 0 0 1.41-1.41l-4.07-4.07A7 7 0 0 0 11 4Zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z"
-                fill="currentColor"
-              />
-            </svg>
+            <NavIcon className="search-trigger-icon" name="search" size={18} />
           </button>
           <NotificationBell
             className="mobile-topbar-bell"

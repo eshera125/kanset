@@ -78,6 +78,7 @@ import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/view-utils";
 import { FieldChips } from "./FieldChips";
 import { MultiSelectPicker } from "./MultiSelectPicker";
+import { NavIcon } from "./NavIcons";
 import { PlaceLocationPicker } from "./PlaceLocationPicker";
 import { StickerQuickModal } from "./StickerQuickModal";
 import { TaskChecklistsSection, TaskSubtasksSection } from "./TaskPanelSections";
@@ -1787,10 +1788,11 @@ export function TaskPanel({
                   type="button"
                   className="icon-button"
                   aria-label={`Удалить пункт ${item.title}`}
+                  title="Удалить пункт"
                   disabled={busy}
                   onClick={() => void handleDeleteItem(checklist.id, item.id)}
                 >
-                  ×
+                  <NavIcon name="close" size={16} />
                 </button>
               ) : null}
             </li>
@@ -2160,9 +2162,10 @@ export function TaskPanel({
             type="button"
             className="icon-button"
             aria-label="Закрыть"
+            title="Закрыть"
             onClick={() => requestLeave(onClose)}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </header>
         {task && !loadLoading && !loadError && (
@@ -2249,7 +2252,7 @@ export function TaskPanel({
                     disabled={busy}
                     onClick={() => setMoreMenuOpen((open) => !open)}
                   >
-                    ⋯
+                    <NavIcon name="more" size={18} />
                   </button>
                   {moreMenuOpen ? (
                     <div id="task-more-menu" className="task-more-menu" role="menu">

@@ -41,6 +41,7 @@ import {
   type NotificationNavigation,
   type PendingNotificationUpdate,
 } from "../lib/notifications";
+import { NavIcon } from "./NavIcons";
 import { NotificationSettingsDialog } from "./NotificationSettingsDialog";
 
 export interface NotificationBellProps {
@@ -73,24 +74,13 @@ export function NotificationBell({
       type="button"
       className={bellClass}
       aria-label={notificationBellAriaLabel(unreadCount)}
+      title={notificationBellAriaLabel(unreadCount)}
       aria-haspopup="dialog"
       aria-expanded={open}
       aria-controls={open ? controlsId : undefined}
       onClick={onClick}
     >
-      <svg
-        className="notification-bell-icon"
-        viewBox="0 0 24 24"
-        width="18"
-        height="18"
-        aria-hidden="true"
-        focusable="false"
-      >
-        <path
-          d="M12 3a6 6 0 0 0-6 6v3.6c0 .9-.3 1.8-.9 2.5L4 16.5V18h16v-1.5l-1.1-1.4c-.6-.7-.9-1.6-.9-2.5V9a6 6 0 0 0-6-6Zm0 18a2.5 2.5 0 0 0 2.4-1.8h-4.8A2.5 2.5 0 0 0 12 21Z"
-          fill="currentColor"
-        />
-      </svg>
+      <NavIcon className="notification-bell-icon" name="bell" size={18} />
       {badge ? (
         <span className="notification-badge" aria-hidden="true">
           {badge}
@@ -554,9 +544,10 @@ export function NotificationCenter({
                       type="button"
                       className="icon-button notification-panel-close"
                       aria-label="Закрыть уведомления"
+                      title="Закрыть уведомления"
                       onClick={() => setPanelOpen(false)}
                     >
-                      ×
+                      <NavIcon name="close" size={18} />
                     </button>
                   </div>
                 </header>

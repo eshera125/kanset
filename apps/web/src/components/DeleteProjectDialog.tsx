@@ -5,6 +5,7 @@ import { api } from "../api";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { projectDeleteErrorMessage } from "../lib/project-archive";
+import { NavIcon } from "./NavIcons";
 
 interface DeleteProjectDialogProps {
   readonly project: ProjectDto;
@@ -91,10 +92,11 @@ export function DeleteProjectDialog({ project, onCancel, onDeleted }: DeleteProj
             type="button"
             className="icon-button"
             aria-label="Закрыть подтверждение удаления"
+            title="Закрыть подтверждение удаления"
             disabled={deleting}
             onClick={requestCancel}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </header>
         <div className="form-stack">
