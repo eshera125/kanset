@@ -22,10 +22,17 @@ import { PlacesMap } from "./PlacesMap";
 const PLACES_PAGE_SIZE = 20;
 const PLACE_TASKS_PAGE_SIZE = 50;
 
+interface PlacesPanelAction {
+  readonly nonce: number;
+  readonly kind: "create" | "search";
+}
+
 interface PlacesPanelProps {
   workspace: WorkspaceDto;
   currentUserId: string;
   refreshToken?: number;
+  action?: PlacesPanelAction | null;
+  onActionHandled?: () => void;
   onOpenTask: (taskId: string) => void;
 }
 
@@ -41,6 +48,8 @@ export function PlacesPanel({
   workspace,
   currentUserId,
   refreshToken = 0,
+  action = null,
+  onActionHandled,
   onOpenTask,
 }: PlacesPanelProps) {
   const [places, setPlaces] = useState<PlaceDto[]>([]);
@@ -70,6 +79,29 @@ export function PlacesPanel({
   const selectedPlaceIdRef = useRef<string | null>(null);
   const lastTasksPlaceIdRef = useRef<string | null>(null);
   const tasksRequestVersionRef = useRef(0);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const handledActionNonceRef = useRef(0);
+  const onActionHandledRef = useRef(onActionHandled);
+  onActionHandledRef.current = onActionHandled;
+
+  useEffect(() => {
+    if (!action || handledActionNonceRef.current === action.nonce) {
+      return;
+    }
+    if (listError) {
+      handledActionNonceRef.current = action.nonce;
+      onActionHandledRef.current?.();
+      return;
+    }
+    handledActionNonceRef.current = action.nonce;
+    onActionHandledRef.current?.();
+    if (action.kind === "create") {
+      setActionError(null);
+      setEditor({ mode: "create" });
+      return;
+    }
+    searchInputRef.current?.focus();
+  }, [action, listError]);
 
   const hasSearch = search.trim().length > 0;
   const cacheKey = `${workspace.id}:${reloadVersion}`;
@@ -432,6 +464,7 @@ export function PlacesPanel({
         <aside className="places-list" aria-label="Список мест">
           <form className="place-search-form" role="search" onSubmit={handleSearchSubmit}>
             <input
+              ref={searchInputRef}
               type="search"
               value={searchDraft}
               placeholder="Поиск по названию или адресу"

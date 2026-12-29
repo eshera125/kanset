@@ -53,7 +53,16 @@ const SIDEBAR_TOOL_LABELS = [
   "Заметки",
   "Места",
   "Календарь",
-  "Участники и приглашения",
+  "Участники",
+] as const;
+
+const SIDEBAR_TOOL_MENU_LABELS = [
+  "Действия раздела Сводная",
+  "Действия раздела Мои задачи",
+  "Действия раздела Заметки",
+  "Действия раздела Места",
+  "Действия раздела Календарь",
+  "Действия раздела Участники",
 ] as const;
 
 const assertSidebarOrder = () => {
@@ -90,9 +99,19 @@ const assertSidebarOrder = () => {
     !sidebar.textContent?.includes("Личное пространство не поддерживает"),
     "personal workspace explanation kept",
   );
+  assert(
+    !sidebar.textContent?.includes("Участники и приглашения"),
+    "old members label kept in sidebar",
+  );
   for (const label of SIDEBAR_TOOL_LABELS) {
     const item = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
     assert(Boolean(item), `missing sidebar item ${label}`);
+  }
+  for (const menuLabel of SIDEBAR_TOOL_MENU_LABELS) {
+    const trigger = nav.querySelector<HTMLElement>(
+      `.sidebar-item-row .sidebar-more-btn[aria-label="${menuLabel}"]`,
+    );
+    assert(Boolean(trigger), `missing tool menu trigger ${menuLabel}`);
   }
   return sidebar;
 };
@@ -1073,19 +1092,33 @@ async function run() {
               `mobile sidebar item hidden: ${label}`,
             );
           }
-          const summarySettings = sidebar.querySelector<HTMLElement>(
-            '[aria-label="Настройки сводной"]',
-          );
-          assert(Boolean(summarySettings?.offsetWidth), "mobile summary settings hidden");
+          for (const menuLabel of SIDEBAR_TOOL_MENU_LABELS) {
+            const trigger = sidebar.querySelector<HTMLElement>(`[aria-label="${menuLabel}"]`);
+            assert(Boolean(trigger?.offsetWidth), `mobile tool menu hidden: ${menuLabel}`);
+          }
           find(".sidebar-close").click();
           await settle();
           assert(!sidebar.classList.contains("open"), "mobile sidebar drawer did not close");
         } else {
           assertCreateButtons();
-          const summarySettings = sidebar.querySelector<HTMLElement>(
-            '[aria-label="Настройки сводной"]',
-          );
-          assert(Boolean(summarySettings?.offsetWidth), "expanded summary settings hidden");
+          for (const menuLabel of SIDEBAR_TOOL_MENU_LABELS) {
+            const trigger = sidebar.querySelector<HTMLElement>(`[aria-label="${menuLabel}"]`);
+            assert(Boolean(trigger?.offsetWidth), `expanded tool menu hidden: ${menuLabel}`);
+          }
+          const summaryMenuBtn = sidebar.querySelector<HTMLButtonElement>(
+            '[aria-label="Действия раздела Сводная"]',
+          )!;
+          if (window.matchMedia("(hover: hover) and (pointer: fine)").matches) {
+            assert(
+              getComputedStyle(summaryMenuBtn).opacity === "0",
+              "expanded tool more button visible without hover/focus",
+            );
+            summaryMenuBtn.focus();
+            assert(
+              getComputedStyle(summaryMenuBtn).opacity === "1",
+              "focused tool more button stayed invisible",
+            );
+          }
           assert(
             Boolean(
               sidebar.querySelector<HTMLElement>(
@@ -1130,12 +1163,14 @@ async function run() {
           find(".sidebar-collapse").click();
           await settle();
           assert(!sidebar.classList.contains("collapsed"), "sidebar did not expand");
-          assert(
-            Boolean(
-              sidebar.querySelector<HTMLElement>('[aria-label="Настройки сводной"]')?.offsetWidth,
-            ),
-            "summary settings not restored after expand",
-          );
+          for (const menuLabel of SIDEBAR_TOOL_MENU_LABELS) {
+            assert(
+              Boolean(
+                sidebar.querySelector<HTMLElement>(`[aria-label="${menuLabel}"]`)?.offsetWidth,
+              ),
+              `tool menu not restored after expand: ${menuLabel}`,
+            );
+          }
           assert(
             Boolean(
               sidebar.querySelector<HTMLElement>(
@@ -1551,11 +1586,14 @@ async function run() {
       const title = find(".state-card h1").textContent?.trim();
       assert(title === heading, `personal ${heading} empty state: ${title ?? "none"}`);
     }
-    await clickPersonalTool("Участники и приглашения");
+    await clickPersonalTool("Участники");
     assert(
-      find(".members-workspace-page .project-title").textContent?.trim() ===
-        "Участники и приглашения",
+      find(".members-workspace-page .project-title").textContent?.trim() === "Участники",
       "personal members did not open",
+    );
+    assert(
+      document.title.startsWith("Участники"),
+      `personal members document title mismatch: ${document.title}`,
     );
     for (
       let i = 0;
@@ -1569,6 +1607,26 @@ async function run() {
       Boolean(document.body.textContent?.includes("В личном пространстве приглашения недоступны.")),
       "personal members empty state missing",
     );
+    if (mobile) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    find('[aria-label="Действия раздела Участники"]').click();
+    await settle();
+    const personalInviteBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((button) => button.textContent?.trim() === "Пригласить участника");
+    assert(
+      Boolean(personalInviteBtn?.disabled),
+      "personal workspace invite menu item should be disabled",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".sidebar-project-menu"), "personal tool menu survived Escape");
+    if (mobile && find(".sidebar").classList.contains("open")) {
+      find(".sidebar-close").click();
+      await settle();
+    }
     await clickPersonalTool("Сводная");
     assert(
       document.querySelector(".summary-board-workspace") !== null,
@@ -3996,6 +4054,322 @@ async function run() {
     await settle();
     rolloutSlot.remove();
     localStorage.removeItem(localPreferencesKey);
+    window.fetch = originalFetch;
+  }
+
+  for (const key of [
+    "kanset.selectedWorkspace",
+    "kanset.selectedProject",
+    "kanset.selectedProject.ws",
+    "kanset.navState.u",
+    "kanset.startPage.u",
+    "kanset.summarySelection.u",
+    "kanset.sidebarCollapsed",
+  ]) {
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
+  }
+  const myTasksQueries: string[] = [];
+  let createdNotesCount = 0;
+  let toolMenuRole: "owner" | "member" = "owner";
+  const toolTeamWorkspace = (role: "owner" | "member"): WorkspaceDto => ({
+    id: "ws",
+    name: "Команда",
+    kind: "team",
+    role,
+    ownerId: role === "owner" ? "u" : "owner-2",
+    createdAt: task.createdAt,
+    color: null,
+    icon: null,
+    background: null,
+  });
+  const openToolMenu = async (menuLabel: string) => {
+    if (mobile && !find(".sidebar").classList.contains("open")) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    const trigger = find(`[aria-label="${menuLabel}"]`);
+    trigger.click();
+    await settle();
+    return trigger;
+  };
+  const clickToolMenuItem = async (menuLabel: string, itemLabel: string) => {
+    await openToolMenu(menuLabel);
+    const button = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((candidate) => candidate.textContent?.trim() === itemLabel);
+    assert(Boolean(button), `missing tool menu item ${itemLabel} in ${menuLabel}`);
+    assert(!button!.disabled, `tool menu item unexpectedly disabled: ${itemLabel}`);
+    button!.click();
+    await settle();
+    await settle();
+  };
+  const setupToolMenuFetch = () => {
+    window.fetch = async (url, init) => {
+      const fullUrl = String(url);
+      const path = fullUrl.split("?")[0];
+      const method = init?.method ?? "GET";
+      if (path === "/api/auth/me") {
+        return Response.json({
+          user: {
+            id: "u",
+            email: "u@example.test",
+            displayName: "User",
+            background: null,
+            createdAt: task.createdAt,
+          },
+        });
+      }
+      if (path === "/api/workspaces") {
+        return Response.json({ workspaces: [toolTeamWorkspace(toolMenuRole)] });
+      }
+      if (path === "/api/workspaces/ws/projects") {
+        return Response.json({ projects: [project] });
+      }
+      if (path === "/api/workspaces/ws/summary-board") {
+        return Response.json({
+          board: {
+            workspaceId: "ws",
+            columns: [],
+            projects: [],
+            tags: [],
+            fieldSettingsByProject: {},
+            fieldValuesByTask: {},
+          },
+        });
+      }
+      if (path === "/api/workspaces/ws/members") {
+        return Response.json({ members: [] });
+      }
+      if (path === "/api/me/tasks") {
+        myTasksQueries.push(fullUrl);
+        return Response.json({ tasks: [], total: 0, limit: 25, offset: 0 });
+      }
+      if (path === "/api/workspaces/ws/notes" && method === "GET") {
+        return Response.json({ notes: [], total: 0, limit: 100, offset: 0 });
+      }
+      if (path === "/api/workspaces/ws/notes" && method === "POST") {
+        createdNotesCount += 1;
+        return Response.json(
+          {
+            note: {
+              id: `note-${createdNotesCount}`,
+              workspaceId: "ws",
+              projectId: null,
+              title: "Новая заметка",
+              body: "",
+              pinned: false,
+              createdBy: "u",
+              createdAt: task.createdAt,
+              updatedAt: task.createdAt,
+              archivedAt: null,
+            },
+          },
+          { status: 201 },
+        );
+      }
+      if (
+        path?.startsWith("/api/notes/") &&
+        (path.endsWith("/links") || path.endsWith("/backlinks"))
+      ) {
+        return Response.json({ links: [] });
+      }
+      if (path === "/api/maps/config") {
+        return Response.json({ enabled: false, geocoderEnabled: false, tilesUrl: null });
+      }
+      if (path === "/api/workspaces/ws/places") {
+        return Response.json({ places: [], total: 0, limit: 20, offset: 0 });
+      }
+      if (path === "/api/calendar/feed-tokens") {
+        return Response.json({ tokens: [] });
+      }
+      if (path === "/api/calendar/subscriptions") {
+        return Response.json({ subscriptions: [] });
+      }
+      if (path === "/api/calendar/events") {
+        return Response.json({ events: [], warnings: [] });
+      }
+      if (path === "/api/workspaces/ws/access-matrix") {
+        return Response.json({
+          workspaceId: "ws",
+          canManage: toolMenuRole === "owner",
+          projects: [],
+          members: [],
+        });
+      }
+      if (path === "/api/workspaces/ws/invites") {
+        return Response.json({ invites: [] });
+      }
+      if (path === "/api/me/notifications") {
+        return Response.json({ notifications: [], unreadCount: 0, total: 0 });
+      }
+      return Response.json({});
+    };
+  };
+  setupToolMenuFetch();
+  try {
+    root.render(<App />);
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector('[aria-label="Действия раздела Сводная"]');
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assertSidebarOrder();
+
+    const summaryTrigger = await openToolMenu("Действия раздела Сводная");
+    assert(Boolean(document.querySelector(".sidebar-project-menu")), "tool menu did not open");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".sidebar-project-menu"), "tool menu survived Escape");
+    assert(document.activeElement === summaryTrigger, "tool menu Escape did not restore focus");
+
+    await openToolMenu("Действия раздела Сводная");
+    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await settle();
+    assert(!document.querySelector(".sidebar-project-menu"), "tool menu survived outside click");
+
+    await clickToolMenuItem("Действия раздела Сводная", "Настройки сводной");
+    assert(
+      document.querySelector(".summary-settings")?.textContent?.includes("Настройки сводной") ===
+        true,
+      "summary settings dialog did not open from tool menu",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".summary-settings"), "summary settings did not close");
+
+    await clickToolMenuItem("Действия раздела Мои задачи", "Показать архивные");
+    for (let i = 0; i < 40 && myTasksQueries.length === 0; i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      myTasksQueries.some((query) => query.includes("archived=all")),
+      `my tasks archived toggle query missing: ${myTasksQueries.join("; ")}`,
+    );
+    await clickToolMenuItem("Действия раздела Мои задачи", "Скрыть архивные");
+    const queriesBeforeReset = myTasksQueries.length;
+    await clickToolMenuItem("Действия раздела Мои задачи", "Сбросить фильтры");
+    for (let i = 0; i < 40 && myTasksQueries.length === queriesBeforeReset; i++) {
+      await frame();
+    }
+    assert(
+      myTasksQueries.length > queriesBeforeReset &&
+        myTasksQueries[myTasksQueries.length - 1]?.includes("archived=active") === true,
+      "my tasks reset filters did not restore active filter",
+    );
+
+    await clickToolMenuItem("Действия раздела Заметки", "Создать заметку");
+    for (let i = 0; i < 60 && createdNotesCount === 0; i++) {
+      await frame();
+    }
+    await settle();
+    assert(createdNotesCount === 1, "notes tool menu did not create note");
+    assert(Boolean(document.querySelector(".note-editor")), "created note editor not shown");
+
+    await openToolMenu("Действия раздела Места");
+    const placesMenuButtons = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    );
+    assert(placesMenuButtons.length === 2, "places tool menu item count mismatch");
+    assert(document.activeElement === placesMenuButtons[0], "tool menu did not focus first item");
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+    );
+    assert(
+      document.activeElement === placesMenuButtons[1],
+      "tool menu ArrowDown did not move focus",
+    );
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+    );
+    assert(document.activeElement === placesMenuButtons[0], "tool menu ArrowUp did not move focus");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".sidebar-project-menu"), "places tool menu survived Escape");
+
+    await clickToolMenuItem("Действия раздела Места", "Найти место");
+    for (let i = 0; i < 40 && !document.querySelector('[aria-label="Поиск мест"]'); i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      document.activeElement === document.querySelector('[aria-label="Поиск мест"]'),
+      "places search action did not focus search input",
+    );
+    await clickToolMenuItem("Действия раздела Места", "Добавить место");
+    assert(
+      Boolean(document.querySelector(".place-editor-modal")),
+      "places create action did not open editor dialog",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".place-editor-modal"), "place dialog did not close");
+
+    await clickToolMenuItem("Действия раздела Календарь", "Настройки календаря");
+    assert(
+      Boolean(document.querySelector(".calendar-settings-modal")),
+      "calendar tool menu did not open settings dialog",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(
+      !document.querySelector(".calendar-settings-modal"),
+      "calendar settings dialog did not close",
+    );
+    assert(
+      Boolean(document.querySelector(".places-panel")),
+      "calendar settings broke current navigation",
+    );
+
+    await clickToolMenuItem("Действия раздела Участники", "Пригласить участника");
+    for (let i = 0; i < 60 && !document.querySelector("#members-invites-title"); i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      find(".members-workspace-page .project-title").textContent?.trim() === "Участники",
+      "members heading not renamed",
+    );
+    assert(document.title.startsWith("Участники"), "members document title not renamed");
+    assert(
+      document.activeElement === document.querySelector(".members-invite-form select"),
+      "invite member action did not focus invite role select",
+    );
+  } finally {
+    root.render(null);
+    await settle();
+  }
+
+  toolMenuRole = "member";
+  setupToolMenuFetch();
+  try {
+    root.render(<App />);
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector('[aria-label="Действия раздела Участники"]');
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    await openToolMenu("Действия раздела Участники");
+    const memberInviteBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((button) => button.textContent?.trim() === "Пригласить участника");
+    assert(
+      Boolean(memberInviteBtn?.disabled),
+      "member role should have disabled invite action in tool menu",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".sidebar-project-menu"), "member tool menu survived Escape");
+  } finally {
+    root.render(null);
+    await settle();
     window.fetch = originalFetch;
   }
 

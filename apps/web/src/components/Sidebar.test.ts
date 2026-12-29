@@ -54,7 +54,16 @@ const TOOL_LABELS = [
   "Заметки",
   "Места",
   "Календарь",
-  "Участники и приглашения",
+  "Участники",
+] as const;
+
+const TOOL_MENU_LABELS = [
+  "Действия раздела Сводная",
+  "Действия раздела Мои задачи",
+  "Действия раздела Заметки",
+  "Действия раздела Места",
+  "Действия раздела Календарь",
+  "Действия раздела Участники",
 ] as const;
 
 const createProps = (overrides: Partial<SidebarProps> = {}): SidebarProps => ({
@@ -84,6 +93,14 @@ const createProps = (overrides: Partial<SidebarProps> = {}): SidebarProps => ({
   onSelectNotes: () => {},
   onSelectPlaces: () => {},
   onSelectCalendar: () => {},
+  myTasksShowArchived: false,
+  onToggleMyTasksArchived: () => {},
+  onResetMyTasksFilters: () => {},
+  onCreateNote: () => {},
+  onCreatePlace: () => {},
+  onSearchPlaces: () => {},
+  onOpenCalendarSettings: () => {},
+  onInviteMember: () => {},
   notificationUnreadCount: 0,
   notificationsOpen: false,
   onToggleNotifications: () => {},
@@ -110,13 +127,21 @@ describe("Sidebar navigation", () => {
       'aria-label="Заметки"',
       'aria-label="Места"',
       'aria-label="Календарь"',
-      'aria-label="Участники и приглашения"',
+      'aria-label="Участники"',
       "<h2>Пространства</h2>",
       "<h2>Проекты</h2>",
       'aria-label="Alpha"',
     ]);
     expect(html.split('aria-label="Сводная"').length - 1).toBe(1);
-    expect(html).toContain('aria-label="Настройки сводной"');
+    expect(html).not.toContain("Участники и приглашения");
+    const toolsSection = html.slice(
+      html.indexOf('<nav class="sidebar-section sidebar-tools"'),
+      html.indexOf("</nav>"),
+    );
+    expect(toolsSection.split('class="sidebar-item-row"').length - 1).toBe(6);
+    for (const menuLabel of TOOL_MENU_LABELS) {
+      expect(toolsSection).toContain(`aria-label="${menuLabel}"`);
+    }
     const projectsSection = html.slice(
       html.indexOf('<section class="sidebar-section sidebar-projects"'),
     );
@@ -157,7 +182,7 @@ describe("Sidebar navigation", () => {
     for (const label of TOOL_LABELS) {
       expect(html).toContain(`aria-label="${label}"`);
     }
-    expect(html).toContain('aria-label="Настройки сводной"');
+    expect(html).toContain('aria-label="Действия раздела Сводная"');
   });
 
   it("keeps accessible labels and titles in the collapsed sidebar", () => {
@@ -171,11 +196,14 @@ describe("Sidebar navigation", () => {
     expect(html).toContain('aria-label="Заметки"');
     expect(html).toContain('aria-label="Места"');
     expect(html).toContain('aria-label="Календарь"');
-    expect(html).toContain('aria-label="Участники и приглашения"');
+    expect(html).toContain('aria-label="Участники"');
+    expect(html).not.toContain("Участники и приглашения");
     expect(html).toContain('aria-label="Действия проекта Alpha"');
     expect(html).toContain('aria-label="Действия с пространством Команда"');
-    expect(html).toContain('title="Настройки сводной"');
-    expect(html).toContain("sidebar-more-btn sidebar-summary-settings");
+    for (const menuLabel of TOOL_MENU_LABELS) {
+      expect(html).toContain(`aria-label="${menuLabel}"`);
+    }
+    expect(html).toContain("sidebar-more-btn");
   });
 
   it("routes the sidebar footer to settings without duplicate theme or logout controls", () => {

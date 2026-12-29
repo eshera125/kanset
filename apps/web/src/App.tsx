@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { InvitePreviewResponse, ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
+import type {
+  ArchivedFilter,
+  InvitePreviewResponse,
+  ProjectDto,
+  UserDto,
+  WorkspaceDto,
+} from "@kanset/shared";
 import { api } from "./api";
 import { confirmDiscardComposer } from "./lib/composer";
 import { AuthScreen } from "./components/AuthScreen";
+import { CalendarSettingsDialog } from "./components/CalendarSettingsDialog";
 import { SettingsDialog, type SettingsSection } from "./components/SettingsDialog";
 import { GlobalSearchDialog } from "./components/GlobalSearchDialog";
 import { InviteAcceptScreen } from "./components/InviteAcceptScreen";
@@ -804,6 +811,16 @@ export function App() {
   }, [user?.id, selectedWorkspaceId, navMode, selectedProjectId, projectsLoading]);
 
   const [summarySettingsOpen, setSummarySettingsOpen] = useState(false);
+  const [calendarSettingsOpen, setCalendarSettingsOpen] = useState(false);
+  const [myTasksArchivedFilter, setMyTasksArchivedFilter] = useState<ArchivedFilter>("active");
+  const [myTasksResetNonce, setMyTasksResetNonce] = useState(0);
+  const [notesCreateNonce, setNotesCreateNonce] = useState(0);
+  const [placesAction, setPlacesAction] = useState<{
+    readonly nonce: number;
+    readonly kind: "create" | "search";
+  } | null>(null);
+  const [membersInviteFocusNonce, setMembersInviteFocusNonce] = useState(0);
+  const toolActionNonceRef = useRef(0);
   const [columnsSlot, setColumnsSlot] = useState<HTMLDivElement | null>(null);
   const scope = useSummaryScope(
     user?.id ?? "",
@@ -860,7 +877,7 @@ export function App() {
       } else if (navMode === "places") {
         title = sectionDocumentTitle("Места");
       } else if (navMode === "members") {
-        title = sectionDocumentTitle("Участники и приглашения");
+        title = sectionDocumentTitle("Участники");
       } else if (selectedWorkspace?.kind === "team" && selectedProject) {
         title = projectDocumentTitle(selectedProject.name);
       }
@@ -1063,6 +1080,12 @@ export function App() {
     setProjectAction(null);
     setDeleteProjectTarget(null);
     setAccountSettingsOpen(false);
+    setSummarySettingsOpen(false);
+    setCalendarSettingsOpen(false);
+    setMyTasksArchivedFilter("active");
+    setNotesCreateNonce(0);
+    setPlacesAction(null);
+    setMembersInviteFocusNonce(0);
     setSearchOpen(false);
     setNotificationsOpen(false);
     setNotificationUnreadCount(0);
@@ -1098,6 +1121,11 @@ export function App() {
       pendingProjectRef.current = null;
       pendingStartupViewRef.current = navTransition.nextPendingStartupView;
       setProjectAction(null);
+      setCalendarSettingsOpen(false);
+      setMyTasksArchivedFilter("active");
+      setNotesCreateNonce(0);
+      setPlacesAction(null);
+      setMembersInviteFocusNonce(0);
       setSelectedWorkspaceId(workspaceId);
       setSelectedTaskId(null);
       setNotesFocus(null);
@@ -1182,27 +1210,36 @@ export function App() {
     applySelect();
   };
 
-  const handleSelectSummary = () => {
-    const switchesHost = navMode !== "summary";
-    if (
-      switchesHost &&
-      !confirmLeaveEditor(true, "Есть несохранённые изменения. Перейти к сводной доске?")
-    ) {
+  const navigateToTool = (
+    target: "summary" | "my-tasks" | "notes" | "places" | "calendar" | "members",
+    confirmMessage: string,
+    after?: () => void,
+  ) => {
+    const switchesHost = navMode !== target;
+    if (switchesHost && !confirmLeaveEditor(true, confirmMessage)) {
       return;
     }
     const applySelect = () => {
       pendingStartupViewRef.current = null;
       setProjectAction(null);
-      setNavMode("summary");
+      setNotesCreateNonce(0);
+      setPlacesAction(null);
+      setMembersInviteFocusNonce(0);
+      setNavMode(target);
       setSelectedTaskId(null);
       setNotesFocus(null);
       setSidebarOpen(false);
+      after?.();
     };
     if (selectedTaskId !== null) {
       runWithTaskGuard(applySelect);
       return;
     }
     applySelect();
+  };
+
+  const handleSelectSummary = () => {
+    navigateToTool("summary", "Есть несохранённые изменения. Перейти к сводной доске?");
   };
 
   const handleWorkspaceUpdated = (updated: WorkspaceDto) => {
@@ -1323,121 +1360,76 @@ export function App() {
   };
 
   const handleSelectMyTasks = () => {
-    const switchesHost = navMode !== "my-tasks";
-    if (
-      switchesHost &&
-      !confirmLeaveEditor(true, "Есть несохранённые изменения. Перейти к задачам?")
-    ) {
+    navigateToTool("my-tasks", "Есть несохранённые изменения. Перейти к задачам?");
+  };
+
+  const handleToggleMyTasksArchived = () => {
+    if (selectedWorkspace?.kind !== "team") {
       return;
     }
-    const applySelect = () => {
-      pendingStartupViewRef.current = null;
-      setProjectAction(null);
-      setNavMode("my-tasks");
-      setSelectedTaskId(null);
-      setNotesFocus(null);
-      setSidebarOpen(false);
-    };
-    if (selectedTaskId !== null) {
-      runWithTaskGuard(applySelect);
+    navigateToTool("my-tasks", "Есть несохранённые изменения. Перейти к задачам?", () => {
+      setMyTasksArchivedFilter((current) => (current === "active" ? "all" : "active"));
+    });
+  };
+
+  const handleResetMyTasksFilters = () => {
+    if (selectedWorkspace?.kind !== "team") {
       return;
     }
-    applySelect();
+    navigateToTool("my-tasks", "Есть несохранённые изменения. Перейти к задачам?", () => {
+      setMyTasksArchivedFilter("active");
+      setMyTasksResetNonce((value) => value + 1);
+    });
   };
 
   const handleSelectNotes = () => {
-    const switchesHost = navMode !== "notes";
-    if (
-      switchesHost &&
-      !confirmLeaveEditor(true, "Есть несохранённые изменения. Перейти к заметкам пространства?")
-    ) {
+    navigateToTool("notes", "Есть несохранённые изменения. Перейти к заметкам пространства?");
+  };
+
+  const handleCreateWorkspaceNote = () => {
+    if (selectedWorkspace?.kind !== "team") {
       return;
     }
-    const applySelect = () => {
-      pendingStartupViewRef.current = null;
-      setProjectAction(null);
-      setNavMode("notes");
-      setSelectedTaskId(null);
-      setNotesFocus(null);
-      setSidebarOpen(false);
-    };
-    if (selectedTaskId !== null) {
-      runWithTaskGuard(applySelect);
-      return;
-    }
-    applySelect();
+    navigateToTool(
+      "notes",
+      "Есть несохранённые изменения. Перейти к заметкам пространства?",
+      () => {
+        toolActionNonceRef.current += 1;
+        setNotesCreateNonce(toolActionNonceRef.current);
+      },
+    );
   };
 
   const handleSelectPlaces = () => {
-    const switchesHost = navMode !== "places";
-    if (
-      switchesHost &&
-      !confirmLeaveEditor(true, "Есть несохранённые изменения. Перейти к местам?")
-    ) {
+    navigateToTool("places", "Есть несохранённые изменения. Перейти к местам?");
+  };
+
+  const handlePlacesSidebarAction = (kind: "create" | "search") => {
+    if (selectedWorkspace?.kind !== "team") {
       return;
     }
-    const applySelect = () => {
-      pendingStartupViewRef.current = null;
-      setProjectAction(null);
-      setNavMode("places");
-      setSelectedTaskId(null);
-      setNotesFocus(null);
-      setSidebarOpen(false);
-    };
-    if (selectedTaskId !== null) {
-      runWithTaskGuard(applySelect);
-      return;
-    }
-    applySelect();
+    navigateToTool("places", "Есть несохранённые изменения. Перейти к местам?", () => {
+      toolActionNonceRef.current += 1;
+      setPlacesAction({ nonce: toolActionNonceRef.current, kind });
+    });
   };
 
   const handleSelectCalendar = () => {
-    const switchesHost = navMode !== "calendar";
-    if (
-      switchesHost &&
-      !confirmLeaveEditor(true, "Есть несохранённые изменения. Перейти к календарю?")
-    ) {
-      return;
-    }
-    const applySelect = () => {
-      pendingStartupViewRef.current = null;
-      setProjectAction(null);
-      setNavMode("calendar");
-      setSelectedTaskId(null);
-      setNotesFocus(null);
-      setSidebarOpen(false);
-    };
-    if (selectedTaskId !== null) {
-      runWithTaskGuard(applySelect);
-      return;
-    }
-    applySelect();
+    navigateToTool("calendar", "Есть несохранённые изменения. Перейти к календарю?");
   };
 
   const handleSelectMembers = () => {
-    const switchesHost = navMode !== "members";
-    if (
-      switchesHost &&
-      !confirmLeaveEditor(
-        true,
-        "Есть несохранённые изменения. Перейти к участникам и приглашениям?",
-      )
-    ) {
+    navigateToTool("members", "Есть несохранённые изменения. Перейти к участникам?");
+  };
+
+  const handleInviteWorkspaceMember = () => {
+    if (selectedWorkspace?.kind !== "team") {
       return;
     }
-    const applySelect = () => {
-      pendingStartupViewRef.current = null;
-      setProjectAction(null);
-      setNavMode("members");
-      setSelectedTaskId(null);
-      setNotesFocus(null);
-      setSidebarOpen(false);
-    };
-    if (selectedTaskId !== null) {
-      runWithTaskGuard(applySelect);
-      return;
-    }
-    applySelect();
+    navigateToTool("members", "Есть несохранённые изменения. Перейти к участникам?", () => {
+      toolActionNonceRef.current += 1;
+      setMembersInviteFocusNonce(toolActionNonceRef.current);
+    });
   };
 
   const handleOpenTask = (taskId: string) => {
@@ -1761,6 +1753,7 @@ export function App() {
             workspace={selectedWorkspace}
             refreshToken={refreshToken}
             onOpenTask={handleOpenTask}
+            onOpenSettings={() => setCalendarSettingsOpen(true)}
           />
         </section>
       );
@@ -1798,6 +1791,8 @@ export function App() {
             refreshToken={refreshToken}
             currentUserId={user.id}
             initialNoteFocus={notesFocus}
+            createNoteNonce={notesCreateNonce}
+            onCreateNoteHandled={() => setNotesCreateNonce(0)}
             onManualNoteSelect={() => setNotesFocus(null)}
             onOpenTask={handleOpenTask}
             onOpenProject={handleSelectProject}
@@ -1827,9 +1822,13 @@ export function App() {
       }
       return (
         <MyTasksView
+          key={selectedWorkspace.id}
           workspace={selectedWorkspace}
           projects={activeProjects}
           refreshToken={refreshToken}
+          archivedFilter={myTasksArchivedFilter}
+          onArchivedFilterChange={setMyTasksArchivedFilter}
+          resetFiltersNonce={myTasksResetNonce}
           onOpenTask={handleOpenTask}
         />
       );
@@ -1866,6 +1865,8 @@ export function App() {
             workspace={selectedWorkspace}
             currentUserId={user.id}
             refreshToken={refreshToken}
+            action={placesAction}
+            onActionHandled={() => setPlacesAction(null)}
             onOpenTask={handleOpenTask}
           />
         </section>
@@ -1884,13 +1885,15 @@ export function App() {
           <header className="topbar">
             <div>
               <p className="breadcrumb">{selectedWorkspace.name}</p>
-              <h1 className="project-title">Участники и приглашения</h1>
+              <h1 className="project-title">Участники</h1>
             </div>
           </header>
           <MembersWorkspace
             key={selectedWorkspace.id}
             workspace={selectedWorkspace}
             currentUserId={user.id}
+            focusInvitesNonce={membersInviteFocusNonce}
+            onInviteFocusHandled={() => setMembersInviteFocusNonce(0)}
             onMembershipChange={() => {
               void loadWorkspaces();
               setProjectsReloadToken((value) => value + 1);
@@ -2083,6 +2086,13 @@ export function App() {
       {summarySettingsOpen && (
         <SummarySettings scope={scope} onClose={() => setSummarySettingsOpen(false)} />
       )}
+      {calendarSettingsOpen && selectedWorkspace && selectedWorkspace.kind === "team" ? (
+        <CalendarSettingsDialog
+          workspace={selectedWorkspace}
+          onChanged={() => setRefreshToken((value) => value + 1)}
+          onClose={() => setCalendarSettingsOpen(false)}
+        />
+      ) : null}
       <Sidebar
         onSummarySettings={() => {
           setSidebarOpen(false);
@@ -2122,6 +2132,17 @@ export function App() {
         onSelectNotes={handleSelectNotes}
         onSelectPlaces={handleSelectPlaces}
         onSelectCalendar={handleSelectCalendar}
+        myTasksShowArchived={myTasksArchivedFilter !== "active"}
+        onToggleMyTasksArchived={handleToggleMyTasksArchived}
+        onResetMyTasksFilters={handleResetMyTasksFilters}
+        onCreateNote={handleCreateWorkspaceNote}
+        onCreatePlace={() => handlePlacesSidebarAction("create")}
+        onSearchPlaces={() => handlePlacesSidebarAction("search")}
+        onOpenCalendarSettings={() => {
+          setSidebarOpen(false);
+          setCalendarSettingsOpen(true);
+        }}
+        onInviteMember={handleInviteWorkspaceMember}
         notificationUnreadCount={notificationUnreadCount}
         notificationsOpen={notificationsOpen}
         onToggleNotifications={() => setNotificationsOpen((current) => !current)}

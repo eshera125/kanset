@@ -36,12 +36,14 @@ interface WorkspaceCalendarProps {
   workspace: WorkspaceDto;
   refreshToken?: number;
   onOpenTask: (taskId: string) => void;
+  onOpenSettings?: () => void;
 }
 
 export function WorkspaceCalendar({
   workspace,
   refreshToken = 0,
   onOpenTask,
+  onOpenSettings,
 }: WorkspaceCalendarProps) {
   const [month, setMonth] = useState<CalendarMonth>(() => monthOfDate(null));
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
@@ -360,7 +362,13 @@ export function WorkspaceCalendar({
             type="button"
             className="ghost small"
             aria-haspopup="dialog"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => {
+              if (onOpenSettings) {
+                onOpenSettings();
+                return;
+              }
+              setSettingsOpen(true);
+            }}
           >
             Настройки календаря
           </button>

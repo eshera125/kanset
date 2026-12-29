@@ -25,7 +25,8 @@ describe("MembersWorkspace", () => {
         onMembershipChange: () => {},
       }),
     );
-    expect(html).toContain('aria-label="Участники и приглашения"');
+    expect(html).toContain('aria-label="Участники"');
+    expect(html).not.toContain("Участники и приглашения");
     expect(html).toContain("Загрузка участников…");
   });
 });

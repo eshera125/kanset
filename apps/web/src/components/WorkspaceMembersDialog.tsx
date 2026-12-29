@@ -111,7 +111,7 @@ export function WorkspaceMembersDialog({ workspace, userId, onClose, onMembershi
         tabIndex={-1}
       >
         <div className="modal-header">
-          <h2 id="members-title">Участники и приглашения</h2>
+          <h2 id="members-title">Участники</h2>
           <button
             type="button"
             className="icon-button"

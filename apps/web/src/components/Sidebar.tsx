@@ -4,13 +4,15 @@ import { errorMessage } from "../lib/errors";
 import { displayWorkspaceName } from "../lib/format";
 import type { InstallAffordance } from "../lib/pwa";
 import { canManageWorkspaceFields } from "../lib/fields";
+import { canManageInvites } from "../lib/invites";
 import { profileInitials } from "../lib/profile";
 import type { ProjectMenuAction } from "../lib/project-menu";
 import { canDeleteWorkspace } from "../lib/settings";
 import type { SyncStatus } from "../sync/client";
 import { DetailsMenu } from "./DetailsMenu";
-import { NavIcon } from "./NavIcons";
+import { NavIcon, type NavIconName } from "./NavIcons";
 import { NotificationBell } from "./NotificationCenter";
+import { SidebarMoreMenu } from "./SidebarMoreMenu";
 import { SidebarProjectMenu } from "./SidebarProjectMenu";
 
 const SYNC_STATUS_LABELS: Record<SyncStatus, string> = {
@@ -48,6 +50,14 @@ interface SidebarProps {
   onSelectNotes: () => void;
   onSelectPlaces: () => void;
   onSelectCalendar: () => void;
+  myTasksShowArchived?: boolean;
+  onToggleMyTasksArchived?: () => void;
+  onResetMyTasksFilters?: () => void;
+  onCreateNote?: () => void;
+  onCreatePlace?: () => void;
+  onSearchPlaces?: () => void;
+  onOpenCalendarSettings?: () => void;
+  onInviteMember?: () => void;
   notificationUnreadCount: number;
   notificationsOpen: boolean;
   onToggleNotifications: () => void;
@@ -91,6 +101,14 @@ export function Sidebar({
   onSelectNotes,
   onSelectPlaces,
   onSelectCalendar,
+  myTasksShowArchived = false,
+  onToggleMyTasksArchived,
+  onResetMyTasksFilters,
+  onCreateNote,
+  onCreatePlace,
+  onSearchPlaces,
+  onOpenCalendarSettings,
+  onInviteMember,
   notificationUnreadCount,
   notificationsOpen,
   onToggleNotifications,
@@ -130,6 +148,144 @@ export function Sidebar({
   };
 
   const selectedWorkspace = workspaces.find((item) => item.id === selectedWorkspaceId) ?? null;
+  const canUseTeamTools = selectedWorkspace?.kind === "team";
+  const canInviteMembers = Boolean(
+    selectedWorkspace &&
+    selectedWorkspace.kind === "team" &&
+    canManageInvites(selectedWorkspace.role),
+  );
+
+  interface ToolMenuItem {
+    readonly key: string;
+    readonly label: string;
+    readonly disabled?: boolean;
+    readonly title?: string;
+    readonly onClick: () => void;
+  }
+
+  interface PermanentToolItem {
+    readonly id: "summary" | "my-tasks" | "notes" | "places" | "calendar" | "members";
+    readonly label: string;
+    readonly title: string;
+    readonly icon: NavIconName;
+    readonly onSelect: () => void;
+    readonly menuLabel: string;
+    readonly actions: readonly ToolMenuItem[];
+  }
+
+  const permanentTools: readonly PermanentToolItem[] = [
+    {
+      id: "summary",
+      label: "Сводная",
+      title: "Сводная доска",
+      icon: "summary",
+      onSelect: onSelectSummary,
+      menuLabel: "Действия раздела Сводная",
+      actions: [
+        {
+          key: "summary-settings",
+          label: "Настройки сводной",
+          disabled: !selectedWorkspace,
+          onClick: onSummarySettings,
+        },
+      ],
+    },
+    {
+      id: "my-tasks",
+      label: "Мои задачи",
+      title: "Мои задачи",
+      icon: "my-tasks",
+      onSelect: onSelectMyTasks,
+      menuLabel: "Действия раздела Мои задачи",
+      actions: [
+        {
+          key: "my-tasks-archived",
+          label: myTasksShowArchived ? "Скрыть архивные" : "Показать архивные",
+          disabled: !canUseTeamTools || !onToggleMyTasksArchived,
+          onClick: () => onToggleMyTasksArchived?.(),
+        },
+        {
+          key: "my-tasks-reset",
+          label: "Сбросить фильтры",
+          disabled: !canUseTeamTools || !onResetMyTasksFilters,
+          onClick: () => onResetMyTasksFilters?.(),
+        },
+      ],
+    },
+    {
+      id: "notes",
+      label: "Заметки",
+      title: "Заметки",
+      icon: "notes",
+      onSelect: onSelectNotes,
+      menuLabel: "Действия раздела Заметки",
+      actions: [
+        {
+          key: "notes-create",
+          label: "Создать заметку",
+          disabled: !canUseTeamTools || !onCreateNote,
+          onClick: () => onCreateNote?.(),
+        },
+      ],
+    },
+    {
+      id: "places",
+      label: "Места",
+      title: "Места",
+      icon: "places",
+      onSelect: onSelectPlaces,
+      menuLabel: "Действия раздела Места",
+      actions: [
+        {
+          key: "places-create",
+          label: "Добавить место",
+          disabled: !canUseTeamTools || !onCreatePlace,
+          onClick: () => onCreatePlace?.(),
+        },
+        {
+          key: "places-search",
+          label: "Найти место",
+          disabled: !canUseTeamTools || !onSearchPlaces,
+          onClick: () => onSearchPlaces?.(),
+        },
+      ],
+    },
+    {
+      id: "calendar",
+      label: "Календарь",
+      title: "Календарь",
+      icon: "calendar",
+      onSelect: onSelectCalendar,
+      menuLabel: "Действия раздела Календарь",
+      actions: [
+        {
+          key: "calendar-settings",
+          label: "Настройки календаря",
+          disabled: !canUseTeamTools || !onOpenCalendarSettings,
+          onClick: () => onOpenCalendarSettings?.(),
+        },
+      ],
+    },
+    {
+      id: "members",
+      label: "Участники",
+      title: "Участники",
+      icon: "members",
+      onSelect: onManageMembers,
+      menuLabel: "Действия раздела Участники",
+      actions: [
+        {
+          key: "members-invite",
+          label: "Пригласить участника",
+          disabled: !canInviteMembers || !onInviteMember,
+          title: !canInviteMembers
+            ? "Приглашать участников могут владелец и администратор командного пространства"
+            : undefined,
+          onClick: () => onInviteMember?.(),
+        },
+      ],
+    },
+  ];
 
   const handleCreateWorkspace = async () => {
     const name = workspaceName.trim();
@@ -235,98 +391,52 @@ export function Sidebar({
       ) : null}
 
       <nav className="sidebar-section sidebar-tools" aria-label="Навигация">
-        <div className="item-list sidebar-summary-list">
-          <button
-            type="button"
-            className={`sidebar-item sidebar-summary-item ${
-              navMode === "summary" ? "active" : ""
-            }`.trim()}
-            aria-label="Сводная"
-            title="Сводная доска"
-            aria-current={navMode === "summary" ? "page" : undefined}
-            onClick={onSelectSummary}
-          >
-            <span className="sidebar-nav-icon" aria-hidden="true">
-              <NavIcon name="summary" size={20} />
-            </span>
-            <span className="item-title">Сводная</span>
-          </button>
-          <button
-            type="button"
-            className="icon-button sidebar-more-btn sidebar-summary-settings"
-            title="Настройки сводной"
-            aria-label="Настройки сводной"
-            aria-haspopup="dialog"
-            onClick={onSummarySettings}
-          >
-            <NavIcon name="more" size={18} />
-          </button>
+        <div className="item-list">
+          {permanentTools.map((tool) => (
+            <div className="sidebar-item-row" key={tool.id}>
+              <button
+                type="button"
+                className={`sidebar-item ${tool.id === "summary" ? "sidebar-summary-item" : ""} ${
+                  navMode === tool.id ? "active" : ""
+                }`.trim()}
+                aria-label={tool.label}
+                title={tool.title}
+                aria-current={navMode === tool.id ? "page" : undefined}
+                onClick={tool.onSelect}
+              >
+                <span className="sidebar-nav-icon" aria-hidden="true">
+                  <NavIcon name={tool.icon} size={20} />
+                </span>
+                <span className="item-title">{tool.label}</span>
+              </button>
+              <SidebarMoreMenu
+                triggerLabel={tool.menuLabel}
+                triggerTitle={tool.menuLabel}
+                menuLabel={tool.menuLabel}
+              >
+                {(close) => (
+                  <>
+                    {tool.actions.map((action) => (
+                      <button
+                        key={action.key}
+                        type="button"
+                        className="ghost"
+                        disabled={action.disabled}
+                        title={action.title}
+                        onClick={() => {
+                          close();
+                          action.onClick();
+                        }}
+                      >
+                        {action.label}
+                      </button>
+                    ))}
+                  </>
+                )}
+              </SidebarMoreMenu>
+            </div>
+          ))}
         </div>
-        <button
-          type="button"
-          className={`sidebar-item ${navMode === "my-tasks" ? "active" : ""}`}
-          aria-label="Мои задачи"
-          title="Мои задачи"
-          aria-current={navMode === "my-tasks" ? "page" : undefined}
-          onClick={onSelectMyTasks}
-        >
-          <span className="sidebar-nav-icon" aria-hidden="true">
-            <NavIcon name="my-tasks" size={20} />
-          </span>
-          <span className="item-title">Мои задачи</span>
-        </button>
-        <button
-          type="button"
-          className={`sidebar-item ${navMode === "notes" ? "active" : ""}`}
-          aria-label="Заметки"
-          title="Заметки"
-          aria-current={navMode === "notes" ? "page" : undefined}
-          onClick={onSelectNotes}
-        >
-          <span className="sidebar-nav-icon" aria-hidden="true">
-            <NavIcon name="notes" size={20} />
-          </span>
-          <span className="item-title">Заметки</span>
-        </button>
-        <button
-          type="button"
-          className={`sidebar-item ${navMode === "places" ? "active" : ""}`}
-          aria-label="Места"
-          title="Места"
-          aria-current={navMode === "places" ? "page" : undefined}
-          onClick={onSelectPlaces}
-        >
-          <span className="sidebar-nav-icon" aria-hidden="true">
-            <NavIcon name="places" size={20} />
-          </span>
-          <span className="item-title">Места</span>
-        </button>
-        <button
-          type="button"
-          className={`sidebar-item ${navMode === "calendar" ? "active" : ""}`}
-          aria-label="Календарь"
-          title="Календарь"
-          aria-current={navMode === "calendar" ? "page" : undefined}
-          onClick={onSelectCalendar}
-        >
-          <span className="sidebar-nav-icon" aria-hidden="true">
-            <NavIcon name="calendar" size={20} />
-          </span>
-          <span className="item-title">Календарь</span>
-        </button>
-        <button
-          type="button"
-          className={`sidebar-item ${navMode === "members" ? "active" : ""}`}
-          aria-label="Участники и приглашения"
-          title="Участники и приглашения"
-          aria-current={navMode === "members" ? "page" : undefined}
-          onClick={onManageMembers}
-        >
-          <span className="sidebar-nav-icon" aria-hidden="true">
-            <NavIcon name="members" size={20} />
-          </span>
-          <span className="item-title">Участники и приглашения</span>
-        </button>
       </nav>
 
       <section className="sidebar-section sidebar-workspaces">
@@ -403,7 +513,7 @@ export function Sidebar({
                     </summary>
                     <div className="project-actions-list sidebar-more-list">
                       <button type="button" className="ghost small" onClick={onManageMembers}>
-                        Участники и приглашения
+                        Участники
                       </button>
                       {onOpenWorkspaceSettings ? (
                         <button

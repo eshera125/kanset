@@ -80,6 +80,8 @@ interface NotesPanelProps {
   refreshToken?: number;
   currentUserId: string;
   initialNoteFocus?: NoteFocusRequest | null;
+  createNoteNonce?: number;
+  onCreateNoteHandled?: () => void;
   onManualNoteSelect?: () => void;
   onOpenTask: (taskId: string) => void;
   onOpenProject?: (projectId: string, options?: { readonly discardConfirmed?: boolean }) => void;
@@ -122,6 +124,8 @@ export function NotesPanel({
   refreshToken = 0,
   currentUserId,
   initialNoteFocus = null,
+  createNoteNonce = 0,
+  onCreateNoteHandled,
   onManualNoteSelect,
   onOpenTask,
   onOpenProject,
@@ -1067,6 +1071,26 @@ export function NotesPanel({
       }
     }
   };
+
+  const handledCreateNonceRef = useRef(0);
+  const handleCreateRef = useRef(handleCreate);
+  handleCreateRef.current = handleCreate;
+  const onCreateNoteHandledRef = useRef(onCreateNoteHandled);
+  onCreateNoteHandledRef.current = onCreateNoteHandled;
+
+  useEffect(() => {
+    if (!createNoteNonce || handledCreateNonceRef.current === createNoteNonce) {
+      return;
+    }
+    if (listLoading) {
+      return;
+    }
+    handledCreateNonceRef.current = createNoteNonce;
+    onCreateNoteHandledRef.current?.();
+    if (!listError && canCreate) {
+      void handleCreateRef.current();
+    }
+  }, [createNoteNonce, listLoading, listError, canCreate]);
 
   const handleSave = async (): Promise<void> => {
     if (!selectedNote || !draft || !canEditSelected) {

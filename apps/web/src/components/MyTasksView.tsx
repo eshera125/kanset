@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ARCHIVED_FILTERS,
   TASK_PRIORITIES,
@@ -25,13 +25,27 @@ interface MyTasksViewProps {
   workspace: WorkspaceDto;
   projects: ProjectDto[];
   refreshToken: number;
+  archivedFilter?: ArchivedFilter;
+  onArchivedFilterChange?: (archived: ArchivedFilter) => void;
+  resetFiltersNonce?: number;
   onOpenTask: (taskId: string) => void;
 }
 
 const DEFAULT_SORT: ViewSortDto = { field: "updatedAt", direction: "desc" };
 
-export function MyTasksView({ workspace, projects, refreshToken, onOpenTask }: MyTasksViewProps) {
-  const [filters, setFilters] = useState<ViewFiltersDto>({ archived: "active" });
+export function MyTasksView({
+  workspace,
+  projects,
+  refreshToken,
+  archivedFilter,
+  onArchivedFilterChange,
+  resetFiltersNonce = 0,
+  onOpenTask,
+}: MyTasksViewProps) {
+  const [filters, setFilters] = useState<ViewFiltersDto>({
+    archived: archivedFilter ?? "active",
+  });
+  const handledResetNonceRef = useRef(resetFiltersNonce);
   const [sort, setSort] = useState<ViewSortDto[]>([DEFAULT_SORT]);
   const [searchDraft, setSearchDraft] = useState("");
   const [limit, setLimit] = useState(25);
@@ -89,6 +103,27 @@ export function MyTasksView({ workspace, projects, refreshToken, onOpenTask }: M
     };
   }, [workspace.id, filters, sort, limit, offset, refreshToken, retryToken]);
 
+  useEffect(() => {
+    if (!archivedFilter) {
+      return;
+    }
+    setFilters((current) =>
+      current.archived === archivedFilter ? current : { ...current, archived: archivedFilter },
+    );
+    setOffset(0);
+  }, [archivedFilter]);
+
+  useEffect(() => {
+    if (!resetFiltersNonce || handledResetNonceRef.current === resetFiltersNonce) {
+      return;
+    }
+    handledResetNonceRef.current = resetFiltersNonce;
+    setSearchDraft("");
+    setFilters({ archived: "active" });
+    setOffset(0);
+    onArchivedFilterChange?.("active");
+  }, [resetFiltersNonce, onArchivedFilterChange]);
+
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
   const projectNames = new Map(projects.map((project) => [project.id, project.name]));
   const activeSort: ViewSortDto = sort[0] ?? DEFAULT_SORT;
@@ -98,6 +133,9 @@ export function MyTasksView({ workspace, projects, refreshToken, onOpenTask }: M
 
   const updateFilters = (patch: Partial<ViewFiltersDto>) => {
     setFilters((current) => ({ ...current, ...patch }));
+    if (patch.archived) {
+      onArchivedFilterChange?.(patch.archived);
+    }
     setOffset(0);
   };
 

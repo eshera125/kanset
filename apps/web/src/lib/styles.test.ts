@@ -36,7 +36,10 @@ describe("board layout css regressions", () => {
       /\.sidebar\.collapsed\s+\.sidebar-item-row\s*\{[^}]*justify-content:\s*center;/s,
     );
     expect(styles).toMatch(
-      /\.sidebar\.collapsed\s+\.sidebar-summary-settings\s*\{[^}]*display:\s*none;/s,
+      /@media \(hover: hover\) and \(pointer: fine\)\s*\{[\s\S]*?\.sidebar-item-row\s+\.sidebar-more-btn\s*\{[^}]*opacity:\s*0;/s,
+    );
+    expect(styles).toMatch(
+      /\.sidebar-item-row:hover\s+\.sidebar-more-btn[\s\S]*?\{[^}]*opacity:\s*1;/s,
     );
   });
 
