@@ -12,7 +12,7 @@ import { api } from "../api";
 import { confirmDiscardComposer, type ComposerFocusTarget } from "../lib/composer";
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
-import { resolveFieldLabel } from "../lib/fields";
+import { resolveFieldPresentation } from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { stickerChipStyle } from "../lib/stickers";
 import { PRIORITY_LABELS } from "../lib/view-utils";
@@ -132,7 +132,8 @@ export function NewTaskModal({
   const loadStickerFields = async (): Promise<ProjectFieldSettingDto[]> => {
     const settings = await api.listProjectFields(projectId);
     const stickerSettings = settings.filter(
-      (setting) => setting.visible && setting.field.type === "checkbox",
+      (setting) =>
+        setting.visible && setting.field.archivedAt === null && setting.field.type === "checkbox",
     );
     setFieldSettings(stickerSettings);
     return stickerSettings;
@@ -145,7 +146,12 @@ export function NewTaskModal({
       .then((settings) => {
         if (!cancelled) {
           setFieldSettings(
-            settings.filter((setting) => setting.visible && setting.field.type === "checkbox"),
+            settings.filter(
+              (setting) =>
+                setting.visible &&
+                setting.field.archivedAt === null &&
+                setting.field.type === "checkbox",
+            ),
           );
         }
       })
@@ -341,9 +347,7 @@ export function NewTaskModal({
               <div className="sticker-picker-list">
                 {fieldSettings.map((setting) => {
                   const checked = selectedStickers[setting.fieldId] === true;
-                  const label = resolveFieldLabel(setting);
-                  const color = setting.color ?? setting.field.color ?? null;
-                  const icon = setting.icon ?? setting.field.icon ?? null;
+                  const { label, color, icon } = resolveFieldPresentation(setting);
                   return (
                     <label
                       key={setting.fieldId}

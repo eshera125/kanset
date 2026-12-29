@@ -22,7 +22,7 @@ import {
   type ComposerFocusTarget,
   resolveRestorableComposerDraft,
 } from "../lib/composer";
-import { activeFilterCount } from "../lib/filters";
+import { activeFilterCount, isCustomSort, resetTaskFilters } from "../lib/filters";
 import { canManageWorkspaceFields } from "../lib/fields";
 import { displayWorkspaceName, TASK_SORT_LABELS } from "../lib/format";
 import { buildSummaryBoardParams } from "../lib/query";
@@ -577,7 +577,14 @@ export function SummaryBoardWorkspace({
     () => summaryBoardProjectOptions(projects, workspaces),
     [projects, workspaces],
   );
-  const cardProjects = useMemo(() => summaryBoardCardProjects(projects), [projects]);
+  const cardProjects = useMemo(
+    () => summaryBoardCardProjects(projects, workspaces),
+    [projects, workspaces],
+  );
+  const workspaceNames = useMemo(
+    () => Object.fromEntries(workspaces.map((item) => [item.id, displayWorkspaceName(item)])),
+    [workspaces],
+  );
   const tags = useMemo(() => board?.tags ?? [], [board?.tags]);
   const fieldSettingsByProject = useMemo(
     () => board?.fieldSettingsByProject ?? {},
@@ -895,8 +902,15 @@ export function SummaryBoardWorkspace({
         onShowAll={showAllColumns}
       />
     ) : null;
+  const customSortActive = isCustomSort(sort[0] ?? DEFAULT_SORT);
   const filterLabel =
-    filterCount > 0 ? `Фильтры и сортировка (${filterCount})` : "Фильтры и сортировка";
+    filterCount > 0 && customSortActive
+      ? `Фильтры (${filterCount}) и нестандартная сортировка`
+      : filterCount > 0
+        ? `Фильтры и сортировка (${filterCount})`
+        : customSortActive
+          ? "Фильтры и нестандартная сортировка"
+          : "Фильтры и сортировка";
   const allWorkspacesEmpty = workspaces.every(
     (item) =>
       (catalog[item.id] ?? []).filter((project) => project.archivedAt === null).length === 0,
@@ -916,11 +930,11 @@ export function SummaryBoardWorkspace({
                 type="button"
                 className={`icon-button toolbar-icon-btn filter-trigger-btn ${
                   filterCount > 0 ? "has-active" : ""
-                }`.trim()}
+                } ${customSortActive ? "has-custom-sort" : ""}`.trim()}
                 aria-label={filterLabel}
                 aria-expanded={resolvedFiltersOpen}
                 aria-haspopup="dialog"
-                title="Фильтры и сортировка"
+                title={filterLabel}
                 onClick={() => setFiltersOpenState(!resolvedFiltersOpen)}
               >
                 <svg
@@ -936,6 +950,8 @@ export function SummaryBoardWorkspace({
                   <span className="filter-badge" aria-hidden="true">
                     {filterCount}
                   </span>
+                ) : customSortActive ? (
+                  <span className="toolbar-active-dot" aria-hidden="true" />
                 ) : null}
               </button>
             ) : null}
@@ -1064,12 +1080,12 @@ export function SummaryBoardWorkspace({
                 type="button"
                 className={`icon-button toolbar-icon-btn filter-trigger-btn ${
                   filterCount > 0 ? "has-active" : ""
-                }`.trim()}
+                } ${customSortActive ? "has-custom-sort" : ""}`.trim()}
                 aria-label={filterLabel}
                 aria-expanded={resolvedFiltersOpen}
                 aria-haspopup="dialog"
-                title="Фильтры и сортировка"
-                data-tooltip="Фильтры и сортировка"
+                title={filterLabel}
+                data-tooltip={filterLabel}
                 onClick={() => setFiltersOpenState(!resolvedFiltersOpen)}
               >
                 <svg
@@ -1085,6 +1101,8 @@ export function SummaryBoardWorkspace({
                   <span className="filter-badge" aria-hidden="true">
                     {filterCount}
                   </span>
+                ) : customSortActive ? (
+                  <span className="toolbar-active-dot" aria-hidden="true" />
                 ) : null}
               </button>
             </div>
@@ -1095,6 +1113,7 @@ export function SummaryBoardWorkspace({
             members={members}
             tags={tags}
             fieldSettings={filterFieldSettings}
+            workspaceNames={workspaceNames}
             showStatusFilter={false}
             onChange={(next) => {
               setFilters(next);
@@ -1105,6 +1124,8 @@ export function SummaryBoardWorkspace({
             open={resolvedFiltersOpen}
             onOpenChange={setFiltersOpenState}
             hideTrigger
+            showActiveChips={!mobile}
+            resetHint="Сброс условий очищает только фильтры; состав сводной, сортировка и скрытые колонки не меняются."
             anchorRef={mobile ? mobileFilterTriggerRef : filterTriggerRef}
           />
           {loading ? <p className="muted small">Обновление сводной доски…</p> : null}
@@ -1117,7 +1138,7 @@ export function SummaryBoardWorkspace({
                 </p>
                 <div className="button-row">
                   <button type="button" className="primary" onClick={onSettings}>
-                    Настройки сводной
+                    Изменить выбор
                   </button>
                 </div>
               </div>
@@ -1219,7 +1240,7 @@ export function SummaryBoardWorkspace({
                 </p>
                 <div className="button-row">
                   <button type="button" className="primary" onClick={onSettings}>
-                    Настройки сводной
+                    Выбрать пространство
                   </button>
                 </div>
               </div>
@@ -1281,6 +1302,9 @@ export function SummaryBoardWorkspace({
               onHideGroup={(group) =>
                 updateColumnPrefs(setSummaryColumnHidden(columnPrefs, group.key, true))
               }
+              onShowAllColumns={columnPrefs.hidden.length > 0 ? showAllColumns : undefined}
+              hasActiveFilters={filterCount > 0}
+              onResetFilters={() => setFilters(resetTaskFilters())}
               onMove={handleMoveTask}
             />
           ) : null}
@@ -1373,6 +1397,11 @@ function SummaryScopePicker({
         />
         <span>Все проекты в выбранных пространствах</span>
       </label>
+      <p className="muted small summary-scope-hint">
+        {selection.projectSelection === "all"
+          ? "Автоматический режим: новые проекты в выбранных пространствах добавляются сами. Снятие галочки зафиксирует текущий список как ручной."
+          : `Ручной список: выбрано ${selectedProjectCount} из ${allActiveIds.length}. Новые проекты не добавляются автоматически.`}
+      </p>
       <div className="summary-scope-list">
         {workspaces.map((item) => {
           const projects = (catalog[item.id] ?? []).filter(
@@ -1380,13 +1409,14 @@ function SummaryScopePicker({
           );
           const workspaceSelected = selection.workspaceIds.includes(item.id);
           const workspaceLocked = workspaceSelected && selection.workspaceIds.length <= 1;
+          const workspaceUnavailable = !workspaceSelected && item.kind === "personal";
           return (
             <div className="summary-scope-workspace" key={item.id}>
               <label className="checkbox summary-scope-workspace-toggle">
                 <input
                   type="checkbox"
                   checked={workspaceSelected}
-                  disabled={workspaceLocked}
+                  disabled={workspaceLocked || workspaceUnavailable}
                   onChange={() => onToggleWorkspace(item.id)}
                 />
                 <span className="summary-scope-workspace-name">{displayWorkspaceName(item)}</span>
@@ -1395,6 +1425,11 @@ function SummaryScopePicker({
                 </span>
                 <span className="item-prefix">{projects.length}</span>
               </label>
+              {workspaceUnavailable ? (
+                <p className="muted small summary-scope-empty">
+                  Личное пространство недоступно для сводной доски.
+                </p>
+              ) : null}
               {workspaceSelected && projects.length > 0 ? (
                 <div className="summary-scope-projects">
                   {projects.map((project) => {

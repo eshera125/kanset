@@ -1,13 +1,24 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { BoardGroupDto, ProjectFieldSettingDto, TaskDto } from "@kanset/shared";
+import type {
+  BoardGroupDto,
+  ColumnDto,
+  ProjectFieldSettingDto,
+  ProjectPermissionsDto,
+  TaskDto,
+} from "@kanset/shared";
 import {
   matchesExpandedComposerGroup,
   resolveRestorableComposerDraft,
   type ComposerDraftSnapshot,
 } from "../lib/composer";
-import { BoardView, canSwitchComposer, isBoardComposerDirty } from "./BoardView";
+import {
+  BoardView,
+  canSwitchComposer,
+  isBoardComposerDirty,
+  type BoardViewProjectOption,
+} from "./BoardView";
 import { NewTaskModal } from "./NewTaskModal";
 import { makeGroup, task } from "./board-fixtures";
 
@@ -62,6 +73,11 @@ const renderBoard = (
     readonly onUpdateColumn?: () => Promise<void>;
     readonly onDeleteColumn?: () => Promise<void>;
     readonly onReorderColumns?: () => Promise<void>;
+    readonly permissionsByProject?: Readonly<Record<string, ProjectPermissionsDto | undefined>>;
+    readonly columnsByProject?: Readonly<
+      Record<string, readonly Pick<ColumnDto, "id">[] | undefined>
+    >;
+    readonly cardProjects?: readonly BoardViewProjectOption[];
   } = {},
 ) =>
   renderToStaticMarkup(
@@ -110,38 +126,125 @@ describe("BoardView hidden columns", () => {
     expect(html).toContain("Ещё стикеры: Sticker 4");
   });
 
-  it("counts metadata against the card limit and keeps hidden stickers in +N", () => {
+  it("keeps tag, metadata, and field sticker limits separate on cards", () => {
     const fields = stickerFields(6);
     const values = Object.fromEntries(fields.map((field) => [field.fieldId, true]));
     const metadataTask: TaskDto = {
       ...task,
       dueDate: "2026-12-31",
       assignees: ["u-1"],
-      tags: [
-        {
-          id: "tag-1",
-          workspaceId: "ws-1",
-          name: "One",
-          color: null,
-          createdAt: task.createdAt,
-          updatedAt: task.updatedAt,
-        },
-        {
-          id: "tag-2",
-          workspaceId: "ws-1",
-          name: "Two",
-          color: null,
-          createdAt: task.createdAt,
-          updatedAt: task.updatedAt,
-        },
-      ],
+      tags: Array.from({ length: 5 }, (_, index) => ({
+        id: `tag-${index}`,
+        workspaceId: "ws-1",
+        name: `Tag ${index}`,
+        color: null,
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+      })),
     };
     const html = renderBoard([makeGroup({ tasks: [metadataTask] })], {
       fieldSettings: fields,
       fieldValuesByTask: { [task.id]: values },
     });
-    expect(html).toContain("+6");
-    expect(html).not.toContain("Sticker 0</span>");
+    expect(html.match(/class="chip sticker-chip"/g)).toHaveLength(4);
+    expect(html).toContain("Tag 0");
+    expect(html).toContain("Tag 2");
+    expect(html).not.toContain(">Tag 3<");
+    expect(html).toContain("tag-overflow-chip");
+    expect(html).toContain("+2");
+    expect(html).toContain("Sticker 0");
+  });
+
+  it("places card title and quick-move before code/source and metadata", () => {
+    const html = renderBoard(
+      [
+        makeGroup({ tasks: [task] }),
+        makeGroup({ id: "next", key: "next", title: "Следующая", tasks: [] }),
+      ],
+      {
+        permissionsByProject: {
+          [task.projectId]: {
+            projectId: task.projectId,
+            workspaceId: "ws-1",
+            userId: "u-1",
+            workspaceRole: "member",
+            workspaceAdmin: false,
+            ownOnly: false,
+            projectFlags: {
+              view_project: true,
+              edit_tasks: true,
+              manage_board: false,
+              manage_fields: false,
+              manage_automations: false,
+              manage_members: false,
+              comment: true,
+            },
+            taskFlags: {
+              assigned: {
+                view_project: true,
+                edit_tasks: true,
+                manage_board: false,
+                manage_fields: false,
+                manage_automations: false,
+                manage_members: false,
+                comment: true,
+              },
+              unassigned: {
+                view_project: true,
+                edit_tasks: true,
+                manage_board: false,
+                manage_fields: false,
+                manage_automations: false,
+                manage_members: false,
+                comment: true,
+              },
+            },
+            roles: [],
+          },
+        },
+        columnsByProject: { [task.projectId]: [{ id: "next" }, { id: task.columnId }] },
+        cardProjects: [{ id: task.projectId, name: "Проект", color: "#3b82f6" }],
+      },
+    );
+    expect(html.indexOf('class="card-header"')).toBeLessThan(html.indexOf('class="card-top"'));
+    expect(html.indexOf('class="card-title"')).toBeLessThan(html.indexOf("quick-move-trigger"));
+    expect(html.indexOf("quick-move-trigger")).toBeLessThan(html.indexOf('class="human-id"'));
+    expect(html.indexOf('class="human-id"')).toBeLessThan(html.indexOf("Проект"));
+  });
+
+  it("renders empty states with Show all and Reset filters actions", () => {
+    const hiddenHtml = renderToStaticMarkup(
+      createElement(BoardView, {
+        groups: [],
+        groupBy: "status",
+        members: [],
+        permissionsByProject: {},
+        columnsByProject: {},
+        userId: "u-1",
+        movingTaskId: null,
+        onShowAllColumns: () => {},
+        onOpenTask: () => {},
+        onMove: () => {},
+      }),
+    );
+    expect(hiddenHtml).toContain("Показать все");
+
+    const filteredEmptyHtml = renderToStaticMarkup(
+      createElement(BoardView, {
+        groups: [makeGroup({ tasks: [] })],
+        groupBy: "status",
+        members: [],
+        permissionsByProject: {},
+        columnsByProject: {},
+        userId: "u-1",
+        movingTaskId: null,
+        hasActiveFilters: true,
+        onResetFilters: () => {},
+        onOpenTask: () => {},
+        onMove: () => {},
+      }),
+    );
+    expect(filteredEmptyHtml).toContain("Сбросить фильтры");
   });
 
   it("resolves 6 per-project checkbox fields on summary cards and keeps +N overflow", () => {
@@ -152,11 +255,12 @@ describe("BoardView hidden columns", () => {
       fieldValuesByTask: { [task.id]: values },
     });
     expect(html.match(/class="chip sticker-chip"/g)).toHaveLength(4);
+    expect(html).toContain('type="button" class="chip sticker-chip sticker-overflow-chip"');
     expect(html).toContain("+2");
     expect(html).toContain("Ещё стикеры: Sticker 4");
   });
 
-  it("caps mixed styled stickers on cards with partial metadata and shows +N overflow", () => {
+  it("caps mixed styled stickers independently from due date and tags", () => {
     const fields = stickerFields(6).map((setting, index) => ({
       ...setting,
       color: "#3b82f6",
@@ -182,11 +286,11 @@ describe("BoardView hidden columns", () => {
       fieldSettings: fields,
       fieldValuesByTask: { [task.id]: values },
     });
-    expect(html.match(/class="chip sticker-chip"/g)).toHaveLength(2);
+    expect(html.match(/class="chip sticker-chip"/g)).toHaveLength(4);
     expect(html).toContain("Метка 0");
-    expect(html).toContain("Метка 1");
-    expect(html).toContain("+4");
-    expect(html).toContain("Ещё стикеры: Метка 2");
+    expect(html).toContain("Метка 3");
+    expect(html).toContain("+2");
+    expect(html).toContain("Ещё стикеры: Метка 4");
   });
 
   it("renders inline column creation trigger only when column management is enabled", () => {

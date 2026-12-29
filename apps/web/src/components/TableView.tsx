@@ -13,6 +13,7 @@ import {
   type ViewSortDto,
   type WorkspaceMemberDto,
 } from "@kanset/shared";
+import { activeFilterCount, resetTaskFilters } from "../lib/filters";
 import { formatDateTime, formatDueDate, isDueDateOverdue, TASK_SORT_LABELS } from "../lib/format";
 import {
   mobileTableColumns,
@@ -277,7 +278,19 @@ export function TableView({
               {!loading && !error && (result?.tasks.length ?? 0) === 0 ? (
                 <tr>
                   <td className="table-empty" colSpan={colSpan}>
-                    Задач не найдено.
+                    <span>Задач не найдено.</span>
+                    {!multiProject && activeFilterCount(filters) > 0 ? (
+                      <>
+                        {" "}
+                        <button
+                          type="button"
+                          className="ghost small"
+                          onClick={() => onFiltersChange(resetTaskFilters())}
+                        >
+                          Сбросить фильтры
+                        </button>
+                      </>
+                    ) : null}
                   </td>
                 </tr>
               ) : null}

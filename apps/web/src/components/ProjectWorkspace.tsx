@@ -49,6 +49,7 @@ import {
   collectBoardTaskIds,
   loadTaskFieldValuesBatch,
 } from "../lib/fields";
+import { activeFilterCount, resetTaskFilters } from "../lib/filters";
 import { decideNoteNavigationGuard } from "../lib/notes";
 import {
   buildBoardParams,
@@ -1395,6 +1396,8 @@ export function ProjectWorkspace({
           onComposerDraftChange={handleComposerDraftChange}
           composerDiscardNonce={composerDiscardNonce}
           composerReset={composerReset}
+          hasActiveFilters={activeFilterCount(boardFilters) > 0}
+          onResetFilters={() => setBoardFilters(resetTaskFilters())}
           onOpenTask={onOpenTask}
           onMove={handleMoveTask}
         />

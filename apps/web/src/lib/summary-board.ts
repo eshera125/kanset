@@ -50,12 +50,27 @@ export const summaryBoardProjectOptions = (
 
 export const summaryBoardCardProjects = (
   projects: readonly SummaryBoardProjectDto[],
-): SummaryProjectOption[] =>
-  activeSummaryProjects(projects).map((project) => ({
-    id: project.id,
-    name: project.name,
-    color: project.color,
-  }));
+  workspaces?: readonly Pick<WorkspaceDto, "id" | "name" | "kind">[],
+): SummaryProjectOption[] => {
+  const active = activeSummaryProjects(projects);
+  const nameCounts = new Map<string, number>();
+  if (workspaces) {
+    for (const project of active) {
+      nameCounts.set(project.name, (nameCounts.get(project.name) ?? 0) + 1);
+    }
+  }
+  return active.map((project) => {
+    const duplicate = (nameCounts.get(project.name) ?? 0) > 1;
+    const workspace = duplicate
+      ? workspaces?.find((item) => item.id === project.permissions.workspaceId)
+      : undefined;
+    return {
+      id: project.id,
+      name: workspace ? `${project.name} — ${displayWorkspaceName(workspace)}` : project.name,
+      color: project.color,
+    };
+  });
+};
 
 export const summaryBoardFieldSettings = (
   settingsByProject: Readonly<Record<string, readonly ProjectFieldSettingDto[] | undefined>>,

@@ -42,8 +42,8 @@ import {
 } from "../lib/composer";
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
-import { buildCardFieldChips, splitCardFieldChips } from "../lib/fields";
-import { cardChipLimits } from "../lib/filters";
+import { buildCardFieldChips } from "../lib/fields";
+import { cardChipLimits, estimateFieldChipWidth, fitChipsByWidth } from "../lib/filters";
 import { formatDueDate, isDueDateOverdue } from "../lib/format";
 import { applyQuickMoveKey, buildQuickMoveTargets, type QuickMoveTarget } from "../lib/quick-move";
 import {
@@ -115,6 +115,9 @@ interface BoardViewProps {
   onReorderColumns?: (columnIds: string[]) => Promise<void>;
   onSetGroupCollapsed?: (group: BoardGroupDto, collapsed: boolean) => void;
   onHideGroup?: (group: BoardGroupDto) => void;
+  onShowAllColumns?: () => void;
+  hasActiveFilters?: boolean;
+  onResetFilters?: () => void;
   onCreateTask?: (group: BoardGroupDto, title: string, projectId?: string) => Promise<void>;
   onOpenFullCreate?: (
     group: BoardGroupDto,
@@ -193,6 +196,9 @@ export function BoardView({
   onReorderColumns,
   onSetGroupCollapsed,
   onHideGroup,
+  onShowAllColumns,
+  hasActiveFilters = false,
+  onResetFilters,
   onCreateTask,
   onOpenFullCreate,
   onComposerDirtyChange,
@@ -338,8 +344,28 @@ export function BoardView({
   const suppressClickRef = useRef(0);
   const mobile = useMobileLayout();
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [cardContentWidth, setCardContentWidth] = useState(278);
   const positionId =
     groups.length > 0 && positionKey && JSON.stringify([userId, positionKey, groupBy]);
+
+  useLayoutEffect(() => {
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) return;
+    const measure = () => {
+      const cardsEl = scrollEl.querySelector<HTMLElement>(".column-cards");
+      if (!cardsEl) return;
+      const width = Math.max(160, cardsEl.clientWidth - (mobile ? 18 : 22));
+      setCardContentWidth((current) => (Math.abs(current - width) > 2 ? width : current));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(scrollEl);
+    return () => observer.disconnect();
+  }, [mobile, groups.length]);
 
   useEffect(() => {
     if (manageColumnsEnabled) return;
@@ -832,8 +858,32 @@ export function BoardView({
   if (groups.length === 0) {
     return (
       <div className="board-empty state-card">
-        <p>Нет колонок для отображения. Включите скрытые колонки или смените группировку.</p>
-        {renderAddColumn()}
+        <p>
+          {onShowAllColumns
+            ? "Все колонки скрыты. Покажите колонки, чтобы увидеть задачи."
+            : "Нет колонок для отображения. Включите скрытые колонки или смените группировку."}
+        </p>
+        <div className="button-row">
+          {onShowAllColumns ? (
+            <button type="button" className="primary" onClick={onShowAllColumns}>
+              Показать все
+            </button>
+          ) : null}
+          {renderAddColumn()}
+        </div>
+      </div>
+    );
+  }
+
+  if (hasActiveFilters && onResetFilters && groups.every((group) => group.tasks.length === 0)) {
+    return (
+      <div className="board-empty state-card">
+        <p>По выбранным фильтрам задач не найдено.</p>
+        <div className="button-row">
+          <button type="button" className="primary" onClick={onResetFilters}>
+            Сбросить фильтры
+          </button>
+        </div>
       </div>
     );
   }
@@ -1454,12 +1504,17 @@ export function BoardView({
                       fieldValuesByTask[task.id],
                       { members },
                     );
-                    const chipLimits = cardChipLimits(
-                      Boolean(task.dueDate),
-                      task.assignees.length > 0,
-                      task.tags.length,
-                    );
-                    const cardFieldChips = splitCardFieldChips(fieldChips, chipLimits.fields);
+                    const chipLimits = cardChipLimits();
+                    const cardFieldChips = fitChipsByWidth(fieldChips, {
+                      maxWidth: cardContentWidth,
+                      maxRows: 2,
+                      maxCount: chipLimits.fields,
+                      gap: 4,
+                      overflowWidth: 40,
+                      measureItem: estimateFieldChipWidth,
+                    });
+                    const visibleTags = task.tags.slice(0, chipLimits.tags);
+                    const hiddenTags = task.tags.slice(chipLimits.tags);
                     const cardProject = cardProjectById.get(task.projectId);
                     const cardClass = [
                       "task-card",
@@ -1488,89 +1543,15 @@ export function BoardView({
                           setDropTargetKey(null);
                         }}
                       >
-                        <button
-                          type="button"
-                          className="card-title"
-                          title={task.title}
-                          onClick={() => onOpenTask(task.id)}
-                        >
-                          {task.title}
-                        </button>
-                        <div className="card-top">
-                          <span className="human-id">{task.humanId}</span>
-                          {cardProject ? (
-                            <span
-                              className="chip project-chip"
-                              title={`Проект: ${cardProject.name}`}
-                            >
-                              <span
-                                className="project-dot"
-                                style={{ background: cardProject.color ?? undefined }}
-                                aria-hidden="true"
-                              />
-                              <span>{cardProject.name}</span>
-                            </span>
-                          ) : null}
-                          {task.priority !== "none" ? (
-                            <span
-                              className={`chip priority-chip priority-${task.priority}`}
-                              title={priorityLabel}
-                              aria-label={priorityLabel}
-                              role="img"
-                            >
-                              <svg
-                                viewBox="0 0 24 24"
-                                width="12"
-                                height="12"
-                                aria-hidden="true"
-                                focusable="false"
-                              >
-                                <path d="M5 3h2v18H5V3Zm3 1h9l-2 4 2 4H8V4Z" fill="currentColor" />
-                              </svg>
-                            </span>
-                          ) : null}
-                          {task.completedAt ? (
-                            <span
-                              className="chip status-chip done"
-                              title="Выполнено"
-                              aria-label="Выполнено"
-                              role="img"
-                            >
-                              <svg
-                                viewBox="0 0 24 24"
-                                width="12"
-                                height="12"
-                                aria-hidden="true"
-                                focusable="false"
-                              >
-                                <path
-                                  d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2Z"
-                                  fill="currentColor"
-                                />
-                              </svg>
-                            </span>
-                          ) : null}
-                          {task.archivedAt ? (
-                            <span
-                              className="chip status-chip archived"
-                              title="В архиве"
-                              aria-label="В архиве"
-                              role="img"
-                            >
-                              <svg
-                                viewBox="0 0 24 24"
-                                width="12"
-                                height="12"
-                                aria-hidden="true"
-                                focusable="false"
-                              >
-                                <path
-                                  d="M4 4h16v4H4V4Zm1 6h14v10H5V10Zm4 2v2h6v-2H9Z"
-                                  fill="currentColor"
-                                />
-                              </svg>
-                            </span>
-                          ) : null}
+                        <div className="card-header">
+                          <button
+                            type="button"
+                            className="card-title"
+                            title={task.title}
+                            onClick={() => onOpenTask(task.id)}
+                          >
+                            {task.title}
+                          </button>
                           {canEdit && moveTargets.length > 0 ? (
                             <div className="quick-move">
                               <button
@@ -1671,6 +1652,82 @@ export function BoardView({
                             </div>
                           ) : null}
                         </div>
+                        <div className="card-top">
+                          <span className="human-id">{task.humanId}</span>
+                          {cardProject ? (
+                            <span
+                              className="chip project-chip"
+                              title={`Проект: ${cardProject.name}`}
+                            >
+                              <span
+                                className="project-dot"
+                                style={{ background: cardProject.color ?? undefined }}
+                                aria-hidden="true"
+                              />
+                              <span>{cardProject.name}</span>
+                            </span>
+                          ) : null}
+                          {task.priority !== "none" ? (
+                            <span
+                              className={`chip priority-chip priority-${task.priority}`}
+                              title={priorityLabel}
+                              aria-label={priorityLabel}
+                              role="img"
+                            >
+                              <svg
+                                viewBox="0 0 24 24"
+                                width="12"
+                                height="12"
+                                aria-hidden="true"
+                                focusable="false"
+                              >
+                                <path d="M5 3h2v18H5V3Zm3 1h9l-2 4 2 4H8V4Z" fill="currentColor" />
+                              </svg>
+                            </span>
+                          ) : null}
+                          {task.completedAt ? (
+                            <span
+                              className="chip status-chip done"
+                              title="Выполнено"
+                              aria-label="Выполнено"
+                              role="img"
+                            >
+                              <svg
+                                viewBox="0 0 24 24"
+                                width="12"
+                                height="12"
+                                aria-hidden="true"
+                                focusable="false"
+                              >
+                                <path
+                                  d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2Z"
+                                  fill="currentColor"
+                                />
+                              </svg>
+                            </span>
+                          ) : null}
+                          {task.archivedAt ? (
+                            <span
+                              className="chip status-chip archived"
+                              title="В архиве"
+                              aria-label="В архиве"
+                              role="img"
+                            >
+                              <svg
+                                viewBox="0 0 24 24"
+                                width="12"
+                                height="12"
+                                aria-hidden="true"
+                                focusable="false"
+                              >
+                                <path
+                                  d="M4 4h16v4H4V4Zm1 6h14v10H5V10Zm4 2v2h6v-2H9Z"
+                                  fill="currentColor"
+                                />
+                              </svg>
+                            </span>
+                          ) : null}
+                        </div>
                         {task.dueDate ||
                         task.assignees.length > 0 ||
                         task.tags.length > 0 ||
@@ -1703,7 +1760,7 @@ export function BoardView({
                                 {task.assignees.map(nameFor).join(", ")}
                               </span>
                             ) : null}
-                            {task.tags.slice(0, chipLimits.tags).map((tag) => (
+                            {visibleTags.map((tag) => (
                               <span
                                 key={tag.id}
                                 className="chip tag"
@@ -1712,21 +1769,23 @@ export function BoardView({
                                 {tag.name}
                               </span>
                             ))}
-                            <FieldChips chips={cardFieldChips.visible} />
-                            {cardFieldChips.hidden.length > 0 ? (
+                            {hiddenTags.length > 0 ? (
                               <span
-                                className="chip sticker-chip sticker-overflow-chip"
-                                title={`Ещё стикеры: ${cardFieldChips.hidden
-                                  .map((chip) =>
-                                    chip.hideFieldLabel
-                                      ? chip.text
-                                      : `${chip.fieldLabel}: ${chip.text}`,
-                                  )
+                                className="chip tag tag-overflow-chip"
+                                title={`Ещё теги: ${hiddenTags.map((tag) => tag.name).join(", ")}`}
+                                aria-label={`Ещё теги: ${hiddenTags
+                                  .map((tag) => tag.name)
                                   .join(", ")}`}
                               >
-                                +{cardFieldChips.hidden.length}
+                                +{hiddenTags.length}
                               </span>
                             ) : null}
+                            <FieldChips
+                              chips={cardFieldChips.visible}
+                              overflowChips={cardFieldChips.hidden}
+                              allChips={fieldChips}
+                              overflowLabel="Стикеры задачи"
+                            />
                           </div>
                         ) : null}
                       </article>

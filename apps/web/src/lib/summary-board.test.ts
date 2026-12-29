@@ -192,6 +192,26 @@ describe("summary board helpers", () => {
       { id: "p1", name: "Alpha", color: "#111111" },
       { id: "p2", name: "Beta", color: null },
     ]);
+    expect(
+      summaryBoardCardProjects(
+        [
+          project("p1", "Shared", true, []),
+          {
+            ...project("p3", "Shared", true, []),
+            permissions: { ...permissions("p3", true), workspaceId: "ws-2" },
+          },
+          project("p2", "Unique", true, []),
+        ],
+        [
+          { id: "ws-1", name: "First", kind: "team" },
+          { id: "ws-2", name: "Second", kind: "team" },
+        ],
+      ).map(({ id, name }) => ({ id, name })),
+    ).toEqual([
+      { id: "p1", name: "Shared — First" },
+      { id: "p3", name: "Shared — Second" },
+      { id: "p2", name: "Unique" },
+    ]);
     expect(summaryBoardProjectName(projects, "p2")).toBe("Beta");
     expect(summaryBoardProjectName(projects, "missing")).toBe("Недоступный проект");
   });
