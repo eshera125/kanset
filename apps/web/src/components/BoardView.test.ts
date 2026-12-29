@@ -79,6 +79,8 @@ const renderBoard = (
       Record<string, readonly Pick<ColumnDto, "id">[] | undefined>
     >;
     readonly cardProjects?: readonly BoardViewProjectOption[];
+    readonly cardCodeVisible?: boolean;
+    readonly cardProjectVisible?: boolean;
     readonly sortProjects?: readonly BoardViewProjectOption[];
     readonly columnPreferences?: ColumnPreferences;
     readonly onColumnPreferencesChange?: (preferences: ColumnPreferences) => void;
@@ -248,6 +250,77 @@ describe("BoardView hidden columns", () => {
     expect(html.indexOf('class="human-id"')).toBeLessThan(html.indexOf("Проект"));
   });
 
+  it("conditionally renders card code, project chip, and card-top container", () => {
+    const cardProjects: readonly BoardViewProjectOption[] = [
+      { id: task.projectId, name: "Проект", color: "#3b82f6" },
+    ];
+    const plainTask: TaskDto = {
+      ...task,
+      dueDate: "2026-12-30",
+      tags: [
+        {
+          id: "tag-0",
+          workspaceId: "ws-1",
+          name: "Важное",
+          color: null,
+          createdAt: task.createdAt,
+          updatedAt: task.updatedAt,
+        },
+      ],
+    };
+    const defaultHtml = renderBoard([makeGroup({ tasks: [plainTask] })], { cardProjects });
+    expect(defaultHtml).toContain('class="card-top"');
+    expect(defaultHtml).toContain(`<span class="human-id">${task.humanId}</span>`);
+    expect(defaultHtml).toContain("project-chip");
+
+    const codeOnlyHtml = renderBoard([makeGroup({ tasks: [plainTask] })], {
+      cardProjects,
+      cardProjectVisible: false,
+    });
+    expect(codeOnlyHtml).toContain('class="card-top"');
+    expect(codeOnlyHtml).toContain(`<span class="human-id">${task.humanId}</span>`);
+    expect(codeOnlyHtml).not.toContain("project-chip");
+
+    const projectOnlyHtml = renderBoard([makeGroup({ tasks: [plainTask] })], {
+      cardProjects,
+      cardCodeVisible: false,
+    });
+    expect(projectOnlyHtml).toContain('class="card-top"');
+    expect(projectOnlyHtml).not.toContain('class="human-id"');
+    expect(projectOnlyHtml).toContain("project-chip");
+
+    const hiddenPlainHtml = renderBoard([makeGroup({ tasks: [plainTask] })], {
+      cardProjects,
+      cardCodeVisible: false,
+      cardProjectVisible: false,
+    });
+    expect(hiddenPlainHtml).not.toContain('class="card-top"');
+    expect(hiddenPlainHtml).not.toContain('class="human-id"');
+    expect(hiddenPlainHtml).not.toContain("project-chip");
+    expect(hiddenPlainHtml).toContain(plainTask.title);
+    expect(hiddenPlainHtml).toContain('class="card-meta"');
+    expect(hiddenPlainHtml).toContain("Важное");
+    expect(hiddenPlainHtml).toContain("Срок:");
+
+    const metaTask: TaskDto = {
+      ...plainTask,
+      priority: "high",
+      completedAt: "2026-12-02T10:00:00.000Z",
+      archivedAt: "2026-12-03T10:00:00.000Z",
+    };
+    const hiddenWithMetaHtml = renderBoard([makeGroup({ tasks: [metaTask] })], {
+      cardProjects,
+      cardCodeVisible: false,
+      cardProjectVisible: false,
+    });
+    expect(hiddenWithMetaHtml).toContain('class="card-top"');
+    expect(hiddenWithMetaHtml).not.toContain('class="human-id"');
+    expect(hiddenWithMetaHtml).not.toContain("project-chip");
+    expect(hiddenWithMetaHtml).toContain("priority-chip priority-high");
+    expect(hiddenWithMetaHtml).toContain("status-chip done");
+    expect(hiddenWithMetaHtml).toContain("status-chip archived");
+  });
+
   it("renders empty states with Show all and Reset filters actions", () => {
     const hiddenHtml = renderToStaticMarkup(
       createElement(BoardView, {
@@ -408,6 +481,10 @@ describe("BoardView hidden columns", () => {
       onCompleteTask: async () => {},
     });
     expect(html).toContain('aria-label="Выполнить задачу P-10"');
+    expect(html.indexOf('aria-label="Выполнить задачу P-10"')).toBeLessThan(
+      html.indexOf('class="card-title"'),
+    );
+    expect(html.indexOf('class="card-title"')).toBeLessThan(html.indexOf("quick-move-trigger"));
     expect(html).not.toContain('aria-label="Выполнить задачу P-11"');
 
     const readerHtml = renderBoard([makeGroup({ tasks: [activeTask] }), doneGroup], {

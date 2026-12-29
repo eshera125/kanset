@@ -77,9 +77,13 @@ import {
 } from "./lib/pwa-runtime";
 import {
   applyAppearance,
+  CARD_CODE_STORAGE_KEY,
+  CARD_PROJECT_STORAGE_KEY,
+  readCardVisibility,
   readColumnColorsEnabled,
   readPanelAppearance,
   writeColumnColorsEnabled,
+  writeCardVisibility,
   writePanelAppearance,
   type PanelAppearance,
 } from "./lib/appearance";
@@ -251,6 +255,12 @@ export function App() {
   const [columnColorsEnabled, setColumnColorsEnabled] = useState<boolean>(() =>
     readColumnColorsEnabled(),
   );
+  const [cardCodeVisible, setCardCodeVisible] = useState(() =>
+    readCardVisibility(CARD_CODE_STORAGE_KEY),
+  );
+  const [cardProjectVisible, setCardProjectVisible] = useState(() =>
+    readCardVisibility(CARD_PROJECT_STORAGE_KEY),
+  );
   const [failedWallpaperUrl, setFailedWallpaperUrl] = useState<string | null>(null);
   const [userWallpaperChecksum, setUserWallpaperChecksum] = useState<string | null>(null);
   const resolvedTheme = resolveTheme(themePreference, systemDark);
@@ -339,8 +349,8 @@ export function App() {
   }, [resolvedTheme]);
 
   useEffect(() => {
-    applyAppearance({ panelAppearance, columnColorsEnabled });
-  }, [panelAppearance, columnColorsEnabled]);
+    applyAppearance({ panelAppearance, columnColorsEnabled, cardCodeVisible, cardProjectVisible });
+  }, [panelAppearance, columnColorsEnabled, cardCodeVisible, cardProjectVisible]);
 
   useEffect(() => subscribeSystemTheme((prefersDark) => setSystemDark(prefersDark)), []);
 
@@ -1714,6 +1724,8 @@ export function App() {
           refreshToken={refreshToken}
           onOpenTask={handleOpenTask}
           onCreateProject={handleCreateProject}
+          cardCodeVisible={cardCodeVisible}
+          cardProjectVisible={cardProjectVisible}
         />
       );
     }
@@ -1943,6 +1955,8 @@ export function App() {
         onColumnsChanged={handleColumnsChanged}
         onProjectUpdated={handleProjectUpdated}
         onRequestDeleteProject={setDeleteProjectTarget}
+        cardCodeVisible={cardCodeVisible}
+        cardProjectVisible={cardProjectVisible}
       />
     );
   };
@@ -2174,6 +2188,16 @@ export function App() {
           onPanelAppearanceChange={handlePanelAppearanceChange}
           columnColorsEnabled={columnColorsEnabled}
           onColumnColorsChange={handleColumnColorsChange}
+          cardCodeVisible={cardCodeVisible}
+          cardProjectVisible={cardProjectVisible}
+          onCardCodeChange={(visible) => {
+            setCardCodeVisible(visible);
+            writeCardVisibility(CARD_CODE_STORAGE_KEY, visible);
+          }}
+          onCardProjectChange={(visible) => {
+            setCardProjectVisible(visible);
+            writeCardVisibility(CARD_PROJECT_STORAGE_KEY, visible);
+          }}
           userWallpaperChecksum={userWallpaperChecksum}
           installAffordance={pwa.installAffordance}
           onInstall={handleInstallApp}

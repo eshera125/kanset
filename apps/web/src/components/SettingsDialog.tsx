@@ -60,6 +60,10 @@ interface SettingsDialogProps {
   onPanelAppearanceChange?: (mode: PanelAppearance) => void;
   columnColorsEnabled?: boolean;
   onColumnColorsChange?: (enabled: boolean) => void;
+  cardCodeVisible?: boolean;
+  cardProjectVisible?: boolean;
+  onCardCodeChange?: (visible: boolean) => void;
+  onCardProjectChange?: (visible: boolean) => void;
   userWallpaperChecksum?: string | null;
   installAffordance: InstallAffordance;
   onInstall: () => void;
@@ -85,6 +89,10 @@ export function SettingsDialog({
   onPanelAppearanceChange,
   columnColorsEnabled = true,
   onColumnColorsChange,
+  cardCodeVisible = true,
+  cardProjectVisible = true,
+  onCardCodeChange,
+  onCardProjectChange,
   userWallpaperChecksum = null,
   installAffordance,
   onInstall,
@@ -441,6 +449,28 @@ export function SettingsDialog({
                   <p className="muted small">
                     Если выключено, цветовые метки колонок скрываются на всех досках и в Сводной.
                   </p>
+                </section>
+
+                <section className="settings-section-block">
+                  <h3>Карточки задач</h3>
+                  <label className="checkbox">
+                    <input
+                      type="checkbox"
+                      checked={cardCodeVisible}
+                      disabled={!onCardCodeChange}
+                      onChange={(event) => onCardCodeChange?.(event.target.checked)}
+                    />
+                    <span>Показывать код задачи</span>
+                  </label>
+                  <label className="checkbox">
+                    <input
+                      type="checkbox"
+                      checked={cardProjectVisible}
+                      disabled={!onCardProjectChange}
+                      onChange={(event) => onCardProjectChange?.(event.target.checked)}
+                    />
+                    <span>Показывать проект</span>
+                  </label>
                 </section>
 
                 <section className="settings-section-block">

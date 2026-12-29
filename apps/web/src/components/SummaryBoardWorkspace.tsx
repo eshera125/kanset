@@ -84,6 +84,8 @@ interface SummaryBoardWorkspaceProps {
   readonly filtersOpen?: boolean;
   readonly onFiltersOpenChange?: (open: boolean) => void;
   readonly onActiveFilterCountChange?: (count: number) => void;
+  readonly cardCodeVisible?: boolean;
+  readonly cardProjectVisible?: boolean;
 }
 
 const DEFAULT_SORT: ViewSortDto = { field: "position", direction: "asc" };
@@ -303,6 +305,8 @@ export function SummaryBoardWorkspace({
   filtersOpen,
   onFiltersOpenChange,
   onActiveFilterCountChange,
+  cardCodeVisible = true,
+  cardProjectVisible = true,
 }: SummaryBoardWorkspaceProps) {
   const { selection, catalog, activeProjectIdsByWorkspace, localRefresh, setLocalRefresh } = scope;
   const [rawBoard, setBoard] = useState<WorkspaceSummaryBoardDto | null>(null);
@@ -1372,6 +1376,8 @@ export function SummaryBoardWorkspace({
               canCreateTasks={canCreateTasks}
               projectOptions={projectOptions}
               cardProjects={cardProjects}
+              cardCodeVisible={cardCodeVisible}
+              cardProjectVisible={cardProjectVisible}
               sortProjects={cardProjects}
               columnPreferences={columnPreferences}
               onColumnPreferencesChange={updateColumnPreferences}

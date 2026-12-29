@@ -77,7 +77,7 @@ export function PlacesMap({
             <div className="places-map-zoom" role="group" aria-label="Масштаб карты">
               <button
                 type="button"
-                className="ghost small"
+                className="icon-button"
                 aria-label="Уменьшить масштаб"
                 disabled={disabled || zoom <= MIN_MAP_ZOOM}
                 onClick={() => setZoom((value) => clampMapZoom(value - 1))}
@@ -89,7 +89,7 @@ export function PlacesMap({
               </span>
               <button
                 type="button"
-                className="ghost small"
+                className="icon-button"
                 aria-label="Увеличить масштаб"
                 disabled={disabled || zoom >= MAX_MAP_ZOOM}
                 onClick={() => setZoom((value) => clampMapZoom(value + 1))}

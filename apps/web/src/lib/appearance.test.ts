@@ -3,13 +3,17 @@ import {
   applyAppearance,
   applyColumnColorsEnabled,
   applyPanelAppearance,
+  CARD_CODE_STORAGE_KEY,
+  CARD_PROJECT_STORAGE_KEY,
   COLUMN_COLORS_STORAGE_KEY,
   DEFAULT_PANEL_APPEARANCE,
   isPanelAppearance,
   PANEL_APPEARANCE_STORAGE_KEY,
   PANEL_APPEARANCES,
+  readCardVisibility,
   readColumnColorsEnabled,
   readPanelAppearance,
+  writeCardVisibility,
   writeColumnColorsEnabled,
   writePanelAppearance,
   type AppearanceDocument,
@@ -108,6 +112,27 @@ describe("appearance helpers", () => {
     expect(() => writeColumnColorsEnabled(false, broken)).not.toThrow();
   });
 
+  it("persists card visibility with a visible fallback", () => {
+    const { storage } = makeStorage();
+    for (const key of [CARD_CODE_STORAGE_KEY, CARD_PROJECT_STORAGE_KEY]) {
+      expect(readCardVisibility(key, storage)).toBe(true);
+      writeCardVisibility(key, false, storage);
+      expect(readCardVisibility(key, storage)).toBe(false);
+      writeCardVisibility(key, true, storage);
+      expect(readCardVisibility(key, storage)).toBe(true);
+    }
+    const broken: AppearanceStorage = {
+      getItem: () => {
+        throw new Error("denied");
+      },
+      setItem: () => {
+        throw new Error("denied");
+      },
+    };
+    expect(readCardVisibility(CARD_CODE_STORAGE_KEY, broken)).toBe(true);
+    expect(() => writeCardVisibility(CARD_CODE_STORAGE_KEY, false, broken)).not.toThrow();
+  });
+
   it("applies dataset attributes to documentElement", () => {
     const doc = makeDocument();
     applyPanelAppearance("solid", doc);
@@ -115,11 +140,29 @@ describe("appearance helpers", () => {
     applyColumnColorsEnabled(false, doc);
     expect(doc.documentElement.dataset.columnColors).toBe("off");
 
-    applyAppearance({ panelAppearance: "transparent", columnColorsEnabled: true }, doc);
+    applyAppearance(
+      {
+        panelAppearance: "transparent",
+        columnColorsEnabled: true,
+        cardCodeVisible: false,
+        cardProjectVisible: false,
+      },
+      doc,
+    );
     expect(doc.documentElement.dataset.panelAppearance).toBe("transparent");
     expect(doc.documentElement.dataset.columnColors).toBe("on");
+    expect(doc.documentElement.dataset.cardCode).toBe("off");
+    expect(doc.documentElement.dataset.cardProject).toBe("off");
     expect(() =>
-      applyAppearance({ panelAppearance: "solid", columnColorsEnabled: false }, null),
+      applyAppearance(
+        {
+          panelAppearance: "solid",
+          columnColorsEnabled: false,
+          cardCodeVisible: true,
+          cardProjectVisible: true,
+        },
+        null,
+      ),
     ).not.toThrow();
   });
 });

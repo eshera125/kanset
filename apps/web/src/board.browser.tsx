@@ -2,6 +2,7 @@ import {
   makeProjectPermissionFlags,
   type BoardDto,
   type ColumnDto,
+  type MapsConfigDto,
   type ProjectDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
@@ -17,6 +18,7 @@ import { ColumnsManagerMenu } from "./components/ColumnsManagerMenu";
 import { makeGroup, task } from "./components/board-fixtures";
 import { PopoverMenu } from "./components/PopoverMenu";
 import { NewTaskModal } from "./components/NewTaskModal";
+import { PlacesMap } from "./components/PlacesMap";
 import {
   SummaryBoardWorkspace,
   SummarySettings,
@@ -25,6 +27,7 @@ import {
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { TaskPanel } from "./components/TaskPanel";
 import type { ColumnPreferences } from "./lib/column-preferences";
+import { DEFAULT_MAP_ZOOM } from "./lib/places";
 import { summaryBoardProjectOptions } from "./lib/summary-board";
 import { SyncClient } from "./sync/client";
 import "./styles.css";
@@ -633,6 +636,56 @@ async function run() {
     colorToggle.click();
     await settle();
     assert(document.documentElement.dataset.columnColors === "off", "column colors not disabled");
+    const cardToggles = Array.from(document.querySelectorAll<HTMLLabelElement>(".checkbox"));
+    const projectToggle = cardToggles
+      .find((item) => item.textContent?.includes("Показывать проект"))
+      ?.querySelector("input");
+    assert(Boolean(projectToggle?.checked), "card project default");
+    projectToggle!.click();
+    await settle();
+    assert(document.documentElement.dataset.cardProject === "off", "card project not disabled");
+    assert(document.documentElement.dataset.cardCode === "on", "card code changed");
+    assert(
+      Boolean(document.querySelector(".summary-board-workspace .human-id")),
+      "summary code hidden with project disabled",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .project-chip"),
+      "summary project rendered with project disabled",
+    );
+    assert(
+      Boolean(document.querySelector(".summary-board-workspace .card-top")),
+      "summary card-top missing with code enabled",
+    );
+    projectToggle!.click();
+    await settle();
+    for (const label of ["Показывать код задачи", "Показывать проект"]) {
+      const toggle = cardToggles
+        .find((item) => item.textContent?.includes(label))
+        ?.querySelector("input");
+      assert(Boolean(toggle?.checked), `${label} default`);
+      toggle!.click();
+      await settle();
+      if (label === "Показывать код задачи") {
+        assert(document.documentElement.dataset.cardCode === "off", "card code not disabled");
+        assert(document.documentElement.dataset.cardProject === "on", "card project changed");
+        assert(
+          !document.querySelector(".summary-board-workspace .human-id"),
+          "summary code rendered with code disabled",
+        );
+        assert(
+          Boolean(document.querySelector(".summary-board-workspace .project-chip")),
+          "summary project hidden with code disabled",
+        );
+        assert(
+          Boolean(document.querySelector(".summary-board-workspace .card-top")),
+          "summary card-top missing with project enabled",
+        );
+      }
+    }
+    await settle();
+    assert(document.documentElement.dataset.cardCode === "off", "card code not disabled");
+    assert(document.documentElement.dataset.cardProject === "off", "card project not disabled");
     const oldPreset = Array.from(
       document.querySelectorAll<HTMLButtonElement>(".wallpaper-swatch"),
     ).find((button) => button.textContent?.includes("Закат"));
@@ -696,11 +749,46 @@ async function run() {
     await settle();
     const summaryWallpaper = find(".app-shell").style.backgroundImage;
     assert(Boolean(summaryWallpaper), "summary wallpaper missing");
+    assert(!document.querySelector(".summary-board-workspace .human-id"), "summary code rendered");
+    assert(
+      !document.querySelector(".summary-board-workspace .project-chip"),
+      "summary project rendered",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .card-top"),
+      "empty summary card-top rendered",
+    );
+    assert(
+      Boolean(document.querySelector(".summary-board-workspace .card-title")),
+      "summary card title missing",
+    );
+    assert(
+      Boolean(document.querySelector(".summary-board-workspace .card-meta")),
+      "summary card metadata missing",
+    );
     find(projectTab).click();
-    for (let i = 0; i < 60 && !document.querySelector("#workspace-tabpanel .task-card"); i++) {
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector("#workspace-tabpanel .task-card .card-meta");
+      i++
+    ) {
       await frame();
     }
     assert(Boolean(document.querySelector("#workspace-tabpanel .task-card")), "board did not open");
+    assert(!document.querySelector("#workspace-tabpanel .human-id"), "board code rendered");
+    assert(!document.querySelector("#workspace-tabpanel .project-chip"), "board project rendered");
+    assert(
+      !document.querySelector("#workspace-tabpanel .card-top"),
+      "empty board card-top rendered",
+    );
+    assert(
+      Boolean(document.querySelector("#workspace-tabpanel .card-title")),
+      "board card title missing",
+    );
+    assert(
+      Boolean(document.querySelector("#workspace-tabpanel .card-meta")),
+      "board card metadata missing",
+    );
     assert(
       find(".app-shell").style.backgroundImage === summaryWallpaper,
       "board wallpaper differs",
@@ -708,7 +796,13 @@ async function run() {
     root.render(null);
     await settle();
     root.render(<App />);
-    for (let i = 0; i < 60 && !document.querySelector(".app-shell.has-wallpaper"); i++) {
+    for (
+      let i = 0;
+      i < 60 &&
+      (!document.querySelector(".app-shell.has-wallpaper") ||
+        !document.querySelector(".summary-board-workspace .task-card"));
+      i++
+    ) {
       await frame();
     }
     await settle();
@@ -720,6 +814,23 @@ async function run() {
     assert(
       document.documentElement.dataset.columnColors === "off",
       "column colors lost after remount",
+    );
+    assert(document.documentElement.dataset.cardCode === "off", "card code lost after remount");
+    assert(
+      document.documentElement.dataset.cardProject === "off",
+      "card project lost after remount",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .human-id"),
+      "summary code rendered after remount",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .project-chip"),
+      "summary project rendered after remount",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .card-top"),
+      "empty summary card-top rendered after remount",
     );
     assert(
       find(".app-shell").style.backgroundImage === summaryWallpaper,
@@ -918,7 +1029,13 @@ async function run() {
     await settle();
     root.render(null);
     await settle();
-    for (const key of ["kanset.theme", "kanset.panelAppearance", "kanset.columnColors"]) {
+    for (const key of [
+      "kanset.theme",
+      "kanset.panelAppearance",
+      "kanset.columnColors",
+      "kanset.cardCode",
+      "kanset.cardProject",
+    ]) {
       localStorage.removeItem(key);
     }
     userBackground = null;
@@ -929,13 +1046,26 @@ async function run() {
         await frame();
       }
       await settle();
+      assert(document.documentElement.dataset.cardCode === "on", "card code default lost");
+      assert(document.documentElement.dataset.cardProject === "on", "card project default lost");
       if (isSummary) {
         const sidebar = assertSidebarOrder();
+        const assertCreateButtons = () => {
+          for (const label of ["Создать командное пространство", "Создать проект"]) {
+            const button = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
+            assert(Boolean(button), `${label} missing`);
+            const rect = button!.getBoundingClientRect();
+            const icon = button!.querySelector("svg")?.getBoundingClientRect();
+            assert(rect.width >= 44 && rect.height >= 44, `${label} hit area too small`);
+            assert(icon?.width === 16 && icon.height === 16, `${label} icon size wrong`);
+          }
+        };
         if (mobile) {
           find('[aria-label="Открыть боковую панель"]').click();
           await settle();
           assert(sidebar.classList.contains("open"), "mobile sidebar drawer did not open");
           assert(getComputedStyle(sidebar).visibility === "visible", "mobile sidebar hidden");
+          assertCreateButtons();
           for (const label of SIDEBAR_TOOL_LABELS) {
             const item = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
             assert(
@@ -951,6 +1081,7 @@ async function run() {
           await settle();
           assert(!sidebar.classList.contains("open"), "mobile sidebar drawer did not close");
         } else {
+          assertCreateButtons();
           const summarySettings = sidebar.querySelector<HTMLElement>(
             '[aria-label="Настройки сводной"]',
           );
@@ -963,9 +1094,21 @@ async function run() {
             ),
             "expanded project menu hidden",
           );
+          for (const selector of [".sidebar-search-trigger", ".sidebar-item.active"]) {
+            const item = sidebar.querySelector<HTMLElement>(selector);
+            assert(Boolean(item), `sidebar icon missing: ${selector}`);
+            item!.style.transition = "none";
+          }
           find(".sidebar-collapse").click();
           await settle();
           assert(sidebar.classList.contains("collapsed"), "sidebar did not collapse");
+          for (const selector of [".sidebar-search-trigger", ".sidebar-item.active"]) {
+            const item = sidebar.querySelector<HTMLElement>(selector);
+            assert(Boolean(item), `collapsed sidebar icon missing: ${selector}`);
+            const style = getComputedStyle(item!);
+            assert(style.backgroundColor === "rgba(0, 0, 0, 0)", `${selector} has background`);
+            assert(style.borderTopColor === "rgba(0, 0, 0, 0)", `${selector} has border`);
+          }
           const visibleMore = Array.from(
             sidebar.querySelectorAll<HTMLElement>(".sidebar-more-btn, .sidebar-more-menu"),
           ).filter((element) => element.offsetWidth > 0 || element.offsetHeight > 0);
@@ -1099,6 +1242,27 @@ async function run() {
             await goBack();
             assert(!document.querySelector(".bottom-sheet"), "summary actions Back");
           });
+          const filterTrigger = find(".mobile-topbar .filter-trigger-btn");
+          filterTrigger.click();
+          await settle();
+          setInput(find('.filter-dialog input[type="search"]'), "filter regression");
+          await settle();
+          find(".filter-dialog .filter-actions .primary").click();
+          await settle();
+          assert(filterTrigger.classList.contains("has-active"), "summary filter not active");
+          filterTrigger.blur();
+          filterTrigger.style.transition = "none";
+          assert(!filterTrigger.matches(":hover"), "filter trigger unexpectedly hovered");
+          assert(
+            getComputedStyle(filterTrigger).backgroundColor === "rgba(0, 0, 0, 0)",
+            "active mobile filter has background",
+          );
+          filterTrigger.click();
+          await settle();
+          setInput(find('.filter-dialog input[type="search"]'), "");
+          await settle();
+          find(".filter-dialog .filter-actions .primary").click();
+          await settle();
         }
       }
       if (!isSummary && mobile) {
@@ -2984,6 +3148,127 @@ async function run() {
   assert(!document.querySelector(".column-composer"), "composer did not close after create");
   root.render(null);
   await settle();
+
+  const completionCalls: string[] = [];
+  let completionOpened = 0;
+  const CompletionFixture = () => {
+    const [tasks, setTasks] = useState([{ ...task, id: "complete-task", humanId: "P-20" }]);
+    return (
+      <BoardView
+        groups={[
+          makeGroup({ tasks }),
+          makeGroup({ id: "done", key: "done", title: "Выполнено", isDone: true, tasks: [] }),
+        ]}
+        groupBy="status"
+        members={[]}
+        permissionsByProject={{ [task.projectId]: permissions }}
+        columnsByProject={{ [task.projectId]: [{ id: "col-1" }, { id: "done" }] }}
+        userId="u"
+        movingTaskId={null}
+        onOpenTask={() => {
+          completionOpened += 1;
+        }}
+        onMove={() => {}}
+        onCompleteTask={async (clicked, _source, target) => {
+          completionCalls.push(target.key);
+          if (completionCalls.length === 1) {
+            return "Не удалось выполнить задачу: Offline";
+          }
+          setTasks((current) => current.filter((item) => item.id !== clicked.id));
+        }}
+      />
+    );
+  };
+  root.render(<CompletionFixture />);
+  await settle();
+  const completeRect = find('[aria-label="Выполнить задачу P-20"]').getBoundingClientRect();
+  if (mobile || window.matchMedia("(pointer: coarse)").matches) {
+    assert(completeRect.width >= 44 && completeRect.height >= 44, "completion hit area too small");
+  }
+  const titleRect = find(".task-card .card-title").getBoundingClientRect();
+  const moveRect = find(".task-card .quick-move-trigger").getBoundingClientRect();
+  assert(completeRect.right <= titleRect.left, "completion is not left of title");
+  assert(titleRect.right <= moveRect.left, "move is not right of title");
+  find('[aria-label="Выполнить задачу P-20"]').click();
+  await settle();
+  assert(completionCalls.length === 1 && completionCalls[0] === "done", "completion target wrong");
+  assert(
+    find(".banner.error").textContent?.includes("Не удалось выполнить задачу") === true,
+    "completion error missing",
+  );
+  assert(completionOpened === 0, "complete opened card");
+  assert(Boolean(document.querySelector('[aria-label="Выполнить задачу P-20"]')), "task lost");
+  find('[aria-label="Выполнить задачу P-20"]').click();
+  await settle();
+  assert(completionCalls.length === 2, "completion retry failed");
+  assert(!document.querySelector('[aria-label="Выполнить задачу P-20"]'), "completed button kept");
+  assert(!document.querySelector(".task-card"), "completed card not removed");
+  root.render(null);
+  await settle();
+
+  const mapsConfig: MapsConfigDto = {
+    enabled: true,
+    geocoderEnabled: false,
+    tilesUrl: "https://tiles.example.test/{z}/{x}/{y}.png",
+  };
+  try {
+    root.render(<PlacesMap config={mapsConfig} lat={55.7558} lon={37.6173} />);
+    await settle();
+    assert(
+      !document.querySelector(".places-map-placeholder"),
+      "places map rendered placeholder instead of controls",
+    );
+    const zoomOut = find('.places-map-zoom [aria-label="Уменьшить масштаб"]') as HTMLButtonElement;
+    const zoomIn = find('.places-map-zoom [aria-label="Увеличить масштаб"]') as HTMLButtonElement;
+    const zoomValue = find(".places-map-zoom span");
+    for (const [button, label] of [
+      [zoomOut, "zoom out"],
+      [zoomIn, "zoom in"],
+    ] as const) {
+      assert(button.classList.contains("icon-button"), `${label} missing icon-button class`);
+      assert(!button.classList.contains("ghost"), `${label} kept ghost class`);
+      const neutralStyle = getComputedStyle(button);
+      assert(neutralStyle.backgroundColor === "rgba(0, 0, 0, 0)", `${label} has background`);
+      assert(neutralStyle.borderTopColor === "rgba(0, 0, 0, 0)", `${label} has top border`);
+      assert(neutralStyle.borderRightColor === "rgba(0, 0, 0, 0)", `${label} has right border`);
+      assert(neutralStyle.borderBottomColor === "rgba(0, 0, 0, 0)", `${label} has bottom border`);
+      assert(neutralStyle.borderLeftColor === "rgba(0, 0, 0, 0)", `${label} has left border`);
+    }
+    for (const [button, label] of [
+      [zoomOut, "zoom out"],
+      [zoomIn, "zoom in"],
+    ] as const) {
+      button.focus();
+      await settle();
+      for (
+        let i = 0;
+        i < 30 &&
+        (getComputedStyle(button).backgroundColor === "rgba(0, 0, 0, 0)" ||
+          getComputedStyle(button).borderTopColor === "rgba(0, 0, 0, 0)");
+        i++
+      ) {
+        await frame();
+      }
+      assert(document.activeElement === button, `${label} did not receive focus`);
+      assert(button.matches(":focus-visible"), `${label} did not match :focus-visible`);
+      const focusedStyle = getComputedStyle(button);
+      assert(focusedStyle.boxShadow !== "none", `${label} missing focus ring`);
+      assert(focusedStyle.backgroundColor !== "rgba(0, 0, 0, 0)", `${label} missing focus bg`);
+      assert(focusedStyle.borderTopColor !== "rgba(0, 0, 0, 0)", `${label} missing focus border`);
+      button.blur();
+    }
+    assert(zoomValue.textContent?.trim() === `z${DEFAULT_MAP_ZOOM}`, "initial map zoom wrong");
+    zoomIn.click();
+    await settle();
+    assert(zoomValue.textContent?.trim() === `z${DEFAULT_MAP_ZOOM + 1}`, "map zoom did not grow");
+    zoomOut.click();
+    await settle();
+    assert(zoomValue.textContent?.trim() === `z${DEFAULT_MAP_ZOOM}`, "map zoom did not shrink");
+  } finally {
+    root.render(null);
+    await settle();
+  }
+
   if (!mobile) {
     root.unmount();
     return;
@@ -3141,55 +3426,6 @@ async function run() {
   assert(triggers[1]!.getAttribute("aria-expanded") === "true", "missing source");
   await goBack();
   assert(document.activeElement === triggers[1], "quick move focus not restored");
-
-  const completionCalls: string[] = [];
-  let completionOpened = 0;
-  const CompletionFixture = () => {
-    const [tasks, setTasks] = useState([{ ...task, id: "complete-task", humanId: "P-20" }]);
-    return (
-      <BoardView
-        groups={[
-          makeGroup({ tasks }),
-          makeGroup({ id: "done", key: "done", title: "Выполнено", isDone: true, tasks: [] }),
-        ]}
-        groupBy="status"
-        members={[]}
-        permissionsByProject={{ [task.projectId]: permissions }}
-        columnsByProject={{ [task.projectId]: [{ id: "col-1" }, { id: "done" }] }}
-        userId="u"
-        movingTaskId={null}
-        onOpenTask={() => {
-          completionOpened += 1;
-        }}
-        onMove={() => {}}
-        onCompleteTask={async (clicked, _source, target) => {
-          completionCalls.push(target.key);
-          if (completionCalls.length === 1) {
-            return "Не удалось выполнить задачу: Offline";
-          }
-          setTasks((current) => current.filter((item) => item.id !== clicked.id));
-        }}
-      />
-    );
-  };
-  root.render(<CompletionFixture />);
-  await settle();
-  find('[aria-label="Выполнить задачу P-20"]').click();
-  await settle();
-  assert(completionCalls.length === 1 && completionCalls[0] === "done", "completion target wrong");
-  assert(
-    find(".banner.error").textContent?.includes("Не удалось выполнить задачу") === true,
-    "completion error missing",
-  );
-  assert(completionOpened === 0, "complete opened card");
-  assert(Boolean(document.querySelector('[aria-label="Выполнить задачу P-20"]')), "task lost");
-  find('[aria-label="Выполнить задачу P-20"]').click();
-  await settle();
-  assert(completionCalls.length === 2, "completion retry failed");
-  assert(!document.querySelector('[aria-label="Выполнить задачу P-20"]'), "completed button kept");
-  assert(!document.querySelector(".task-card"), "completed card not removed");
-  root.render(null);
-  await settle();
 
   const sortFixtureProjects = [
     { id: "p-1", name: "Первый" },

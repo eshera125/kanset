@@ -62,6 +62,48 @@ describe("board layout css regressions", () => {
     expect(styles).toMatch(
       /@media \(max-width: 900px\)[\s\S]*\.card-complete\s*\{[^}]*width:\s*44px;/,
     );
+    expect(styles).toMatch(
+      /@media \(pointer: coarse\)\s*\{\s*\.card-complete\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px;[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/s,
+    );
+  });
+
+  it("does not hide card metadata via css display none", () => {
+    expect(styles).not.toContain(':root[data-card-code="off"]');
+    expect(styles).not.toContain(':root[data-card-project="off"]');
+    expect(styles).not.toContain(".card-top:not(:has(");
+  });
+
+  it("keeps icon buttons transparent until interaction", () => {
+    expect(styles).toMatch(
+      /\.icon-button\s*\{[^}]*border: 1px solid transparent;[^}]*background: transparent;/s,
+    );
+    expect(styles).toContain(".icon-button:focus-visible");
+    expect(styles).toMatch(/\.card-complete\s*\{[^}]*border: 1px solid transparent;/s);
+    expect(styles).toMatch(
+      /\.tab-icon-btn:hover,\s*\.tab-icon-btn:focus-visible,\s*\.tab-icon-btn:active\s*\{[^}]*background:\s*rgba\(148, 163, 184, 0\.14\);[^}]*color:\s*var\(--text\);/s,
+    );
+    expect(styles).toMatch(
+      /\.column-drag-handle\s*\{[^}]*border:\s*1px solid transparent;[^}]*background:\s*transparent;[^}]*transition:\s*background 120ms ease,/s,
+    );
+    expect(styles).toMatch(
+      /\.column-drag-handle:active:not\(:disabled\)\s*\{[^}]*cursor:\s*grabbing;[^}]*border-color:\s*var\(--border\);[^}]*background:\s*rgba\(148, 163, 184, 0\.22\);/s,
+    );
+  });
+
+  it("highlights theme selection by color and profile interaction smoothly", () => {
+    expect(styles).toMatch(
+      /\.theme-option\s*\{[^}]*background:\s*transparent;[^}]*transition:\s*background 120ms ease,\s*color 120ms ease;/s,
+    );
+    expect(styles).toMatch(/\.theme-option\.active\s*\{\s*color:\s*var\(--accent\);\s*\}/);
+    expect(styles).toMatch(
+      /\.theme-option:hover,\s*\.theme-option:focus-visible,\s*\.theme-option:active\s*\{[^}]*background:/s,
+    );
+    expect(styles).toMatch(
+      /\.sidebar-profile-trigger\s*\{[^}]*transition:\s*background 120ms ease;/s,
+    );
+    expect(styles).toMatch(
+      /\.sidebar-profile-trigger:hover,\s*\.sidebar-profile-trigger:active\s*\{[^}]*background:/s,
+    );
   });
 });
 
@@ -77,9 +119,6 @@ describe("dark theme, mobile typography, and motion regressions", () => {
     expect(styles).toMatch(/\.primary\s*\{[^}]*linear-gradient\(135deg,\s*#2563eb,\s*#1d4ed8\);/s);
     expect(styles).toMatch(
       /:root:not\(\[data-theme="light"\]\)\s+\.notification-badge\s*\{[^}]*background:\s*#dc2626;/s,
-    );
-    expect(styles).toContain(
-      ':root:not([data-theme="light"]) .app-shell.has-wallpaper .board-add-column-trigger',
     );
     expect(styles).toContain(
       ':root:not([data-theme="light"]) .app-shell.has-wallpaper .summary-compact-header',

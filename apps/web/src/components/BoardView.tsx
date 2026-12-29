@@ -111,6 +111,8 @@ interface BoardViewProps {
   canCreateTasks?: boolean;
   projectOptions?: readonly BoardViewProjectOption[];
   cardProjects?: readonly BoardViewProjectOption[];
+  cardCodeVisible?: boolean;
+  cardProjectVisible?: boolean;
   sortProjects?: readonly BoardViewProjectOption[];
   columnPreferences?: ColumnPreferences;
   onColumnPreferencesChange?: (preferences: ColumnPreferences) => void;
@@ -205,6 +207,8 @@ export function BoardView({
   canCreateTasks = false,
   projectOptions,
   cardProjects,
+  cardCodeVisible = true,
+  cardProjectVisible = true,
   sortProjects,
   columnPreferences,
   onColumnPreferencesChange,
@@ -1034,7 +1038,7 @@ export function BoardView({
         ) : (
           <button
             type="button"
-            className="ghost board-add-column-trigger"
+            className="icon-button board-add-column-trigger"
             aria-label="Добавить колонку"
             title="Добавить колонку"
             data-tooltip="Добавить колонку"
@@ -1733,6 +1737,13 @@ export function BoardView({
                     const visibleTags = task.tags.slice(0, chipLimits.tags);
                     const hiddenTags = task.tags.slice(chipLimits.tags);
                     const cardProject = cardProjectById.get(task.projectId);
+                    const visibleCardProject = cardProjectVisible ? cardProject : undefined;
+                    const hasCardTop =
+                      cardCodeVisible ||
+                      Boolean(visibleCardProject) ||
+                      task.priority !== "none" ||
+                      Boolean(task.completedAt) ||
+                      Boolean(task.archivedAt);
                     const cardClass = [
                       "task-card",
                       movingTaskId === task.id ? "moving" : "",
@@ -1761,14 +1772,6 @@ export function BoardView({
                         }}
                       >
                         <div className="card-header">
-                          <button
-                            type="button"
-                            className="card-title"
-                            title={task.title}
-                            onClick={() => onOpenTask(task.id)}
-                          >
-                            {task.title}
-                          </button>
                           {canComplete && completeTarget && completeHandler ? (
                             <button
                               type="button"
@@ -1812,6 +1815,14 @@ export function BoardView({
                               <NavIcon name="check" size={14} />
                             </button>
                           ) : null}
+                          <button
+                            type="button"
+                            className="card-title"
+                            title={task.title}
+                            onClick={() => onOpenTask(task.id)}
+                          >
+                            {task.title}
+                          </button>
                           {canEdit && moveTargets.length > 0 ? (
                             <div className="quick-move">
                               <button
@@ -1901,52 +1912,56 @@ export function BoardView({
                             </div>
                           ) : null}
                         </div>
-                        <div className="card-top">
-                          <span className="human-id">{task.humanId}</span>
-                          {cardProject ? (
-                            <span
-                              className="chip project-chip"
-                              title={`Проект: ${cardProject.name}`}
-                            >
+                        {hasCardTop ? (
+                          <div className="card-top">
+                            {cardCodeVisible ? (
+                              <span className="human-id">{task.humanId}</span>
+                            ) : null}
+                            {visibleCardProject ? (
                               <span
-                                className="project-dot"
-                                style={{ background: cardProject.color ?? undefined }}
-                                aria-hidden="true"
-                              />
-                              <span>{cardProject.name}</span>
-                            </span>
-                          ) : null}
-                          {task.priority !== "none" ? (
-                            <span
-                              className={`chip priority-chip priority-${task.priority}`}
-                              title={priorityLabel}
-                              aria-label={priorityLabel}
-                              role="img"
-                            >
-                              <NavIcon name="priority" size={16} />
-                            </span>
-                          ) : null}
-                          {task.completedAt ? (
-                            <span
-                              className="chip status-chip done"
-                              title="Выполнено"
-                              aria-label="Выполнено"
-                              role="img"
-                            >
-                              <NavIcon name="check" size={16} />
-                            </span>
-                          ) : null}
-                          {task.archivedAt ? (
-                            <span
-                              className="chip status-chip archived"
-                              title="В архиве"
-                              aria-label="В архиве"
-                              role="img"
-                            >
-                              <NavIcon name="archive" size={16} />
-                            </span>
-                          ) : null}
-                        </div>
+                                className="chip project-chip"
+                                title={`Проект: ${visibleCardProject.name}`}
+                              >
+                                <span
+                                  className="project-dot"
+                                  style={{ background: visibleCardProject.color ?? undefined }}
+                                  aria-hidden="true"
+                                />
+                                <span>{visibleCardProject.name}</span>
+                              </span>
+                            ) : null}
+                            {task.priority !== "none" ? (
+                              <span
+                                className={`chip priority-chip priority-${task.priority}`}
+                                title={priorityLabel}
+                                aria-label={priorityLabel}
+                                role="img"
+                              >
+                                <NavIcon name="priority" size={16} />
+                              </span>
+                            ) : null}
+                            {task.completedAt ? (
+                              <span
+                                className="chip status-chip done"
+                                title="Выполнено"
+                                aria-label="Выполнено"
+                                role="img"
+                              >
+                                <NavIcon name="check" size={16} />
+                              </span>
+                            ) : null}
+                            {task.archivedAt ? (
+                              <span
+                                className="chip status-chip archived"
+                                title="В архиве"
+                                aria-label="В архиве"
+                                role="img"
+                              >
+                                <NavIcon name="archive" size={16} />
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : null}
                         {task.dueDate ||
                         task.assignees.length > 0 ||
                         task.tags.length > 0 ||

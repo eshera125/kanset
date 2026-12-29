@@ -334,7 +334,7 @@ export function Sidebar({
           <h2>Пространства</h2>
           <button
             type="button"
-            className="ghost small sidebar-create-btn"
+            className="icon-button sidebar-create-btn"
             aria-label="Создать командное пространство"
             title="Новое пространство"
             onClick={() => setWorkspaceFormOpen((open) => !open)}
@@ -437,7 +437,7 @@ export function Sidebar({
           <h2>Проекты</h2>
           <button
             type="button"
-            className="ghost small sidebar-create-btn"
+            className="icon-button sidebar-create-btn"
             aria-label="Создать проект"
             title="Новый проект"
             disabled={!selectedWorkspace}

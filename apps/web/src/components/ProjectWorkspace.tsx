@@ -130,6 +130,8 @@ interface ProjectWorkspaceProps {
   onColumnsChanged?: () => void;
   onProjectUpdated?: (project: ProjectDto) => void;
   onRequestDeleteProject?: (project: ProjectDto) => void;
+  cardCodeVisible?: boolean;
+  cardProjectVisible?: boolean;
 }
 
 const defaultFilters = (): ViewFiltersDto => ({ archived: "active" });
@@ -150,6 +152,8 @@ export function ProjectWorkspace({
   onColumnsChanged,
   onProjectUpdated,
   onRequestDeleteProject,
+  cardCodeVisible = true,
+  cardProjectVisible = true,
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
   const defaultGroupField = defaultBoardGroupField(project.boardSettings.defaultGroupField);
@@ -1278,6 +1282,9 @@ export function ProjectWorkspace({
         <BoardView
           positionKey={`project:${project.id}`}
           projectName={project.name}
+          cardProjects={[{ id: project.id, name: project.name, color: project.color }]}
+          cardCodeVisible={cardCodeVisible}
+          cardProjectVisible={cardProjectVisible}
           groups={displayedGroups}
           groupBy={board.groupBy}
           members={members}

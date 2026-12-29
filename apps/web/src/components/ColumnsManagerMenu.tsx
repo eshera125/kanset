@@ -204,7 +204,7 @@ export function ColumnsManagerMenu({
                       <div className="columns-manager-actions">
                         <button
                           type="button"
-                          className="ghost small columns-manager-icon"
+                          className="icon-button columns-manager-icon"
                           aria-label={`Переместить колонку «${column.name}» влево`}
                           title="Переместить влево"
                           disabled={busy || !canLeft}
@@ -214,7 +214,7 @@ export function ColumnsManagerMenu({
                         </button>
                         <button
                           type="button"
-                          className="ghost small columns-manager-icon"
+                          className="icon-button columns-manager-icon"
                           aria-label={`Переместить колонку «${column.name}» вправо`}
                           title="Переместить вправо"
                           disabled={busy || !canRight}

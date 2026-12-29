@@ -274,6 +274,8 @@ describe("SettingsDialog sections", () => {
       /<button[^>]*class="appearance-mode-option active"[^>]*aria-pressed="true"[^>]*>Прозрачная<\/button>/,
     );
     expect(appearance).toContain("Включить цвет у колонок");
+    expect(appearance).toContain("Показывать код задачи");
+    expect(appearance).toContain("Показывать проект");
     expect(appearance).toContain('id="global-wallpaper-panel"');
     expect(appearance).toContain("Загрузить обои");
     expect(appearance).not.toContain("wallpaper-scope");
