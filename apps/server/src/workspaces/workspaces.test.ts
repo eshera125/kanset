@@ -256,11 +256,25 @@ describe("personal workspace and workspace CRUD", () => {
       workspace: { id: personal.id, name: "My space", color: "#123456", kind: "personal" },
     });
 
+    const outsiderGetPersonal = await app.request(`/api/workspaces/${personal.id}`, {
+      headers: authHeaders(other.token),
+    });
+    expect(outsiderGetPersonal.status).toBe(404);
+    expect(await outsiderGetPersonal.json()).toEqual({ error: "workspace_not_found" });
+
+    const outsiderInvitePersonal = await app.request(
+      `/api/workspaces/${personal.id}/invites`,
+      jsonRequest({ role: "member" }, other.token),
+    );
+    expect(outsiderInvitePersonal.status).toBe(404);
+    expect(await outsiderInvitePersonal.json()).toEqual({ error: "workspace_not_found" });
+
     const outsiderDeletePersonal = await app.request(
       `/api/workspaces/${personal.id}`,
       methodRequest("DELETE", other.token),
     );
-    expect(outsiderDeletePersonal.status).toBe(403);
+    expect(outsiderDeletePersonal.status).toBe(404);
+    expect(await outsiderDeletePersonal.json()).toEqual({ error: "workspace_not_found" });
 
     const deletePersonal = await app.request(
       `/api/workspaces/${personal.id}`,
@@ -1770,9 +1784,10 @@ describe("workspace invite flow", () => {
       expect(existsSync(join(wallpapersDir, cleanupKey!))).toBe(false);
     });
 
-    it("validates wallpaper payloads and rejects personal workspaces", async () => {
+    it("validates wallpaper payloads and supports personal workspace backgrounds for owner only", async () => {
       const { app, db, wallpapersDir } = setup();
       const owner = await register(app, "owner@example.com", "Owner");
+      const outsider = await register(app, "outsider@example.com", "Outsider");
       const team = await createTeam(app, owner.token);
 
       const wrongType = await uploadWorkspaceWallpaper(
@@ -1795,17 +1810,23 @@ describe("workspace invite flow", () => {
         personal.id,
         PNG_FIXTURE,
       );
-      expect(personalUpload.status).toBe(400);
-      expect(await personalUpload.json()).toEqual({ error: "workspace_not_team" });
-      expect((await getWorkspaceWallpaper(app, owner.token, personal.id)).status).toBe(400);
-      expect((await deleteWorkspaceWallpaper(app, owner.token, personal.id)).status).toBe(400);
+      expect(personalUpload.status).toBe(200);
+      const personalKey = workspaceWallpaperKey(db, personal.id);
+      expect(personalKey).toBeTruthy();
+      expect((await getWorkspaceWallpaper(app, owner.token, personal.id)).status).toBe(200);
+      expect((await getWorkspaceWallpaper(app, outsider.token, personal.id)).status).toBe(404);
+      expect((await deleteWorkspaceWallpaper(app, outsider.token, personal.id)).status).toBe(404);
+      expect((await deleteWorkspaceWallpaper(app, owner.token, personal.id)).status).toBe(200);
+      expect(workspaceWallpaperKey(db, personal.id)).toBeNull();
       const personalPatch = await app.request(
         `/api/workspaces/${personal.id}`,
         methodRequest("PATCH", owner.token, { background: "sunset" }),
       );
-      expect(personalPatch.status).toBe(400);
-      expect(await personalPatch.json()).toEqual({ error: "workspace_not_team" });
-      expect(existsSync(wallpapersDir) ? readdirSync(wallpapersDir) : []).toHaveLength(0);
+      expect(personalPatch.status).toBe(200);
+      expect(await personalPatch.json()).toMatchObject({
+        workspace: { id: personal.id, background: "sunset" },
+      });
+      expect(existsSync(join(wallpapersDir, personalKey!))).toBe(false);
     });
   });
 });

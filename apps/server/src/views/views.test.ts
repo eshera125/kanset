@@ -622,8 +622,7 @@ describe("board grouping and move", () => {
     const personalBoard = await app.request(`/api/projects/${personalProject.id}/board`, {
       headers: authHeaders(owner.token),
     });
-    expect(personalBoard.status).toBe(400);
-    expect(await personalBoard.json()).toEqual({ error: "workspace_not_team" });
+    expect(personalBoard.status).toBe(200);
   });
 
   it("handles viewer move, cross-project move and null status group", async () => {
@@ -855,8 +854,7 @@ describe("table filters, sorting and pagination", () => {
     const personalWsTasks = await app.request(`/api/workspaces/${personal.id}/tasks`, {
       headers: authHeaders(owner.token),
     });
-    expect(personalWsTasks.status).toBe(400);
-    expect(await personalWsTasks.json()).toEqual({ error: "workspace_not_team" });
+    expect(personalWsTasks.status).toBe(200);
   });
 });
 
@@ -1157,8 +1155,7 @@ describe("saved views CRUD, validation and Subset privacy", () => {
     const personalViews = await app.request(`/api/workspaces/${personal.id}/views`, {
       headers: authHeaders(owner.token),
     });
-    expect(personalViews.status).toBe(400);
-    expect(await personalViews.json()).toEqual({ error: "workspace_not_team" });
+    expect(personalViews.status).toBe(200);
   });
 
   it("forbids moving another user's view to a scope without manage permission", async () => {
@@ -1588,11 +1585,10 @@ describe("My tasks virtual view", () => {
 
     const personal = await getPersonalWorkspace(app, alice.token);
     const personalProject = await createProject(app, alice.token, personal.id, { name: "Mine" });
-    const badWs = await app.request(`/api/me/tasks?workspaceId=${personal.id}`, {
+    const personalWs = await app.request(`/api/me/tasks?workspaceId=${personal.id}`, {
       headers: authHeaders(alice.token),
     });
-    expect(badWs.status).toBe(400);
-    expect(await badWs.json()).toEqual({ error: "workspace_not_team" });
+    expect(personalWs.status).toBe(200);
     expect(personalProject.workspaceId).toBe(personal.id);
 
     const otherPersonalViews = await app.request(`/api/workspaces/${personal.id}/views`, {
@@ -1922,8 +1918,12 @@ describe("workspace summary board", () => {
     const personalRes = await app.request(`/api/workspaces/${personal.id}/summary-board`, {
       headers: authHeaders(alice.token),
     });
-    expect(personalRes.status).toBe(400);
-    expect(await personalRes.json()).toEqual({ error: "workspace_not_team" });
+    expect(personalRes.status).toBe(200);
+    const bobPersonalRes = await app.request(`/api/workspaces/${personal.id}/summary-board`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(bobPersonalRes.status).toBe(404);
+    expect(await bobPersonalRes.json()).toEqual({ error: "workspace_not_found" });
   });
 
   it("returns tags and field data only for accessible projects and tasks", async () => {

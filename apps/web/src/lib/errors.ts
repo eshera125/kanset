@@ -34,7 +34,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   workspace_icon_invalid: "Некорректная иконка пространства.",
   workspace_icon_too_long: "Значение иконки пространства слишком длинное.",
   workspace_not_found: "Пространство не найдено.",
-  workspace_not_team: "Личное пространство недоступно для задач. Переключитесь на командное.",
+  workspace_not_team: "Личное пространство не поддерживает это действие.",
   project_not_found: "Проект не найден или недоступен.",
   project_background_invalid: "Некорректные обои проекта.",
   user_background_invalid: "Некорректные обои профиля.",

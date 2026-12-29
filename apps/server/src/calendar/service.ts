@@ -160,7 +160,7 @@ const TASK_SELECT =
   "FROM tasks t " +
   "JOIN projects p ON p.id = t.project_id " +
   "JOIN workspaces w ON w.id = p.workspace_id " +
-  "WHERE w.kind = 'team' AND t.due_date IS NOT NULL ";
+  "WHERE t.due_date IS NOT NULL ";
 
 const invalidInput = (): never => {
   throw new CalendarError("invalid_input", 400);
@@ -757,9 +757,9 @@ export class CalendarService {
 
     if (workspaceId !== null) {
       const workspace = this.db
-        .prepare("SELECT kind FROM workspaces WHERE id = ?")
-        .get(workspaceId) as { kind: string } | undefined;
-      if (!workspace || workspace.kind !== "team") {
+        .prepare("SELECT id FROM workspaces WHERE id = ?")
+        .get(workspaceId) as { id: string } | undefined;
+      if (!workspace) {
         throw new CalendarError("workspace_not_found", 404);
       }
       const membership = this.db

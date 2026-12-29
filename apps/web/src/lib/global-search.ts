@@ -111,21 +111,20 @@ export const resolveSearchTargetWorkspaces = (
   selectedWorkspaceId: string | null,
   scope: GlobalSearchScope,
 ): GlobalSearchWorkspaceTarget[] => {
-  const teamWorkspaces = workspaces.filter((workspace) => workspace.kind === "team");
   if (scope === "all") {
-    return teamWorkspaces;
+    return [...workspaces];
   }
   if (!selectedWorkspaceId) {
     return [];
   }
-  return teamWorkspaces.filter((workspace) => workspace.id === selectedWorkspaceId);
+  return workspaces.filter((workspace) => workspace.id === selectedWorkspaceId);
 };
 
 export const defaultGlobalSearchScope = (
   selectedWorkspace: Pick<WorkspaceDto, "kind"> | null,
-  teamWorkspaceCount: number,
+  workspaceCount: number,
 ): GlobalSearchScope => {
-  if (selectedWorkspace?.kind !== "team" && teamWorkspaceCount > 0) {
+  if (!selectedWorkspace && workspaceCount > 0) {
     return "all";
   }
   return "current";

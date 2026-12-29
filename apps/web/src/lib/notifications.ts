@@ -260,18 +260,11 @@ export const resolveNotificationNavigationAction = (options: {
 };
 
 export const resolveProjectSelectionAfterLoad = (options: {
-  readonly isTeam: boolean;
   readonly projects: readonly { readonly id: string }[];
   readonly pendingProjectId: string | null;
   readonly storedProjectId: string | null;
 }): { readonly projectId: string | null; readonly unavailableMessage: string | null } => {
-  const { isTeam, projects, pendingProjectId, storedProjectId } = options;
-  if (!isTeam) {
-    return {
-      projectId: null,
-      unavailableMessage: pendingProjectId !== null ? "Проект недоступен." : null,
-    };
-  }
+  const { projects, pendingProjectId, storedProjectId } = options;
   if (pendingProjectId !== null) {
     if (projects.some((project) => project.id === pendingProjectId)) {
       return { projectId: pendingProjectId, unavailableMessage: null };

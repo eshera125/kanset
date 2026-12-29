@@ -374,13 +374,6 @@ export function SummaryBoardWorkspace({
     return selection.workspaceIds.filter((id) => allowed.has(id));
   }, [selection, workspaces]);
   const selectedWorkspaceIdsKey = selectedWorkspaceIds.join(",");
-  const selectedTeamWorkspaceIds = useMemo(() => {
-    const teamIds = new Set(
-      workspaces.filter((item) => item.kind === "team").map((item) => item.id),
-    );
-    return selectedWorkspaceIds.filter((id) => teamIds.has(id));
-  }, [selectedWorkspaceIds, workspaces]);
-  const selectedTeamWorkspaceIdsKey = selectedTeamWorkspaceIds.join(",");
   const selectedProjectIds = useMemo(
     () => (selection ? resolveSummaryProjectIds(selection, activeProjectIdsByWorkspace) : []),
     [selection, activeProjectIdsByWorkspace],
@@ -523,7 +516,7 @@ export function SummaryBoardWorkspace({
       return;
     }
     const explicitEmpty = selection.projectSelection !== "all" && selectedProjectIds.length === 0;
-    if (selectedTeamWorkspaceIds.length === 0 || explicitEmpty) {
+    if (selectedWorkspaceIds.length === 0 || explicitEmpty) {
       setBoard(mergeSummaryBoards([]));
       setError(null);
       setLoading(false);
@@ -533,9 +526,7 @@ export function SummaryBoardWorkspace({
     setLoading(true);
     setError(null);
     const params = buildSummaryBoardParams(filters.archived);
-    Promise.all(
-      selectedTeamWorkspaceIds.map((workspaceId) => api.getSummaryBoard(workspaceId, params)),
-    )
+    Promise.all(selectedWorkspaceIds.map((workspaceId) => api.getSummaryBoard(workspaceId, params)))
       .then((boards) => {
         if (cancelled) {
           return;
@@ -567,7 +558,7 @@ export function SummaryBoardWorkspace({
   }, [
     selectionKey,
     scope.catalogLoaded,
-    selectedTeamWorkspaceIdsKey,
+    selectedWorkspaceIdsKey,
     selectedProjectIdsKey,
     filters.archived,
     refreshToken,
@@ -575,13 +566,13 @@ export function SummaryBoardWorkspace({
   ]);
 
   useEffect(() => {
-    if (selectedTeamWorkspaceIds.length === 0) {
+    if (selectedWorkspaceIds.length === 0) {
       setMembers([]);
       return;
     }
     let cancelled = false;
     Promise.all(
-      selectedTeamWorkspaceIds.map((workspaceId) =>
+      selectedWorkspaceIds.map((workspaceId) =>
         api.listWorkspaceMembers(workspaceId).catch(() => [] as WorkspaceMemberDto[]),
       ),
     ).then((lists) => {
@@ -601,7 +592,7 @@ export function SummaryBoardWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [selectedTeamWorkspaceIdsKey, refreshToken, localRefresh]);
+  }, [selectedWorkspaceIdsKey, refreshToken, localRefresh]);
 
   const projects = board?.projects ?? [];
   const currentUserId = userId || projects[0]?.permissions.userId || "";
@@ -1248,14 +1239,10 @@ export function SummaryBoardWorkspace({
               </div>
             </div>
           ) : null}
-          {!hasActiveProjectSelection &&
-          !selectedProjectsEmpty &&
-          board &&
-          allWorkspacesEmpty &&
-          workspace.kind === "team" ? (
+          {!hasActiveProjectSelection && !selectedProjectsEmpty && board && allWorkspacesEmpty ? (
             <div className="state-wrap">
               <div className="state-card onboarding-card">
-                <p className="eyebrow">{workspace.name}</p>
+                <p className="eyebrow">{displayWorkspaceName(workspace)}</p>
                 <h1>Сводная доска пуста</h1>
                 <p>
                   Пока нет доступных проектов. Создайте проект, чтобы видеть задачи всех проектов
@@ -1278,6 +1265,7 @@ export function SummaryBoardWorkspace({
                       <input
                         type="text"
                         autoFocus
+                        aria-label="Название проекта"
                         value={projectName}
                         disabled={projectSubmitting}
                         onChange={(event) => setProjectName(event.target.value)}
@@ -1287,6 +1275,7 @@ export function SummaryBoardWorkspace({
                       <span>Префикс (необязательно)</span>
                       <input
                         type="text"
+                        aria-label="Префикс проекта"
                         value={projectPrefix}
                         disabled={projectSubmitting}
                         onChange={(event) => setProjectPrefix(event.target.value)}
@@ -1328,25 +1317,6 @@ export function SummaryBoardWorkspace({
                     </button>
                   </div>
                 )}
-              </div>
-            </div>
-          ) : null}
-          {!hasActiveProjectSelection &&
-          !selectedProjectsEmpty &&
-          board &&
-          allWorkspacesEmpty &&
-          workspace.kind !== "team" ? (
-            <div className="state-wrap">
-              <div className="state-card">
-                <p className="muted small">
-                  Пока нет доступных проектов. Создайте проект в командном пространстве или выберите
-                  пространство в настройках сводной.
-                </p>
-                <div className="button-row">
-                  <button type="button" className="primary" onClick={onSettings}>
-                    Выбрать пространство
-                  </button>
-                </div>
               </div>
             </div>
           ) : null}
@@ -1526,14 +1496,13 @@ function SummaryScopePicker({
           );
           const workspaceSelected = selection.workspaceIds.includes(item.id);
           const workspaceLocked = workspaceSelected && selection.workspaceIds.length <= 1;
-          const workspaceUnavailable = !workspaceSelected && item.kind === "personal";
           return (
             <div className="summary-scope-workspace" key={item.id}>
               <label className="checkbox summary-scope-workspace-toggle">
                 <input
                   type="checkbox"
                   checked={workspaceSelected}
-                  disabled={workspaceLocked || workspaceUnavailable}
+                  disabled={workspaceLocked}
                   onChange={() => onToggleWorkspace(item.id)}
                 />
                 <span className="summary-scope-workspace-name">{displayWorkspaceName(item)}</span>
@@ -1542,11 +1511,6 @@ function SummaryScopePicker({
                 </span>
                 <span className="item-prefix">{projects.length}</span>
               </label>
-              {workspaceUnavailable ? (
-                <p className="muted small summary-scope-empty">
-                  Личное пространство недоступно для сводной доски.
-                </p>
-              ) : null}
               {workspaceSelected && projects.length > 0 ? (
                 <div className="summary-scope-projects">
                   {projects.map((project) => {

@@ -10,7 +10,7 @@ import {
 } from "@kanset/shared";
 import { api } from "../api";
 import { describeApiError, errorMessage } from "../lib/errors";
-import { formatDateTime } from "../lib/format";
+import { displayWorkspaceName, formatDateTime } from "../lib/format";
 import {
   MCP_TOKEN_SCOPE_LABELS,
   MCP_TOKEN_STATUS_LABELS,
@@ -409,12 +409,13 @@ export function McpIntegrationsSection({
         </>
       )}
 
-      {selectedWorkspace?.kind === "team" ? (
+      {selectedWorkspace ? (
         <section className="settings-section-block">
           <h3>Календарные подписки</h3>
           <p className="muted small">
-            Внешние iCal-подписки и экспортная лента пространства «{selectedWorkspace.name}»
-            настраиваются в разделе «Календарь» → «Настройки календаря».
+            Внешние iCal-подписки и экспортная лента пространства «
+            {displayWorkspaceName(selectedWorkspace)}» настраиваются в разделе «Календарь» →
+            «Настройки календаря».
           </p>
           {onOpenCalendar ? (
             <div className="button-row">

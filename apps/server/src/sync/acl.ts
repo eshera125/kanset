@@ -111,9 +111,6 @@ const resolveWorkspaceAccess = (
   if (!row || row.role === null) {
     return denied("document_not_found");
   }
-  if (row.kind !== "team") {
-    return denied("workspace_not_team");
-  }
   return {
     allowed: true,
     userId,
@@ -150,9 +147,6 @@ const resolveProjectAccess = (
     .get(userId, id) as unknown as ProjectAccessRow | undefined;
   if (!row || row.workspace_role === null) {
     return denied("document_not_found");
-  }
-  if (row.workspace_kind !== "team") {
-    return denied("workspace_not_team");
   }
   const permissions = resolveProjectPermissions({
     db,
@@ -207,9 +201,6 @@ const resolveTaskAccess = (
     .get(userId, id) as unknown as TaskAccessRow | undefined;
   if (!row || row.workspace_role === null) {
     return denied("document_not_found");
-  }
-  if (row.workspace_kind !== "team") {
-    return denied("workspace_not_team");
   }
   const assignee = db
     .prepare("SELECT 1 AS assigned FROM task_assignees WHERE task_id = ? AND user_id = ?")
@@ -284,9 +275,6 @@ const resolveNoteAccess = (
     .get(userId, id) as unknown as NoteAccessRow | undefined;
   if (!row || row.workspace_role === null) {
     return denied("document_not_found");
-  }
-  if (row.workspace_kind !== "team") {
-    return denied("workspace_not_team");
   }
   const role = row.workspace_role;
   if (row.project_id === null) {

@@ -217,9 +217,6 @@ export class NotesService {
   ): { workspaceId: string; role: string } {
     const membership = this.findWorkspaceMembership(userId, workspaceId);
     if (membership) {
-      if (membership.kind !== "team") {
-        throw new NoteError("workspace_not_team", 400);
-      }
       return { workspaceId, role: membership.role };
     }
     const workspace = this.db
@@ -251,9 +248,6 @@ export class NotesService {
     const permissions = resolveProjectPermissions({ db: this.db, projectId, userId });
     if (!permissions || !permissions.canView()) {
       throw new NoteError("project_not_found", 404);
-    }
-    if (project.workspace_kind !== "team") {
-      throw new NoteError("workspace_not_team", 400);
     }
     return { project, permissions };
   }
@@ -300,7 +294,7 @@ export class NotesService {
       return false;
     }
     const membership = this.findWorkspaceMembership(userId, row.workspace_id);
-    if (!membership || membership.kind !== "team") {
+    if (!membership) {
       return false;
     }
     if (row.project_id === null) {
@@ -329,9 +323,6 @@ export class NotesService {
     const membership = this.findWorkspaceMembership(userId, row.workspace_id);
     if (!membership) {
       throw new NoteError("note_not_found", 404);
-    }
-    if (membership.kind !== "team") {
-      throw new NoteError("workspace_not_team", 400);
     }
     if (row.archived_at !== null) {
       throw new NoteError("note_not_found", 404);
@@ -607,9 +598,6 @@ export class NotesService {
         ) {
           throw new NoteError("project_not_found", 404);
         }
-        if (destination.workspace_kind !== "team") {
-          throw new NoteError("workspace_not_team", 400);
-        }
         if (!this.canWriteProjectNotes(destinationPermissions)) {
           throw new NoteError("forbidden", 403);
         }
@@ -673,9 +661,6 @@ export class NotesService {
       if (!project || project.workspace_id !== workspaceId || project.archived_at !== null) {
         return false;
       }
-      if (project.workspace_kind !== "team") {
-        return false;
-      }
       const permissions = resolveProjectPermissions({
         db: this.db,
         projectId: targetId,
@@ -691,12 +676,7 @@ export class NotesService {
             "WHERE t.id = ?",
         )
         .get(targetId) as unknown as TaskBacklinkRow | undefined;
-      if (
-        !task ||
-        task.workspace_id !== workspaceId ||
-        task.archived_at !== null ||
-        task.workspace_kind !== "team"
-      ) {
+      if (!task || task.workspace_id !== workspaceId || task.archived_at !== null) {
         return false;
       }
       const project = this.getNoteProjectRow(task.project_id);
@@ -806,9 +786,6 @@ export class NotesService {
       );
     if (!permissions || !permissions.can("view_project", assigned)) {
       throw new NoteError("task_not_found", 404);
-    }
-    if (task.workspace_kind !== "team") {
-      throw new NoteError("workspace_not_team", 400);
     }
     return this.loadBacklinks(userId, task.workspace_id, "task", task.id);
   }

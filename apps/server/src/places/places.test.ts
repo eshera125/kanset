@@ -247,10 +247,18 @@ describe("places REST API", () => {
 
     const personalCreate = await app.request(
       `/api/workspaces/${personal.id}/places`,
-      jsonRequest({ name: "Nope" }, owner.token),
+      jsonRequest({ name: "Home" }, owner.token),
     );
-    expect(personalCreate.status).toBe(400);
-    expect(await personalCreate.json()).toEqual({ error: "workspace_not_team" });
+    expect(personalCreate.status).toBe(201);
+    const personalPlace = ((await personalCreate.json()) as { place: { id: string } }).place;
+    const outsiderPersonalPlaces = await app.request(`/api/workspaces/${personal.id}/places`, {
+      headers: authHeaders(bob.token),
+    });
+    expect(outsiderPersonalPlaces.status).toBe(404);
+    const outsiderPersonalPlace = await app.request(`/api/places/${personalPlace.id}`, {
+      headers: authHeaders(bob.token),
+    });
+    expect(outsiderPersonalPlace.status).toBe(404);
 
     const outsiderList = await app.request(`/api/workspaces/${team.id}/places`, {
       headers: authHeaders(bob.token),

@@ -64,14 +64,6 @@ export function WorkspaceCalendar({
   const rangeKey = `${workspace.id}:${range.from}:${range.to}`;
 
   useEffect(() => {
-    if (workspace.kind !== "team") {
-      setEvents([]);
-      setWarnings([]);
-      setEventsKey(null);
-      setError(null);
-      setLoading(false);
-      return;
-    }
     let cancelled = false;
     const refresh = pendingRefreshRef.current;
     pendingRefreshRef.current = false;
@@ -111,21 +103,9 @@ export function WorkspaceCalendar({
     return () => {
       cancelled = true;
     };
-  }, [
-    workspace.id,
-    workspace.kind,
-    range.from,
-    range.to,
-    rangeKey,
-    refreshNonce,
-    reloadVersion,
-    refreshToken,
-  ]);
+  }, [workspace.id, range.from, range.to, rangeKey, refreshNonce, reloadVersion, refreshToken]);
 
   useEffect(() => {
-    if (workspace.kind !== "team") {
-      return;
-    }
     let cancelled = false;
     api
       .listSubscriptions()
@@ -142,7 +122,7 @@ export function WorkspaceCalendar({
     return () => {
       cancelled = true;
     };
-  }, [workspace.id, workspace.kind, reloadVersion, refreshToken]);
+  }, [workspace.id, reloadVersion, refreshToken]);
 
   const eventsLoaded = eventsKey === rangeKey;
   const visibleEvents = eventsLoaded ? events : [];
@@ -159,16 +139,6 @@ export function WorkspaceCalendar({
     pendingRefreshRef.current = true;
     setRefreshNonce((value) => value + 1);
   };
-
-  if (workspace.kind !== "team") {
-    return (
-      <section className="state-wrap">
-        <div className="state-card">
-          Календарь доступен только в командном пространстве: личные данные не хранятся на сервере.
-        </div>
-      </section>
-    );
-  }
 
   const renderEventCard = (event: CalendarEventDto) => {
     const accent = safeCalendarColor(event.color);

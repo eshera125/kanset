@@ -573,7 +573,7 @@ describe("notification event generation", () => {
     expect(Number(restored.count)).toBe(1);
     doc.destroy();
   });
-  it("notifies on board move, automations and ignores personal workspaces", async () => {
+  it("notifies on board move, automations and keeps personal workspace notifications owner-only", async () => {
     const { app, db } = setup();
     const { owner, member, project } = await setupTeamWithMember(app);
     await updatePreferences(app, member.token, {
@@ -733,22 +733,35 @@ describe("notification event generation", () => {
     expect(
       service.notifyTaskAssignment({
         taskId: personalTaskId,
-        actorId: owner.id,
-        recipientUserIds: [member.id],
-        occurrence: "personal-test",
+        actorId: member.id,
+        recipientUserIds: [owner.id],
+        occurrence: "personal-outsider-test",
       }),
     ).toBe(0);
     expect(
       service.notifyCommentCreated({
         taskId: personalTaskId,
         commentId: personalCommentId,
-        authorId: owner.id,
-        mentions: [member.id],
+        authorId: member.id,
+        mentions: [owner.id],
         body: "Personal note",
       }),
     ).toBe(0);
     expect(notificationCount()).toBe(3);
-    expect((await listNotifications(app, member.token)).total).toBe(3);
+
+    db.prepare("UPDATE tasks SET due_date = '2026-05-01', due_time = '02:00' WHERE id = ?").run(
+      personalTaskId,
+    );
+    const sweep = service.runScheduledNotifications(new Date("2026-05-01T01:30:00.000Z"));
+    expect(sweep.created).toBeGreaterThanOrEqual(1);
+    const memberNotifications = await listNotifications(app, member.token);
+    expect(memberNotifications.total).toBe(4);
+    expect(memberNotifications.notifications[0]?.data.workspaceId).toBe(personalWorkspaceId);
+    expect(
+      (await listNotifications(app, owner.token)).notifications.some(
+        (item) => item.data.workspaceId === personalWorkspaceId,
+      ),
+    ).toBe(false);
   });
 });
 

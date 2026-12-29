@@ -731,7 +731,7 @@ export const resolveOpenNoteFromTaskTransition = ({
   activeNoteId,
   confirmDiscard,
 }: OpenNoteFromTaskInput): OpenNoteFromTaskAction => {
-  if (workspaceKind !== "team") {
+  if (workspaceKind === null) {
     return { kind: "ignore" };
   }
   const switchesEditorHost = navMode !== "notes";

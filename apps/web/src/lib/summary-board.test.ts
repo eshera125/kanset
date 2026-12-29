@@ -384,6 +384,15 @@ describe("summary selection helpers", () => {
 
     expect(
       normalizeSummarySelection({
+        stored: null,
+        currentWorkspaceId: "personal",
+        workspaces,
+        activeProjectIdsByWorkspace: { ...activeByWorkspace, personal: ["pp-1"] },
+      }),
+    ).toEqual({ workspaceIds: ["personal"], projectSelection: "all" });
+
+    expect(
+      normalizeSummarySelection({
         stored: {
           workspaceIds: ["gone", "w2"],
           projectSelection: ["p1", "p2", "p3", "gone"],

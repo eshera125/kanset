@@ -2,7 +2,7 @@ import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { createElement, type ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { Sidebar } from "./Sidebar";
+import { buildSidebarPermanentTools, Sidebar } from "./Sidebar";
 
 type SidebarProps = ComponentProps<typeof Sidebar>;
 
@@ -148,7 +148,7 @@ describe("Sidebar navigation", () => {
     expect(projectsSection).not.toContain('aria-label="Сводная"');
   });
 
-  it("keeps all permanent tools visible for a personal workspace", () => {
+  it("keeps all permanent tools and tool actions enabled for a personal workspace while keeping invites disabled", () => {
     const html = renderToStaticMarkup(
       createElement(
         Sidebar,
@@ -156,15 +156,51 @@ describe("Sidebar navigation", () => {
           selectedWorkspaceId: "personal",
           projects: [],
           selectedProjectId: null,
+          onToggleMyTasksArchived: () => {},
+          onResetMyTasksFilters: () => {},
+          onCreateNote: () => {},
+          onCreatePlace: () => {},
+          onSearchPlaces: () => {},
+          onOpenCalendarSettings: () => {},
+          onInviteMember: () => {},
         }),
       ),
     );
     for (const label of TOOL_LABELS) {
       expect(html).toContain(`aria-label="${label}"`);
     }
+    for (const menuLabel of TOOL_MENU_LABELS) {
+      expect(html).toContain(`aria-label="${menuLabel}"`);
+    }
     expect(html).toContain('aria-label="Личное"');
     expect(html).toContain('title="Личное"');
     expect(html).not.toContain("Личное пространство не поддерживает");
+
+    const tools = buildSidebarPermanentTools({
+      selectedWorkspace: personalWorkspace,
+      myTasksShowArchived: false,
+      onSummarySettings: () => {},
+      onSelectSummary: () => {},
+      onSelectMyTasks: () => {},
+      onSelectNotes: () => {},
+      onSelectPlaces: () => {},
+      onSelectCalendar: () => {},
+      onManageMembers: () => {},
+      onToggleMyTasksArchived: () => {},
+      onResetMyTasksFilters: () => {},
+      onCreateNote: () => {},
+      onCreatePlace: () => {},
+      onSearchPlaces: () => {},
+      onOpenCalendarSettings: () => {},
+      onInviteMember: () => {},
+    });
+    const actionsByLabel = new Map(
+      tools.flatMap((tool) => tool.actions.map((action) => [action.label, action] as const)),
+    );
+    expect(actionsByLabel.get("Создать заметку")?.disabled).toBe(false);
+    expect(actionsByLabel.get("Добавить место")?.disabled).toBe(false);
+    expect(actionsByLabel.get("Настройки календаря")?.disabled).toBe(false);
+    expect(actionsByLabel.get("Пригласить участника")?.disabled).toBe(true);
   });
 
   it("keeps permanent tools visible when only a personal workspace exists", () => {

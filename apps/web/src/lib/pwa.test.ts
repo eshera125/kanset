@@ -999,7 +999,7 @@ describe("update reload guard for dirty note drafts", () => {
 });
 
 describe("startup view and manifest shortcuts", () => {
-  it("preserves startup shortcut navMode when switching from personal to team workspace", () => {
+  it("applies startup shortcut navMode for both team and personal workspaces", () => {
     expect(
       resolveWorkspaceSelectNav({
         currentNavMode: "calendar",
@@ -1016,6 +1016,17 @@ describe("startup view and manifest shortcuts", () => {
         currentNavMode: "notes",
         pendingStartupView: "notes",
         targetWorkspaceKind: "personal",
+      }),
+    ).toEqual({
+      nextNavMode: "notes",
+      nextPendingStartupView: null,
+    });
+
+    expect(
+      resolveWorkspaceSelectNav({
+        currentNavMode: "notes",
+        pendingStartupView: "notes",
+        targetWorkspaceKind: null,
       }),
     ).toEqual({
       nextNavMode: "notes",

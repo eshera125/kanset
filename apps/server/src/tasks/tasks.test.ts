@@ -1284,8 +1284,8 @@ describe("permissions and own_only visibility", () => {
     expect(await outsiderTask.json()).toEqual({ error: "task_not_found" });
   });
 
-  it("blocks personal workspace tasks, columns and tags with workspace_not_team", async () => {
-    const { app, db } = setup();
+  it("allows owner tasks, columns and tags in personal workspace while hiding them from outsiders", async () => {
+    const { app } = setup();
     const owner = await register(app, "personal-owner@example.com", "Owner");
     const outsider = await register(app, "personal-outsider@example.com", "Outsider");
     const workspacesBody = await getJson<{ workspaces: WorkspaceDto[] }>(
@@ -1304,41 +1304,44 @@ describe("permissions and own_only visibility", () => {
     const columnsRes = await app.request(`/api/projects/${project.id}/columns`, {
       headers: authHeaders(owner.token),
     });
-    expect(columnsRes.status).toBe(400);
-    expect(await columnsRes.json()).toEqual({ error: "workspace_not_team" });
+    expect(columnsRes.status).toBe(200);
 
     const createColumnRes = await app.request(
       `/api/projects/${project.id}/columns`,
       jsonRequest({ name: "Todo" }, owner.token),
     );
-    expect(createColumnRes.status).toBe(400);
-    expect(await createColumnRes.json()).toEqual({ error: "workspace_not_team" });
+    expect(createColumnRes.status).toBe(201);
+    const createdColumn = ((await createColumnRes.json()) as { column: ColumnDto }).column;
+
+    const createTaskRes = await app.request(
+      `/api/projects/${project.id}/tasks`,
+      jsonRequest({ title: "Plaintext personal task", columnId: createdColumn.id }, owner.token),
+    );
+    expect(createTaskRes.status).toBe(201);
+    const createdTask = ((await createTaskRes.json()) as { task: TaskDto }).task;
 
     const listTasksRes = await app.request(`/api/projects/${project.id}/tasks`, {
       headers: authHeaders(owner.token),
     });
-    expect(listTasksRes.status).toBe(400);
-    expect(await listTasksRes.json()).toEqual({ error: "workspace_not_team" });
-
-    const createTaskRes = await app.request(
-      `/api/projects/${project.id}/tasks`,
-      jsonRequest({ title: "Plaintext secret" }, owner.token),
-    );
-    expect(createTaskRes.status).toBe(400);
-    expect(await createTaskRes.json()).toEqual({ error: "workspace_not_team" });
-
-    const listTagsRes = await app.request(`/api/workspaces/${personalId}/tags`, {
-      headers: authHeaders(owner.token),
-    });
-    expect(listTagsRes.status).toBe(400);
-    expect(await listTagsRes.json()).toEqual({ error: "workspace_not_team" });
+    expect(listTasksRes.status).toBe(200);
+    const listTasksBody = (await listTasksRes.json()) as { tasks: TaskDto[] };
+    expect(listTasksBody.tasks.map((task) => task.id)).toEqual([createdTask.id]);
 
     const createTagRes = await app.request(
       `/api/workspaces/${personalId}/tags`,
       jsonRequest({ name: "Private" }, owner.token),
     );
-    expect(createTagRes.status).toBe(400);
-    expect(await createTagRes.json()).toEqual({ error: "workspace_not_team" });
+    expect(createTagRes.status).toBe(201);
+    const listTagsRes = await app.request(`/api/workspaces/${personalId}/tags`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(listTagsRes.status).toBe(200);
+    expect(((await listTagsRes.json()) as { tags: TagDto[] }).tags).toHaveLength(1);
+
+    const ownerTaskRes = await app.request(`/api/tasks/${createdTask.id}`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(ownerTaskRes.status).toBe(200);
 
     const outsiderRes = await app.request(`/api/projects/${project.id}/tasks`, {
       headers: authHeaders(outsider.token),
@@ -1346,27 +1349,13 @@ describe("permissions and own_only visibility", () => {
     expect(outsiderRes.status).toBe(404);
     expect(await outsiderRes.json()).toEqual({ error: "project_not_found" });
 
-    const taskCount = db
-      .prepare("SELECT COUNT(*) AS count FROM tasks WHERE project_id = ?")
-      .get(project.id) as { count: number } | undefined;
-    expect(Number(taskCount?.count)).toBe(0);
-    const columnCount = db
-      .prepare("SELECT COUNT(*) AS count FROM columns WHERE project_id = ?")
-      .get(project.id) as { count: number } | undefined;
-    expect(Number(columnCount?.count)).toBe(0);
-
-    db.prepare(
-      "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
-        "column_id, priority, created_by) VALUES (?, ?, ?, ?, ?, '', NULL, 'none', ?)",
-    ).run("personal-task-1", personalId, project.id, "PER-1", "Seeded", owner.id);
-
-    const ownerTaskRes = await app.request("/api/tasks/personal-task-1", {
-      headers: authHeaders(owner.token),
+    const outsiderTagsRes = await app.request(`/api/workspaces/${personalId}/tags`, {
+      headers: authHeaders(outsider.token),
     });
-    expect(ownerTaskRes.status).toBe(400);
-    expect(await ownerTaskRes.json()).toEqual({ error: "workspace_not_team" });
+    expect(outsiderTagsRes.status).toBe(404);
+    expect(await outsiderTagsRes.json()).toEqual({ error: "workspace_not_found" });
 
-    const outsiderTaskRes = await app.request("/api/tasks/personal-task-1", {
+    const outsiderTaskRes = await app.request(`/api/tasks/${createdTask.id}`, {
       headers: authHeaders(outsider.token),
     });
     expect(outsiderTaskRes.status).toBe(404);

@@ -460,8 +460,10 @@ export class ProjectService {
     if (row) {
       return { workspaceId: row.workspace_id, role: row.role };
     }
-    const exists = this.db.prepare("SELECT id FROM workspaces WHERE id = ?").get(workspaceId);
-    if (!exists) {
+    const exists = this.db
+      .prepare("SELECT id, kind FROM workspaces WHERE id = ?")
+      .get(workspaceId) as { id: string; kind: string } | undefined;
+    if (!exists || exists.kind !== "team") {
       throw new ProjectError("workspace_not_found", 404);
     }
     throw new ProjectError("forbidden", 403);
@@ -517,14 +519,7 @@ export class ProjectService {
     userId: string,
     projectId: string,
   ): { project: ProjectRow; permissions: ProjectPermissions } {
-    const access = this.requireProjectAccess(userId, projectId);
-    const workspace = this.db
-      .prepare("SELECT kind FROM workspaces WHERE id = ?")
-      .get(access.project.workspace_id) as { kind: string } | undefined;
-    if (workspace?.kind !== "team") {
-      throw new ProjectError("workspace_not_team", 400);
-    }
-    return access;
+    return this.requireProjectAccess(userId, projectId);
   }
 
   private requireWallpaperManageAccess(

@@ -140,9 +140,6 @@ export class PlacesService {
   ): { workspaceId: string; role: string } {
     const membership = this.findWorkspaceMembership(userId, workspaceId);
     if (membership) {
-      if (membership.kind !== "team") {
-        throw new PlaceError("workspace_not_team", 400);
-      }
       return { workspaceId, role: membership.role };
     }
     const workspace = this.db
@@ -170,9 +167,6 @@ export class PlacesService {
     const membership = this.findWorkspaceMembership(userId, row.workspace_id);
     if (!membership) {
       throw new PlaceError("place_not_found", 404);
-    }
-    if (membership.kind !== "team") {
-      throw new PlaceError("workspace_not_team", 400);
     }
     return { row, workspaceRole: membership.role };
   }

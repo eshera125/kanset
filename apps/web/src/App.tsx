@@ -24,7 +24,7 @@ import { MyTasksView } from "./components/MyTasksView";
 import { MembersWorkspace } from "./components/MembersWorkspace";
 import { NotesPanel } from "./components/NotesPanel";
 import { NotificationBell, NotificationCenter } from "./components/NotificationCenter";
-import { EmptyProjectNotice, PersonalNotice } from "./components/PersonalNotice";
+import { EmptyProjectNotice } from "./components/PersonalNotice";
 import { PlacesPanel } from "./components/PlacesPanel";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { DeleteProjectDialog } from "./components/DeleteProjectDialog";
@@ -47,7 +47,12 @@ import { WorkspaceCalendar } from "./components/WorkspaceCalendar";
 import { errorMessage } from "./lib/errors";
 import { splitProjectsByArchive } from "./lib/project-archive";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "./lib/escape-stack";
-import { APP_DOCUMENT_TITLE, projectDocumentTitle, sectionDocumentTitle } from "./lib/format";
+import {
+  APP_DOCUMENT_TITLE,
+  displayWorkspaceName,
+  projectDocumentTitle,
+  sectionDocumentTitle,
+} from "./lib/format";
 import { attachFocusTrap } from "./lib/focus-trap";
 import { resolveGlobalSearchNavigationAction, type GlobalSearchResult } from "./lib/global-search";
 import {
@@ -700,7 +705,7 @@ export function App() {
     workspaces.find((item) => item.id === selectedWorkspaceId)?.kind ?? null;
 
   useEffect(() => {
-    if (selectedWorkspaceKind === "team" && pendingStartupViewRef.current !== null) {
+    if (selectedWorkspaceKind !== null && pendingStartupViewRef.current !== null) {
       pendingStartupViewRef.current = null;
     }
   }, [selectedWorkspaceKind]);
@@ -713,7 +718,6 @@ export function App() {
       setSelectedProjectId(null);
       return;
     }
-    const isTeam = selectedWorkspaceKind === "team";
     let cancelled = false;
     projectsLoadInFlightRef.current = true;
     setProjectsLoading(true);
@@ -730,7 +734,7 @@ export function App() {
         pendingProjectRef.current = null;
         const activeList = splitProjectsByArchive(list).active;
         const stored =
-          isTeam && pendingProject === null
+          pendingProject === null
             ? readStored(`${SELECTED_PROJECT_KEY}.${selectedWorkspaceId}`)
             : null;
         if (pendingProject === null && !entryNavigationAppliedRef.current) {
@@ -757,7 +761,6 @@ export function App() {
             entryNavigationAppliedRef.current = true;
           }
           const selection = resolveProjectSelectionAfterLoad({
-            isTeam,
             projects: activeList,
             pendingProjectId: pendingProject,
             storedProjectId: stored,
@@ -878,12 +881,12 @@ export function App() {
         title = sectionDocumentTitle("Места");
       } else if (navMode === "members") {
         title = sectionDocumentTitle("Участники");
-      } else if (selectedWorkspace?.kind === "team" && selectedProject) {
+      } else if (selectedProject) {
         title = projectDocumentTitle(selectedProject.name);
       }
     }
     document.title = title;
-  }, [user, inviteToken, navMode, selectedWorkspace?.kind, selectedProject?.name]);
+  }, [user, inviteToken, navMode, selectedProject?.name]);
   const wallpaperScreen = resolveWallpaperScreenState({
     isProjectView: navMode === "project",
     userBackground: user?.background ?? null,
@@ -935,14 +938,10 @@ export function App() {
       : undefined;
   const wallpaperFallback = presetWallpaperImage ?? uploadBackground;
   const wallpaperImage = wallpaperContext ? wallpaperFallback : undefined;
-  const teamWorkspaces = workspaces.filter((item) => item.kind === "team");
 
   useEffect(() => {
     const client = syncClientRef.current;
     if (!client || !user || navMode !== "project" || !selectedWorkspace || !selectedProject) {
-      return;
-    }
-    if (selectedWorkspace.kind !== "team") {
       return;
     }
     const documentName = projectDocumentName(selectedProject.id);
@@ -950,7 +949,7 @@ export function App() {
     return () => {
       void client.closeDocument(documentName);
     };
-  }, [user?.id, navMode, selectedWorkspace?.id, selectedWorkspace?.kind, selectedProject?.id]);
+  }, [user?.id, navMode, selectedWorkspace?.id, selectedProject?.id]);
 
   const handleAuthenticated = async (nextUser: UserDto, token?: string) => {
     sessionEpochRef.current += 1;
@@ -1161,10 +1160,7 @@ export function App() {
     }
     const workspace = await api.createWorkspace({ name });
     const navTransition = resolveWorkspaceSelectNav({
-      currentNavMode:
-        selectedWorkspace?.kind === "personal" || navMode === "summary" || navMode === "members"
-          ? "project"
-          : navMode,
+      currentNavMode: navMode === "summary" || navMode === "members" ? "project" : navMode,
       pendingStartupView: pendingStartupViewRef.current,
       targetWorkspaceKind: workspace.kind,
     });
@@ -1364,7 +1360,7 @@ export function App() {
   };
 
   const handleToggleMyTasksArchived = () => {
-    if (selectedWorkspace?.kind !== "team") {
+    if (!selectedWorkspace) {
       return;
     }
     navigateToTool("my-tasks", "Есть несохранённые изменения. Перейти к задачам?", () => {
@@ -1373,7 +1369,7 @@ export function App() {
   };
 
   const handleResetMyTasksFilters = () => {
-    if (selectedWorkspace?.kind !== "team") {
+    if (!selectedWorkspace) {
       return;
     }
     navigateToTool("my-tasks", "Есть несохранённые изменения. Перейти к задачам?", () => {
@@ -1387,7 +1383,7 @@ export function App() {
   };
 
   const handleCreateWorkspaceNote = () => {
-    if (selectedWorkspace?.kind !== "team") {
+    if (!selectedWorkspace) {
       return;
     }
     navigateToTool(
@@ -1405,7 +1401,7 @@ export function App() {
   };
 
   const handlePlacesSidebarAction = (kind: "create" | "search") => {
-    if (selectedWorkspace?.kind !== "team") {
+    if (!selectedWorkspace) {
       return;
     }
     navigateToTool("places", "Есть несохранённые изменения. Перейти к местам?", () => {
@@ -1729,22 +1725,11 @@ export function App() {
           </div>
         );
       }
-      if (selectedWorkspace.kind === "personal") {
-        return (
-          <PersonalNotice
-            workspace={selectedWorkspace}
-            teamWorkspaces={teamWorkspaces}
-            onSelectWorkspace={handleSelectWorkspace}
-            onCreateWorkspace={handleCreateWorkspace}
-            heading="Календарь"
-          />
-        );
-      }
       return (
         <section className="project-workspace notes-workspace calendar-workspace">
           <header className="topbar">
             <div>
-              <p className="breadcrumb">{selectedWorkspace.name}</p>
+              <p className="breadcrumb">{displayWorkspaceName(selectedWorkspace)}</p>
               <h1 className="project-title">Календарь</h1>
             </div>
           </header>
@@ -1766,22 +1751,11 @@ export function App() {
           </div>
         );
       }
-      if (selectedWorkspace.kind === "personal") {
-        return (
-          <PersonalNotice
-            workspace={selectedWorkspace}
-            teamWorkspaces={teamWorkspaces}
-            onSelectWorkspace={handleSelectWorkspace}
-            onCreateWorkspace={handleCreateWorkspace}
-            heading="Заметки"
-          />
-        );
-      }
       return (
         <section className="project-workspace notes-workspace">
           <header className="topbar">
             <div>
-              <p className="breadcrumb">{selectedWorkspace.name}</p>
+              <p className="breadcrumb">{displayWorkspaceName(selectedWorkspace)}</p>
               <h1 className="project-title">Заметки</h1>
             </div>
           </header>
@@ -1809,17 +1783,6 @@ export function App() {
           </div>
         );
       }
-      if (selectedWorkspace.kind === "personal") {
-        return (
-          <PersonalNotice
-            workspace={selectedWorkspace}
-            teamWorkspaces={teamWorkspaces}
-            onSelectWorkspace={handleSelectWorkspace}
-            onCreateWorkspace={handleCreateWorkspace}
-            heading="Мои задачи"
-          />
-        );
-      }
       return (
         <MyTasksView
           key={selectedWorkspace.id}
@@ -1841,22 +1804,11 @@ export function App() {
           </div>
         );
       }
-      if (selectedWorkspace.kind === "personal") {
-        return (
-          <PersonalNotice
-            workspace={selectedWorkspace}
-            teamWorkspaces={teamWorkspaces}
-            onSelectWorkspace={handleSelectWorkspace}
-            onCreateWorkspace={handleCreateWorkspace}
-            heading="Места"
-          />
-        );
-      }
       return (
         <section className="project-workspace notes-workspace places-workspace">
           <header className="topbar">
             <div>
-              <p className="breadcrumb">{selectedWorkspace.name}</p>
+              <p className="breadcrumb">{displayWorkspaceName(selectedWorkspace)}</p>
               <h1 className="project-title">Места</h1>
             </div>
           </header>
@@ -1884,7 +1836,7 @@ export function App() {
         <section className="project-workspace notes-workspace members-workspace-page">
           <header className="topbar">
             <div>
-              <p className="breadcrumb">{selectedWorkspace.name}</p>
+              <p className="breadcrumb">{displayWorkspaceName(selectedWorkspace)}</p>
               <h1 className="project-title">Участники</h1>
             </div>
           </header>
@@ -1910,17 +1862,6 @@ export function App() {
             <p>Создайте или выберите пространство в боковой панели.</p>
           </div>
         </div>
-      );
-    }
-    if (selectedWorkspace.kind === "personal") {
-      return (
-        <PersonalNotice
-          workspace={selectedWorkspace}
-          teamWorkspaces={teamWorkspaces}
-          onSelectWorkspace={handleSelectWorkspace}
-          onCreateWorkspace={handleCreateWorkspace}
-          heading="Командные доски"
-        />
       );
     }
     if (projectsLoading) {
@@ -2011,7 +1952,7 @@ export function App() {
     "app-shell",
     wallpaperImage ? "has-wallpaper" : "",
     sidebarCollapsed ? "sidebar-is-collapsed" : "",
-    selectedWorkspace?.kind === "team" ? "has-mobile-workspace-tabs" : "",
+    selectedWorkspace ? "has-mobile-workspace-tabs" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -2065,7 +2006,7 @@ export function App() {
           />
         </div>
       </header>
-      {selectedWorkspace?.kind === "team" ? (
+      {selectedWorkspace ? (
         <WorkspaceMobileTabs
           projects={activeProjects}
           summaryActive={navMode === "summary"}
@@ -2086,7 +2027,7 @@ export function App() {
       {summarySettingsOpen && (
         <SummarySettings scope={scope} onClose={() => setSummarySettingsOpen(false)} />
       )}
-      {calendarSettingsOpen && selectedWorkspace && selectedWorkspace.kind === "team" ? (
+      {calendarSettingsOpen && selectedWorkspace ? (
         <CalendarSettingsDialog
           workspace={selectedWorkspace}
           onChanged={() => setRefreshToken((value) => value + 1)}

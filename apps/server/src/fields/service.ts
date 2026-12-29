@@ -233,9 +233,6 @@ export class FieldsService {
   ): { workspaceId: string; role: WorkspaceRole } {
     const membership = this.findWorkspaceMembership(userId, workspaceId);
     if (membership) {
-      if (membership.kind !== "team") {
-        throw new FieldError("workspace_not_team", 400);
-      }
       return { workspaceId, role: membership.role };
     }
     const workspace = this.db
@@ -274,9 +271,6 @@ export class FieldsService {
     const membership = this.findWorkspaceMembership(userId, row.workspace_id);
     if (!membership) {
       throw new FieldError("field_not_found", 404);
-    }
-    if (membership.kind !== "team") {
-      throw new FieldError("workspace_not_team", 400);
     }
     if (membership.role !== "owner" && membership.role !== "admin") {
       throw new FieldError("forbidden", 403);
@@ -731,9 +725,6 @@ export class FieldsService {
     if (!permissions || !permissions.canView()) {
       throw new FieldError("project_not_found", 404);
     }
-    if (project.workspace_kind !== "team") {
-      throw new FieldError("workspace_not_team", 400);
-    }
     return { project, permissions };
   }
 
@@ -958,9 +949,6 @@ export class FieldsService {
       );
     if (!permissions || !permissions.can("view_project", assigned)) {
       throw new FieldError("task_not_found", 404);
-    }
-    if (task.workspace_kind !== "team") {
-      throw new FieldError("workspace_not_team", 400);
     }
     return { task, permissions, isAssigned: assigned };
   }

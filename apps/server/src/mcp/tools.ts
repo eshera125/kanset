@@ -40,8 +40,7 @@ const MAX_PAGE_LIMIT = 200;
 const READ_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: "list_workspaces",
-    description:
-      "List team workspaces accessible to the authenticated user within the MCP token scope. Personal encrypted workspaces are never returned.",
+    description: "List workspaces accessible to the authenticated user within the MCP token scope.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -60,7 +59,7 @@ const READ_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: "list_projects",
     description:
-      "List accessible projects in team workspaces within the MCP token scope with optional workspace filter and pagination.",
+      "List accessible projects in workspaces within the MCP token scope with optional workspace filter and pagination.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -80,7 +79,7 @@ const READ_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: "get_project",
-    description: "Get details and board columns for a single accessible team project.",
+    description: "Get details and board columns for a single accessible project.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -99,7 +98,7 @@ const READ_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: "list_tasks",
     description:
-      "List tasks across accessible team projects within the MCP token scope, honoring user ACL, own_only rules, filters, sorting, and pagination.",
+      "List tasks across accessible projects within the MCP token scope, honoring user ACL, own_only rules, filters, sorting, and pagination.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -135,7 +134,7 @@ const READ_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: "get_task",
     description:
-      "Get a single accessible team task by ID, optionally including comments and activity history.",
+      "Get a single accessible task by ID, optionally including comments and activity history.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -156,7 +155,7 @@ const READ_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: "list_notes",
     description:
-      "List notes in accessible team workspaces/projects within the MCP token scope with search, pinned filter, and pagination.",
+      "List notes in accessible workspaces/projects within the MCP token scope with search, pinned filter, and pagination.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -178,7 +177,7 @@ const READ_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: "get_note",
-    description: "Get a single accessible team note by ID.",
+    description: "Get a single accessible note by ID.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -200,7 +199,7 @@ const WRITE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: "create_task",
     description:
-      "Create a task in an accessible team project. Requires instance opt-in, user opt-in, and an agent-scoped token.",
+      "Create a task in an accessible project. Requires instance opt-in, user opt-in, and an agent-scoped token.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -229,7 +228,7 @@ const WRITE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: "update_task",
     description:
-      "Update fields on an accessible team task. Changes are recorded in task activity history for audit and rollback.",
+      "Update fields on an accessible task. Changes are recorded in task activity history for audit and rollback.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -258,7 +257,7 @@ const WRITE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: "complete_task",
-    description: "Mark an accessible team task as completed.",
+    description: "Mark an accessible task as completed.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -277,7 +276,7 @@ const WRITE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: "uncomplete_task",
-    description: "Reopen a completed team task.",
+    description: "Reopen a completed task.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -296,7 +295,7 @@ const WRITE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: "archive_task",
-    description: "Archive (soft-delete) an accessible team task. Reversible via unarchive_task.",
+    description: "Archive (soft-delete) an accessible task. Reversible via unarchive_task.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -314,7 +313,7 @@ const WRITE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: "unarchive_task",
-    description: "Restore an archived team task.",
+    description: "Restore an archived task.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -332,7 +331,7 @@ const WRITE_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: "add_comment",
-    description: "Add a comment to an accessible team task without triggering outbound emails.",
+    description: "Add a comment to an accessible task without triggering outbound emails.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -567,12 +566,9 @@ const canTokenAccessProject = (
     return false;
   }
   const project = service.db
-    .prepare(
-      "SELECT p.id, p.workspace_id, w.kind AS workspace_kind " +
-        "FROM projects p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ?",
-    )
-    .get(projectId) as { id: string; workspace_id: string; workspace_kind: string } | undefined;
-  if (!project || project.workspace_kind !== "team") {
+    .prepare("SELECT id, workspace_id FROM projects WHERE id = ?")
+    .get(projectId) as { id: string; workspace_id: string } | undefined;
+  if (!project) {
     return false;
   }
   if (token.workspaceIds !== null && !token.workspaceIds.includes(project.workspace_id)) {
@@ -773,9 +769,6 @@ const assertTeamWorkspaceAccess = (
   if (!membership) {
     throw new McpError("workspace_not_found", 404);
   }
-  if (membership.kind !== "team") {
-    throw new McpError("workspace_not_team", 400);
-  }
   checkTokenWorkspaceScope(token, workspaceId);
   return service.workspaceService.getWorkspace(token.userId, workspaceId);
 };
@@ -788,12 +781,6 @@ const assertTeamProjectAccess = (
   // ProjectService.getProject enforces user workspace membership & project view_project ACL
   // and returns project_not_found (404) for unauthorized/missing projects.
   const project = service.projectService.getProject(token.userId, projectId);
-  const workspace = service.db
-    .prepare("SELECT kind FROM workspaces WHERE id = ?")
-    .get(project.workspaceId) as { kind: string } | undefined;
-  if (!workspace || workspace.kind !== "team") {
-    throw new McpError("workspace_not_team", 400);
-  }
   checkTokenProjectScope(token, project.workspaceId, project.id);
   return project;
 };
@@ -802,9 +789,7 @@ const resolveVisibleTeamWorkspaces = (
   service: McpService,
   token: AuthenticatedMcpToken,
 ): WorkspaceDto[] => {
-  let workspaces = service.workspaceService
-    .listWorkspaces(token.userId)
-    .filter((ws) => ws.kind === "team");
+  let workspaces = service.workspaceService.listWorkspaces(token.userId);
   if (token.workspaceIds !== null) {
     const allowed = new Set(token.workspaceIds);
     workspaces = workspaces.filter((ws) => allowed.has(ws.id));
@@ -923,8 +908,8 @@ const assertTaskInTokenScope = (
   token: AuthenticatedMcpToken,
   taskId: string,
 ): { workspaceId: string; projectId: string } => {
-  // TaskService.getTask validates existence, team workspace (rejects personal with
-  // workspace_not_team), project view ACL, and own_only before we reveal scope errors.
+  // TaskService.getTask validates existence, workspace membership, project view ACL, and own_only
+  // before we reveal scope errors.
   const task = service.taskService.getTask(token.userId, taskId);
   const workspaceId = resolveTaskWorkspaceId(service, task.projectId);
   checkTokenProjectScope(token, workspaceId, task.projectId);

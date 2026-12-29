@@ -1111,7 +1111,7 @@ describe("calendar feed tokens API", () => {
     expect(stillValid.status).toBe(200);
   });
 
-  it("respects visibility, own_only, archived flags and excludes personal workspaces", async () => {
+  it("respects visibility, own_only, archived flags and isolates personal workspaces by owner", async () => {
     const { app, db } = setup();
     const owner = await register(app, "owner@example.com", "Owner");
     const alice = await register(app, "alice@example.com", "Alice");
@@ -1185,8 +1185,8 @@ describe("calendar feed tokens API", () => {
     expect(ownerIcs).toContain(ownHidden.id);
     expect(ownerIcs).toContain(secretTask.id);
     expect(ownerIcs).not.toContain(archivedTask.id);
-    expect(ownerIcs).not.toContain("Personal task");
-    expect(ownerIcs).not.toContain("PER-1");
+    expect(ownerIcs).toContain("Personal task");
+    expect(ownerIcs).toContain("PER-1");
     const ownerArchivedIcs = await (
       await app.request(`${ownerToken.feedUrl}?includeArchived=1`)
     ).text();
@@ -1199,6 +1199,7 @@ describe("calendar feed tokens API", () => {
     expect(aliceIcs).toContain(ownHidden.id);
     expect(aliceIcs).not.toContain(secretTask.id);
     expect(aliceIcs).not.toContain(archivedTask.id);
+    expect(aliceIcs).not.toContain("Personal task");
 
     const ownToken = await createFeedToken(app, own.token, {});
     const ownIcs = await (await app.request(ownToken.feedUrl)).text();
@@ -1206,6 +1207,7 @@ describe("calendar feed tokens API", () => {
     expect(ownIcs).not.toContain(ownerTask.id);
     expect(ownIcs).not.toContain(ownHidden.id);
     expect(ownIcs).not.toContain(secretTask.id);
+    expect(ownIcs).not.toContain("Personal task");
 
     const lonerToken = await createFeedToken(app, loner.token, {});
     const lonerRes = await app.request(lonerToken.feedUrl);
@@ -1496,7 +1498,7 @@ describe("calendar events API", () => {
     expect(taskIds).not.toContain(outOfRange.id);
     expect(taskIds).not.toContain(archivedTask.id);
     expect(taskIds).not.toContain(strangerTask.id);
-    expect(body.events.map((event) => event.id)).not.toContain("task:pt");
+    expect(body.events.map((event) => event.id)).toContain("task:pt");
     expect(body.events.map((event) => event.start)).toEqual(
       [...body.events.map((event) => event.start)].sort(),
     );
@@ -1545,11 +1547,20 @@ describe("calendar events API", () => {
     const secondTeamBody = (await secondTeamRes.json()) as CalendarEventsResponse;
     expect(secondTeamBody.events.map((event) => event.taskId)).toEqual([otherTeamTask.id]);
 
-    const personalFilter = await app.request(`/api/calendar/events?workspaceId=${personal.id}`, {
-      headers: authHeaders(owner.token),
-    });
-    expect(personalFilter.status).toBe(404);
-    expect(await personalFilter.json()).toEqual({ error: "workspace_not_found" });
+    const personalFilter = await app.request(
+      `/api/calendar/events?from=2026-05-01&to=2026-05-31&workspaceId=${personal.id}`,
+      { headers: authHeaders(owner.token) },
+    );
+    expect(personalFilter.status).toBe(200);
+    const personalFilterBody = (await personalFilter.json()) as CalendarEventsResponse;
+    expect(personalFilterBody.events.map((event) => event.taskId)).toEqual(["pt"]);
+
+    const strangerPersonalFilter = await app.request(
+      `/api/calendar/events?workspaceId=${personal.id}`,
+      { headers: authHeaders(alice.token) },
+    );
+    expect(strangerPersonalFilter.status).toBe(404);
+    expect(await strangerPersonalFilter.json()).toEqual({ error: "workspace_not_found" });
     const missingFilter = await app.request("/api/calendar/events?workspaceId=missing", {
       headers: authHeaders(owner.token),
     });

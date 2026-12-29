@@ -895,6 +895,9 @@ export class AuthService {
     const membership = this.db
       .prepare("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
       .get(workspaceId, userId) as { role: WorkspaceRole } | undefined;
+    if (!membership && workspace.kind !== "team") {
+      throw new AuthError("workspace_not_found", 404);
+    }
     const role = membership?.role;
     if (role !== "owner" && role !== "admin") {
       throw new AuthError("forbidden", 403);

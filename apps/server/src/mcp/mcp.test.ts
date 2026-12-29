@@ -535,15 +535,25 @@ describe("MCP token lifecycle, auth isolation, and REST API", () => {
   it("validates workspace/project scope restrictions on token creation", async () => {
     const h = await setupHarness();
     try {
-      // Personal workspace rejected with workspace_not_team
-      const personal = await authedJson<{ error: string }>(
+      // Personal workspace allowed for its owner
+      const personal = await authedJson<CreateMcpTokenResponse>(
         h.app,
         h.alice.cookie,
         "/api/mcp/tokens",
         { method: "POST", body: { workspaceIds: [h.alice.personalWorkspaceId] } },
       );
-      expect(personal.status).toBe(400);
-      expect(personal.body.error).toBe("workspace_not_team");
+      expect(personal.status).toBe(201);
+      expect(personal.body.token.id).toBeTruthy();
+
+      // Foreign personal workspace rejected with workspace_not_found
+      const foreignPersonal = await authedJson<{ error: string }>(
+        h.app,
+        h.bob.cookie,
+        "/api/mcp/tokens",
+        { method: "POST", body: { workspaceIds: [h.alice.personalWorkspaceId] } },
+      );
+      expect(foreignPersonal.status).toBe(404);
+      expect(foreignPersonal.body.error).toBe("workspace_not_found");
 
       // Foreign workspace rejected with workspace_not_found
       const foreign = await authedJson<{ error: string }>(h.app, h.bob.cookie, "/api/mcp/tokens", {
@@ -609,14 +619,13 @@ describe("MCP read tools, scope enforcement, and ACL/own_only", () => {
         "get_note",
       ]);
 
-      // list_workspaces excludes personal workspace and supports pagination
+      // list_workspaces includes personal and team workspaces and supports pagination
       const wsPage = await callTool(h.app, token, "list_workspaces", { limit: 1, offset: 0 });
       const wsResult = (
         wsPage.json?.result as { structuredContent: { workspaces: WorkspaceDto[]; total: number } }
       ).structuredContent;
-      expect(wsResult.total).toBe(2);
+      expect(wsResult.total).toBe(3);
       expect(wsResult.workspaces).toHaveLength(1);
-      expect(wsResult.workspaces.every((w) => w.kind === "team")).toBe(true);
 
       // list_projects & get_project
       const projRes = await callTool(h.app, token, "list_projects", { workspaceId: h.wsA.id });
@@ -1216,7 +1225,7 @@ describe("MCP write opt-in, attribution, rollback, audit, rate limiting, E2EE is
     }
   });
 
-  it("isolates personal E2EE workspaces completely from owner and team admins and keeps them out of audit", async () => {
+  it("allows owner access to personal workspace via MCP while isolating it from team admins and audit leaks", async () => {
     const h = await setupHarness({ mcpConfig: { writeEnabled: true } });
     try {
       // Seed a project inside Bob's personal workspace and an E2EE document row
@@ -1238,6 +1247,11 @@ describe("MCP write opt-in, attribution, rollback, audit, rate limiting, E2EE is
             "VALUES ('pers-mem-1', ?, 'pers-proj-1', ?, 'pers-role-1')",
         )
         .run(bobPersonalWsId, h.bob.id);
+      h.db
+        .prepare(
+          "INSERT INTO project_task_counters (project_id, last_number) VALUES ('pers-proj-1', 1)",
+        )
+        .run();
       h.db
         .prepare(
           "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
@@ -1276,15 +1290,13 @@ describe("MCP write opt-in, attribution, rollback, audit, rate limiting, E2EE is
         })
       ).body.plaintext;
 
-      // Bob's list_workspaces does NOT contain personal workspace
+      // Bob's list_workspaces contains Bob's personal workspace
       const bobWs = await callTool(h.app, bobTok, "list_workspaces");
-      expect(
-        (
-          bobWs.json?.result as { structuredContent: { workspaces: WorkspaceDto[] } }
-        ).structuredContent.workspaces.some((w) => w.id === bobPersonalWsId),
-      ).toBe(false);
+      const wsBody = bobWs.json?.result as { structuredContent: { workspaces: WorkspaceDto[] } };
+      const bobWorkspaces = wsBody.structuredContent.workspaces;
+      expect(bobWorkspaces.some((w) => w.id === bobPersonalWsId)).toBe(true);
 
-      // Bob cannot read or write his own personal workspace via MCP
+      // Bob can read and write his own personal workspace via MCP
       for (const [tool, args] of [
         ["list_projects", { workspaceId: bobPersonalWsId }],
         ["get_project", { projectId: "pers-proj-1" }],
@@ -1292,35 +1304,47 @@ describe("MCP write opt-in, attribution, rollback, audit, rate limiting, E2EE is
         ["get_task", { taskId: "pers-task-1" }],
         ["list_notes", { workspaceId: bobPersonalWsId }],
         ["get_note", { noteId: "pers-note-1" }],
-        ["create_task", { projectId: "pers-proj-1", title: "Blocked" }],
-        ["update_task", { taskId: "pers-task-1", title: "Blocked" }],
-        ["add_comment", { taskId: "pers-task-1", body: "Blocked" }],
+        ["create_task", { projectId: "pers-proj-1", title: "Owner created" }],
+        ["update_task", { taskId: "pers-task-1", title: "Owner updated" }],
+        ["add_comment", { taskId: "pers-task-1", body: "Owner comment" }],
       ] as const) {
         const res = await callTool(h.app, bobTok, tool, args as Record<string, unknown>);
         const content = res.json?.result as {
           isError: boolean;
-          structuredContent: { error: string };
         };
-        expect(content.isError).toBe(true);
-        expect(content.structuredContent.error).toBe("workspace_not_team");
+        expect(content.isError).toBe(false);
       }
 
-      // Alice (team workspace owner/admin) cannot bypass E2EE or enumerate Bob's personal workspace
+      // Alice (team workspace owner/admin) cannot enumerate or access Bob's personal workspace
       const adminWs = await callTool(h.app, aliceTok, "list_projects", {
         workspaceId: bobPersonalWsId,
       });
       expect(
         (adminWs.json?.result as { structuredContent: { error: string } }).structuredContent.error,
       ).toBe("workspace_not_found");
+      const adminProj = await callTool(h.app, aliceTok, "get_project", {
+        projectId: "pers-proj-1",
+      });
+      expect(
+        (adminProj.json?.result as { structuredContent: { error: string } }).structuredContent
+          .error,
+      ).toBe("project_not_found");
       const adminTask = await callTool(h.app, aliceTok, "get_task", { taskId: "pers-task-1" });
       expect(
         (adminTask.json?.result as { structuredContent: { error: string } }).structuredContent
           .error,
       ).toBe("task_not_found");
+      const adminNote = await callTool(h.app, aliceTok, "get_note", { noteId: "pers-note-1" });
+      expect(
+        (adminNote.json?.result as { structuredContent: { error: string } }).structuredContent
+          .error,
+      ).toBe("note_not_found");
 
-      // Audit table contains ZERO personal workspace IDs, personal entity IDs, or personal content
-      const allAuditRows = h.db.prepare("SELECT * FROM mcp_audit_events").all();
-      const serialized = JSON.stringify(allAuditRows);
+      // Alice's audit rows contain ZERO personal workspace IDs, personal entity IDs, or personal content
+      const aliceAuditRows = h.db
+        .prepare("SELECT * FROM mcp_audit_events WHERE user_id = ?")
+        .all(h.alice.id);
+      const serialized = JSON.stringify(aliceAuditRows);
       expect(serialized).not.toContain(bobPersonalWsId);
       expect(serialized).not.toContain("pers-proj-1");
       expect(serialized).not.toContain("pers-task-1");

@@ -1126,10 +1126,10 @@ describe("regression fixes for mutations, resolved links and pagination", () => 
       ).toBe("activate");
     }
 
-    // Personal workspace ignores note navigation; clean team navigation omits discardConfirmed.
+    // Missing workspace ignores note navigation; personal and team navigation omit discardConfirmed when clean.
     expect(
       resolveOpenNoteFromTaskTransition({
-        workspaceKind: "personal",
+        workspaceKind: null,
         navMode: "project",
         noteId: "note-1",
         lastNonce: 0,
@@ -1138,6 +1138,19 @@ describe("regression fixes for mutations, resolved links and pagination", () => 
         confirmDiscard: () => true,
       }),
     ).toEqual({ kind: "ignore" });
+    expect(
+      resolveOpenNoteFromTaskTransition({
+        workspaceKind: "personal",
+        navMode: "project",
+        noteId: "note-1",
+        lastNonce: 0,
+        isDirty: false,
+        activeNoteId: "note-0",
+        confirmDiscard: () => {
+          throw new Error("should not prompt when clean");
+        },
+      }),
+    ).toEqual({ kind: "navigate", focus: { id: "note-1", nonce: 1 } });
     expect(
       resolveOpenNoteFromTaskTransition({
         workspaceKind: "team",

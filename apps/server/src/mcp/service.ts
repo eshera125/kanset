@@ -502,9 +502,6 @@ export class McpService {
           if (!membership) {
             throw new McpError("workspace_not_found", 404);
           }
-          if (membership.kind !== "team") {
-            throw new McpError("workspace_not_team", 400);
-          }
         }
       }
 
@@ -526,9 +523,6 @@ export class McpService {
             .get(project.workspace_id, userId) as { role: string } | undefined;
           if (!membership) {
             throw new McpError("project_not_found", 404);
-          }
-          if (project.workspace_kind !== "team") {
-            throw new McpError("workspace_not_team", 400);
           }
           const permissions = resolveProjectPermissions({ db: this.db, projectId, userId });
           if (!permissions || !permissions.canView()) {
@@ -831,11 +825,11 @@ export class McpService {
     let projectId = input.projectId ?? null;
     let targetId = input.targetId ?? null;
 
-    // Defense-in-depth: never persist personal workspace identifiers or unverified entities in MCP audit rows.
+    // Defense-in-depth: never persist unverified entities in MCP audit rows.
     if (workspaceId !== null) {
-      const ws = this.db.prepare("SELECT kind FROM workspaces WHERE id = ?").get(workspaceId) as
-        { kind: string } | undefined;
-      if (!ws || ws.kind !== "team") {
+      const ws = this.db.prepare("SELECT id FROM workspaces WHERE id = ?").get(workspaceId) as
+        { id: string } | undefined;
+      if (!ws) {
         workspaceId = null;
         projectId = null;
         targetId = null;
@@ -849,12 +843,9 @@ export class McpService {
       }
     } else if (projectId !== null) {
       const proj = this.db
-        .prepare(
-          "SELECT p.workspace_id, w.kind FROM projects p " +
-            "JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ?",
-        )
-        .get(projectId) as { workspace_id: string; kind: string } | undefined;
-      if (!proj || proj.kind !== "team") {
+        .prepare("SELECT workspace_id FROM projects WHERE id = ?")
+        .get(projectId) as { workspace_id: string } | undefined;
+      if (!proj) {
         projectId = null;
         targetId = null;
       } else {

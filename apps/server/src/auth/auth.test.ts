@@ -422,7 +422,7 @@ describe("invite endpoints", () => {
       "/api/invites",
       jsonRequest({ workspaceId: "ws-personal" }, { authorization: `Bearer ${member.token}` }),
     );
-    expect(byNonMember.status).toBe(403);
+    expect(byNonMember.status).toBe(404);
 
     const unauthenticated = await app.request(
       "/api/invites",

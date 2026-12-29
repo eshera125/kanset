@@ -675,9 +675,6 @@ export class TaskService {
     if (!permissions || !permissions.canView()) {
       throw new TaskError("project_not_found", 404);
     }
-    if (project.workspace_kind !== "team") {
-      throw new TaskError("workspace_not_team", 400);
-    }
     return { project, permissions };
   }
 
@@ -704,7 +701,7 @@ export class TaskService {
 
   private taskVisibleToUser(userId: string, row: TaskRow): boolean {
     const project = this.getProjectRow(row.project_id);
-    if (!project || project.workspace_kind !== "team") {
+    if (!project) {
       return false;
     }
     const permissions = resolveProjectPermissions({
@@ -804,9 +801,6 @@ export class TaskService {
     if (!permissions || !permissions.can("view_project", isAssigned)) {
       throw new TaskError("task_not_found", 404);
     }
-    if (project.workspace_kind !== "team") {
-      throw new TaskError("workspace_not_team", 400);
-    }
     return { task, project, permissions, isAssigned };
   }
 
@@ -839,13 +833,12 @@ export class TaskService {
       .get(userId, workspaceId) as
       { workspace_id: string; workspace_kind: string; role: string } | undefined;
     if (row) {
-      if (row.workspace_kind !== "team") {
-        throw new TaskError("workspace_not_team", 400);
-      }
       return { workspaceId: row.workspace_id, role: row.role };
     }
-    const exists = this.db.prepare("SELECT id FROM workspaces WHERE id = ?").get(workspaceId);
-    if (!exists) {
+    const exists = this.db
+      .prepare("SELECT id, kind FROM workspaces WHERE id = ?")
+      .get(workspaceId) as { id: string; kind: string } | undefined;
+    if (!exists || exists.kind !== "team") {
       throw new TaskError("workspace_not_found", 404);
     }
     throw new TaskError("forbidden", 403);
@@ -1411,7 +1404,7 @@ export class TaskService {
       }
       seenProjects.add(projectId);
       const project = this.getProjectRow(projectId);
-      if (!project || project.workspace_kind !== "team") {
+      if (!project) {
         continue;
       }
       const permissions = resolveProjectPermissions({ db: this.db, projectId, userId });

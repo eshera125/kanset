@@ -1,6 +1,7 @@
 import {
   makeProjectPermissionFlags,
   type BoardDto,
+  type BoardGroupDto,
   type ColumnDto,
   type MapsConfigDto,
   type ProjectDto,
@@ -1521,8 +1522,78 @@ async function run() {
     icon: null,
     background: null,
   };
-  window.fetch = async (url) => {
+  let personalProjects: ProjectDto[] = [];
+  const personalColumns: ColumnDto[] = [
+    {
+      id: "pers-col-1",
+      name: "К выполнению",
+      workspaceId: "personal",
+      projectId: "pers-p1",
+      position: 0,
+      color: null,
+      isDoneColumn: false,
+      hidden: false,
+      createdAt: task.createdAt,
+      updatedAt: task.createdAt,
+    },
+    {
+      id: "pers-col-done",
+      name: "Готово",
+      workspaceId: "personal",
+      projectId: "pers-p1",
+      position: 1,
+      color: null,
+      isDoneColumn: true,
+      hidden: false,
+      createdAt: task.createdAt,
+      updatedAt: task.createdAt,
+    },
+  ];
+  const personalTasks: TaskDto[] = [];
+  const personalColumnGroups = (): BoardGroupDto[] =>
+    personalColumns.map((column) =>
+      makeGroup({
+        id: column.id,
+        key: column.id,
+        title: column.name,
+        position: column.position,
+        isDone: column.isDoneColumn,
+        tasks: column.id === "pers-col-1" ? [...personalTasks] : [],
+      }),
+    );
+  const personalNotes: Array<{
+    id: string;
+    workspaceId: string;
+    projectId: string | null;
+    title: string;
+    body: string;
+    pinned: boolean;
+    createdBy: string;
+    createdAt: string;
+    updatedAt: string;
+    archivedAt: string | null;
+  }> = [];
+  const personalPlaces: Array<{
+    id: string;
+    workspaceId: string;
+    name: string;
+    address: string | null;
+    lat: number | null;
+    lon: number | null;
+    createdBy: string;
+    createdAt: string;
+    updatedAt: string;
+  }> = [];
+  const personalPermissions: ProjectPermissionsDto = {
+    ...permissions,
+    workspaceId: "personal",
+    projectId: "pers-p1",
+    workspaceRole: "owner",
+    workspaceAdmin: true,
+  };
+  window.fetch = async (url, init) => {
     const path = String(url).split("?")[0];
+    const method = (init?.method ?? "GET").toUpperCase();
     if (path === "/api/auth/me") {
       return Response.json({
         user: {
@@ -1535,13 +1606,222 @@ async function run() {
       });
     }
     if (path === "/api/workspaces") return Response.json({ workspaces: [personalWorkspace] });
-    if (path === "/api/workspaces/personal/projects") return Response.json({ projects: [] });
+    if (path === "/api/workspaces/personal/projects" && method === "GET") {
+      return Response.json({ projects: personalProjects });
+    }
+    if (path === "/api/workspaces/personal/projects" && method === "POST") {
+      const input = JSON.parse(String(init?.body ?? "{}")) as { name?: string; prefix?: string };
+      const created: ProjectDto = {
+        id: "pers-p1",
+        workspaceId: "personal",
+        name: input.name ?? "Личный проект",
+        prefix: input.prefix ?? "PRS",
+        color: null,
+        icon: null,
+        description: null,
+        background: null,
+        archivedAt: null,
+        boardSettings: { defaultGroupField: "status", doneColumnId: null },
+        createdAt: task.createdAt,
+        updatedAt: task.createdAt,
+      };
+      personalProjects = [created];
+      return Response.json({ project: created }, { status: 201 });
+    }
+    if (path === "/api/projects/pers-p1/permissions") {
+      return Response.json({ permissions: personalPermissions });
+    }
+    if (path === "/api/projects/pers-p1/columns") {
+      return Response.json({ columns: personalColumns });
+    }
+    if (path === "/api/projects/pers-p1/fields") {
+      return Response.json({ fields: [] });
+    }
+    if (path === "/api/projects/pers-p1/views") {
+      return Response.json({ views: [] });
+    }
+    if (path === "/api/task-fields/batch") {
+      return Response.json({ fieldValuesByTask: {} });
+    }
+    if (path === "/api/projects/pers-p1/board") {
+      return Response.json({
+        board: {
+          projectId: "pers-p1",
+          boardSettings: { defaultGroupField: "status", doneColumnId: null },
+          groupBy: "status",
+          columns: personalColumnGroups(),
+          members: [
+            {
+              workspaceId: "personal",
+              userId: "u",
+              email: "u@example.test",
+              displayName: "User",
+              role: "owner",
+              createdAt: task.createdAt,
+            },
+          ],
+          tags: [],
+          fieldSettings: [],
+          fieldValuesByTask: {},
+        },
+      });
+    }
+    if (path === "/api/projects/pers-p1/tasks" && method === "POST") {
+      const input = JSON.parse(String(init?.body ?? "{}")) as { title?: string; columnId?: string };
+      const createdTask: TaskDto = {
+        ...task,
+        id: `pers-t-${personalTasks.length + 1}`,
+        projectId: "pers-p1",
+        humanId: `PRS-${personalTasks.length + 1}`,
+        title: input.title ?? "Личная задача",
+        status: input.columnId ?? "pers-col-1",
+        columnId: input.columnId ?? "pers-col-1",
+        dueDate: new Date().toISOString().slice(0, 10),
+        createdBy: "u",
+      };
+      personalTasks.push(createdTask);
+      return Response.json({ task: createdTask }, { status: 201 });
+    }
+    if (path === "/api/workspaces/personal/members") {
+      return Response.json({
+        members: [
+          {
+            workspaceId: "personal",
+            userId: "u",
+            email: "u@example.test",
+            displayName: "User",
+            role: "owner",
+            createdAt: task.createdAt,
+          },
+        ],
+      });
+    }
+    if (path === "/api/workspaces/personal/tags") {
+      return Response.json({ tags: [] });
+    }
+    if (path === "/api/workspaces/personal/fields") {
+      return Response.json({ fields: [] });
+    }
+    if (path === "/api/workspaces/personal/views") {
+      return Response.json({ views: [] });
+    }
+    if (path === "/api/workspaces/personal/tasks") {
+      return Response.json({
+        tasks: [...personalTasks],
+        total: personalTasks.length,
+        limit: 500,
+        offset: 0,
+      });
+    }
+    if (path === "/api/me/tasks") {
+      return Response.json({
+        tasks: [...personalTasks],
+        total: personalTasks.length,
+        limit: 25,
+        offset: 0,
+      });
+    }
+    if (path === "/api/workspaces/personal/notes" && method === "GET") {
+      return Response.json({
+        notes: [...personalNotes],
+        total: personalNotes.length,
+        limit: 100,
+        offset: 0,
+      });
+    }
+    if (path === "/api/workspaces/personal/notes" && method === "POST") {
+      const createdNote = {
+        id: `pers-note-${personalNotes.length + 1}`,
+        workspaceId: "personal",
+        projectId: null,
+        title: "Личная заметка",
+        body: "",
+        pinned: false,
+        createdBy: "u",
+        createdAt: task.createdAt,
+        updatedAt: task.createdAt,
+        archivedAt: null,
+      };
+      personalNotes.push(createdNote);
+      return Response.json({ note: createdNote }, { status: 201 });
+    }
+    if (
+      path?.startsWith("/api/notes/") &&
+      (path.endsWith("/links") || path.endsWith("/backlinks"))
+    ) {
+      return Response.json({ links: [] });
+    }
+    if (path === "/api/maps/config") {
+      return Response.json({ enabled: false, geocoderEnabled: false, tilesUrl: null });
+    }
+    if (path === "/api/workspaces/personal/places" && method === "GET") {
+      return Response.json({
+        places: [...personalPlaces],
+        total: personalPlaces.length,
+        limit: 20,
+        offset: 0,
+      });
+    }
+    if (path === "/api/workspaces/personal/places" && method === "POST") {
+      const input = JSON.parse(String(init?.body ?? "{}")) as {
+        name?: string;
+        address?: string | null;
+      };
+      const createdPlace = {
+        id: `pers-place-${personalPlaces.length + 1}`,
+        workspaceId: "personal",
+        name: input.name ?? "Дом",
+        address: input.address ?? null,
+        lat: null,
+        lon: null,
+        createdBy: "u",
+        createdAt: task.createdAt,
+        updatedAt: task.createdAt,
+      };
+      personalPlaces.push(createdPlace);
+      return Response.json({ place: createdPlace }, { status: 201 });
+    }
+    if (path === "/api/calendar/feed-tokens") {
+      return Response.json({ tokens: [] });
+    }
+    if (path === "/api/calendar/subscriptions") {
+      return Response.json({ subscriptions: [] });
+    }
+    if (path === "/api/calendar/events") {
+      return Response.json({
+        events: personalTasks.map((item) => ({
+          id: `task:${item.id}`,
+          kind: "task",
+          title: `${item.humanId} ${item.title}`,
+          start: `${item.dueDate ?? new Date().toISOString().slice(0, 10)}T00:00:00.000Z`,
+          end: `${item.dueDate ?? new Date().toISOString().slice(0, 10)}T23:59:59.000Z`,
+          allDay: true,
+          description: null,
+          location: null,
+          taskId: item.id,
+          completedAt: null,
+          projectId: item.projectId,
+          workspaceId: "personal",
+          subscriptionId: null,
+          color: null,
+          url: null,
+        })),
+        warnings: [],
+      });
+    }
+    if (path === "/api/me/notifications") {
+      return Response.json({ notifications: [], unreadCount: 0, total: 0 });
+    }
     if (path === "/api/workspaces/personal/summary-board") {
       return Response.json({
         board: {
           workspaceId: "personal",
-          columns: [],
-          projects: [],
+          columns: personalProjects.length === 0 ? [] : personalColumnGroups(),
+          projects: personalProjects.map((proj) => ({
+            ...proj,
+            permissions: personalPermissions,
+            columns: personalColumns,
+          })),
           tags: [],
           fieldSettingsByProject: {},
           fieldValuesByTask: {},
@@ -1551,9 +1831,27 @@ async function run() {
     if (path === "/api/workspaces/personal/access-matrix") {
       return Response.json({
         workspaceId: "personal",
-        canManage: false,
-        projects: [],
-        members: [],
+        canManage: true,
+        projects: personalProjects.map((proj) => ({
+          id: proj.id,
+          name: proj.name,
+          color: proj.color,
+          icon: proj.icon,
+          prefix: proj.prefix,
+          archivedAt: proj.archivedAt,
+          roles: [],
+        })),
+        members: [
+          {
+            userId: "u",
+            email: "u@example.test",
+            displayName: "User",
+            role: "owner",
+            status: "active",
+            createdAt: task.createdAt,
+            access: [],
+          },
+        ],
       });
     }
     return new Response(null, { status: 503 });
@@ -1581,11 +1879,107 @@ async function run() {
     }
     await settle();
     assertSidebarOrder();
-    for (const heading of ["Заметки", "Места", "Календарь", "Мои задачи"]) {
-      await clickPersonalTool(heading);
-      const title = find(".state-card h1").textContent?.trim();
-      assert(title === heading, `personal ${heading} empty state: ${title ?? "none"}`);
+
+    // Create a project in Personal and create a task on its board
+    const createPersProjectBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".onboarding-card button"),
+    ).find((button) => button.textContent?.trim() === "Создать проект");
+    assert(Boolean(createPersProjectBtn), "personal empty project create button missing");
+    createPersProjectBtn!.click();
+    await settle();
+    setInput(find('input[aria-label="Название проекта"]'), "Личный проект");
+    await settle();
+    find('.onboarding-form button[type="submit"]').click();
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector('[aria-label^="Добавить задачу в начало"]');
+      i++
+    ) {
+      await frame();
     }
+    await settle();
+    find('[aria-label^="Добавить задачу в начало"]').click();
+    await settle();
+    const personalTaskInput = find(".column-composer input");
+    setInput(personalTaskInput, "Личная задача");
+    await settle();
+    find('.column-composer button[type="submit"]').click();
+    for (let i = 0; i < 60 && !document.body.textContent?.includes("Личная задача"); i++) {
+      await frame();
+    }
+    assert(
+      Boolean(document.body.textContent?.includes("Личная задача")),
+      "personal task not created on board",
+    );
+
+    // Open My Tasks, Notes (create note), Places (create place), Calendar (see due task)
+    await clickPersonalTool("Мои задачи");
+    assert(Boolean(document.querySelector(".my-tasks-view")), "personal my-tasks did not open");
+
+    await clickPersonalTool("Заметки");
+    for (let i = 0; i < 40 && !document.querySelector(".notes-panel"); i++) {
+      await frame();
+    }
+    assert(Boolean(document.querySelector(".notes-panel")), "personal notes did not open");
+    const newNoteBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".notes-header button"),
+    ).find((button) => button.textContent?.includes("Новая заметка"));
+    assert(Boolean(newNoteBtn && !newNoteBtn.disabled), "personal new note button disabled");
+    newNoteBtn!.click();
+    for (let i = 0; i < 60 && !document.querySelector(".note-title-input"); i++) {
+      await frame();
+    }
+    assert(Boolean(document.querySelector(".note-title-input")), "personal note not created");
+
+    await clickPersonalTool("Места");
+    for (let i = 0; i < 40 && !document.querySelector(".places-panel"); i++) {
+      await frame();
+    }
+    assert(Boolean(document.querySelector(".places-panel")), "personal places did not open");
+    const newPlaceBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".places-header button"),
+    ).find((button) => button.textContent?.includes("Новое место"));
+    assert(Boolean(newPlaceBtn), "personal new place button missing");
+    newPlaceBtn!.click();
+    await settle();
+    setInput(find("#place-name-input"), "Дом");
+    await settle();
+    find('.place-editor-modal button[type="submit"]').click();
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector(".places-list")?.textContent?.includes("Дом");
+      i++
+    ) {
+      await frame();
+    }
+    assert(
+      Boolean(document.querySelector(".places-list")?.textContent?.includes("Дом")),
+      "personal place not created",
+    );
+
+    await clickPersonalTool("Календарь");
+    for (let i = 0; i < 40 && !document.querySelector(".workspace-calendar"); i++) {
+      await frame();
+    }
+    assert(
+      Boolean(document.querySelector(".workspace-calendar")),
+      "personal calendar did not open",
+    );
+    for (
+      let i = 0;
+      i < 40 &&
+      !document.querySelector(".workspace-calendar")?.textContent?.includes("Личная задача");
+      i++
+    ) {
+      await frame();
+    }
+    assert(
+      Boolean(
+        document.querySelector(".workspace-calendar")?.textContent?.includes("Личная задача"),
+      ),
+      "personal calendar task event missing",
+    );
+
     await clickPersonalTool("Участники");
     assert(
       find(".members-workspace-page .project-title").textContent?.trim() === "Участники",
@@ -1606,6 +2000,11 @@ async function run() {
     assert(
       Boolean(document.body.textContent?.includes("В личном пространстве приглашения недоступны.")),
       "personal members empty state missing",
+    );
+    assert(
+      document.querySelectorAll(".member-card").length === 1 &&
+        Boolean(document.querySelector(".member-card")?.textContent?.includes("User")),
+      "personal members should show only the owner",
     );
     if (mobile) {
       find('[aria-label="Открыть боковую панель"]').click();
@@ -1628,9 +2027,99 @@ async function run() {
       await settle();
     }
     await clickPersonalTool("Сводная");
+    for (
+      let i = 0;
+      i < 40 &&
+      !document.querySelector(".summary-board-workspace")?.textContent?.includes("Личная задача");
+      i++
+    ) {
+      await frame();
+    }
+    const summaryBoardEl = document.querySelector(".summary-board-workspace");
     assert(
-      document.querySelector(".summary-board-workspace") !== null,
-      "personal summary did not open",
+      summaryBoardEl !== null && Boolean(summaryBoardEl.textContent?.includes("Личная задача")),
+      "personal summary did not open with personal task",
+    );
+
+    const personalCompleteButton = document.querySelector<HTMLButtonElement>(
+      '[aria-label="Выполнить задачу PRS-1"]',
+    );
+    assert(Boolean(personalCompleteButton), "personal summary task completion missing");
+    let secondUserPersonalProjectsRequests = 0;
+    window.fetch = async (url, init) => {
+      const path = String(url).split("?")[0];
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (path === "/api/auth/me") {
+        return Response.json({
+          user: {
+            id: "u2",
+            email: "u2@example.test",
+            displayName: "Other",
+            background: null,
+            createdAt: task.createdAt,
+          },
+        });
+      }
+      if (path === "/api/workspaces") {
+        return Response.json({ workspaces: [] });
+      }
+      if (path === "/api/workspaces/personal/projects" && method === "GET") {
+        secondUserPersonalProjectsRequests += 1;
+        return Response.json({ error: "workspace_not_found" }, { status: 404 });
+      }
+      if (
+        path?.startsWith("/api/workspaces/personal") ||
+        path?.startsWith("/api/projects/pers-p1") ||
+        path?.startsWith("/api/tasks/")
+      ) {
+        return Response.json({ error: "workspace_not_found" }, { status: 404 });
+      }
+      return new Response(null, { status: 403 });
+    };
+    personalCompleteButton!.click();
+    for (
+      let i = 0;
+      i < 60 &&
+      (secondUserPersonalProjectsRequests === 0 ||
+        !document
+          .querySelector(
+            ".summary-board-workspace .state-card.error, .summary-board-workspace .banner.error",
+          )
+          ?.textContent?.includes("Пространство не найдено."));
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(secondUserPersonalProjectsRequests > 0, "second user personal projects request missing");
+    assert(
+      Boolean(
+        document
+          .querySelector(".summary-board-workspace")
+          ?.textContent?.includes("Пространство не найдено."),
+      ),
+      "second user personal access error missing",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .task-card") &&
+        !document.body.textContent?.includes("Личная задача"),
+      "second user saw personal tasks",
+    );
+    root.render(null);
+    await settle();
+    root.render(<App />);
+    for (let i = 0; i < 60 && !document.querySelector(".sidebar-workspaces"); i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      !document.querySelector('.sidebar-workspaces [aria-label="Личное"]') &&
+        !document.querySelector(".sidebar-workspaces")?.textContent?.includes("Personal"),
+      "second user saw personal workspace",
+    );
+    assert(
+      !document.body.textContent?.includes("Личная задача"),
+      "second user saw personal tasks after boot",
     );
   } finally {
     root.render(null);

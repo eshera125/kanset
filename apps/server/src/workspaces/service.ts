@@ -294,8 +294,10 @@ export class WorkspaceService {
     if (row) {
       return row;
     }
-    const exists = this.db.prepare("SELECT id FROM workspaces WHERE id = ?").get(workspaceId);
-    if (!exists) {
+    const exists = this.db
+      .prepare("SELECT id, kind FROM workspaces WHERE id = ?")
+      .get(workspaceId) as { id: string; kind: string } | undefined;
+    if (!exists || exists.kind !== "team") {
       throw new WorkspaceError("workspace_not_found", 404);
     }
     throw new WorkspaceError("forbidden", 403);
@@ -698,9 +700,6 @@ export class WorkspaceService {
     } else {
       this.requireManagerRole(row);
     }
-    if (input.background !== undefined) {
-      this.requireTeamKind(row);
-    }
     let nextName = row.name;
     let nextColor = row.color;
     let nextIcon = row.icon;
@@ -810,9 +809,7 @@ export class WorkspaceService {
   }
 
   private requireWallpaperTeamAccess(userId: string, workspaceId: string): WorkspaceRow {
-    const row = this.requireWorkspaceAccess(userId, workspaceId);
-    this.requireTeamKind(row);
-    return row;
+    return this.requireWorkspaceAccess(userId, workspaceId);
   }
 
   private requireWallpaperManageAccess(userId: string, workspaceId: string): WorkspaceRow {

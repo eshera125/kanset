@@ -333,12 +333,11 @@ describe("sync materializer", () => {
     expect(count(db, "SELECT COUNT(*) AS count FROM group_members")).toBe(1);
 
     const personalDoc = new Y.Doc();
-    personalDoc.getMap("meta").set("name", "Hacked");
+    personalDoc.getMap("meta").set("name", "My Personal");
     const personalResult = materializer.materializeDocument("workspace:wp", personalDoc);
-    expect(personalResult.applied).toBe(false);
-    expect(personalResult.reason).toBe("not_team");
+    expect(personalResult.applied).toBe(true);
     expect(getRow<{ name: string }>(db, "SELECT name FROM workspaces WHERE id = 'wp'").name).toBe(
-      "Personal",
+      "My Personal",
     );
   });
 
