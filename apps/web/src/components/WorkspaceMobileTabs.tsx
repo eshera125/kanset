@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import type { ProjectDto } from "@kanset/shared";
 
 interface WorkspaceMobileTabsProps {
@@ -17,9 +18,24 @@ export function WorkspaceMobileTabs({
   onSelectSummary,
   onSelectProject,
 }: WorkspaceMobileTabsProps) {
+  const tabs = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const strip = tabs.current;
+    const active = strip?.querySelector('[aria-current="page"]');
+    if (!strip || !active) return;
+    const reveal = () => {
+      const bounds = strip.getBoundingClientRect();
+      const tab = active.getBoundingClientRect();
+      if (tab.left < bounds.left) strip.scrollLeft += tab.left - bounds.left;
+      else if (tab.right > bounds.right) strip.scrollLeft += tab.right - bounds.right;
+    };
+    reveal();
+    window.addEventListener("resize", reveal);
+    return () => window.removeEventListener("resize", reveal);
+  }, [summaryActive, projectActive, selectedProjectId, projects]);
   const visibleProjects = projects.filter((project) => project.archivedAt === null);
   return (
-    <nav className="mobile-workspace-tabs" aria-label="Вкладки пространства">
+    <nav ref={tabs} className="mobile-workspace-tabs" aria-label="Вкладки пространства">
       <button
         type="button"
         className={`mobile-workspace-tab ${summaryActive ? "active" : ""}`.trim()}

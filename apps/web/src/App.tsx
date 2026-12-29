@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { InvitePreviewResponse, ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { api } from "./api";
+import { confirmDiscardComposer } from "./lib/composer";
 import { AuthScreen } from "./components/AuthScreen";
 import { AccountSettingsDialog } from "./components/AccountSettingsDialog";
 import { GlobalSearchDialog } from "./components/GlobalSearchDialog";
@@ -20,7 +21,12 @@ import { EmptyProjectNotice, PersonalNotice } from "./components/PersonalNotice"
 import { PlacesPanel } from "./components/PlacesPanel";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { DeleteProjectDialog } from "./components/DeleteProjectDialog";
-import { SummaryBoardWorkspace } from "./components/SummaryBoardWorkspace";
+import { lockScroll } from "./components/BottomSheet";
+import {
+  SummaryBoardWorkspace,
+  useSummaryScope,
+  SummarySettings,
+} from "./components/SummaryBoardWorkspace";
 import { Sidebar } from "./components/Sidebar";
 import { WorkspaceMobileTabs } from "./components/WorkspaceMobileTabs";
 import {
@@ -33,7 +39,7 @@ import { ThemeSwitcher } from "./components/ThemeSwitcher";
 import { WorkspaceCalendar } from "./components/WorkspaceCalendar";
 import { errorMessage } from "./lib/errors";
 import { splitProjectsByArchive } from "./lib/project-archive";
-import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "./lib/escape-stack";
+import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "./lib/escape-stack";
 import { APP_DOCUMENT_TITLE, projectDocumentTitle, sectionDocumentTitle } from "./lib/format";
 import { attachFocusTrap } from "./lib/focus-trap";
 import { resolveGlobalSearchNavigationAction, type GlobalSearchResult } from "./lib/global-search";
@@ -183,6 +189,9 @@ export function App() {
   const [user, setUser] = useState<UserDto | null>(null);
   const [workspaces, setWorkspaces] = useState<WorkspaceDto[]>([]);
   const [workspacesLoading, setWorkspacesLoading] = useState(false);
+  const [workspacesUserId, setWorkspacesUserId] = useState<string | null>(null);
+  const workspacesUserIdRef = useRef<string | null>(null);
+  const workspacesRequestRef = useRef(0);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [projects, setProjects] = useState<ProjectDto[]>([]);
@@ -214,8 +223,6 @@ export function App() {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
   const [notificationNotice, setNotificationNotice] = useState<string | null>(null);
-  const [summaryFiltersOpen, setSummaryFiltersOpen] = useState(false);
-  const [summaryFilterCount, setSummaryFilterCount] = useState(0);
   const [deleteProjectTarget, setDeleteProjectTarget] = useState<ProjectDto | null>(null);
   const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
     readThemePreference(),
@@ -242,6 +249,10 @@ export function App() {
   pwaUpdateStatusRef.current = pwa.updateStatus;
   const notesFocusNonceRef = useRef(0);
   const taskPanelGuardRef = useRef<TaskPanelGuardHandle | null>(null);
+  const composerDirtyRef = useRef(false);
+  const handleComposerDirtyChange = useCallback((dirty: boolean) => {
+    composerDirtyRef.current = dirty;
+  }, []);
   const notesDirtyRef = useRef<{ dirty: boolean; noteId: string | null; draftVersion: number }>({
     dirty: false,
     noteId: null,
@@ -270,12 +281,15 @@ export function App() {
     [],
   );
 
-  const confirmLeaveNotes = useCallback(
+  const confirmLeaveEditor = useCallback(
     (
       switchesEditorHost: boolean,
       message: string,
       options?: { readonly discardConfirmed?: boolean; readonly targetNoteId?: string | null },
     ): boolean => {
+      if (switchesEditorHost && !confirmDiscardComposer(composerDirtyRef.current)) {
+        return false;
+      }
       const decision = decideNoteNavigationGuard({
         isDirty: notesDirtyRef.current.dirty,
         switchesEditorHost,
@@ -341,7 +355,7 @@ export function App() {
 
   const handleApplyUpdate = useCallback(() => {
     if (pwa.pendingReload) {
-      if (!confirmLeaveNotes(true, "Есть несохранённые изменения. Перезагрузить приложение?")) {
+      if (!confirmLeaveEditor(true, "Есть несохранённые изменения. Перезагрузить приложение?")) {
         return;
       }
       allowDirtyUpdateReloadOnce();
@@ -352,7 +366,7 @@ export function App() {
     }
     const action = decideAppUpdateAction({ isDirty: notesDirtyRef.current.dirty });
     if (action === "defer") {
-      const confirmed = confirmLeaveNotes(
+      const confirmed = confirmLeaveEditor(
         true,
         "Есть несохранённые изменения. Обновить приложение?",
       );
@@ -370,7 +384,7 @@ export function App() {
         clearDirtyUpdateReloadConfirmation();
       }
     });
-  }, [confirmLeaveNotes, pwa.pendingReload]);
+  }, [confirmLeaveEditor, pwa.pendingReload]);
 
   const handleDismissUpdate = useCallback(() => {
     pendingUpdateActivationRef.current = false;
@@ -403,10 +417,11 @@ export function App() {
       return;
     }
 
-    const unregisterEscape = registerEscapeLayer(
+    const unregisterEscape = registerBackLayer(
       () => setSidebarOpen(false),
       ESCAPE_LAYER_PRIORITY.drawer,
     );
+    const unlockScroll = lockScroll();
     const detachTrap = attachFocusTrap({
       container: sidebar,
       priority: ESCAPE_LAYER_PRIORITY.drawer,
@@ -417,6 +432,7 @@ export function App() {
     });
 
     return () => {
+      unlockScroll();
       unregisterEscape();
       detachTrap();
     };
@@ -492,11 +508,21 @@ export function App() {
   }, [inviteToken, invitePreviewAttempt]);
 
   const loadWorkspaces = useCallback(async (preferredId?: string) => {
+    const request = ++workspacesRequestRef.current;
+    const requestUserId = workspacesUserIdRef.current;
     setWorkspacesLoading(true);
+    setWorkspacesUserId(null);
     setWorkspaceError(null);
     try {
       const list = await api.listWorkspaces();
+      if (
+        request !== workspacesRequestRef.current ||
+        requestUserId !== workspacesUserIdRef.current
+      ) {
+        return;
+      }
       setWorkspaces(list);
+      setWorkspacesUserId(requestUserId);
       setSelectedWorkspaceId((current) => {
         const candidate = preferredId ?? current;
         if (candidate && list.some((workspace) => workspace.id === candidate)) {
@@ -516,9 +542,15 @@ export function App() {
         return team?.id ?? first?.id ?? null;
       });
     } catch (caught) {
+      if (
+        request !== workspacesRequestRef.current ||
+        requestUserId !== workspacesUserIdRef.current
+      ) {
+        return;
+      }
       setWorkspaceError(errorMessage(caught));
     } finally {
-      setWorkspacesLoading(false);
+      if (request === workspacesRequestRef.current) setWorkspacesLoading(false);
     }
   }, []);
 
@@ -541,6 +573,7 @@ export function App() {
         if (cancelled) {
           return;
         }
+        workspacesUserIdRef.current = me.id;
         setUser(me);
         const storedNav = parseNavState(readSession(navStateKey(me.id)), me.id);
         persistedNavRef.current = storedNav;
@@ -723,6 +756,17 @@ export function App() {
     );
   }, [user?.id, selectedWorkspaceId, navMode, selectedProjectId, projectsLoading]);
 
+  const [summarySettingsOpen, setSummarySettingsOpen] = useState(false);
+  const [columnsSlot, setColumnsSlot] = useState<HTMLDivElement | null>(null);
+  const scope = useSummaryScope(
+    user?.id ?? "",
+    selectedWorkspaceId,
+    workspaces,
+    refreshToken,
+    Boolean(user && (navMode === "summary" || summarySettingsOpen)),
+    Boolean(user && workspacesUserId === user.id && !workspacesLoading),
+    () => navMode !== "summary" || confirmDiscardComposer(composerDirtyRef.current),
+  );
   const selectedWorkspace = workspaces.find((item) => item.id === selectedWorkspaceId) ?? null;
   const selectedProject = projects.find((item) => item.id === selectedProjectId) ?? null;
   const { active: activeProjects, archived: archivedProjects } = useMemo(
@@ -846,20 +890,9 @@ export function App() {
     };
   }, [user?.id, navMode, selectedWorkspace?.id, selectedWorkspace?.kind, selectedProject?.id]);
 
-  useEffect(() => {
-    if (navMode !== "summary") {
-      setSummaryFiltersOpen(false);
-      setSummaryFilterCount(0);
-    }
-  }, [navMode]);
-
-  useEffect(() => {
-    setSummaryFiltersOpen(false);
-    setSummaryFilterCount(0);
-  }, [selectedWorkspaceId]);
-
   const handleAuthenticated = async (nextUser: UserDto, token?: string) => {
     authTokenRef.current = token ?? null;
+    workspacesUserIdRef.current = nextUser.id;
     setUser(nextUser);
     persistedNavRef.current = parseNavState(readSession(navStateKey(nextUser.id)), nextUser.id);
     const startPreference = parseStartPage(readStored(startPageKey(nextUser.id)));
@@ -937,6 +970,9 @@ export function App() {
   }, []);
 
   const performLogout = async () => {
+    workspacesUserIdRef.current = null;
+    workspacesRequestRef.current += 1;
+    setWorkspacesUserId(null);
     try {
       await api.logout();
     } catch {
@@ -980,8 +1016,6 @@ export function App() {
     setWorkspaceSettingsFocusDelete(false);
     setProjectAction(null);
     setDeleteProjectTarget(null);
-    setSummaryFiltersOpen(false);
-    setSummaryFilterCount(0);
     setAccountSettingsOpen(false);
     setSearchOpen(false);
     setNotificationsOpen(false);
@@ -991,7 +1025,7 @@ export function App() {
   };
 
   const handleLogout = () => {
-    if (!confirmLeaveNotes(true, "Есть несохранённые изменения. Выйти из аккаунта?")) {
+    if (!confirmLeaveEditor(true, "Есть несохранённые изменения. Выйти из аккаунта?")) {
       return;
     }
     runWithTaskGuard(() => {
@@ -1010,7 +1044,7 @@ export function App() {
       workspaceId !== selectedWorkspaceId || navTransition.nextNavMode !== navMode;
     if (
       switchesHost &&
-      !confirmLeaveNotes(true, "Есть несохранённые изменения. Сменить пространство?")
+      !confirmLeaveEditor(true, "Есть несохранённые изменения. Сменить пространство?")
     ) {
       return;
     }
@@ -1032,6 +1066,7 @@ export function App() {
   };
 
   const handleCreateWorkspace = async (name: string) => {
+    if (!confirmDiscardComposer(composerDirtyRef.current)) return;
     const transition = resolveCreateWorkspaceTransition({
       isDirty: notesDirtyRef.current.dirty,
       confirmDiscard: (message) => window.confirm(message),
@@ -1075,7 +1110,7 @@ export function App() {
     const switchesHost = navMode !== "project" || selectedProjectId !== projectId;
     if (
       switchesHost &&
-      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к проекту?", {
+      !confirmLeaveEditor(true, "Есть несохранённые изменения. Перейти к проекту?", {
         discardConfirmed: options?.discardConfirmed,
       })
     ) {
@@ -1105,7 +1140,7 @@ export function App() {
     const switchesHost = navMode !== "summary";
     if (
       switchesHost &&
-      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к сводной доске?")
+      !confirmLeaveEditor(true, "Есть несохранённые изменения. Перейти к сводной доске?")
     ) {
       return;
     }
@@ -1147,7 +1182,7 @@ export function App() {
   };
 
   const handleBeforeDeleteWorkspace = async (): Promise<boolean> => {
-    if (!confirmLeaveNotes(true, "Есть несохранённые изменения. Удалить пространство?")) {
+    if (!confirmLeaveEditor(true, "Есть несохранённые изменения. Удалить пространство?")) {
       return false;
     }
     if (selectedTaskId !== null) {
@@ -1285,7 +1320,7 @@ export function App() {
     const switchesHost = navMode !== "my-tasks";
     if (
       switchesHost &&
-      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к задачам?")
+      !confirmLeaveEditor(true, "Есть несохранённые изменения. Перейти к задачам?")
     ) {
       return;
     }
@@ -1308,7 +1343,7 @@ export function App() {
     const switchesHost = navMode !== "notes";
     if (
       switchesHost &&
-      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к заметкам пространства?")
+      !confirmLeaveEditor(true, "Есть несохранённые изменения. Перейти к заметкам пространства?")
     ) {
       return;
     }
@@ -1331,7 +1366,7 @@ export function App() {
     const switchesHost = navMode !== "places";
     if (
       switchesHost &&
-      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к местам?")
+      !confirmLeaveEditor(true, "Есть несохранённые изменения. Перейти к местам?")
     ) {
       return;
     }
@@ -1354,7 +1389,7 @@ export function App() {
     const switchesHost = navMode !== "calendar";
     if (
       switchesHost &&
-      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к календарю?")
+      !confirmLeaveEditor(true, "Есть несохранённые изменения. Перейти к календарю?")
     ) {
       return;
     }
@@ -1377,7 +1412,10 @@ export function App() {
     const switchesHost = navMode !== "members";
     if (
       switchesHost &&
-      !confirmLeaveNotes(true, "Есть несохранённые изменения. Перейти к участникам и приглашениям?")
+      !confirmLeaveEditor(
+        true,
+        "Есть несохранённые изменения. Перейти к участникам и приглашениям?",
+      )
     ) {
       return;
     }
@@ -1424,7 +1462,7 @@ export function App() {
       setSidebarOpen(false);
       return;
     }
-    if (action.switchesMode && !confirmLeaveNotes(true, action.confirmMessage)) {
+    if (action.switchesMode && !confirmLeaveEditor(true, action.confirmMessage)) {
       return;
     }
     const applyNav = () => {
@@ -1471,7 +1509,7 @@ export function App() {
       setSidebarOpen(false);
       return;
     }
-    if (action.switchesHost && !confirmLeaveNotes(true, action.confirmMessage)) {
+    if (action.switchesHost && !confirmLeaveEditor(true, action.confirmMessage)) {
       return;
     }
     setSearchOpen(false);
@@ -1532,6 +1570,7 @@ export function App() {
         setSidebarOpen(false);
         return;
       }
+      if (!confirmDiscardComposer(composerDirtyRef.current)) return;
       notesFocusNonceRef.current = action.focus.nonce;
       pendingStartupViewRef.current = null;
       setProjectAction(null);
@@ -1668,6 +1707,10 @@ export function App() {
       }
       return (
         <SummaryBoardWorkspace
+          scope={scope}
+          onComposerDirtyChange={handleComposerDirtyChange}
+          columnsSlot={columnsSlot}
+          onSettings={() => setSummarySettingsOpen(true)}
           key={selectedWorkspace.id}
           workspace={selectedWorkspace}
           workspaces={workspaces}
@@ -1675,9 +1718,6 @@ export function App() {
           refreshToken={refreshToken}
           onOpenTask={handleOpenTask}
           onCreateProject={handleCreateProject}
-          filtersOpen={summaryFiltersOpen}
-          onFiltersOpenChange={setSummaryFiltersOpen}
-          onActiveFilterCountChange={setSummaryFilterCount}
         />
       );
     }
@@ -1892,6 +1932,7 @@ export function App() {
     }
     return (
       <ProjectWorkspace
+        columnsSlot={columnsSlot}
         key={`${selectedWorkspace.id}:${selectedProject.id}`}
         project={selectedProject}
         projects={activeProjects}
@@ -1905,6 +1946,7 @@ export function App() {
         onActionHandled={() => setProjectAction(null)}
         onOpenProject={handleSelectProject}
         onNotesDirtyChange={handleNotesDirtyChange}
+        onComposerDirtyChange={handleComposerDirtyChange}
         onColumnsChanged={handleColumnsChanged}
         onProjectUpdated={handleProjectUpdated}
         onWorkspaceUpdated={handleWorkspaceUpdated}
@@ -1941,34 +1983,17 @@ export function App() {
         >
           <NavIcon name="menu" size={20} />
         </button>
-        <strong>KanSet</strong>
+        <strong>
+          {navMode === "summary"
+            ? "Сводная"
+            : navMode === "project"
+              ? (selectedProject?.name ?? "KanSet")
+              : "KanSet"}
+        </strong>
         <div className="mobile-topbar-actions">
-          {navMode === "summary" && selectedWorkspace ? (
-            <button
-              type="button"
-              className={`icon-button mobile-summary-filter ${
-                summaryFilterCount > 0 ? "has-active" : ""
-              }`.trim()}
-              aria-label={
-                summaryFilterCount > 0
-                  ? `Фильтры и сортировка (${summaryFilterCount})`
-                  : "Фильтры и сортировка"
-              }
-              title="Фильтры и сортировка"
-              aria-haspopup="dialog"
-              aria-expanded={summaryFiltersOpen}
-              onClick={() => setSummaryFiltersOpen(true)}
-            >
-              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">
-                <path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z" fill="currentColor" />
-              </svg>
-              {summaryFilterCount > 0 ? (
-                <span className="filter-badge" aria-hidden="true">
-                  {summaryFilterCount}
-                </span>
-              ) : null}
-            </button>
-          ) : null}
+          {(navMode === "summary" || navMode === "project") && (
+            <div ref={setColumnsSlot} className="mobile-columns-slot" />
+          )}
           <button
             type="button"
             className="icon-button mobile-topbar-search"
@@ -2018,7 +2043,14 @@ export function App() {
           onClick={() => setSidebarOpen(false)}
         />
       ) : null}
+      {summarySettingsOpen && (
+        <SummarySettings scope={scope} onClose={() => setSummarySettingsOpen(false)} />
+      )}
       <Sidebar
+        onSummarySettings={() => {
+          setSidebarOpen(false);
+          setSummarySettingsOpen(true);
+        }}
         user={user}
         workspaces={workspaces}
         workspacesLoading={workspacesLoading}

@@ -15,6 +15,7 @@ import {
   resolveSummaryCreateTask,
   resolveSummaryMoveRequest,
   resolveSummaryProjectIds,
+  resolveSummaryTargetProject,
   selectAllSummaryProjects,
   serializeSummaryColumnPrefs,
   serializeSummarySelection,
@@ -178,8 +179,15 @@ describe("summary board helpers", () => {
     expect(Object.keys(summaryBoardPermissionsByProject(projects))).toEqual(["p1", "p2"]);
     expect(summaryBoardProjectOptions(projects)).toEqual([
       { id: "p1", name: "Alpha", color: "#111111" },
-      { id: "p2", name: "Beta", color: null },
     ]);
+    expect(summaryBoardProjectOptions([projects[1]!])).toEqual([]);
+    expect(
+      summaryBoardProjectOptions([
+        project("p4", "Янтарь", true, []),
+        project("p3", "Астра", true, []),
+        projects[1]!,
+      ]).map((item) => item.id),
+    ).toEqual(["p3", "p4"]);
     expect(summaryBoardCardProjects(projects)).toEqual([
       { id: "p1", name: "Alpha", color: "#111111" },
       { id: "p2", name: "Beta", color: null },
@@ -192,6 +200,28 @@ describe("summary board helpers", () => {
     expect(summaryBoardCanCreateTasks(projects)).toBe(true);
     expect(summaryBoardCanCreateTasks([projects[1]!])).toBe(false);
     expect(summaryBoardCanCreateTasks([])).toBe(false);
+  });
+
+  it("distinguishes and resolves same-named projects in different workspaces", () => {
+    const sameNamedProjects = [
+      project("p1", "Shared", true, []),
+      {
+        ...project("p3", "Shared", true, []),
+        permissions: { ...permissions("p3", true), workspaceId: "ws-2" },
+      },
+    ];
+    const options = summaryBoardProjectOptions(sameNamedProjects, [
+      { id: "ws-1", name: "First", kind: "team" },
+      { id: "ws-2", name: "Second", kind: "team" },
+    ]);
+    expect(options.map(({ id, name }) => ({ id, name }))).toEqual([
+      { id: "p1", name: "Shared — First" },
+      { id: "p3", name: "Shared — Second" },
+    ]);
+    expect(resolveSummaryTargetProject(sameNamedProjects, options[1]!.id)).toEqual({
+      ok: true,
+      project: sameNamedProjects[1],
+    });
   });
 
   it("ignores archived projects in summary selectors and create/move resolution", () => {
@@ -210,7 +240,7 @@ describe("summary board helpers", () => {
     };
     const all = [...projects, archived];
     expect(Object.keys(summaryBoardPermissionsByProject(all))).toEqual(["p1", "p2"]);
-    expect(summaryBoardProjectOptions(all).map((item) => item.id)).toEqual(["p1", "p2"]);
+    expect(summaryBoardProjectOptions(all).map((item) => item.id)).toEqual(["p1"]);
     expect(summaryBoardCardProjects(all).map((item) => item.id)).toEqual(["p1", "p2"]);
     expect(
       resolveSummaryCreateTask({
@@ -337,6 +367,33 @@ describe("summary selection helpers", () => {
         activeProjectIdsByWorkspace: activeByWorkspace,
       }),
     ).toEqual({ workspaceIds: ["w2"], projectSelection: ["p3"] });
+
+    expect(
+      normalizeSummarySelection({
+        stored: { workspaceIds: ["w1"], projectSelection: ["p1"] },
+        currentWorkspaceId: "w1",
+        workspaces: [{ id: "w2", kind: "team" }],
+        activeProjectIdsByWorkspace: { w2: ["p3"] },
+      }),
+    ).toEqual({ workspaceIds: ["w2"], projectSelection: [] });
+
+    expect(
+      normalizeSummarySelection({
+        stored: { workspaceIds: ["w1"], projectSelection: "all" },
+        currentWorkspaceId: "w1",
+        workspaces: [{ id: "w2", kind: "team" }],
+        activeProjectIdsByWorkspace: { w2: ["p3"] },
+      }),
+    ).toEqual({ workspaceIds: ["w2"], projectSelection: "all" });
+
+    expect(
+      normalizeSummarySelection({
+        stored: { workspaceIds: ["w1"], projectSelection: ["p1"] },
+        currentWorkspaceId: null,
+        workspaces: [],
+        activeProjectIdsByWorkspace: {},
+      }),
+    ).toEqual({ workspaceIds: [], projectSelection: [] });
   });
 
   it("resolves project ids, toggles workspace and project selection and keeps last workspace", () => {
@@ -466,5 +523,24 @@ describe("summary selection helpers", () => {
     });
     expect(parseSummaryColumnPrefs(serializeSummaryColumnPrefs(hidden))).toEqual(hidden);
     expect(parseSummaryColumnPrefs("bad")).toEqual({ collapsed: [], hidden: [] });
+  });
+
+  it("resolves target summary project with fallback to first editable project", () => {
+    expect(resolveSummaryTargetProject(projects, "p1")).toEqual({
+      ok: true,
+      project: projects[0],
+    });
+    expect(resolveSummaryTargetProject(projects, undefined)).toEqual({
+      ok: true,
+      project: projects[0],
+    });
+    expect(resolveSummaryTargetProject([projects[1]!], undefined)).toEqual({
+      ok: false,
+      message: "Проект недоступен для создания задачи.",
+    });
+    expect(resolveSummaryTargetProject(projects, "p2")).toEqual({
+      ok: false,
+      message: "Недостаточно прав для создания задачи в проекте «Beta».",
+    });
   });
 });

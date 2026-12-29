@@ -1,11 +1,16 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
+  type ReactNode,
+  type RefObject,
   useRef,
   useState,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import { createPortal } from "react-dom";
+import { BottomSheet, useMobileLayout } from "./BottomSheet";
 import {
   COLUMN_NAME_MAX_LENGTH,
   TASK_TITLE_MAX_LENGTH,
@@ -30,8 +35,13 @@ import {
   validateColumnNameDraft,
   type ColumnDirection,
 } from "../lib/columns";
+import {
+  confirmDiscardComposer,
+  type ComposerDraftSnapshot,
+  type ComposerFocusTarget,
+} from "../lib/composer";
 import { errorMessage } from "../lib/errors";
-import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import { buildCardFieldChips, splitCardFieldChips } from "../lib/fields";
 import { cardChipLimits } from "../lib/filters";
 import { formatDueDate, isDueDateOverdue } from "../lib/format";
@@ -52,7 +62,30 @@ export interface BoardViewProjectOption {
   readonly color?: string | null;
 }
 
+const positions = new Map<string, { left: number; top: number }>();
+
+function MoveMenu({
+  mobile,
+  onClose,
+  restoreFocusRef,
+  children,
+}: {
+  mobile: boolean;
+  onClose: () => void;
+  restoreFocusRef?: RefObject<HTMLElement | null>;
+  children: ReactNode;
+}) {
+  if (!mobile) return createPortal(children, document.body);
+  return (
+    <BottomSheet label="Переместить задачу" onClose={onClose} restoreFocusRef={restoreFocusRef}>
+      {children}
+    </BottomSheet>
+  );
+}
+
 interface BoardViewProps {
+  positionKey?: string;
+  projectName?: string;
   groups: BoardGroupDto[];
   groupBy: BoardGroupingField;
   members: WorkspaceMemberDto[];
@@ -83,9 +116,31 @@ interface BoardViewProps {
   onSetGroupCollapsed?: (group: BoardGroupDto, collapsed: boolean) => void;
   onHideGroup?: (group: BoardGroupDto) => void;
   onCreateTask?: (group: BoardGroupDto, title: string, projectId?: string) => Promise<void>;
-  onOpenFullCreate?: (group: BoardGroupDto, draftTitle: string) => void;
+  onOpenFullCreate?: (
+    group: BoardGroupDto,
+    draftTitle: string,
+    projectId?: string,
+    isCurrent?: () => boolean,
+    restoreFocus?: ComposerFocusTarget,
+  ) => void;
+  onComposerDirtyChange?: (dirty: boolean) => void;
+  initialComposerDraft?: ComposerDraftSnapshot | null;
+  onComposerDraftChange?: (draft: ComposerDraftSnapshot | null) => void;
+  composerDiscardNonce?: number;
+  composerReset?: {
+    nonce: number;
+    key: string;
+    grouping: BoardGroupingField;
+    title: string;
+    isCurrent?: () => boolean;
+  } | null;
   onOpenTask: (taskId: string) => void;
-  onMove: (task: TaskDto, source: BoardGroupDto, target: BoardGroupDto) => void;
+  onMove: (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target: BoardGroupDto,
+    quick?: boolean,
+  ) => void | Promise<string | void>;
 }
 
 interface DragState {
@@ -95,7 +150,24 @@ interface DragState {
 
 const COLUMN_DRAG_MIME = "application/x-kanset-column-id";
 
+export const canSwitchComposer = (
+  currentGroup: string | null,
+  nextGroup: string,
+  title: string,
+  confirmDiscard: () => boolean = () => confirmDiscardComposer(true),
+): boolean => currentGroup === nextGroup || !title.trim() || confirmDiscard();
+
+export const isBoardComposerDirty = (
+  composerTitle: string,
+  addingColumn: boolean,
+  newColumnName: string,
+  manageColumnsEnabled = true,
+): boolean =>
+  Boolean(composerTitle.trim() || (manageColumnsEnabled && addingColumn && newColumnName.trim()));
+
 export function BoardView({
+  positionKey,
+  projectName,
   groups,
   groupBy,
   members,
@@ -123,6 +195,11 @@ export function BoardView({
   onHideGroup,
   onCreateTask,
   onOpenFullCreate,
+  onComposerDirtyChange,
+  initialComposerDraft = null,
+  onComposerDraftChange,
+  composerDiscardNonce = 0,
+  composerReset,
   onOpenTask,
   onMove,
 }: BoardViewProps) {
@@ -136,30 +213,25 @@ export function BoardView({
   const [addingColumn, setAddingColumn] = useState(false);
   const [newColumnName, setNewColumnName] = useState("");
   const [newColumnError, setNewColumnError] = useState<string | null>(null);
-  const [composerGroupKey, setComposerGroupKey] = useState<string | null>(null);
-  const [composerProjectId, setComposerProjectId] = useState<string | null>(null);
-  const [composerTitle, setComposerTitle] = useState("");
+  const [composer, setComposer] = useState<{ key: string; grouping: BoardGroupingField } | null>(
+    () =>
+      initialComposerDraft
+        ? { key: initialComposerDraft.key, grouping: initialComposerDraft.grouping }
+        : null,
+  );
+  const composerGroupKey = composer?.grouping === groupBy ? composer.key : null;
+  const [composerProjectId, setComposerProjectId] = useState<string | null>(
+    () => initialComposerDraft?.projectId ?? null,
+  );
+  const [composerTitle, setComposerTitle] = useState(() => initialComposerDraft?.title ?? "");
   const [composerSubmitting, setComposerSubmitting] = useState(false);
+  const composerSubmittingRef = useRef(false);
   const [composerError, setComposerError] = useState<string | null>(null);
-  const [quickMoveTaskId, setQuickMoveTaskId] = useState<string | null>(null);
-  const [quickMoveIndex, setQuickMoveIndex] = useState(0);
-  const [renameTarget, setRenameTarget] = useState<ColumnDto | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<{
-    column: ColumnDto;
-    visibleTaskCount: number;
-  } | null>(null);
-  const openMenuRef = useRef<HTMLDivElement | null>(null);
-  const summaryMenuRef = useRef<HTMLDivElement | null>(null);
-  const quickMoveMenuRef = useRef<HTMLDivElement | null>(null);
-  const quickMoveTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const newColumnInputRef = useRef<HTMLInputElement | null>(null);
-  const composerInputRef = useRef<HTMLInputElement | null>(null);
-  const handledComposerRequestNonceRef = useRef<number | null>(null);
-
-  const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
-  const cardProjectById = new Map((cardProjects ?? []).map((project) => [project.id, project]));
-  const nameFor = (id: string): string => memberNames.get(id) ?? "Неизвестный участник";
-  const fieldGrouping = isCustomFieldGroupField(groupBy);
+  const processedComposerReset = useRef(0);
+  const processedDiscardNonce = useRef(composerDiscardNonce);
+  const composerRevision = useRef(0);
+  const hadDraftRef = useRef(Boolean(initialComposerDraft?.title.trim()));
+  const pendingDiscard = composerDiscardNonce !== processedDiscardNonce.current;
   const manageColumnsEnabled =
     canManageColumns &&
     groupBy === "status" &&
@@ -167,6 +239,166 @@ export function BoardView({
     onUpdateColumn !== undefined &&
     onDeleteColumn !== undefined &&
     onReorderColumns !== undefined;
+  useEffect(
+    () => () => {
+      composerRevision.current += 1;
+    },
+    [],
+  );
+  useEffect(() => {
+    if (!pendingDiscard) return;
+    processedDiscardNonce.current = composerDiscardNonce;
+    composerRevision.current += 1;
+    hadDraftRef.current = false;
+    setComposer(null);
+    setComposerProjectId(null);
+    setComposerTitle("");
+    setComposerError(null);
+    setAddingColumn(false);
+    setNewColumnName("");
+    setNewColumnError(null);
+    onComposerDraftChange?.(null);
+    onComposerDirtyChange?.(false);
+  }, [pendingDiscard, composerDiscardNonce, onComposerDraftChange, onComposerDirtyChange]);
+
+  useEffect(() => {
+    if (pendingDiscard) return;
+    onComposerDirtyChange?.(
+      isBoardComposerDirty(composerTitle, addingColumn, newColumnName, manageColumnsEnabled),
+    );
+  }, [
+    pendingDiscard,
+    composerTitle,
+    addingColumn,
+    newColumnName,
+    manageColumnsEnabled,
+    onComposerDirtyChange,
+  ]);
+
+  useEffect(() => {
+    if (pendingDiscard) return;
+    if (composer && composerTitle.trim()) {
+      hadDraftRef.current = true;
+      onComposerDraftChange?.({
+        userId,
+        key: composer.key,
+        grouping: composer.grouping,
+        title: composerTitle,
+        projectId: composerProjectId,
+      });
+    } else if (hadDraftRef.current) {
+      hadDraftRef.current = false;
+      onComposerDraftChange?.(null);
+    }
+  }, [pendingDiscard, composer, composerTitle, composerProjectId, userId, onComposerDraftChange]);
+
+  useEffect(() => () => onComposerDirtyChange?.(false), [onComposerDirtyChange]);
+
+  useEffect(() => {
+    if (!composerReset || composerReset.nonce === processedComposerReset.current) return;
+    processedComposerReset.current = composerReset.nonce;
+    if (
+      composer?.key !== composerReset.key ||
+      composer.grouping !== composerReset.grouping ||
+      composerTitle.trim() !== composerReset.title ||
+      (composerReset.isCurrent && !composerReset.isCurrent())
+    ) {
+      return;
+    }
+    composerRevision.current += 1;
+    setComposer(null);
+    setComposerProjectId(null);
+    setComposerTitle("");
+    setComposerError(null);
+  }, [composerReset, composer, composerTitle]);
+  const [quickMove, setQuickMove] = useState<{ taskId: string; sourceKey: string } | null>(null);
+  const [moveError, setMoveError] = useState<string | null>(null);
+  const [quickMoveIndex, setQuickMoveIndex] = useState(0);
+  const [renameTarget, setRenameTarget] = useState<ColumnDto | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    column: ColumnDto;
+    visibleTaskCount: number;
+  } | null>(null);
+  const openMenuRef = useRef<HTMLDivElement | null>(null);
+  const columnMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const colorPickerTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const summaryMenuRef = useRef<HTMLDivElement | null>(null);
+  const summaryMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const quickMoveMenuRef = useRef<HTMLDivElement | null>(null);
+  const quickMoveTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const newColumnInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
+  const composerSelectionRef = useRef<{
+    start: number | null;
+    end: number | null;
+    direction: "forward" | "backward" | "none" | null;
+  } | null>(null);
+  const handledComposerRequestNonceRef = useRef<number | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressClickRef = useRef(0);
+  const mobile = useMobileLayout();
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const positionId =
+    groups.length > 0 && positionKey && JSON.stringify([userId, positionKey, groupBy]);
+
+  useEffect(() => {
+    if (manageColumnsEnabled) return;
+    setRenameTarget(null);
+    setDeleteTarget(null);
+    setAddingColumn(false);
+    setNewColumnName("");
+    setNewColumnError(null);
+    columnMenuTriggerRef.current = null;
+  }, [manageColumnsEnabled]);
+
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!element || !positionId) return;
+    const saved = positions.get(positionId);
+    if (saved) {
+      element.scrollLeft = saved.left;
+      window.scrollTo(window.scrollX, saved.top);
+    }
+    const remember = () => {
+      positions.set(positionId, { left: element.scrollLeft, top: window.scrollY });
+    };
+    element.addEventListener("scroll", remember);
+    window.addEventListener("scroll", remember);
+    return () => {
+      remember();
+      element.removeEventListener("scroll", remember);
+      window.removeEventListener("scroll", remember);
+    };
+  }, [positionId]);
+
+  useLayoutEffect(() => {
+    const menu = quickMoveMenuRef.current;
+    const trigger = quickMoveTriggerRef.current;
+    if (!menu || !trigger || mobile || !quickMove) return;
+    const place = () => {
+      const rect = trigger.getBoundingClientRect();
+      const below = window.innerHeight - rect.bottom;
+      const above = rect.top;
+      const flip = below < menu.scrollHeight + 14 && above > below;
+      menu.style.maxHeight = `${Math.min(300, Math.max(0, (flip ? above : below) - 14))}px`;
+      menu.style.top = flip ? "auto" : `${rect.bottom + 6}px`;
+      menu.style.bottom = flip ? `${window.innerHeight - rect.top + 6}px` : "auto";
+      const right = Math.min(rect.right, window.innerWidth - 8);
+      menu.style.left = `${Math.max(8, right - menu.offsetWidth)}px`;
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [mobile, quickMove]);
+
+  const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
+  const cardProjectById = new Map((cardProjects ?? []).map((project) => [project.id, project]));
+  const nameFor = (id: string): string => memberNames.get(id) ?? "Неизвестный участник";
+  const fieldGrouping = isCustomFieldGroupField(groupBy);
 
   const orderedColumns = useMemo(() => sortColumnsByPosition(columns), [columns]);
   const columnById = useMemo(
@@ -189,16 +421,22 @@ export function BoardView({
         setColorPickerColumnId(null);
       }
     };
-    const unregisterEscape = registerEscapeLayer(() => {
+    const unregisterEscape = registerBackLayer(() => {
+      if (colorPickerColumnId) {
+        setColorPickerColumnId(null);
+        colorPickerTriggerRef.current?.focus();
+        return;
+      }
       setOpenMenuColumnId(null);
       setColorPickerColumnId(null);
+      columnMenuTriggerRef.current?.focus();
     }, ESCAPE_LAYER_PRIORITY.modal + 5);
     document.addEventListener("mousedown", handlePointerDown);
     return () => {
       document.removeEventListener("mousedown", handlePointerDown);
       unregisterEscape();
     };
-  }, [openMenuColumnId, manageColumnsEnabled, columnById]);
+  }, [openMenuColumnId, colorPickerColumnId, manageColumnsEnabled, columnById]);
 
   useEffect(() => {
     if (!openSummaryMenuKey) {
@@ -209,8 +447,9 @@ export function BoardView({
         setOpenSummaryMenuKey(null);
       }
     };
-    const unregisterEscape = registerEscapeLayer(() => {
+    const unregisterEscape = registerBackLayer(() => {
       setOpenSummaryMenuKey(null);
+      summaryMenuTriggerRef.current?.focus();
     }, ESCAPE_LAYER_PRIORITY.modal + 5);
     document.addEventListener("mousedown", handlePointerDown);
     return () => {
@@ -220,7 +459,7 @@ export function BoardView({
   }, [openSummaryMenuKey]);
 
   const closeQuickMove = (restoreFocus = false) => {
-    setQuickMoveTaskId(null);
+    setQuickMove(null);
     setQuickMoveIndex(0);
     if (restoreFocus) {
       quickMoveTriggerRef.current?.focus();
@@ -228,7 +467,7 @@ export function BoardView({
   };
 
   useEffect(() => {
-    if (quickMoveTaskId === null) {
+    if (mobile || quickMove === null) {
       return;
     }
     const handlePointerDown = (event: PointerEvent) => {
@@ -239,11 +478,11 @@ export function BoardView({
       ) {
         return;
       }
-      setQuickMoveTaskId(null);
+      setQuickMove(null);
       setQuickMoveIndex(0);
     };
-    const unregisterEscape = registerEscapeLayer(() => {
-      setQuickMoveTaskId(null);
+    const unregisterEscape = registerBackLayer(() => {
+      setQuickMove(null);
       setQuickMoveIndex(0);
       quickMoveTriggerRef.current?.focus();
     }, ESCAPE_LAYER_PRIORITY.modal + 6);
@@ -252,10 +491,10 @@ export function BoardView({
       document.removeEventListener("pointerdown", handlePointerDown);
       unregisterEscape();
     };
-  }, [quickMoveTaskId]);
+  }, [mobile, quickMove]);
 
   useEffect(() => {
-    if (quickMoveTaskId === null) {
+    if (quickMove === null) {
       return;
     }
     const items =
@@ -265,7 +504,7 @@ export function BoardView({
     }
     const active = items[Math.min(quickMoveIndex, items.length - 1)];
     active?.focus();
-  }, [quickMoveTaskId, quickMoveIndex]);
+  }, [quickMove, quickMoveIndex]);
 
   useEffect(() => {
     if (addingColumn) {
@@ -281,6 +520,8 @@ export function BoardView({
 
   useEffect(() => {
     if (
+      composerSubmitting ||
+      composerSubmittingRef.current ||
       !openComposerRequest ||
       handledComposerRequestNonceRef.current === openComposerRequest.nonce ||
       !canCreateTasks ||
@@ -290,40 +531,98 @@ export function BoardView({
       return;
     }
     handledComposerRequestNonceRef.current = openComposerRequest.nonce;
+    if (!canSwitchComposer(composerGroupKey, openComposerRequest.groupKey, composerTitle)) {
+      return;
+    }
+    if (composerGroupKey === openComposerRequest.groupKey) {
+      composerInputRef.current?.focus();
+      return;
+    }
     closeMenu();
+    composerRevision.current += 1;
     setComposerTitle("");
     setComposerError(null);
     setComposerProjectId(projectOptions?.[0]?.id ?? null);
-    setComposerGroupKey(openComposerRequest.groupKey);
-  }, [openComposerRequest, groups, canCreateTasks, onCreateTask, projectOptions]);
+    setComposer({ key: openComposerRequest.groupKey, grouping: groupBy });
+  }, [
+    openComposerRequest,
+    composerSubmitting,
+    groupBy,
+    groups,
+    canCreateTasks,
+    onCreateTask,
+    projectOptions,
+    composerGroupKey,
+    composerTitle,
+  ]);
 
   useEffect(() => {
-    setComposerGroupKey(null);
-    setComposerProjectId(null);
-    setComposerTitle("");
-    setComposerError(null);
-    setQuickMoveTaskId(null);
+    setQuickMove(null);
     setQuickMoveIndex(0);
   }, [groupBy]);
 
+  const captureComposerSelection = (input: HTMLInputElement | null) => {
+    if (!input) {
+      return;
+    }
+    composerSelectionRef.current = {
+      start: input.selectionStart,
+      end: input.selectionEnd,
+      direction: input.selectionDirection,
+    };
+  };
+
+  const hasProjectOptions = projectOptions !== undefined;
+  const composerProjectRevoked =
+    composer !== null &&
+    hasProjectOptions &&
+    composerProjectId !== null &&
+    !projectOptions.some((option) => option.id === composerProjectId);
+  const composerProjectMissing = hasProjectOptions && !composerProjectId;
+
   const closeComposer = () => {
-    setComposerGroupKey(null);
+    composerRevision.current += 1;
+    composerSelectionRef.current = null;
+    setComposer(null);
     setComposerProjectId(null);
     setComposerTitle("");
     setComposerError(null);
   };
 
+  const cancelComposer = () => {
+    if (composerSubmitting || composerSubmittingRef.current) return;
+    if (confirmDiscardComposer(Boolean(composerTitle.trim()))) {
+      closeComposer();
+    }
+  };
+  const cancelComposerRef = useRef(cancelComposer);
+  cancelComposerRef.current = cancelComposer;
+
+  useEffect(() => {
+    if (!composerGroupKey) return;
+    return registerBackLayer(() => cancelComposerRef.current(), ESCAPE_LAYER_PRIORITY.panel);
+  }, [composerGroupKey]);
+
   const openComposer = (groupKey: string) => {
+    if (composerSubmitting || composerSubmittingRef.current) return;
+    if (composerGroupKey === groupKey) {
+      composerInputRef.current?.focus();
+      return;
+    }
+    if (!canSwitchComposer(composerGroupKey, groupKey, composerTitle)) {
+      return;
+    }
     closeMenu();
+    composerRevision.current += 1;
     setComposerTitle("");
     setComposerError(null);
     setComposerProjectId(projectOptions?.[0]?.id ?? null);
-    setComposerGroupKey(groupKey);
+    setComposer({ key: groupKey, grouping: groupBy });
   };
 
   const handleCreateTaskSubmit = async (event: FormEvent, group: BoardGroupDto) => {
     event.preventDefault();
-    if (!onCreateTask || composerSubmitting) {
+    if (!onCreateTask || composerSubmittingRef.current) {
       return;
     }
     const trimmed = composerTitle.trim();
@@ -331,20 +630,31 @@ export function BoardView({
       setComposerError("Укажите название задачи.");
       return;
     }
+    if (composerProjectRevoked || composerProjectMissing) {
+      setComposerError(
+        composerProjectRevoked
+          ? "Нет прав на создание задач в выбранном проекте. Выберите другой доступный проект."
+          : "Выберите доступный проект для новой задачи.",
+      );
+      return;
+    }
+    composerSubmittingRef.current = true;
     setComposerSubmitting(true);
     setComposerError(null);
+    const revision = composerRevision.current;
     try {
       await onCreateTask(group, trimmed, composerProjectId ?? undefined);
-      closeComposer();
+      if (composerRevision.current === revision) closeComposer();
     } catch (caught) {
       setComposerError(errorMessage(caught));
     } finally {
+      composerSubmittingRef.current = false;
       setComposerSubmitting(false);
     }
   };
 
   const canEditTask = (task: TaskDto): boolean =>
-    movingTaskId === null &&
+    (movingTaskId === null || quickMove?.taskId === task.id) &&
     !fieldGrouping &&
     resolveTaskFlagsByProject(permissionsByProject, task, userId).edit_tasks;
 
@@ -362,13 +672,25 @@ export function BoardView({
     setColorPickerColumnId(null);
   };
 
+  const submitMove = async (task: TaskDto, source: BoardGroupDto, target: BoardGroupDto) => {
+    if (movingTaskId) return;
+    setMoveError(null);
+    try {
+      const error = await onMove(task, source, target, true);
+      if (error) setMoveError(error);
+      else closeQuickMove(true);
+    } catch (caught) {
+      setMoveError(errorMessage(caught));
+    }
+  };
+
   const handleQuickMoveKeyDown = (
     event: ReactKeyboardEvent<HTMLDivElement>,
     task: TaskDto,
     source: BoardGroupDto,
     targets: readonly QuickMoveTarget<BoardGroupDto>[],
   ) => {
-    if (event.key === "Tab") {
+    if (event.key === "Tab" && !mobile) {
       closeQuickMove(true);
       return;
     }
@@ -385,8 +707,7 @@ export function BoardView({
     if (result.action === "select") {
       const target = targets[result.index];
       if (target) {
-        closeQuickMove();
-        onMove(task, source, target.group);
+        void submitMove(task, source, target.group);
       }
       return;
     }
@@ -427,6 +748,21 @@ export function BoardView({
     }
   };
 
+  const cancelAddColumn = () => {
+    if (columnBusy) return;
+    if (newColumnName.trim() && !window.confirm("Отменить создание колонки?")) return;
+    setAddingColumn(false);
+    setNewColumnName("");
+    setNewColumnError(null);
+  };
+  const cancelAddColumnRef = useRef(cancelAddColumn);
+  cancelAddColumnRef.current = cancelAddColumn;
+
+  useEffect(() => {
+    if (!addingColumn || !manageColumnsEnabled) return;
+    return registerBackLayer(() => cancelAddColumnRef.current(), ESCAPE_LAYER_PRIORITY.panel + 1);
+  }, [addingColumn, manageColumnsEnabled]);
+
   const renderAddColumn = () => {
     if (!manageColumnsEnabled) {
       return null;
@@ -450,14 +786,6 @@ export function BoardView({
                 setNewColumnName(event.target.value);
                 setNewColumnError(null);
               }}
-              onKeyDown={(event) => {
-                if (event.key === "Escape" && !columnBusy) {
-                  event.stopPropagation();
-                  setAddingColumn(false);
-                  setNewColumnName("");
-                  setNewColumnError(null);
-                }
-              }}
             />
             {newColumnError ? (
               <p className="field-error column-dialog-error" role="alert">
@@ -472,11 +800,7 @@ export function BoardView({
                 type="button"
                 className="ghost small"
                 disabled={columnBusy}
-                onClick={() => {
-                  setAddingColumn(false);
-                  setNewColumnName("");
-                  setNewColumnError(null);
-                }}
+                onClick={cancelAddColumn}
               >
                 Отмена
               </button>
@@ -516,7 +840,37 @@ export function BoardView({
 
   return (
     <>
-      <div className={`board-scroll ${fieldGrouping ? "field-grouping-board" : ""}`.trim()}>
+      <div
+        ref={scrollRef}
+        className={`board-scroll ${fieldGrouping ? "field-grouping-board" : ""}`.trim()}
+        onTouchStart={(event) => {
+          const touch = event.touches[0];
+          if (touch) touchStartRef.current = { x: touch.clientX, y: touch.clientY };
+          suppressClickRef.current = 0;
+        }}
+        onTouchMove={(event) => {
+          const touch = event.touches[0];
+          const start = touchStartRef.current;
+          if (touch && start && Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 10) {
+            suppressClickRef.current = Infinity;
+          }
+        }}
+        onTouchEnd={() => {
+          touchStartRef.current = null;
+          if (suppressClickRef.current) suppressClickRef.current = Date.now() + 400;
+        }}
+        onTouchCancel={() => {
+          touchStartRef.current = null;
+          suppressClickRef.current = 0;
+        }}
+        onClickCapture={(event) => {
+          if (event.detail > 0 && suppressClickRef.current > Date.now()) {
+            event.preventDefault();
+            event.stopPropagation();
+            suppressClickRef.current = 0;
+          }
+        }}
+      >
         <div className="board">
           {groups.map((group) => {
             const managedColumn =
@@ -696,6 +1050,17 @@ export function BoardView({
                   />
                   <h3>{groupTitle}</h3>
                   <span className="count">{group.tasks.length}</span>
+                  {canCreateTasks && onCreateTask && composerGroupKey !== group.key ? (
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`Добавить задачу в начало колонки ${groupTitle}`}
+                      title="Добавить задачу"
+                      onClick={() => openComposer(group.key)}
+                    >
+                      +
+                    </button>
+                  ) : null}
                   {group.isDone ? <span className="chip done">готовая</span> : null}
                   {group.hidden ? <span className="chip muted-chip">скрыта</span> : null}
                   {managedColumn ? (
@@ -709,7 +1074,8 @@ export function BoardView({
                         aria-controls={menuOpen ? `column-menu-${managedColumn.id}` : undefined}
                         title="Меню колонки"
                         disabled={columnBusy}
-                        onClick={() => {
+                        onClick={(event) => {
+                          columnMenuTriggerRef.current = event.currentTarget;
                           if (menuOpen) {
                             closeMenu();
                           } else {
@@ -744,6 +1110,7 @@ export function BoardView({
                             className="column-menu-item"
                             disabled={columnBusy}
                             aria-expanded={colorPickerOpen}
+                            ref={colorPickerTriggerRef}
                             onClick={() =>
                               setColorPickerColumnId((current) =>
                                 current === managedColumn.id ? null : managedColumn.id,
@@ -880,8 +1247,9 @@ export function BoardView({
                         aria-haspopup="menu"
                         aria-expanded={summaryMenuOpen}
                         title="Меню колонки"
-                        onClick={() => {
+                        onClick={(event) => {
                           closeMenu();
+                          summaryMenuTriggerRef.current = event.currentTarget;
                           setOpenSummaryMenuKey((current) =>
                             current === group.key ? null : group.key,
                           );
@@ -922,6 +1290,134 @@ export function BoardView({
                     </div>
                   ) : null}
                 </header>
+                {canCreateTasks && onCreateTask && composerGroupKey === group.key ? (
+                  <form
+                    className="column-composer"
+                    onSubmit={(event) => void handleCreateTaskSubmit(event, group)}
+                  >
+                    {projectOptions && projectOptions.length > 0 ? (
+                      <select
+                        className="column-composer-project"
+                        value={composerProjectRevoked ? "" : (composerProjectId ?? "")}
+                        disabled={composerSubmitting}
+                        aria-label={`Проект для новой задачи в колонке ${groupTitle}`}
+                        onChange={(event) => {
+                          composerRevision.current += 1;
+                          setComposerProjectId(event.target.value);
+                          setComposerError(null);
+                        }}
+                      >
+                        {composerProjectRevoked || !composerProjectId ? (
+                          <option value="" disabled>
+                            Выберите доступный проект…
+                          </option>
+                        ) : null}
+                        {projectOptions.map((option) => (
+                          <option key={option.id} value={option.id}>
+                            {option.name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : null}
+                    <input
+                      ref={composerInputRef}
+                      type="text"
+                      value={composerTitle}
+                      maxLength={TASK_TITLE_MAX_LENGTH}
+                      disabled={composerSubmitting}
+                      placeholder="Название задачи"
+                      aria-label={`Название новой задачи в колонке ${groupTitle}`}
+                      onChange={(event) => {
+                        composerRevision.current += 1;
+                        captureComposerSelection(event.currentTarget);
+                        setComposerTitle(event.target.value);
+                        setComposerError(null);
+                      }}
+                      onSelect={(event) => captureComposerSelection(event.currentTarget)}
+                      onKeyUp={(event) => captureComposerSelection(event.currentTarget)}
+                      onMouseUp={(event) => captureComposerSelection(event.currentTarget)}
+                      onBlur={(event) => captureComposerSelection(event.currentTarget)}
+                    />
+                    {composerProjectRevoked ? (
+                      <p className="field-error column-dialog-error" role="alert">
+                        Нет прав на создание задач в выбранном проекте. Выберите другой доступный
+                        проект.
+                      </p>
+                    ) : composerError ? (
+                      <p className="field-error column-dialog-error" role="alert">
+                        {composerError}
+                      </p>
+                    ) : null}
+                    <div className="column-composer-actions">
+                      <button
+                        type="submit"
+                        className="primary small"
+                        disabled={
+                          composerSubmitting || composerProjectRevoked || composerProjectMissing
+                        }
+                      >
+                        {composerSubmitting ? "Создание…" : "Добавить"}
+                      </button>
+                      {onOpenFullCreate ? (
+                        <button
+                          type="button"
+                          className="icon-button column-composer-expand"
+                          aria-label="Открыть полную форму задачи"
+                          title="Полная форма задачи"
+                          disabled={
+                            composerSubmitting || composerProjectRevoked || composerProjectMissing
+                          }
+                          onClick={() => {
+                            const draftTitle = composerTitle.trim();
+                            const revision = composerRevision.current;
+                            const inputEl = composerInputRef.current;
+                            const savedSelection = composerSelectionRef.current;
+                            const isCurrent = () => composerRevision.current === revision;
+                            const restoreFocus: ComposerFocusTarget = {
+                              element: inputEl,
+                              selectionStart:
+                                savedSelection?.start ?? inputEl?.selectionStart ?? null,
+                              selectionEnd: savedSelection?.end ?? inputEl?.selectionEnd ?? null,
+                              selectionDirection:
+                                savedSelection?.direction ?? inputEl?.selectionDirection ?? null,
+                              isCurrent,
+                            };
+                            onOpenFullCreate(
+                              group,
+                              draftTitle,
+                              composerProjectId ?? undefined,
+                              isCurrent,
+                              restoreFocus,
+                            );
+                          }}
+                        >
+                          <svg
+                            viewBox="0 0 24 24"
+                            width="15"
+                            height="15"
+                            aria-hidden="true"
+                            focusable="false"
+                          >
+                            <path
+                              d="M14 3h7v7h-2V6.41l-5.29 5.3-1.42-1.42L17.59 5H14V3ZM10 21H3v-7h2v3.59l5.29-5.3 1.42 1.42L6.41 19H10v2Z"
+                              fill="currentColor"
+                            />
+                          </svg>
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="icon-button column-composer-cancel"
+                        aria-label="Отменить добавление задачи"
+                        title="Отмена"
+                        disabled={composerSubmitting}
+                        onClick={cancelComposer}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </form>
+                ) : null}
                 <div className="column-cards">
                   {group.tasks.map((task) => {
                     const canEdit = canEditTask(task);
@@ -936,7 +1432,10 @@ export function BoardView({
                         })
                       : [];
                     const quickMoveOpen =
-                      canEdit && moveTargets.length > 0 && quickMoveTaskId === task.id;
+                      canEdit &&
+                      moveTargets.length > 0 &&
+                      quickMove?.taskId === task.id &&
+                      quickMove.sourceKey === group.key;
                     const activeQuickMoveIndex = Math.min(
                       quickMoveIndex,
                       Math.max(moveTargets.length - 1, 0),
@@ -973,7 +1472,7 @@ export function BoardView({
                       <article
                         key={task.id}
                         className={cardClass}
-                        draggable={canEdit}
+                        draggable={canEdit && !mobile}
                         onDragStart={(event) => {
                           if (!canEdit) {
                             event.preventDefault();
@@ -1073,10 +1572,7 @@ export function BoardView({
                             </span>
                           ) : null}
                           {canEdit && moveTargets.length > 0 ? (
-                            <div
-                              className="quick-move"
-                              ref={quickMoveOpen ? quickMoveMenuRef : undefined}
-                            >
+                            <div className="quick-move">
                               <button
                                 type="button"
                                 className={`icon-button quick-move-trigger ${
@@ -1097,7 +1593,8 @@ export function BoardView({
                                   closeMenu();
                                   quickMoveTriggerRef.current = event.currentTarget;
                                   setQuickMoveIndex(0);
-                                  setQuickMoveTaskId(task.id);
+                                  setMoveError(null);
+                                  setQuickMove({ taskId: task.id, sourceKey: group.key });
                                 }}
                               >
                                 <svg
@@ -1114,50 +1611,62 @@ export function BoardView({
                                 </svg>
                               </button>
                               {quickMoveOpen ? (
-                                <div
-                                  id={`quick-move-menu-${task.id}`}
-                                  className="quick-move-menu"
-                                  role="menu"
-                                  aria-label={`Колонки для задачи ${task.humanId}`}
-                                  onKeyDown={(event) =>
-                                    handleQuickMoveKeyDown(event, task, group, moveTargets)
-                                  }
+                                <MoveMenu
+                                  mobile={mobile}
+                                  onClose={() => closeQuickMove(true)}
+                                  restoreFocusRef={quickMoveTriggerRef}
                                 >
-                                  <span className="quick-move-heading">Переместить в…</span>
-                                  {cardProject ? (
-                                    <span
-                                      className="quick-move-project"
-                                      title={`Проект: ${cardProject.name}`}
-                                    >
+                                  <div
+                                    ref={quickMoveMenuRef}
+                                    id={`quick-move-menu-${task.id}`}
+                                    className="quick-move-menu"
+                                    role="menu"
+                                    aria-label={`Колонки для задачи ${task.humanId}`}
+                                    onKeyDown={(event) =>
+                                      handleQuickMoveKeyDown(event, task, group, moveTargets)
+                                    }
+                                  >
+                                    <span className="quick-move-heading">Переместить в…</span>
+                                    {cardProject ? (
                                       <span
-                                        className="project-dot"
-                                        style={{ background: cardProject.color ?? undefined }}
-                                        aria-hidden="true"
-                                      />
-                                      <span>{cardProject.name}</span>
-                                    </span>
-                                  ) : null}
-                                  <div className="quick-move-options">
-                                    {moveTargets.map((option, index) => (
-                                      <button
-                                        key={option.key}
-                                        type="button"
-                                        role="menuitem"
-                                        data-quick-move-item=""
-                                        tabIndex={index === activeQuickMoveIndex ? 0 : -1}
-                                        className={`quick-move-option ${
-                                          index === activeQuickMoveIndex ? "active" : ""
-                                        }`.trim()}
-                                        onClick={() => {
-                                          closeQuickMove();
-                                          onMove(task, group, option.group);
-                                        }}
+                                        className="quick-move-project"
+                                        title={`Проект: ${cardProject.name}`}
                                       >
-                                        {option.label}
-                                      </button>
-                                    ))}
+                                        <span
+                                          className="project-dot"
+                                          style={{ background: cardProject.color ?? undefined }}
+                                          aria-hidden="true"
+                                        />
+                                        <span>{cardProject.name}</span>
+                                      </span>
+                                    ) : projectName ? (
+                                      <span className="quick-move-project">{projectName}</span>
+                                    ) : null}
+                                    {moveError && (
+                                      <p className="field-error" role="alert">
+                                        {moveError} Выберите колонку повторно.
+                                      </p>
+                                    )}
+                                    <div className="quick-move-options">
+                                      {moveTargets.map((option, index) => (
+                                        <button
+                                          key={option.key}
+                                          type="button"
+                                          role="menuitem"
+                                          data-quick-move-item=""
+                                          tabIndex={index === activeQuickMoveIndex ? 0 : -1}
+                                          className={`quick-move-option ${
+                                            index === activeQuickMoveIndex ? "active" : ""
+                                          }`.trim()}
+                                          disabled={movingTaskId !== null}
+                                          onClick={() => void submitMove(task, group, option.group)}
+                                        >
+                                          {option.label}
+                                        </button>
+                                      ))}
+                                    </div>
                                   </div>
-                                </div>
+                                </MoveMenu>
                               ) : null}
                             </div>
                           ) : null}
@@ -1225,121 +1734,15 @@ export function BoardView({
                   })}
                   {group.tasks.length === 0 ? <p className="column-empty">Нет задач</p> : null}
                 </div>
-                {canCreateTasks && onCreateTask ? (
-                  composerGroupKey === group.key ? (
-                    <form
-                      className="column-composer"
-                      onSubmit={(event) => void handleCreateTaskSubmit(event, group)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Escape" && !composerSubmitting) {
-                          event.stopPropagation();
-                          closeComposer();
-                        }
-                      }}
-                    >
-                      {projectOptions && projectOptions.length > 0 ? (
-                        <select
-                          className="column-composer-project"
-                          value={composerProjectId ?? ""}
-                          disabled={composerSubmitting}
-                          aria-label={`Проект для новой задачи в колонке ${groupTitle}`}
-                          onChange={(event) => {
-                            setComposerProjectId(event.target.value);
-                            setComposerError(null);
-                          }}
-                        >
-                          {projectOptions.map((option) => (
-                            <option key={option.id} value={option.id}>
-                              {option.name}
-                            </option>
-                          ))}
-                        </select>
-                      ) : null}
-                      <input
-                        ref={composerInputRef}
-                        type="text"
-                        value={composerTitle}
-                        maxLength={TASK_TITLE_MAX_LENGTH}
-                        disabled={composerSubmitting}
-                        placeholder="Название задачи"
-                        aria-label={`Название новой задачи в колонке ${groupTitle}`}
-                        onChange={(event) => {
-                          setComposerTitle(event.target.value);
-                          setComposerError(null);
-                        }}
-                      />
-                      {composerError ? (
-                        <p className="field-error column-dialog-error" role="alert">
-                          {composerError}
-                        </p>
-                      ) : null}
-                      <div className="column-composer-actions">
-                        <button
-                          type="submit"
-                          className="primary small"
-                          disabled={composerSubmitting}
-                        >
-                          {composerSubmitting ? "Создание…" : "Добавить"}
-                        </button>
-                        {onOpenFullCreate ? (
-                          <button
-                            type="button"
-                            className="icon-button column-composer-expand"
-                            aria-label="Открыть полную форму задачи"
-                            title="Полная форма задачи"
-                            disabled={composerSubmitting}
-                            onClick={() => {
-                              const draftTitle = composerTitle.trim();
-                              closeComposer();
-                              onOpenFullCreate(group, draftTitle);
-                            }}
-                          >
-                            <svg
-                              viewBox="0 0 24 24"
-                              width="15"
-                              height="15"
-                              aria-hidden="true"
-                              focusable="false"
-                            >
-                              <path
-                                d="M14 3h7v7h-2V6.41l-5.29 5.3-1.42-1.42L17.59 5H14V3ZM10 21H3v-7h2v3.59l5.29-5.3 1.42 1.42L6.41 19H10v2Z"
-                                fill="currentColor"
-                              />
-                            </svg>
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="icon-button column-composer-cancel"
-                          aria-label="Отменить добавление задачи"
-                          title="Отмена"
-                          disabled={composerSubmitting}
-                          onClick={closeComposer}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    </form>
-                  ) : (
-                    <button
-                      type="button"
-                      className="ghost column-add-task-trigger"
-                      aria-label={`Добавить задачу в колонку ${groupTitle}`}
-                      title="Добавить задачу"
-                      onClick={() => openComposer(group.key)}
-                    >
-                      <svg
-                        viewBox="0 0 24 24"
-                        width="14"
-                        height="14"
-                        aria-hidden="true"
-                        focusable="false"
-                      >
-                        <path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5Z" fill="currentColor" />
-                      </svg>
-                      <span>Добавить задачу</span>
-                    </button>
-                  )
+                {canCreateTasks && onCreateTask && composerGroupKey !== group.key ? (
+                  <button
+                    type="button"
+                    className="ghost column-add-task-trigger"
+                    aria-label={`Добавить задачу в колонку ${groupTitle}`}
+                    onClick={() => openComposer(group.key)}
+                  >
+                    + Добавить задачу
+                  </button>
                 ) : null}
               </section>
             );
@@ -1348,18 +1751,20 @@ export function BoardView({
         </div>
       </div>
 
-      {renameTarget && onUpdateColumn ? (
+      {manageColumnsEnabled && renameTarget && onUpdateColumn ? (
         <RenameColumnDialog
           column={renameTarget}
+          restoreFocusElement={columnMenuTriggerRef.current}
           busy={columnBusy}
           onSubmit={(name) => onUpdateColumn(renameTarget.id, { name })}
           onClose={() => setRenameTarget(null)}
         />
       ) : null}
 
-      {deleteTarget && onDeleteColumn ? (
+      {manageColumnsEnabled && deleteTarget && onDeleteColumn ? (
         <DeleteColumnDialog
           column={deleteTarget.column}
+          restoreFocusElement={columnMenuTriggerRef.current}
           allColumns={orderedColumns}
           visibleTaskCount={deleteTarget.visibleTaskCount}
           busy={columnBusy}

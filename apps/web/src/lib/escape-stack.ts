@@ -90,3 +90,39 @@ const defaultEscapeStack = new EscapeStack(getBrowserTarget());
 
 export const registerEscapeLayer = (onClose: () => void, priority = 0): (() => void) =>
   defaultEscapeStack.register(onClose, priority);
+
+// One same-URL entry protects the whole stack, including cancelled draft exits.
+let backLayers = 0;
+let armed = false;
+let unwinding = false;
+
+const syncBackEntry = () => {
+  if (typeof window === "undefined" || unwinding) return;
+  if (backLayers && !armed) {
+    window.history.pushState({ ...window.history.state, kanSetOverlay: true }, "");
+    armed = true;
+    window.addEventListener("popstate", handleBack);
+  } else if (!backLayers && armed) {
+    unwinding = true;
+    window.history.back();
+  }
+};
+
+function handleBack() {
+  window.removeEventListener("popstate", handleBack);
+  armed = false;
+  if (!unwinding) defaultEscapeStack.handleEscape();
+  unwinding = false;
+  queueMicrotask(syncBackEntry);
+}
+
+export const registerBackLayer = (onClose: () => void, priority = 0): (() => void) => {
+  const remove = registerEscapeLayer(onClose, priority);
+  backLayers += 1;
+  queueMicrotask(syncBackEntry);
+  return () => {
+    remove();
+    backLayers -= 1;
+    queueMicrotask(syncBackEntry);
+  };
+};

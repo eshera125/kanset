@@ -26,6 +26,8 @@ describe("cardChipLimits", () => {
   it("reserves space for due date and assignees before tags and fields", () => {
     expect(cardChipLimits(true, true, 1)).toEqual({ tags: 2, fields: 1 });
     expect(cardChipLimits(true, true, 5)).toEqual({ tags: 2, fields: 0 });
+    expect(cardChipLimits(true, false, 1)).toEqual({ tags: 3, fields: 2 });
+    expect(cardChipLimits(false, true, 2)).toEqual({ tags: 3, fields: 1 });
     expect(cardChipLimits(false, false, 0)).toEqual({ tags: 4, fields: 4 });
   });
 });

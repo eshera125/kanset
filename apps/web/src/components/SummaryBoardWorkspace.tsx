@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   TASK_SORT_FIELDS,
   type BoardDto,
@@ -15,8 +16,14 @@ import {
   type WorkspaceSummaryBoardDto,
 } from "@kanset/shared";
 import { api } from "../api";
-import { errorMessage } from "../lib/errors";
+import { ApiError, errorMessage, isAccessError } from "../lib/errors";
+import {
+  type ComposerDraftSnapshot,
+  type ComposerFocusTarget,
+  resolveRestorableComposerDraft,
+} from "../lib/composer";
 import { activeFilterCount } from "../lib/filters";
+import { canManageWorkspaceFields } from "../lib/fields";
 import { displayWorkspaceName, TASK_SORT_LABELS } from "../lib/format";
 import { buildSummaryBoardParams } from "../lib/query";
 import {
@@ -28,6 +35,7 @@ import {
   resolveSummaryCreateTask,
   resolveSummaryMoveRequest,
   resolveSummaryProjectIds,
+  resolveSummaryTargetProject,
   selectAllSummaryProjects,
   serializeSummaryColumnPrefs,
   serializeSummarySelection,
@@ -50,17 +58,23 @@ import { applyViewToBoard, resolveTaskFlagsByProject } from "../lib/view-utils";
 import { BoardView } from "./BoardView";
 import { NavIcon } from "./NavIcons";
 import { PopoverMenu } from "./PopoverMenu";
+import { BottomSheet, useMobileLayout } from "./BottomSheet";
+import { NewTaskModal } from "./NewTaskModal";
 import { TaskFilterBar } from "./TaskFilterBar";
 
 interface SummaryBoardWorkspaceProps {
+  scope: Scope;
+  readonly onComposerDirtyChange?: (dirty: boolean) => void;
+  onSettings: () => void;
+  columnsSlot: HTMLElement | null;
   readonly workspace: WorkspaceDto;
   readonly workspaces: readonly WorkspaceDto[];
   readonly userId: string;
   readonly refreshToken: number;
   readonly onOpenTask: (taskId: string) => void;
   readonly onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
-  readonly filtersOpen: boolean;
-  readonly onFiltersOpenChange: (open: boolean) => void;
+  readonly filtersOpen?: boolean;
+  readonly onFiltersOpenChange?: (open: boolean) => void;
   readonly onActiveFilterCountChange?: (count: number) => void;
 }
 
@@ -86,72 +100,77 @@ const writeLocal = (key: string, value: string): void => {
   }
 };
 
-export function SummaryBoardWorkspace({
-  workspace,
-  workspaces,
-  userId,
-  refreshToken,
-  onOpenTask,
-  onCreateProject,
-  filtersOpen,
-  onFiltersOpenChange,
-  onActiveFilterCountChange,
-}: SummaryBoardWorkspaceProps) {
-  const [board, setBoard] = useState<WorkspaceSummaryBoardDto | null>(null);
-  const [catalog, setCatalog] = useState<Record<string, readonly ProjectDto[]>>({});
-  const [catalogLoaded, setCatalogLoaded] = useState(false);
-  const [selection, setSelection] = useState<SummarySelection | null>(null);
-  const [columnPrefs, setColumnPrefs] = useState<SummaryColumnPrefs>(emptySummaryColumnPrefs);
-  const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [filters, setFilters] = useState<ViewFiltersDto>({ archived: "active" });
-  const [sort, setSort] = useState<ViewSortDto[]>([DEFAULT_SORT]);
-  const [localRefresh, setLocalRefresh] = useState(0);
-  const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
-  const filterTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const [projectFormOpen, setProjectFormOpen] = useState(false);
-  const [projectName, setProjectName] = useState("");
-  const [projectPrefix, setProjectPrefix] = useState("");
-  const [projectSubmitting, setProjectSubmitting] = useState(false);
-  const [projectFormError, setProjectFormError] = useState<string | null>(null);
-  const storedSelectionRef = useRef<SummarySelection | null | undefined>(undefined);
-  const columnStorageKeyRef = useRef<string | null>(null);
+const sameSummarySelection = (left: SummarySelection, right: SummarySelection): boolean =>
+  left.workspaceIds.length === right.workspaceIds.length &&
+  left.workspaceIds.every((id, index) => id === right.workspaceIds[index]) &&
+  (left.projectSelection === "all" || right.projectSelection === "all"
+    ? left.projectSelection === right.projectSelection
+    : left.projectSelection.length === right.projectSelection.length &&
+      left.projectSelection.every((id, index) => id === right.projectSelection[index]));
 
+export function useSummaryScope(
+  userId: string,
+  workspaceId: string | null,
+  workspaces: readonly WorkspaceDto[],
+  refreshToken: number,
+  enabled: boolean,
+  workspacesLoaded: boolean,
+  canChangeSelection: () => boolean,
+) {
+  const [catalog, setCatalog] = useState<Record<string, readonly ProjectDto[]>>({});
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogAccessError, setCatalogAccessError] = useState(false);
+  const [catalogErrorStatus, setCatalogErrorStatus] = useState<number | null>(null);
+  const [selection, setSelection] = useState<SummarySelection | null>(null);
+  const [localRefresh, setLocalRefresh] = useState(0);
+  const storedSelectionRef = useRef<SummarySelection | null | undefined>(undefined);
   const workspacesKey = workspaces.map((item) => `${item.id}:${item.kind}`).join("|");
+  const catalogKey = JSON.stringify([userId, workspacesKey, refreshToken, localRefresh]);
+  const catalogLoaded = enabled && workspacesLoaded && loadedKey === catalogKey;
 
   useEffect(() => {
     storedSelectionRef.current = parseSummarySelection(
       readLocal(summarySelectionStorageKey(userId)),
     );
     setSelection(null);
-    setCatalogLoaded(false);
+    setLoadedKey(null);
   }, [userId]);
 
   useEffect(() => {
     let cancelled = false;
+    setLoadedKey(null);
+    setCatalogError(null);
+    setCatalogAccessError(false);
+    setCatalogErrorStatus(null);
+    if (!enabled || !workspacesLoaded || !userId) return;
     const availableWorkspaces = workspaces;
     Promise.all(
       availableWorkspaces.map(async (item) => {
-        try {
-          const list = await api.listProjects(item.id);
-          return [item.id, list.filter((project) => project.archivedAt === null)] as const;
-        } catch {
-          return [item.id, [] as ProjectDto[]] as const;
-        }
+        const list = await api.listProjects(item.id);
+        return [item.id, list.filter((project) => project.archivedAt === null)] as const;
       }),
-    ).then((entries) => {
-      if (cancelled) {
-        return;
-      }
-      setCatalog(Object.fromEntries(entries));
-      setCatalogLoaded(true);
-    });
+    )
+      .then((entries) => {
+        if (cancelled) {
+          return;
+        }
+        setCatalog(Object.fromEntries(entries));
+        setLoadedKey(catalogKey);
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setLoadedKey(null);
+          setCatalog({});
+          setCatalogError(errorMessage(caught));
+          setCatalogAccessError(isAccessError(caught));
+          setCatalogErrorStatus(caught instanceof ApiError ? caught.status : null);
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [workspacesKey, refreshToken, localRefresh]);
+  }, [enabled, workspacesLoaded, userId, workspacesKey, refreshToken, localRefresh, catalogKey]);
 
   const activeProjectIdsByWorkspace = useMemo<Record<string, string[]>>(() => {
     const map: Record<string, string[]> = {};
@@ -164,24 +183,168 @@ export function SummaryBoardWorkspace({
   }, [workspaces, catalog]);
 
   useEffect(() => {
-    if (!catalogLoaded || selection !== null) {
+    if (!catalogLoaded) {
       return;
     }
-    const stored = storedSelectionRef.current ?? null;
-    setSelection(
-      normalizeSummarySelection({
-        stored,
-        currentWorkspaceId: workspace.id,
-        workspaces,
-        activeProjectIdsByWorkspace,
-      }),
-    );
-  }, [catalogLoaded, selection, workspace.id, workspaces, activeProjectIdsByWorkspace]);
+    if (selection === null && !workspaceId && workspaces.length === 0) {
+      return;
+    }
+    const source = selection ?? storedSelectionRef.current ?? null;
+    const next = normalizeSummarySelection({
+      stored: source,
+      currentWorkspaceId: workspaceId,
+      workspaces,
+      activeProjectIdsByWorkspace,
+    });
+    setSelection((current) => (current && sameSummarySelection(current, next) ? current : next));
+  }, [catalogLoaded, selection, workspaceId, workspaces, activeProjectIdsByWorkspace]);
 
   const applySelection = (next: SummarySelection) => {
+    if (!catalogLoaded || !canChangeSelection()) return;
     setSelection(next);
     writeLocal(summarySelectionStorageKey(userId), serializeSummarySelection(next));
   };
+
+  return {
+    selection,
+    catalog,
+    catalogLoaded,
+    catalogError,
+    catalogAccessError,
+    catalogErrorStatus,
+    activeProjectIdsByWorkspace,
+    applySelection,
+    localRefresh,
+    setLocalRefresh,
+    workspaces,
+  };
+}
+type Scope = ReturnType<typeof useSummaryScope>;
+export function SummarySettings({ scope, onClose }: { scope: Scope; onClose: () => void }) {
+  const {
+    selection,
+    catalog,
+    catalogLoaded,
+    catalogError,
+    activeProjectIdsByWorkspace,
+    applySelection,
+    workspaces,
+  } = scope;
+  const selectedProjectIds = selection
+    ? resolveSummaryProjectIds(selection, activeProjectIdsByWorkspace)
+    : [];
+  return (
+    <BottomSheet label="Настройки сводной" onClose={onClose}>
+      <div className="summary-settings">
+        <header>
+          <strong>Настройки сводной</strong>
+        </header>
+        {catalogError ? (
+          <div role="alert">
+            <p>{catalogError}</p>
+            <button type="button" onClick={() => scope.setLocalRefresh((value) => value + 1)}>
+              Повторить
+            </button>
+          </div>
+        ) : !catalogLoaded ? (
+          <p>Загрузка проектов…</p>
+        ) : selection ? (
+          <SummaryScopePicker
+            workspaces={workspaces}
+            catalog={catalog}
+            catalogLoaded={catalogLoaded}
+            selection={selection}
+            activeProjectIdsByWorkspace={activeProjectIdsByWorkspace}
+            selectedProjectCount={selectedProjectIds.length}
+            onToggleWorkspace={(workspaceId) =>
+              applySelection(
+                toggleSummaryWorkspace(selection, workspaceId, activeProjectIdsByWorkspace),
+              )
+            }
+            onToggleProject={(projectId) =>
+              applySelection(
+                toggleSummaryProject(selection, projectId, activeProjectIdsByWorkspace),
+              )
+            }
+            onSelectAllProjects={() => applySelection(selectAllSummaryProjects(selection))}
+            onClearAllToExplicit={() =>
+              applySelection({
+                ...selection,
+                projectSelection: resolveSummaryProjectIds(selection, activeProjectIdsByWorkspace),
+              })
+            }
+          />
+        ) : (
+          <p>Загрузка проектов…</p>
+        )}
+      </div>
+    </BottomSheet>
+  );
+}
+export function SummaryBoardWorkspace({
+  scope,
+  onComposerDirtyChange,
+  onSettings,
+  columnsSlot,
+  workspace,
+  workspaces,
+  userId,
+  refreshToken,
+  onOpenTask,
+  onCreateProject,
+  filtersOpen,
+  onFiltersOpenChange,
+  onActiveFilterCountChange,
+}: SummaryBoardWorkspaceProps) {
+  const { selection, catalog, activeProjectIdsByWorkspace, localRefresh, setLocalRefresh } = scope;
+  const [rawBoard, setBoard] = useState<WorkspaceSummaryBoardDto | null>(null);
+  const [columnPrefs, setColumnPrefs] = useState<SummaryColumnPrefs>(emptySummaryColumnPrefs);
+  const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [filters, setFilters] = useState<ViewFiltersDto>({ archived: "active" });
+  const [sort, setSort] = useState<ViewSortDto[]>([DEFAULT_SORT]);
+  const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
+  const [internalFiltersOpen, setInternalFiltersOpen] = useState(false);
+  const resolvedFiltersOpen = filtersOpen ?? internalFiltersOpen;
+  const setFiltersOpenState = onFiltersOpenChange ?? setInternalFiltersOpen;
+  const filterTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const mobileFilterTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [projectFormOpen, setProjectFormOpen] = useState(false);
+  const [projectName, setProjectName] = useState("");
+  const [projectPrefix, setProjectPrefix] = useState("");
+  const [projectSubmitting, setProjectSubmitting] = useState(false);
+  const [projectFormError, setProjectFormError] = useState<string | null>(null);
+  const [expandedDraft, setExpandedDraft] = useState<{
+    projectId: string;
+    workspaceId: string;
+    columns: ColumnDto[];
+    columnId: string;
+    key: string;
+    title: string;
+    isCurrent?: () => boolean;
+    restoreFocus?: ComposerFocusTarget;
+  } | null>(null);
+  const [composerReset, setComposerReset] = useState<{
+    nonce: number;
+    key: string;
+    grouping: "status";
+    title: string;
+    isCurrent?: () => boolean;
+  } | null>(null);
+  const fullCreateRequestRef = useRef(0);
+  const savedComposerDraftRef = useRef<ComposerDraftSnapshot | null>(null);
+  const handleComposerDraftChange = useCallback((draft: ComposerDraftSnapshot | null) => {
+    savedComposerDraftRef.current = draft;
+  }, []);
+  useEffect(
+    () => () => {
+      fullCreateRequestRef.current += 1;
+    },
+    [],
+  );
+  const columnStorageKeyRef = useRef<string | null>(null);
 
   const selectedWorkspaceIds = useMemo(() => {
     if (!selection) {
@@ -203,11 +366,70 @@ export function SummaryBoardWorkspace({
     [selection, activeProjectIdsByWorkspace],
   );
   const selectedProjectIdsKey = selectedProjectIds.join(",");
+  const board = useMemo(
+    () =>
+      rawBoard
+        ? mergeSummaryBoards([rawBoard], {
+            selectedProjectIds: new Set(selectedProjectIds),
+          })
+        : null,
+    [rawBoard, selectedProjectIds],
+  );
   const selectionKey = selection
     ? `${selectedWorkspaceIdsKey}|${
         selection.projectSelection === "all" ? "all" : selection.projectSelection.join(",")
       }`
     : "";
+  const fullCreateContextRef = useRef({
+    userId,
+    selectionKey,
+    selectedProjectIdsKey,
+    board,
+    catalogLoaded: scope.catalogLoaded,
+    catalogAccessError: scope.catalogAccessError,
+  });
+  const prevDraftUserRef = useRef(userId);
+  const prevSelectionKeyRef = useRef("");
+  if (prevDraftUserRef.current !== userId) {
+    prevDraftUserRef.current = userId;
+    prevSelectionKeyRef.current = "";
+    savedComposerDraftRef.current = null;
+  } else if (
+    prevSelectionKeyRef.current &&
+    selectionKey &&
+    prevSelectionKeyRef.current !== selectionKey
+  ) {
+    savedComposerDraftRef.current = null;
+  }
+  if (selectionKey) {
+    prevSelectionKeyRef.current = selectionKey;
+  }
+  if (
+    fullCreateContextRef.current.userId !== userId ||
+    fullCreateContextRef.current.selectionKey !== selectionKey ||
+    fullCreateContextRef.current.selectedProjectIdsKey !== selectedProjectIdsKey ||
+    (fullCreateContextRef.current.catalogLoaded && !scope.catalogLoaded) ||
+    fullCreateContextRef.current.catalogAccessError !== scope.catalogAccessError
+  ) {
+    fullCreateRequestRef.current += 1;
+  }
+  fullCreateContextRef.current = {
+    userId,
+    selectionKey,
+    selectedProjectIdsKey,
+    board,
+    catalogLoaded: scope.catalogLoaded,
+    catalogAccessError: scope.catalogAccessError,
+  };
+
+  useEffect(() => {
+    if (scope.catalogAccessError) {
+      setBoard(null);
+    }
+    if (scope.catalogErrorStatus === 401) {
+      savedComposerDraftRef.current = null;
+    }
+  }, [scope.catalogAccessError, scope.catalogErrorStatus]);
 
   const columnStorageKey = useMemo(
     () => (selection ? summaryColumnsStorageKey(userId, selection.workspaceIds) : null),
@@ -245,13 +467,13 @@ export function SummaryBoardWorkspace({
   }, [onActiveFilterCountChange]);
 
   useEffect(() => {
-    if (board && board.projects.length === 0 && filtersOpen) {
-      onFiltersOpenChange(false);
+    if (board && board.projects.length === 0 && resolvedFiltersOpen) {
+      setFiltersOpenState(false);
     }
-  }, [board, filtersOpen, onFiltersOpenChange]);
+  }, [board, resolvedFiltersOpen, setFiltersOpenState]);
 
   useEffect(() => {
-    if (!selection) {
+    if (!selection || !scope.catalogLoaded) {
       return;
     }
     const explicitEmpty = selection.projectSelection !== "all" && selectedProjectIds.length === 0;
@@ -272,12 +494,17 @@ export function SummaryBoardWorkspace({
         if (cancelled) {
           return;
         }
-        const allowed = selection.projectSelection === "all" ? null : new Set(selectedProjectIds);
+        const allowed = new Set(selectedProjectIds);
         setBoard(mergeSummaryBoards(boards, { selectedProjectIds: allowed }));
       })
       .catch((caught) => {
         if (!cancelled) {
-          setBoard(null);
+          if (isAccessError(caught)) {
+            setBoard(null);
+          }
+          if (caught instanceof ApiError && caught.status === 401) {
+            savedComposerDraftRef.current = null;
+          }
           setError(errorMessage(caught));
         }
       })
@@ -291,7 +518,15 @@ export function SummaryBoardWorkspace({
     };
     // selectionKey and selectedProjectIdsKey capture all selection changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectionKey, selectedTeamWorkspaceIdsKey, filters.archived, refreshToken, localRefresh]);
+  }, [
+    selectionKey,
+    scope.catalogLoaded,
+    selectedTeamWorkspaceIdsKey,
+    selectedProjectIdsKey,
+    filters.archived,
+    refreshToken,
+    localRefresh,
+  ]);
 
   useEffect(() => {
     if (selectedTeamWorkspaceIds.length === 0) {
@@ -338,31 +573,11 @@ export function SummaryBoardWorkspace({
       ),
     [projects],
   );
-  const projectOptions = useMemo(() => summaryBoardProjectOptions(projects), [projects]);
+  const projectOptions = useMemo(
+    () => summaryBoardProjectOptions(projects, workspaces),
+    [projects, workspaces],
+  );
   const cardProjects = useMemo(() => summaryBoardCardProjects(projects), [projects]);
-  const cardProjectIdsKey = cardProjects.map((project) => project.id).join(",");
-  useEffect(() => {
-    if (!board) {
-      return;
-    }
-    setFilters((current) => {
-      if (!current.projectIds || current.projectIds.length === 0) {
-        return current;
-      }
-      const allowed = new Set(cardProjectIdsKey.split(",").filter(Boolean));
-      const next = current.projectIds.filter((id) => allowed.has(id));
-      if (next.length === current.projectIds.length) {
-        return current;
-      }
-      if (next.length === 0) {
-        const copy = { ...current };
-        delete copy.projectIds;
-        return copy;
-      }
-      return { ...current, projectIds: next };
-    });
-  }, [board, cardProjectIdsKey]);
-
   const tags = useMemo(() => board?.tags ?? [], [board?.tags]);
   const fieldSettingsByProject = useMemo(
     () => board?.fieldSettingsByProject ?? {},
@@ -377,6 +592,21 @@ export function SummaryBoardWorkspace({
     [fieldSettingsByProject],
   );
   const canCreateTasks = useMemo(() => summaryBoardCanCreateTasks(projects), [projects]);
+  const expandedProject =
+    expandedDraft && !scope.catalogAccessError
+      ? (board?.projects.find(
+          (project) =>
+            project.id === expandedDraft.projectId && project.permissions.projectFlags.edit_tasks,
+        ) ?? null)
+      : null;
+  const canManageExpandedStickers = expandedProject
+    ? canManageWorkspaceFields(expandedProject.permissions.workspaceRole)
+    : false;
+  useEffect(() => {
+    if (expandedDraft && !expandedProject) {
+      setExpandedDraft(null);
+    }
+  }, [expandedDraft, expandedProject]);
   const collapsedKeys = useMemo(() => new Set(columnPrefs.collapsed), [columnPrefs.collapsed]);
   const hiddenKeys = useMemo(() => new Set(columnPrefs.hidden), [columnPrefs.hidden]);
   const pseudoBoard = useMemo<BoardDto | null>(() => {
@@ -410,6 +640,37 @@ export function SummaryBoardWorkspace({
       fieldValuesByTask,
     }).filter((group) => !hiddenKeys.has(group.key));
   }, [pseudoBoard, filters, sort, fieldValuesByTask, hiddenKeys]);
+  const editableProjectIds = useMemo(
+    () =>
+      projects
+        .filter((project) => project.permissions.projectFlags.edit_tasks)
+        .map((project) => project.id),
+    [projects],
+  );
+  const restorableComposerDraft = board
+    ? resolveRestorableComposerDraft({
+        draft: savedComposerDraftRef.current,
+        userId: currentUserId,
+        groupBy: "status",
+        canCreateTasks,
+        availableGroupKeys: displayedGroups.map((group) => group.key),
+        availableProjectIds: editableProjectIds,
+      })
+    : null;
+
+  useEffect(() => {
+    if (
+      board &&
+      scope.catalogLoaded &&
+      !loading &&
+      !error &&
+      !scope.catalogError &&
+      savedComposerDraftRef.current &&
+      !restorableComposerDraft
+    ) {
+      savedComposerDraftRef.current = null;
+    }
+  }, [board, scope.catalogLoaded, loading, error, scope.catalogError, restorableComposerDraft]);
 
   const handleInlineCreateTask = async (
     group: BoardGroupDto,
@@ -417,23 +678,14 @@ export function SummaryBoardWorkspace({
     projectId?: string,
   ): Promise<void> => {
     const catalogProjects = board?.projects ?? [];
-    const targetProjectId =
-      projectId ??
-      catalogProjects.find((project) => project.permissions.projectFlags.edit_tasks)?.id;
-    const project = catalogProjects.find((item) => item.id === targetProjectId);
-    if (!project) {
-      const message = "Проект недоступен для создания задачи.";
-      setActionError(message);
-      throw new Error(message);
-    }
-    if (!project.permissions.projectFlags.edit_tasks) {
-      const message = `Недостаточно прав для создания задачи в проекте «${project.name}».`;
-      setActionError(message);
-      throw new Error(message);
+    const target = resolveSummaryTargetProject(catalogProjects, projectId);
+    if (!target.ok) {
+      setActionError(target.message);
+      throw new Error(target.message);
     }
     const created = resolveSummaryCreateTask({
       projects: catalogProjects,
-      projectId: project.id,
+      projectId: target.project.id,
       columnKey: group.key,
       title,
     });
@@ -453,56 +705,133 @@ export function SummaryBoardWorkspace({
     }
   };
 
+  const handleOpenFullCreate = async (
+    group: BoardGroupDto,
+    title: string,
+    projectId?: string,
+    isCurrent?: () => boolean,
+    restoreFocus?: ComposerFocusTarget,
+  ) => {
+    const request = ++fullCreateRequestRef.current;
+    const context = fullCreateContextRef.current;
+    const catalogProjects = board?.projects ?? [];
+    const target = resolveSummaryTargetProject(catalogProjects, projectId);
+    if (!target.ok) {
+      setActionError(target.message);
+      return;
+    }
+    const { project } = target;
+    const source = Object.values(catalog)
+      .flat()
+      .find((item) => item.id === project.id);
+    const targetWorkspaceId = source?.workspaceId ?? project.permissions.workspaceId;
+    const created = resolveSummaryCreateTask({
+      projects: [project],
+      projectId: project.id,
+      columnKey: group.key,
+      title,
+    });
+    try {
+      const columns = await api.listColumns(project.id);
+      const current = fullCreateContextRef.current;
+      if (
+        request !== fullCreateRequestRef.current ||
+        (isCurrent && !isCurrent()) ||
+        !current.catalogLoaded ||
+        current.catalogAccessError ||
+        current.userId !== context.userId ||
+        current.selectionKey !== context.selectionKey ||
+        current.selectedProjectIdsKey !== context.selectedProjectIdsKey ||
+        !current.board?.projects.some(
+          (item) => item.id === project.id && item.permissions.projectFlags.edit_tasks,
+        )
+      ) {
+        return;
+      }
+      const targetColumnId = created?.payload.columnId ?? columns[0]?.id ?? "";
+      setExpandedDraft({
+        projectId: project.id,
+        workspaceId: targetWorkspaceId,
+        columns,
+        columnId: targetColumnId,
+        key: group.key,
+        title,
+        isCurrent,
+        restoreFocus,
+      });
+    } catch (caught) {
+      const current = fullCreateContextRef.current;
+      if (
+        request === fullCreateRequestRef.current &&
+        (!isCurrent || isCurrent()) &&
+        current.userId === context.userId &&
+        current.selectionKey === context.selectionKey &&
+        current.selectedProjectIdsKey === context.selectedProjectIdsKey
+      ) {
+        setActionError(errorMessage(caught));
+      }
+    }
+  };
+
   const handleMoveTask = async (
     task: TaskDto,
     source: BoardGroupDto,
     target: BoardGroupDto,
-  ): Promise<void> => {
+    quick = false,
+  ) => {
     if (!board || source.key === target.key) {
       return;
     }
     if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
-      setActionError("Недостаточно прав для перемещения этой задачи.");
+      const message = "Недостаточно прав для перемещения этой задачи.";
+      if (quick) return message;
+      setActionError(message);
       return;
     }
     const request = resolveSummaryMoveRequest(board.projects, task, target.key);
     if (!request || !request.columnId) {
       const projectName = summaryBoardProjectName(board.projects, task.projectId);
-      setActionError(
-        `Нельзя переместить задачу в колонку «${target.title}»: в проекте «${projectName}» нет такой колонки.`,
-      );
+      const message =
+        `Нельзя переместить задачу в колонку «${target.title}»: ` +
+        `в проекте «${projectName}» нет такой колонки.`;
+      if (quick) return message;
+      setActionError(message);
       return;
     }
     const targetColumnId = request.columnId ?? task.columnId;
     setActionError(null);
     setMovingTaskId(task.id);
     const previousBoard = board;
-    setBoard({
-      ...board,
-      columns: board.columns.map((column) => {
-        if (column.key === source.key) {
-          return {
-            ...column,
-            tasks: column.tasks.filter((item) => item.id !== task.id),
-          };
+    const optimisticBoard = !quick
+      ? {
+          ...board,
+          columns: board.columns.map((column) => {
+            if (column.key === source.key) {
+              return {
+                ...column,
+                tasks: column.tasks.filter((item) => item.id !== task.id),
+              };
+            }
+            if (column.key === target.key) {
+              return {
+                ...column,
+                tasks: [
+                  ...column.tasks.filter((item) => item.id !== task.id),
+                  { ...task, columnId: targetColumnId },
+                ],
+              };
+            }
+            return column;
+          }),
         }
-        if (column.key === target.key) {
-          return {
-            ...column,
-            tasks: [
-              ...column.tasks.filter((item) => item.id !== task.id),
-              { ...task, columnId: targetColumnId },
-            ],
-          };
-        }
-        return column;
-      }),
-    });
+      : null;
+    if (optimisticBoard) setBoard(optimisticBoard);
     try {
       await api.moveBoardTask(task.projectId, request);
       setLocalRefresh((value) => value + 1);
     } catch (caught) {
-      setBoard(previousBoard);
+      if (quick) return errorMessage(caught);
+      setBoard((current) => (current === optimisticBoard ? previousBoard : current));
       setActionError(errorMessage(caught));
       setLocalRefresh((value) => value + 1);
     } finally {
@@ -551,6 +880,21 @@ export function SummaryBoardWorkspace({
     setSort([next]);
   };
 
+  const setColumnCollapsed = (key: string, collapsed: boolean) =>
+    updateColumnPrefs(setSummaryColumnCollapsed(columnPrefs, key, collapsed));
+  const setColumnHidden = (key: string, hidden: boolean) =>
+    updateColumnPrefs(setSummaryColumnHidden(columnPrefs, key, hidden));
+  const showAllColumns = () => updateColumnPrefs({ ...columnPrefs, hidden: [] });
+  const columnsMenu =
+    board && board.columns.length > 0 ? (
+      <SummaryColumnsMenu
+        columns={board.columns}
+        prefs={columnPrefs}
+        onSetCollapsed={setColumnCollapsed}
+        onSetHidden={setColumnHidden}
+        onShowAll={showAllColumns}
+      />
+    ) : null;
   const filterLabel =
     filterCount > 0 ? `Фильтры и сортировка (${filterCount})` : "Фильтры и сортировка";
   const allWorkspacesEmpty = workspaces.every(
@@ -561,79 +905,160 @@ export function SummaryBoardWorkspace({
     selection !== null &&
     (selection.projectSelection !== "all" ? selectedProjectIds.length === 0 : false);
   const hasActiveProjectSelection = (board?.projects.length ?? 0) > 0;
+  const mobile = useMobileLayout();
+  const mobileActions =
+    mobile && columnsSlot
+      ? createPortal(
+          <>
+            {hasActiveProjectSelection ? (
+              <button
+                ref={mobileFilterTriggerRef}
+                type="button"
+                className={`icon-button toolbar-icon-btn filter-trigger-btn ${
+                  filterCount > 0 ? "has-active" : ""
+                }`.trim()}
+                aria-label={filterLabel}
+                aria-expanded={resolvedFiltersOpen}
+                aria-haspopup="dialog"
+                title="Фильтры и сортировка"
+                onClick={() => setFiltersOpenState(!resolvedFiltersOpen)}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  width="16"
+                  height="16"
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z" fill="currentColor" />
+                </svg>
+                {filterCount > 0 ? (
+                  <span className="filter-badge" aria-hidden="true">
+                    {filterCount}
+                  </span>
+                ) : null}
+              </button>
+            ) : null}
+            <PopoverMenu
+              label="Действия сводной"
+              title="Действия сводной"
+              triggerClassName="icon-button"
+              triggerContent="⋯"
+            >
+              {(close) => (
+                <div className="project-mobile-actions">
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => {
+                      close();
+                      onSettings();
+                    }}
+                  >
+                    Настройки сводной
+                  </button>
+                  {board && board.columns.length > 0 ? (
+                    <SummaryColumnsPanel
+                      columns={board.columns}
+                      prefs={columnPrefs}
+                      onSetCollapsed={setColumnCollapsed}
+                      onSetHidden={setColumnHidden}
+                      onShowAll={showAllColumns}
+                    />
+                  ) : null}
+                </div>
+              )}
+            </PopoverMenu>
+          </>,
+          columnsSlot,
+        )
+      : null;
+
+  const showCatalogErrorCard = scope.catalogError !== null && (!selection || !board);
 
   return (
     <section className="project-workspace summary-board-workspace">
-      {error ? (
-        <div className="banner error">
-          <span>{error}</span>
-          <button
-            type="button"
-            className="ghost small"
-            onClick={() => setLocalRefresh((value) => value + 1)}
-          >
-            Повторить
-          </button>
-        </div>
-      ) : null}
-      {actionError ? (
-        <div className="banner warning" role="alert">
-          <span>{actionError}</span>
-          <button type="button" className="ghost small" onClick={() => setActionError(null)}>
-            Закрыть
-          </button>
-        </div>
-      ) : null}
-      {!selection || (loading && !board) ? (
-        <div className="state-wrap">
-          <div className="state-card">Загрузка сводной доски…</div>
-        </div>
+      {showCatalogErrorCard ? (
+        <>
+          {mobileActions}
+          <div className="state-wrap">
+            <div className="state-card error" role="alert">
+              <p>{scope.catalogError}</p>
+              <div className="button-row">
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => setLocalRefresh((value) => value + 1)}
+                >
+                  Повторить
+                </button>
+              </div>
+            </div>
+          </div>
+        </>
+      ) : !selection || (loading && !board) ? (
+        <>
+          {mobileActions}
+          {error && !board ? (
+            <div className="state-wrap">
+              <div className="state-card error" role="alert">
+                <p>{error}</p>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => setLocalRefresh((value) => value + 1)}
+                  >
+                    Повторить
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="state-wrap">
+              <div className="state-card">Загрузка сводной доски…</div>
+            </div>
+          )}
+        </>
       ) : (
         <>
+          {mobileActions}
+          {scope.catalogError ? (
+            <div className="banner error" role="alert">
+              <span>{scope.catalogError}</span>
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => setLocalRefresh((value) => value + 1)}
+              >
+                Повторить
+              </button>
+            </div>
+          ) : null}
+          {error ? (
+            <div className="banner error" role="alert">
+              <span>{error}</span>
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => setLocalRefresh((value) => value + 1)}
+              >
+                Повторить
+              </button>
+            </div>
+          ) : null}
+          {actionError ? (
+            <div className="banner warning" role="alert">
+              <span>{actionError}</span>
+              <button type="button" className="ghost small" onClick={() => setActionError(null)}>
+                Закрыть
+              </button>
+            </div>
+          ) : null}
           <header className="summary-compact-header">
             <h1 className="summary-compact-title">Сводная</h1>
             <div className="summary-compact-actions">
-              <SummaryScopePicker
-                workspaces={workspaces}
-                catalog={catalog}
-                catalogLoaded={catalogLoaded}
-                selection={selection}
-                activeProjectIdsByWorkspace={activeProjectIdsByWorkspace}
-                selectedProjectCount={selectedProjectIds.length}
-                onToggleWorkspace={(workspaceId) =>
-                  applySelection(
-                    toggleSummaryWorkspace(selection, workspaceId, activeProjectIdsByWorkspace),
-                  )
-                }
-                onToggleProject={(projectId) =>
-                  applySelection(
-                    toggleSummaryProject(selection, projectId, activeProjectIdsByWorkspace),
-                  )
-                }
-                onSelectAllProjects={() => applySelection(selectAllSummaryProjects(selection))}
-                onClearAllToExplicit={() =>
-                  applySelection({
-                    ...selection,
-                    projectSelection: resolveSummaryProjectIds(
-                      selection,
-                      activeProjectIdsByWorkspace,
-                    ),
-                  })
-                }
-              />
-              {board && board.columns.length > 0 ? (
-                <SummaryColumnsMenu
-                  columns={board.columns}
-                  prefs={columnPrefs}
-                  onSetCollapsed={(key, collapsed) =>
-                    updateColumnPrefs(setSummaryColumnCollapsed(columnPrefs, key, collapsed))
-                  }
-                  onSetHidden={(key, hidden) =>
-                    updateColumnPrefs(setSummaryColumnHidden(columnPrefs, key, hidden))
-                  }
-                  onShowAll={() => updateColumnPrefs({ ...columnPrefs, hidden: [] })}
-                />
-              ) : null}
+              {columnsMenu}
               <button
                 ref={filterTriggerRef}
                 type="button"
@@ -641,11 +1066,11 @@ export function SummaryBoardWorkspace({
                   filterCount > 0 ? "has-active" : ""
                 }`.trim()}
                 aria-label={filterLabel}
-                aria-expanded={filtersOpen}
+                aria-expanded={resolvedFiltersOpen}
                 aria-haspopup="dialog"
                 title="Фильтры и сортировка"
                 data-tooltip="Фильтры и сортировка"
-                onClick={() => onFiltersOpenChange(!filtersOpen)}
+                onClick={() => setFiltersOpenState(!resolvedFiltersOpen)}
               >
                 <svg
                   viewBox="0 0 24 24"
@@ -670,7 +1095,6 @@ export function SummaryBoardWorkspace({
             members={members}
             tags={tags}
             fieldSettings={filterFieldSettings}
-            projects={cardProjects}
             showStatusFilter={false}
             onChange={(next) => {
               setFilters(next);
@@ -678,10 +1102,10 @@ export function SummaryBoardWorkspace({
             sort={sort[0] ?? DEFAULT_SORT}
             sortOptions={SORT_OPTIONS}
             onSortChange={updateSort}
-            open={filtersOpen}
-            onOpenChange={onFiltersOpenChange}
+            open={resolvedFiltersOpen}
+            onOpenChange={setFiltersOpenState}
             hideTrigger
-            anchorRef={filterTriggerRef}
+            anchorRef={mobile ? mobileFilterTriggerRef : filterTriggerRef}
           />
           {loading ? <p className="muted small">Обновление сводной доски…</p> : null}
           {!hasActiveProjectSelection && selectedProjectsEmpty && board ? (
@@ -689,16 +1113,11 @@ export function SummaryBoardWorkspace({
               <div className="state-card">
                 <h2>Проекты не выбраны</h2>
                 <p className="muted small">
-                  Откройте «Пространства и проекты» вверху и отметьте нужные проекты или включите
-                  «Все проекты».
+                  Откройте настройки сводной и отметьте нужные проекты или включите «Все проекты».
                 </p>
                 <div className="button-row">
-                  <button
-                    type="button"
-                    className="primary"
-                    onClick={() => applySelection(selectAllSummaryProjects(selection))}
-                  >
-                    Выбрать все проекты
+                  <button type="button" className="primary" onClick={onSettings}>
+                    Настройки сводной
                   </button>
                 </div>
               </div>
@@ -715,7 +1134,7 @@ export function SummaryBoardWorkspace({
                 <h1>Сводная доска пуста</h1>
                 <p>
                   Пока нет доступных проектов. Создайте проект, чтобы видеть задачи всех проектов
-                  workspace на одной доске.
+                  пространства на одной доске.
                 </p>
                 {projectFormOpen ? (
                   <form
@@ -796,8 +1215,13 @@ export function SummaryBoardWorkspace({
               <div className="state-card">
                 <p className="muted small">
                   Пока нет доступных проектов. Создайте проект в командном пространстве или выберите
-                  пространство в «Пространства и проекты».
+                  пространство в настройках сводной.
                 </p>
+                <div className="button-row">
+                  <button type="button" className="primary" onClick={onSettings}>
+                    Настройки сводной
+                  </button>
+                </div>
               </div>
             </div>
           ) : null}
@@ -806,8 +1230,13 @@ export function SummaryBoardWorkspace({
               <div className="state-card">
                 <p className="muted small">
                   В выбранных пространствах нет доступных активных проектов. Выберите другое
-                  пространство или проект в «Пространства и проекты».
+                  пространство или проект в настройках сводной.
                 </p>
+                <div className="button-row">
+                  <button type="button" className="primary" onClick={onSettings}>
+                    Настройки сводной
+                  </button>
+                </div>
               </div>
             </div>
           ) : null}
@@ -818,6 +1247,11 @@ export function SummaryBoardWorkspace({
           ) : null}
           {hasActiveProjectSelection && board && board.columns.length > 0 ? (
             <BoardView
+              key={selectionKey}
+              onComposerDirtyChange={onComposerDirtyChange}
+              initialComposerDraft={restorableComposerDraft}
+              onComposerDraftChange={handleComposerDraftChange}
+              positionKey={`summary:${workspace.id}`}
               groups={displayedGroups}
               groupBy="status"
               members={members}
@@ -836,6 +1270,10 @@ export function SummaryBoardWorkspace({
               resolveMoveRequest={handleResolveMove}
               onMoveBlocked={handleMoveBlocked}
               onCreateTask={handleInlineCreateTask}
+              onOpenFullCreate={(group, title, projectId, isCurrent, restoreFocus) => {
+                void handleOpenFullCreate(group, title, projectId, isCurrent, restoreFocus);
+              }}
+              composerReset={composerReset}
               onOpenTask={onOpenTask}
               onSetGroupCollapsed={(group, collapsed) =>
                 updateColumnPrefs(setSummaryColumnCollapsed(columnPrefs, group.key, collapsed))
@@ -843,13 +1281,43 @@ export function SummaryBoardWorkspace({
               onHideGroup={(group) =>
                 updateColumnPrefs(setSummaryColumnHidden(columnPrefs, group.key, true))
               }
-              onMove={(task, source, target) => {
-                void handleMoveTask(task, source, target);
-              }}
+              onMove={handleMoveTask}
             />
           ) : null}
         </>
       )}
+      {expandedDraft && expandedProject ? (
+        <NewTaskModal
+          key={`${expandedDraft.projectId}:${expandedDraft.columnId}:${expandedDraft.title}`}
+          projectId={expandedDraft.projectId}
+          workspaceId={expandedDraft.workspaceId}
+          canManageStickers={canManageExpandedStickers}
+          columns={expandedDraft.columns}
+          initialTitle={expandedDraft.title}
+          initialColumnId={expandedDraft.columnId}
+          restoreFocus={expandedDraft.restoreFocus}
+          onFieldsChanged={() => setLocalRefresh((value) => value + 1)}
+          onClose={() => setExpandedDraft(null)}
+          onCreated={(task) => {
+            if (
+              (!expandedDraft.isCurrent || expandedDraft.isCurrent()) &&
+              task.projectId === expandedDraft.projectId &&
+              task.columnId === expandedDraft.columnId
+            ) {
+              setComposerReset((current) => ({
+                nonce: (current?.nonce ?? 0) + 1,
+                key: expandedDraft.key,
+                grouping: "status",
+                title: expandedDraft.title,
+                isCurrent: expandedDraft.isCurrent,
+              }));
+            }
+            setExpandedDraft(null);
+            setLocalRefresh((value) => value + 1);
+            onOpenTask(task.id);
+          }}
+        />
+      ) : null}
     </section>
   );
 }
@@ -883,106 +1351,83 @@ function SummaryScopePicker({
     (workspaceId) => activeProjectIdsByWorkspace[workspaceId] ?? [],
   );
   return (
-    <PopoverMenu
-      label="Пространства и проекты"
-      title="Пространства и проекты"
-      triggerClassName="ghost small summary-scope-trigger"
-      triggerContent={
-        <>
-          <NavIcon name="summary" size={16} />
-          <span className="summary-scope-trigger-label">Пространства и проекты</span>
-          <span className="badge" aria-hidden="true">
-            {selectedProjectCount}
-          </span>
-        </>
-      }
-      panelClassName="compact-popover-panel summary-scope-panel"
-      panelLabel="Выбор пространств и проектов для сводной"
-    >
-      {() => (
-        <div className="summary-scope">
-          <div className="summary-scope-head">
-            <strong>Пространства и проекты</strong>
-            <span className="muted small">
-              {selectedProjectCount} из {allActiveIds.length}
-            </span>
-          </div>
-          {!catalogLoaded ? <p className="muted small">Загрузка проектов…</p> : null}
-          <label className="checkbox summary-scope-all">
-            <input
-              type="checkbox"
-              checked={selection.projectSelection === "all"}
-              onChange={(event) => {
-                if (event.target.checked) {
-                  onSelectAllProjects();
-                } else {
-                  onClearAllToExplicit();
-                }
-              }}
-            />
-            <span>Все проекты в выбранных пространствах</span>
-          </label>
-          <div className="summary-scope-list">
-            {workspaces.map((item) => {
-              const projects = (catalog[item.id] ?? []).filter(
-                (project) => project.archivedAt === null,
-              );
-              const workspaceSelected = selection.workspaceIds.includes(item.id);
-              const workspaceLocked = workspaceSelected && selection.workspaceIds.length <= 1;
-              return (
-                <div className="summary-scope-workspace" key={item.id}>
-                  <label className="checkbox summary-scope-workspace-toggle">
-                    <input
-                      type="checkbox"
-                      checked={workspaceSelected}
-                      disabled={workspaceLocked}
-                      onChange={() => onToggleWorkspace(item.id)}
-                    />
-                    <span className="summary-scope-workspace-name">
-                      {displayWorkspaceName(item)}
-                    </span>
-                    <span className={`badge kind-${item.kind}`}>
-                      {item.kind === "team" ? "команда" : "личное"}
-                    </span>
-                    <span className="item-prefix">{projects.length}</span>
-                  </label>
-                  {workspaceSelected && projects.length > 0 ? (
-                    <div className="summary-scope-projects">
-                      {projects.map((project) => {
-                        const checked =
-                          selection.projectSelection === "all" ||
-                          selection.projectSelection.includes(project.id);
-                        return (
-                          <label className="checkbox summary-scope-project" key={project.id}>
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => onToggleProject(project.id)}
-                            />
-                            <span
-                              className="project-dot"
-                              style={{ background: project.color ?? undefined }}
-                              aria-hidden="true"
-                            />
-                            <span className="summary-scope-project-name">{project.name}</span>
-                            <span className="item-prefix">{project.prefix}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-                  {workspaceSelected && projects.length === 0 && catalogLoaded ? (
-                    <p className="muted small summary-scope-empty">
-                      Нет доступных активных проектов.
-                    </p>
-                  ) : null}
+    <div className="summary-scope">
+      <div className="summary-scope-head">
+        <strong>Пространства и проекты</strong>
+        <span className="muted small">
+          {selectedProjectCount} из {allActiveIds.length}
+        </span>
+      </div>
+      {!catalogLoaded ? <p className="muted small">Загрузка проектов…</p> : null}
+      <label className="checkbox summary-scope-all">
+        <input
+          type="checkbox"
+          checked={selection.projectSelection === "all"}
+          onChange={(event) => {
+            if (event.target.checked) {
+              onSelectAllProjects();
+            } else {
+              onClearAllToExplicit();
+            }
+          }}
+        />
+        <span>Все проекты в выбранных пространствах</span>
+      </label>
+      <div className="summary-scope-list">
+        {workspaces.map((item) => {
+          const projects = (catalog[item.id] ?? []).filter(
+            (project) => project.archivedAt === null,
+          );
+          const workspaceSelected = selection.workspaceIds.includes(item.id);
+          const workspaceLocked = workspaceSelected && selection.workspaceIds.length <= 1;
+          return (
+            <div className="summary-scope-workspace" key={item.id}>
+              <label className="checkbox summary-scope-workspace-toggle">
+                <input
+                  type="checkbox"
+                  checked={workspaceSelected}
+                  disabled={workspaceLocked}
+                  onChange={() => onToggleWorkspace(item.id)}
+                />
+                <span className="summary-scope-workspace-name">{displayWorkspaceName(item)}</span>
+                <span className={`badge kind-${item.kind}`}>
+                  {item.kind === "team" ? "команда" : "личное"}
+                </span>
+                <span className="item-prefix">{projects.length}</span>
+              </label>
+              {workspaceSelected && projects.length > 0 ? (
+                <div className="summary-scope-projects">
+                  {projects.map((project) => {
+                    const checked =
+                      selection.projectSelection === "all" ||
+                      selection.projectSelection.includes(project.id);
+                    return (
+                      <label className="checkbox summary-scope-project" key={project.id}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => onToggleProject(project.id)}
+                        />
+                        <span
+                          className="project-dot"
+                          style={{ background: project.color ?? undefined }}
+                          aria-hidden="true"
+                        />
+                        <span className="summary-scope-project-name">{project.name}</span>
+                        <span className="item-prefix">{project.prefix}</span>
+                      </label>
+                    );
+                  })}
                 </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-    </PopoverMenu>
+              ) : null}
+              {workspaceSelected && projects.length === 0 && catalogLoaded ? (
+                <p className="muted small summary-scope-empty">Нет доступных активных проектов.</p>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 
@@ -1001,7 +1446,6 @@ function SummaryColumnsMenu({
   onSetHidden,
   onShowAll,
 }: SummaryColumnsMenuProps) {
-  const visibleCount = columns.filter((column) => !prefs.hidden.includes(column.key)).length;
   return (
     <PopoverMenu
       label="Колонки сводной"
@@ -1022,68 +1466,87 @@ function SummaryColumnsMenu({
       panelLabel="Настройка колонок сводной"
     >
       {() => (
-        <div className="summary-columns">
-          <div className="summary-scope-head">
-            <strong>Колонки сводной</strong>
-            <span className="muted small">
-              {visibleCount} из {columns.length}
-            </span>
-          </div>
-          {prefs.hidden.length > 0 ? (
-            <button type="button" className="ghost small" onClick={onShowAll}>
-              Показать все колонки
-            </button>
-          ) : null}
-          {columns.length === 0 ? (
-            <p className="muted small">Колонок пока нет.</p>
-          ) : (
-            <div className="summary-columns-list">
-              {columns.map((column) => {
-                const hidden = prefs.hidden.includes(column.key);
-                const collapsed = prefs.collapsed.includes(column.key);
-                return (
-                  <div className="summary-columns-row" key={column.key}>
-                    <span
-                      className="column-color"
-                      style={{ background: column.color ?? undefined }}
-                      aria-hidden="true"
-                    />
-                    <span className="summary-columns-name" title={column.title}>
-                      {column.title}
-                    </span>
-                    <span className="count">{column.tasks.length}</span>
-                    <button
-                      type="button"
-                      className="ghost small"
-                      disabled={hidden}
-                      aria-label={
-                        collapsed
-                          ? `Развернуть колонку «${column.title}»`
-                          : `Свернуть колонку «${column.title}»`
-                      }
-                      onClick={() => onSetCollapsed(column.key, !collapsed)}
-                    >
-                      {collapsed ? "Развернуть" : "Свернуть"}
-                    </button>
-                    <button
-                      type="button"
-                      className="ghost small"
-                      aria-label={
-                        hidden
-                          ? `Показать колонку «${column.title}»`
-                          : `Скрыть колонку «${column.title}»`
-                      }
-                      onClick={() => onSetHidden(column.key, !hidden)}
-                    >
-                      {hidden ? "Показать" : "Скрыть"}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        <SummaryColumnsPanel
+          columns={columns}
+          prefs={prefs}
+          onSetCollapsed={onSetCollapsed}
+          onSetHidden={onSetHidden}
+          onShowAll={onShowAll}
+        />
       )}
     </PopoverMenu>
+  );
+}
+
+function SummaryColumnsPanel({
+  columns,
+  prefs,
+  onSetCollapsed,
+  onSetHidden,
+  onShowAll,
+}: SummaryColumnsMenuProps) {
+  const visibleCount = columns.filter((column) => !prefs.hidden.includes(column.key)).length;
+  return (
+    <div className="summary-columns">
+      <div className="summary-scope-head">
+        <strong>Колонки сводной</strong>
+        <span className="muted small">
+          {visibleCount} из {columns.length}
+        </span>
+      </div>
+      {prefs.hidden.length > 0 ? (
+        <button type="button" className="ghost small" onClick={onShowAll}>
+          Показать все колонки
+        </button>
+      ) : null}
+      {columns.length === 0 ? (
+        <p className="muted small">Колонок пока нет.</p>
+      ) : (
+        <div className="summary-columns-list">
+          {columns.map((column) => {
+            const hidden = prefs.hidden.includes(column.key);
+            const collapsed = prefs.collapsed.includes(column.key);
+            return (
+              <div className="summary-columns-row" key={column.key}>
+                <span
+                  className="column-color"
+                  style={{ background: column.color ?? undefined }}
+                  aria-hidden="true"
+                />
+                <span className="summary-columns-name" title={column.title}>
+                  {column.title}
+                </span>
+                <span className="count">{column.tasks.length}</span>
+                <button
+                  type="button"
+                  className="ghost small"
+                  disabled={hidden}
+                  aria-label={
+                    collapsed
+                      ? `Развернуть колонку «${column.title}»`
+                      : `Свернуть колонку «${column.title}»`
+                  }
+                  onClick={() => onSetCollapsed(column.key, !collapsed)}
+                >
+                  {collapsed ? "Развернуть" : "Свернуть"}
+                </button>
+                <button
+                  type="button"
+                  className="ghost small"
+                  aria-label={
+                    hidden
+                      ? `Показать колонку «${column.title}»`
+                      : `Скрыть колонку «${column.title}»`
+                  }
+                  onClick={() => onSetHidden(column.key, !hidden)}
+                >
+                  {hidden ? "Показать" : "Скрыть"}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }

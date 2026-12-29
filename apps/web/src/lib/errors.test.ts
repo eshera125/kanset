@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ApiError, describeApiError, errorMessage } from "./errors";
+import { ApiError, describeApiError, errorMessage, isAccessError } from "./errors";
 
 describe("api error helpers", () => {
   it("maps known server error codes to Russian messages", () => {
@@ -41,5 +41,14 @@ describe("api error helpers", () => {
     expect(errorMessage(apiError)).toBe("Недостаточно прав для этого действия.");
     expect(errorMessage(new Error("Custom error"))).toBe("Custom error");
     expect(errorMessage("raw")).toBe("Неизвестная ошибка.");
+  });
+
+  it("classifies 401, 403 and 404 ApiError as access errors", () => {
+    expect(isAccessError(new ApiError(401, "unauthorized"))).toBe(true);
+    expect(isAccessError(new ApiError(403, "forbidden"))).toBe(true);
+    expect(isAccessError(new ApiError(404, "not_found"))).toBe(true);
+    expect(isAccessError(new ApiError(503, "service_unavailable"))).toBe(false);
+    expect(isAccessError(new ApiError(0, "network_error"))).toBe(false);
+    expect(isAccessError(new Error("boom"))).toBe(false);
   });
 });

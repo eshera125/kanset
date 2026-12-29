@@ -1,52 +1,67 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
-import type { BoardGroupDto, TaskDto } from "@kanset/shared";
-import { BoardView } from "./BoardView";
+import { describe, expect, it, vi } from "vitest";
+import type { BoardGroupDto, ProjectFieldSettingDto, TaskDto } from "@kanset/shared";
+import {
+  matchesExpandedComposerGroup,
+  resolveRestorableComposerDraft,
+  type ComposerDraftSnapshot,
+} from "../lib/composer";
+import { BoardView, canSwitchComposer, isBoardComposerDirty } from "./BoardView";
+import { NewTaskModal } from "./NewTaskModal";
+import { makeGroup, task } from "./board-fixtures";
 
-const task: TaskDto = {
-  id: "t-1",
-  projectId: "p-1",
-  humanId: "P-1",
-  title: "Скрытая задача",
-  description: "",
-  status: "col-1",
-  columnId: "col-1",
-  priority: "none",
-  dueDate: null,
-  dueTime: null,
-  completedAt: null,
-  archivedAt: null,
-  createdBy: "u-1",
-  assignees: [],
-  responsible: null,
-  parentId: null,
-  position: 0,
-  createdAt: "2026-12-01T10:00:00.000Z",
-  updatedAt: "2026-12-01T10:00:00.000Z",
-  tags: [],
-  tagIds: [],
-  checklists: [],
-};
-
-const makeGroup = (overrides: Partial<BoardGroupDto> = {}): BoardGroupDto => ({
-  id: "col-1",
-  key: "col-1",
-  kind: "column",
-  title: "Готово",
-  color: null,
-  position: 0,
-  isDone: false,
-  hidden: false,
-  tasks: [],
-  ...overrides,
-});
+const stickerFields = (count: number): ProjectFieldSettingDto[] =>
+  Array.from({ length: count }, (_, index) => {
+    const fieldId = `field-${index}`;
+    return {
+      projectId: task.projectId,
+      workspaceId: "ws-1",
+      fieldId,
+      field: {
+        id: fieldId,
+        workspaceId: "ws-1",
+        name: `Sticker ${index}`,
+        type: "checkbox" as const,
+        options: [],
+        createdBy: "u-1",
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+        archivedAt: null,
+      },
+      position: index,
+      visible: true,
+      label: `Sticker ${index}`,
+      color: null,
+      icon: null,
+      required: false,
+      showOnCard: true,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    };
+  });
 
 const renderBoard = (
   groups: BoardGroupDto[],
   options: {
     readonly onSetGroupCollapsed?: (group: BoardGroupDto, collapsed: boolean) => void;
     readonly onHideGroup?: (group: BoardGroupDto) => void;
+    readonly canCreateTasks?: boolean;
+    readonly onCreateTask?: (
+      group: BoardGroupDto,
+      title: string,
+      projectId?: string,
+    ) => Promise<void>;
+    readonly fieldSettings?: readonly ProjectFieldSettingDto[];
+    readonly fieldSettingsByProject?: Readonly<
+      Record<string, readonly ProjectFieldSettingDto[] | undefined>
+    >;
+    readonly fieldValuesByTask?: Readonly<Record<string, Record<string, unknown> | undefined>>;
+    readonly canManageColumns?: boolean;
+    readonly onCreateColumn?: (input: { readonly name: string }) => Promise<void>;
+    readonly onUpdateColumn?: () => Promise<void>;
+    readonly onDeleteColumn?: () => Promise<void>;
+    readonly onReorderColumns?: () => Promise<void>;
   } = {},
 ) =>
   renderToStaticMarkup(
@@ -81,11 +96,401 @@ describe("BoardView hidden columns", () => {
     expect(html).toContain("Скрытая задача");
   });
 
+  it("shows four stickers and a +N overflow chip for six checkbox fields", () => {
+    const fields = stickerFields(6);
+    const values = Object.fromEntries(fields.map((field) => [field.fieldId, true]));
+    const html = renderBoard([makeGroup({ tasks: [task] })], {
+      fieldSettings: fields,
+      fieldValuesByTask: { [task.id]: values },
+    });
+    expect(html.match(/class="chip sticker-chip"/g)).toHaveLength(4);
+    expect(html).toContain("Sticker 0");
+    expect(html).toContain("Sticker 3");
+    expect(html).toContain("+2");
+    expect(html).toContain("Ещё стикеры: Sticker 4");
+  });
+
+  it("counts metadata against the card limit and keeps hidden stickers in +N", () => {
+    const fields = stickerFields(6);
+    const values = Object.fromEntries(fields.map((field) => [field.fieldId, true]));
+    const metadataTask: TaskDto = {
+      ...task,
+      dueDate: "2026-12-31",
+      assignees: ["u-1"],
+      tags: [
+        {
+          id: "tag-1",
+          workspaceId: "ws-1",
+          name: "One",
+          color: null,
+          createdAt: task.createdAt,
+          updatedAt: task.updatedAt,
+        },
+        {
+          id: "tag-2",
+          workspaceId: "ws-1",
+          name: "Two",
+          color: null,
+          createdAt: task.createdAt,
+          updatedAt: task.updatedAt,
+        },
+      ],
+    };
+    const html = renderBoard([makeGroup({ tasks: [metadataTask] })], {
+      fieldSettings: fields,
+      fieldValuesByTask: { [task.id]: values },
+    });
+    expect(html).toContain("+6");
+    expect(html).not.toContain("Sticker 0</span>");
+  });
+
+  it("resolves 6 per-project checkbox fields on summary cards and keeps +N overflow", () => {
+    const fields = stickerFields(6);
+    const values = Object.fromEntries(fields.map((field) => [field.fieldId, true]));
+    const html = renderBoard([makeGroup({ tasks: [task] })], {
+      fieldSettingsByProject: { [task.projectId]: fields },
+      fieldValuesByTask: { [task.id]: values },
+    });
+    expect(html.match(/class="chip sticker-chip"/g)).toHaveLength(4);
+    expect(html).toContain("+2");
+    expect(html).toContain("Ещё стикеры: Sticker 4");
+  });
+
+  it("caps mixed styled stickers on cards with partial metadata and shows +N overflow", () => {
+    const fields = stickerFields(6).map((setting, index) => ({
+      ...setting,
+      color: "#3b82f6",
+      icon: "★",
+      label: `Метка ${index}`,
+    }));
+    const values = Object.fromEntries(fields.map((field) => [field.fieldId, true]));
+    const partialMetaTask: TaskDto = {
+      ...task,
+      dueDate: "2026-12-31",
+      tags: [
+        {
+          id: "tag-1",
+          workspaceId: "ws-1",
+          name: "Urgent",
+          color: null,
+          createdAt: task.createdAt,
+          updatedAt: task.updatedAt,
+        },
+      ],
+    };
+    const html = renderBoard([makeGroup({ tasks: [partialMetaTask] })], {
+      fieldSettings: fields,
+      fieldValuesByTask: { [task.id]: values },
+    });
+    expect(html.match(/class="chip sticker-chip"/g)).toHaveLength(2);
+    expect(html).toContain("Метка 0");
+    expect(html).toContain("Метка 1");
+    expect(html).toContain("+4");
+    expect(html).toContain("Ещё стикеры: Метка 2");
+  });
+
+  it("renders inline column creation trigger only when column management is enabled", () => {
+    const group = makeGroup({ tasks: [task] });
+    const managerHtml = renderBoard([group], {
+      canManageColumns: true,
+      onCreateColumn: async () => {},
+      onUpdateColumn: async () => {},
+      onDeleteColumn: async () => {},
+      onReorderColumns: async () => {},
+    });
+    expect(managerHtml).toContain('aria-label="Добавить колонку"');
+    const readerHtml = renderBoard([group], { canManageColumns: false });
+    expect(readerHtml).not.toContain('aria-label="Добавить колонку"');
+  });
+
   it("renders the summary column menu when collapse/hide handlers are provided", () => {
     const html = renderBoard([makeGroup({ tasks: [task] })], {
       onSetGroupCollapsed: () => {},
       onHideGroup: () => {},
     });
     expect(html).toContain('aria-label="Действия с колонкой Готово"');
+  });
+
+  it("offers creation above and below cards only to users allowed to create tasks", () => {
+    const group = makeGroup({ tasks: [task] });
+    const html = renderBoard([group], {
+      canCreateTasks: true,
+      onCreateTask: async () => {},
+    });
+    expect(html).toContain('aria-label="Добавить задачу в начало колонки Готово"');
+    expect(html.indexOf('aria-label="Добавить задачу в начало колонки Готово"')).toBeLessThan(
+      html.indexOf("Скрытая задача"),
+    );
+    expect(html.indexOf('aria-label="Добавить задачу в колонку Готово"')).toBeGreaterThan(
+      html.indexOf("Скрытая задача"),
+    );
+    const reader = renderBoard([group, makeGroup({ id: "next", key: "next" })]);
+    expect(reader).not.toContain("Добавить задачу в начало колонки");
+    expect(reader).not.toContain("quick-move-trigger");
+  });
+});
+
+describe("composer navigation", () => {
+  it("keeps a draft when switching columns is cancelled", () => {
+    const confirmDiscard = vi.fn(() => false);
+    expect(canSwitchComposer("first", "second", "Черновик", confirmDiscard)).toBe(false);
+    expect(confirmDiscard).toHaveBeenCalledOnce();
+  });
+
+  it("does not ask when returning to the same draft or leaving an empty one", () => {
+    const confirmDiscard = vi.fn(() => false);
+    expect(canSwitchComposer("first", "first", "Черновик", confirmDiscard)).toBe(true);
+    expect(canSwitchComposer("first", "second", "  ", confirmDiscard)).toBe(true);
+    expect(confirmDiscard).not.toHaveBeenCalled();
+  });
+
+  it("treats unsaved new column name as dirty when column management is enabled", () => {
+    expect(isBoardComposerDirty("", false, "")).toBe(false);
+    expect(isBoardComposerDirty("   ", true, "   ")).toBe(false);
+    expect(isBoardComposerDirty("Задача", false, "")).toBe(true);
+    expect(isBoardComposerDirty("", true, "Новая колонка")).toBe(true);
+    expect(isBoardComposerDirty("", false, "Новая колонка")).toBe(false);
+    expect(isBoardComposerDirty("", true, "Новая колонка", false)).toBe(false);
+    expect(isBoardComposerDirty("Задача", true, "Новая колонка", false)).toBe(true);
+  });
+});
+
+describe("NewTaskModal", () => {
+  it("renders initial draft title, column selection, and sticky modal actions", () => {
+    const html = renderToStaticMarkup(
+      createElement(NewTaskModal, {
+        projectId: task.projectId,
+        columns: [
+          {
+            id: "col-1",
+            workspaceId: "ws-1",
+            projectId: task.projectId,
+            name: "Готово",
+            color: null,
+            position: 0,
+            isDoneColumn: false,
+            hidden: false,
+            createdAt: task.createdAt,
+            updatedAt: task.updatedAt,
+          },
+          {
+            id: "col-2",
+            workspaceId: "ws-1",
+            projectId: task.projectId,
+            name: "В работе",
+            color: null,
+            position: 1,
+            isDoneColumn: false,
+            hidden: false,
+            createdAt: task.createdAt,
+            updatedAt: task.updatedAt,
+          },
+        ],
+        initialTitle: "Черновик из колонки",
+        initialColumnId: "col-2",
+        onClose: () => {},
+        onCreated: () => {},
+      }),
+    );
+    expect(html).toContain('value="Черновик из колонки"');
+    expect(html).toContain('value="col-2" selected=""');
+    expect(html).toContain("modal-actions");
+    expect(html).toContain("Создать задачу");
+    expect(html).toContain("Отмена");
+  });
+
+  it("restores a saved draft only when user, access, group and project stay valid", () => {
+    const draft: ComposerDraftSnapshot = {
+      userId: "u-1",
+      key: "col-1",
+      grouping: "status",
+      title: "Saved draft",
+      projectId: "proj-1",
+    };
+    expect(
+      resolveRestorableComposerDraft({
+        draft,
+        userId: "u-1",
+        groupBy: "status",
+        canCreateTasks: true,
+        availableGroupKeys: ["col-1"],
+        availableProjectIds: ["proj-1"],
+      }),
+    ).toEqual(draft);
+    expect(
+      resolveRestorableComposerDraft({
+        draft,
+        userId: "u-2",
+        groupBy: "status",
+        canCreateTasks: true,
+        availableGroupKeys: ["col-1"],
+      }),
+    ).toBeNull();
+    expect(
+      resolveRestorableComposerDraft({
+        draft,
+        userId: "u-1",
+        groupBy: "status",
+        canCreateTasks: false,
+        availableGroupKeys: ["col-1"],
+      }),
+    ).toBeNull();
+    expect(
+      resolveRestorableComposerDraft({
+        draft,
+        userId: "u-1",
+        groupBy: "status",
+        canCreateTasks: true,
+        availableGroupKeys: ["col-2"],
+      }),
+    ).toBeNull();
+    expect(
+      resolveRestorableComposerDraft({
+        draft,
+        userId: "u-1",
+        groupBy: "status",
+        canCreateTasks: true,
+        availableGroupKeys: ["col-1"],
+        availableProjectIds: ["proj-2"],
+      }),
+    ).toBeNull();
+  });
+
+  it("renders initial priority from initialPayload", () => {
+    const html = renderToStaticMarkup(
+      createElement(NewTaskModal, {
+        projectId: task.projectId,
+        columns: [],
+        initialTitle: "Срочный баг",
+        initialPayload: { title: "Срочный баг", priority: "high" },
+        onClose: () => {},
+        onCreated: () => {},
+      }),
+    );
+    expect(html).toContain('value="high" selected=""');
+  });
+
+  it("matches created tasks against expanded composer group across groupings", () => {
+    expect(
+      matchesExpandedComposerGroup(
+        { ...task, columnId: "col-2" },
+        { title: "T", columnId: "col-2" },
+        { projectId: task.projectId, key: "col-2", grouping: "status", columnId: "col-2" },
+      ),
+    ).toBe(true);
+    expect(
+      matchesExpandedComposerGroup(
+        { ...task, columnId: "col-1" },
+        { title: "T", columnId: "col-1" },
+        { projectId: task.projectId, key: "col-2", grouping: "status", columnId: "col-2" },
+      ),
+    ).toBe(false);
+    expect(
+      matchesExpandedComposerGroup(
+        { ...task, priority: "high" },
+        { title: "T", priority: "high" },
+        {
+          projectId: task.projectId,
+          key: "high",
+          grouping: "priority",
+          initialPayload: { title: "T", priority: "high" },
+        },
+      ),
+    ).toBe(true);
+    expect(
+      matchesExpandedComposerGroup(
+        { ...task, priority: "low" },
+        { title: "T", priority: "low" },
+        {
+          projectId: task.projectId,
+          key: "high",
+          grouping: "priority",
+          initialPayload: { title: "T", priority: "high" },
+        },
+      ),
+    ).toBe(false);
+    expect(
+      matchesExpandedComposerGroup(
+        { ...task, assignees: ["u-2"] },
+        { title: "T", assigneeIds: ["u-2"] },
+        { projectId: task.projectId, key: "u-2", grouping: "assignee" },
+      ),
+    ).toBe(true);
+    expect(
+      matchesExpandedComposerGroup(
+        { ...task, assignees: [] },
+        { title: "T", assigneeIds: [] },
+        { projectId: task.projectId, key: "none", grouping: "assignee" },
+      ),
+    ).toBe(true);
+    expect(
+      matchesExpandedComposerGroup(
+        { ...task, responsible: "u-3" },
+        { title: "T", responsibleUserId: "u-3" },
+        { projectId: task.projectId, key: "u-3", grouping: "responsible" },
+      ),
+    ).toBe(true);
+    expect(
+      matchesExpandedComposerGroup(
+        { ...task, tagIds: ["tag-1"] },
+        { title: "T", tagIds: ["tag-1"] },
+        { projectId: task.projectId, key: "tag-1", grouping: "tag" },
+      ),
+    ).toBe(true);
+    expect(
+      matchesExpandedComposerGroup(
+        task,
+        { title: "T", fieldValues: { f1: true, f2: true } },
+        {
+          projectId: task.projectId,
+          key: "value:true",
+          grouping: "field:f1",
+          initialPayload: { title: "T", fieldValues: { f1: true } },
+        },
+      ),
+    ).toBe(true);
+    expect(
+      matchesExpandedComposerGroup(
+        task,
+        { title: "T", fieldValues: { f2: true } },
+        {
+          projectId: task.projectId,
+          key: "value:true",
+          grouping: "field:f1",
+          initialPayload: { title: "T", fieldValues: { f1: true } },
+        },
+      ),
+    ).toBe(false);
+    expect(
+      matchesExpandedComposerGroup(
+        task,
+        { title: "T", fieldValues: { f1: ["opt-1", "opt-2"] } },
+        {
+          projectId: task.projectId,
+          key: "value:opt-1",
+          grouping: "field:f1",
+          initialPayload: { title: "T", fieldValues: { f1: ["opt-1"] } },
+        },
+      ),
+    ).toBe(true);
+    expect(
+      matchesExpandedComposerGroup(
+        task,
+        { title: "T" },
+        { projectId: task.projectId, key: "none", grouping: "field:f1" },
+      ),
+    ).toBe(true);
+    expect(
+      matchesExpandedComposerGroup(
+        { ...task, projectId: "other-project" },
+        { title: "T", priority: "high" },
+        {
+          projectId: task.projectId,
+          key: "high",
+          grouping: "priority",
+          initialPayload: { title: "T", priority: "high" },
+        },
+      ),
+    ).toBe(false);
   });
 });

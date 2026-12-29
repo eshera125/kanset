@@ -8,8 +8,10 @@ import {
   type ProjectPermissionsDto,
   type SummaryBoardProjectDto,
   type TaskDto,
+  type WorkspaceDto,
   type WorkspaceSummaryBoardDto,
 } from "@kanset/shared";
+import { displayWorkspaceName } from "./format";
 
 export interface SummaryProjectOption {
   readonly id: string;
@@ -30,16 +32,21 @@ export const summaryBoardPermissionsByProject = (
 
 export const summaryBoardProjectOptions = (
   projects: readonly SummaryBoardProjectDto[],
+  workspaces?: readonly Pick<WorkspaceDto, "id" | "name" | "kind">[],
 ): SummaryProjectOption[] =>
-  [...activeSummaryProjects(projects)]
+  activeSummaryProjects(projects)
+    .filter((project) => project.permissions.projectFlags.edit_tasks)
     .sort(
-      (left, right) =>
-        Number(right.permissions.projectFlags.edit_tasks) -
-          Number(left.permissions.projectFlags.edit_tasks) ||
-        left.name.localeCompare(right.name, "ru") ||
-        left.id.localeCompare(right.id),
+      (left, right) => left.name.localeCompare(right.name, "ru") || left.id.localeCompare(right.id),
     )
-    .map((project) => ({ id: project.id, name: project.name, color: project.color }));
+    .map((project) => {
+      const workspace = workspaces?.find((item) => item.id === project.permissions.workspaceId);
+      return {
+        id: project.id,
+        name: workspace ? `${project.name} — ${displayWorkspaceName(workspace)}` : project.name,
+        color: project.color,
+      };
+    });
 
 export const summaryBoardCardProjects = (
   projects: readonly SummaryBoardProjectDto[],
@@ -82,6 +89,30 @@ export const summaryBoardFieldSettings = (
 
 export const summaryBoardCanCreateTasks = (projects: readonly SummaryBoardProjectDto[]): boolean =>
   activeSummaryProjects(projects).some((project) => project.permissions.projectFlags.edit_tasks);
+
+export type SummaryTargetProjectResult =
+  | { readonly ok: true; readonly project: SummaryBoardProjectDto }
+  | { readonly ok: false; readonly message: string };
+
+export const resolveSummaryTargetProject = (
+  projects: readonly SummaryBoardProjectDto[],
+  projectId: string | undefined,
+): SummaryTargetProjectResult => {
+  const active = activeSummaryProjects(projects);
+  const targetId =
+    projectId ?? active.find((project) => project.permissions.projectFlags.edit_tasks)?.id;
+  const project = active.find((item) => item.id === targetId);
+  if (!project) {
+    return { ok: false, message: "Проект недоступен для создания задачи." };
+  }
+  if (!project.permissions.projectFlags.edit_tasks) {
+    return {
+      ok: false,
+      message: `Недостаточно прав для создания задачи в проекте «${project.name}».`,
+    };
+  }
+  return { ok: true, project };
+};
 
 export const resolveSummaryCreateTask = (input: {
   readonly projects: readonly SummaryBoardProjectDto[];

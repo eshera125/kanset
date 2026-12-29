@@ -43,6 +43,7 @@ interface SidebarProps {
   onProjectAction: (projectId: string, action: ProjectMenuAction) => void;
   onRestoreProject: (projectId: string) => Promise<void>;
   navMode: "summary" | "project" | "my-tasks" | "notes" | "places" | "calendar" | "members";
+  onSummarySettings: () => void;
   onSelectSummary: () => void;
   onSelectMyTasks: () => void;
   onSelectNotes: () => void;
@@ -88,6 +89,7 @@ export function Sidebar({
   onProjectAction,
   onRestoreProject,
   navMode,
+  onSummarySettings,
   onSelectSummary,
   onSelectMyTasks,
   onSelectNotes,
@@ -335,7 +337,7 @@ export function Sidebar({
                 navMode === "summary" ? "active" : ""
               }`.trim()}
               aria-label="Сводная"
-              title="Сводная доска workspace"
+              title="Сводная доска"
               aria-current={navMode === "summary" ? "page" : undefined}
               onClick={onSelectSummary}
             >
@@ -343,6 +345,16 @@ export function Sidebar({
                 <NavIcon name="summary" size={20} />
               </span>
               <span className="item-title">Сводная</span>
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              title="Настройки сводной"
+              aria-label="Настройки сводной"
+              aria-haspopup="dialog"
+              onClick={onSummarySettings}
+            >
+              ⋮
             </button>
           </div>
         ) : null}

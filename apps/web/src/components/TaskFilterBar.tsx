@@ -1,11 +1,4 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-  type CSSProperties,
-  type KeyboardEvent,
-  type RefObject,
-} from "react";
+import { useEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
   ARCHIVED_FILTERS,
@@ -22,7 +15,9 @@ import {
   type ViewSortDto,
   type WorkspaceMemberDto,
 } from "@kanset/shared";
-import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import { attachViewportFit, lockScroll } from "./BottomSheet";
+import { attachFocusTrap } from "../lib/focus-trap";
+import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import {
   formatFieldFilterToken,
   resolveFieldLabel,
@@ -64,7 +59,7 @@ interface Props {
   groupBy?: BoardGroupingField;
   groupOptions?: readonly TaskGroupOption[];
   defaultGroupBy?: BoardGroupingField;
-  onGroupByChange?: (groupBy: BoardGroupingField) => void;
+  onGroupByChange?: (groupBy: BoardGroupingField) => boolean | void;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   hideTrigger?: boolean;
@@ -110,10 +105,12 @@ export function TaskFilterBar({
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const isControlled = open !== undefined;
   const isOpen = open ?? uncontrolledOpen;
+  const [page, setPage] = useState<string | null>(null);
   const [draft, setDraft] = useState(filters);
   const [draftSort, setDraftSort] = useState<ViewSortDto>(sort ?? DEFAULT_SORT);
   const [draftGroupBy, setDraftGroupBy] = useState<BoardGroupingField>(groupBy ?? defaultGroupBy);
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | null>(null);
+  const returnPage = useRef<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const keys = activeFilterKeys(filters);
@@ -148,36 +145,51 @@ export function TaskFilterBar({
 
   useEffect(() => {
     if (!isOpen) return;
+    setPage(null);
     setDraft(filters);
     setDraftSort(sort ?? DEFAULT_SORT);
     setDraftGroupBy(groupBy ?? defaultGroupBy);
     const updatePosition = () => setPopoverStyle(computePopoverStyle(resolveAnchor()));
     updatePosition();
-    dialog.current?.querySelector<HTMLElement>("input, select, button")?.focus();
+    const unlock = lockScroll();
+    const detachViewport = attachViewportFit(dialog.current);
+    const detach = dialog.current
+      ? attachFocusTrap({
+          container: dialog.current,
+          priority: ESCAPE_LAYER_PRIORITY.modal,
+          restoreFocusElement: resolveAnchor()?.getClientRects().length ? resolveAnchor() : null,
+        })
+      : undefined;
     window.addEventListener("resize", updatePosition);
-    const unregisterEscape = registerEscapeLayer(close, ESCAPE_LAYER_PRIORITY.modal);
+    const unregisterEscape = registerBackLayer(close, ESCAPE_LAYER_PRIORITY.modal);
     return () => {
       window.removeEventListener("resize", updatePosition);
       unregisterEscape();
+      unlock();
+      detachViewport();
+      detach?.();
     };
   }, [isOpen]);
 
-  const trapFocus = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "Tab") return;
-    const items = dialog.current?.querySelectorAll<HTMLElement>(
-      'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex="0"]',
-    );
-    if (!items?.length) return;
-    const first = items[0];
-    const last = items[items.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last?.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first?.focus();
+  useEffect(() => {
+    if (!isOpen) return;
+    if (!page) {
+      const previous = returnPage.current;
+      if (previous) {
+        const rows = dialog.current?.querySelectorAll<HTMLButtonElement>("[data-filter-page]");
+        const triggerRow = Array.from(rows ?? []).find(
+          (row) => row.dataset.filterPage === previous,
+        );
+        triggerRow?.focus();
+        returnPage.current = null;
+      }
+      return;
     }
-  };
+    returnPage.current = page;
+    const back = () => setPage(null);
+    dialog.current?.querySelector("button")?.focus();
+    return registerBackLayer(back, ESCAPE_LAYER_PRIORITY.modal + 1);
+  }, [page, isOpen]);
 
   const patch = (value: Partial<ViewFiltersDto>) =>
     setDraft((current) => ({ ...current, ...value }));
@@ -217,6 +229,63 @@ export function TaskFilterBar({
         ? format(value)
         : "Да";
   };
+  type FilterPage = {
+    id: string;
+    title: string;
+    values: readonly string[];
+    options: readonly { id: string; label: string; color?: string | null }[];
+    choose: (id?: string) => void;
+  };
+  const pages: FilterPage[] = [
+    {
+      id: "priority",
+      title: "Приоритет",
+      values: draft.priorities ?? [],
+      options: TASK_PRIORITIES.map((id) => ({ id, label: PRIORITY_LABELS[id] })),
+      choose: (id) => patch({ priorities: id ? [id as TaskPriority] : undefined }),
+    },
+    ...(["assigneeIds", "responsibleIds"] as const).map((key) => ({
+      id: key,
+      title: key === "assigneeIds" ? "Назначенный" : "Ответственный",
+      values: draft[key] ?? [],
+      options: [
+        ...(key === "responsibleIds" ? [{ id: "none", label: "Не назначен" }] : []),
+        ...members.map((m) => ({ id: m.userId, label: m.displayName })),
+      ],
+      choose: (id?: string) => patch({ [key]: id ? [id] : undefined }),
+    })),
+    {
+      id: "tags",
+      title: "Тег",
+      values: draft.tagIds ?? [],
+      options: tags.map((t) => ({ id: t.id, label: t.name, color: t.color })),
+      choose: (id) => patch({ tagIds: id ? [id] : undefined }),
+    },
+    ...filterableFields.map((setting) => ({
+      id: "field-" + setting.fieldId,
+      title: resolveFieldLabel(setting),
+      values: draft.fieldFilters?.[setting.fieldId] ?? [],
+      options:
+        setting.field.type === "checkbox"
+          ? [
+              { id: "true", label: "Отмечено" },
+              { id: "false", label: "Не отмечено" },
+            ]
+          : setting.field.options.map((o) => ({
+              id: o.id,
+              label: [o.icon, o.label].filter(Boolean).join(" "),
+              color: o.color,
+            })),
+      choose: (id?: string) =>
+        setDraft((current) =>
+          id
+            ? toggleFieldFilterValue(current, setting.fieldId, id)
+            : setFieldFilterValues(current, setting.fieldId, undefined),
+        ),
+    })),
+  ];
+  const mobile = popoverStyle === null;
+  const currentPage = mobile ? pages.find((item) => item.id === page) : undefined;
 
   const triggerLabel = activeCount > 0 ? `Фильтры (${activeCount})` : "Фильтры";
   const triggerTooltip =
@@ -316,239 +385,311 @@ export function TaskFilterBar({
                 role="dialog"
                 aria-modal="true"
                 aria-label="Фильтры задач"
-                onKeyDown={trapFocus}
               >
                 <div className="filter-dialog-header">
-                  <strong>{triggerTooltip}</strong>
                   <button
                     type="button"
                     className="icon-button"
-                    aria-label="Закрыть фильтры"
-                    onClick={close}
+                    aria-label={currentPage ? "Назад" : "Закрыть фильтры"}
+                    onClick={currentPage ? () => setPage(null) : close}
                   >
-                    ×
+                    {currentPage ? "←" : "×"}
                   </button>
+                  <strong>{currentPage?.title ?? triggerTooltip}</strong>
+                  {mobile && (
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={() =>
+                        currentPage ? currentPage.choose() : setDraft({ archived: "active" })
+                      }
+                    >
+                      {currentPage ? "Сбросить" : "Сбросить всё"}
+                    </button>
+                  )}
                 </div>
-                <label>
-                  Поиск
-                  <input
-                    type="search"
-                    value={draft.search ?? ""}
-                    onChange={(event) => patch({ search: event.target.value })}
-                  />
-                </label>
-                {showStatusFilter ? (
-                  <label>
-                    Статус
-                    <select
-                      value={draft.statusIds?.[0] ?? ""}
-                      onChange={(event) =>
-                        patch({ statusIds: event.target.value ? [event.target.value] : undefined })
-                      }
-                    >
-                      <option value="">Все</option>
-                      {columns.map((item) => (
-                        <option key={item.id} value={item.id}>
-                          {item.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                ) : null}
-                {projects && projects.length > 0 ? (
-                  <label>
-                    Проект
-                    <select
-                      value={draft.projectIds?.[0] ?? ""}
-                      onChange={(event) =>
-                        patch({ projectIds: event.target.value ? [event.target.value] : undefined })
-                      }
-                    >
-                      <option value="">Все проекты</option>
-                      {projects.map((item) => (
-                        <option key={item.id} value={item.id}>
-                          {item.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                ) : null}
-                <label>
-                  Приоритет
-                  <select
-                    value={draft.priorities?.[0] ?? ""}
-                    onChange={(event) =>
-                      patch({
-                        priorities: event.target.value
-                          ? [event.target.value as TaskPriority]
-                          : undefined,
-                      })
-                    }
-                  >
-                    <option value="">Все</option>
-                    {TASK_PRIORITIES.map((item) => (
-                      <option key={item} value={item}>
-                        {PRIORITY_LABELS[item]}
-                      </option>
+                {currentPage ? (
+                  <div className="filter-options" key={currentPage.id}>
+                    {currentPage.options.length === 0 && <p>Нет доступных значений</p>}
+                    {currentPage.options.map((option) => (
+                      <button
+                        type="button"
+                        className="filter-row"
+                        key={option.id}
+                        aria-pressed={currentPage.values.includes(option.id)}
+                        onClick={() => currentPage.choose(option.id)}
+                      >
+                        {option.color && (
+                          <span className="project-dot" style={{ backgroundColor: option.color }} />
+                        )}
+                        <span>{option.label}</span>
+                        <b aria-hidden="true">
+                          {currentPage.values.includes(option.id) ? "✓" : "○"}
+                        </b>
+                      </button>
                     ))}
-                  </select>
-                </label>
-                <label>
-                  Назначенный
-                  <select
-                    value={draft.assigneeIds?.[0] ?? ""}
-                    onChange={(event) =>
-                      patch({ assigneeIds: event.target.value ? [event.target.value] : undefined })
-                    }
-                  >
-                    <option value="">Все</option>
-                    {members.map((item) => (
-                      <option key={item.userId} value={item.userId}>
-                        {item.displayName}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Ответственный
-                  <select
-                    value={draft.responsibleIds?.[0] ?? ""}
-                    onChange={(event) =>
-                      patch({
-                        responsibleIds: event.target.value ? [event.target.value] : undefined,
-                      })
-                    }
-                  >
-                    <option value="">Все</option>
-                    <option value="none">Не назначен</option>
-                    {members.map((item) => (
-                      <option key={item.userId} value={item.userId}>
-                        {item.displayName}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Тег
-                  <select
-                    value={draft.tagIds?.[0] ?? ""}
-                    onChange={(event) =>
-                      patch({ tagIds: event.target.value ? [event.target.value] : undefined })
-                    }
-                  >
-                    <option value="">Все</option>
-                    {tags.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Архив
-                  <select
-                    value={draft.archived ?? "active"}
-                    onChange={(event) => patch({ archived: event.target.value as ArchivedFilter })}
-                  >
-                    {ARCHIVED_FILTERS.map((item) => (
-                      <option key={item} value={item}>
-                        {ARCHIVED_LABELS[item]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {filterableFields.length > 0 ? (
-                  <div className="filter-section-group">
-                    <strong>Поля и стикеры</strong>
-                    {filterableFields.map((setting) => {
-                      const selectedValues = draft.fieldFilters?.[setting.fieldId] ?? [];
-                      const label = resolveFieldLabel(setting);
-                      const choices =
-                        setting.field.type === "checkbox"
-                          ? [
-                              { id: "true", label: "Отмечено" },
-                              { id: "false", label: "Не отмечено" },
-                            ]
-                          : setting.field.options.map((option) => ({
-                              id: option.id,
-                              label: `${option.icon ? `${option.icon} ` : ""}${option.label}`,
-                            }));
-                      return (
-                        <fieldset key={setting.fieldId} className="filter-field-multi">
-                          <legend>{label}</legend>
-                          {choices.map((choice) => (
-                            <label key={choice.id} className="filter-check-option">
-                              <input
-                                type="checkbox"
-                                checked={selectedValues.includes(choice.id)}
-                                onChange={() =>
-                                  setDraft((current) =>
-                                    toggleFieldFilterValue(current, setting.fieldId, choice.id),
-                                  )
-                                }
-                              />
-                              <span>{choice.label}</span>
-                            </label>
-                          ))}
-                        </fieldset>
-                      );
-                    })}
                   </div>
-                ) : null}
-                {hasSortControl && sortOptions ? (
-                  <div className="filter-section-group">
+                ) : (
+                  <>
                     <label>
-                      Сортировка
+                      Поиск
+                      <input
+                        type="search"
+                        value={draft.search ?? ""}
+                        onChange={(event) => patch({ search: event.target.value })}
+                      />
+                    </label>
+                    {showStatusFilter ? (
+                      <label>
+                        Статус
+                        <select
+                          value={draft.statusIds?.[0] ?? ""}
+                          onChange={(event) =>
+                            patch({
+                              statusIds: event.target.value ? [event.target.value] : undefined,
+                            })
+                          }
+                        >
+                          <option value="">Все</option>
+                          {columns.map((item) => (
+                            <option key={item.id} value={item.id}>
+                              {item.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
+                    {projects && projects.length > 0 ? (
+                      <label>
+                        Проект
+                        <select
+                          value={draft.projectIds?.[0] ?? ""}
+                          onChange={(event) =>
+                            patch({
+                              projectIds: event.target.value ? [event.target.value] : undefined,
+                            })
+                          }
+                        >
+                          <option value="">Все проекты</option>
+                          {projects.map((item) => (
+                            <option key={item.id} value={item.id}>
+                              {item.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
+                    {mobile ? (
+                      <div className="filter-options">
+                        {pages.map((item) => (
+                          <button
+                            className="filter-row"
+                            type="button"
+                            key={item.id}
+                            data-filter-page={item.id}
+                            onClick={() => setPage(item.id)}
+                          >
+                            <span>{item.title}</span>
+                            <small>
+                              {item.options
+                                .filter((o) => item.values.includes(o.id))
+                                .map((o) => o.label)
+                                .join(", ")}
+                            </small>
+                            <b aria-hidden="true">›</b>
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <>
+                        <label>
+                          Приоритет
+                          <select
+                            value={draft.priorities?.[0] ?? ""}
+                            onChange={(event) =>
+                              patch({
+                                priorities: event.target.value
+                                  ? [event.target.value as TaskPriority]
+                                  : undefined,
+                              })
+                            }
+                          >
+                            <option value="">Все</option>
+                            {TASK_PRIORITIES.map((item) => (
+                              <option key={item} value={item}>
+                                {PRIORITY_LABELS[item]}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label>
+                          Назначенный
+                          <select
+                            value={draft.assigneeIds?.[0] ?? ""}
+                            onChange={(event) =>
+                              patch({
+                                assigneeIds: event.target.value ? [event.target.value] : undefined,
+                              })
+                            }
+                          >
+                            <option value="">Все</option>
+                            {members.map((item) => (
+                              <option key={item.userId} value={item.userId}>
+                                {item.displayName}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label>
+                          Ответственный
+                          <select
+                            value={draft.responsibleIds?.[0] ?? ""}
+                            onChange={(event) =>
+                              patch({
+                                responsibleIds: event.target.value
+                                  ? [event.target.value]
+                                  : undefined,
+                              })
+                            }
+                          >
+                            <option value="">Все</option>
+                            <option value="none">Не назначен</option>
+                            {members.map((item) => (
+                              <option key={item.userId} value={item.userId}>
+                                {item.displayName}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label>
+                          Тег
+                          <select
+                            value={draft.tagIds?.[0] ?? ""}
+                            onChange={(event) =>
+                              patch({
+                                tagIds: event.target.value ? [event.target.value] : undefined,
+                              })
+                            }
+                          >
+                            <option value="">Все</option>
+                            {tags.map((item) => (
+                              <option key={item.id} value={item.id}>
+                                {item.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </>
+                    )}
+                    <label>
+                      Архив
                       <select
-                        value={draftSort.field}
+                        value={draft.archived ?? "active"}
                         onChange={(event) =>
-                          setDraftSort((current) => ({
-                            ...current,
-                            field: event.target.value as TaskSortField,
-                          }))
+                          patch({ archived: event.target.value as ArchivedFilter })
                         }
                       >
-                        {sortOptions.map((option) => (
-                          <option key={option.value} value={option.value}>
-                            {option.label}
+                        {ARCHIVED_FILTERS.map((item) => (
+                          <option key={item} value={item}>
+                            {ARCHIVED_LABELS[item]}
                           </option>
                         ))}
                       </select>
                     </label>
-                    <label>
-                      Направление
-                      <select
-                        value={draftSort.direction}
-                        onChange={(event) =>
-                          setDraftSort((current) => ({
-                            ...current,
-                            direction: event.target.value as SortDirection,
-                          }))
-                        }
-                      >
-                        <option value="asc">По возрастанию</option>
-                        <option value="desc">По убыванию</option>
-                      </select>
-                    </label>
-                  </div>
-                ) : null}
-                {hasGroupControl && groupOptions ? (
-                  <label>
-                    Группировка
-                    <select
-                      value={draftGroupBy}
-                      onChange={(event) =>
-                        setDraftGroupBy(event.target.value as BoardGroupingField)
-                      }
-                    >
-                      {groupOptions.map((option) => (
-                        <option key={option.value} value={option.value}>
-                          {option.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                ) : null}
+                    {!mobile && filterableFields.length > 0 ? (
+                      <div className="filter-section-group">
+                        <strong>Поля и стикеры</strong>
+                        {filterableFields.map((setting) => {
+                          const selectedValues = draft.fieldFilters?.[setting.fieldId] ?? [];
+                          const label = resolveFieldLabel(setting);
+                          const choices =
+                            setting.field.type === "checkbox"
+                              ? [
+                                  { id: "true", label: "Отмечено" },
+                                  { id: "false", label: "Не отмечено" },
+                                ]
+                              : setting.field.options.map((option) => ({
+                                  id: option.id,
+                                  label: `${option.icon ? `${option.icon} ` : ""}${option.label}`,
+                                }));
+                          return (
+                            <fieldset key={setting.fieldId} className="filter-field-multi">
+                              <legend>{label}</legend>
+                              {choices.map((choice) => (
+                                <label key={choice.id} className="filter-check-option">
+                                  <input
+                                    type="checkbox"
+                                    checked={selectedValues.includes(choice.id)}
+                                    onChange={() =>
+                                      setDraft((current) =>
+                                        toggleFieldFilterValue(current, setting.fieldId, choice.id),
+                                      )
+                                    }
+                                  />
+                                  <span>{choice.label}</span>
+                                </label>
+                              ))}
+                            </fieldset>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                    {hasSortControl && sortOptions ? (
+                      <div className="filter-section-group">
+                        <label>
+                          Сортировка
+                          <select
+                            value={draftSort.field}
+                            onChange={(event) =>
+                              setDraftSort((current) => ({
+                                ...current,
+                                field: event.target.value as TaskSortField,
+                              }))
+                            }
+                          >
+                            {sortOptions.map((option) => (
+                              <option key={option.value} value={option.value}>
+                                {option.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label>
+                          Направление
+                          <select
+                            value={draftSort.direction}
+                            onChange={(event) =>
+                              setDraftSort((current) => ({
+                                ...current,
+                                direction: event.target.value as SortDirection,
+                              }))
+                            }
+                          >
+                            <option value="asc">По возрастанию</option>
+                            <option value="desc">По убыванию</option>
+                          </select>
+                        </label>
+                      </div>
+                    ) : null}
+                    {hasGroupControl && groupOptions ? (
+                      <label>
+                        Группировка
+                        <select
+                          value={draftGroupBy}
+                          onChange={(event) =>
+                            setDraftGroupBy(event.target.value as BoardGroupingField)
+                          }
+                        >
+                          {groupOptions.map((option) => (
+                            <option key={option.value} value={option.value}>
+                              {option.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
+                  </>
+                )}
                 <div className="filter-actions">
                   <button
                     type="button"
@@ -565,6 +706,10 @@ export function TaskFilterBar({
                     type="button"
                     className="primary"
                     onClick={() => {
+                      const groupChanged = hasGroupControl && draftGroupBy !== groupBy;
+                      if (groupChanged && onGroupByChange) {
+                        if (onGroupByChange(draftGroupBy) === false) return;
+                      }
                       onChange({ ...draft, search: draft.search?.trim() || undefined });
                       if (
                         hasSortControl &&
@@ -572,9 +717,6 @@ export function TaskFilterBar({
                         (draftSort.field !== sort?.field || draftSort.direction !== sort?.direction)
                       ) {
                         onSortChange(draftSort);
-                      }
-                      if (hasGroupControl && onGroupByChange && draftGroupBy !== groupBy) {
-                        onGroupByChange(draftGroupBy);
                       }
                       close();
                     }}

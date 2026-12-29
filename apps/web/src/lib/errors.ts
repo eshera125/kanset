@@ -202,6 +202,10 @@ export const describeApiError = (status: number, code: string): string => {
   return `Ошибка запроса (${code}).`;
 };
 
+export const isAccessError = (error: unknown): boolean =>
+  error instanceof ApiError &&
+  (error.status === 401 || error.status === 403 || error.status === 404);
+
 export const errorMessage = (error: unknown): string => {
   if (error instanceof ApiError) {
     return describeApiError(error.status, error.code);
