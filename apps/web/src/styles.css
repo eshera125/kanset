@@ -3673,11 +3673,6 @@ tbody tr:last-child td {
     display: none;
   }
 
-  .board-column {
-    flex: 0 0 min(280px, calc(100% - 16px));
-    max-width: 100%;
-  }
-
   .topbar .primary {
     order: 3;
   }

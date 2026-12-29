@@ -1,10 +1,11 @@
 import type { ValidationResult } from "./auth";
-import { validateFieldId } from "./fields";
+import { validateFieldId, type ProjectFieldSettingDto } from "./fields";
 import type { TaskPriority } from "./index";
 import type { ProjectPermissionsDto } from "./projects";
 import {
   validateDueDate,
   validateTaskPriority,
+  type TagDto,
   type TaskDto,
   type TaskListResponse,
 } from "./tasks";
@@ -195,6 +196,9 @@ export interface WorkspaceSummaryBoardDto {
   workspaceId: string;
   columns: SummaryBoardColumnDto[];
   projects: SummaryBoardProjectDto[];
+  tags: TagDto[];
+  fieldSettingsByProject: Record<string, ProjectFieldSettingDto[]>;
+  fieldValuesByTask: Record<string, Record<string, unknown>>;
 }
 
 export interface WorkspaceSummaryBoardResponse {

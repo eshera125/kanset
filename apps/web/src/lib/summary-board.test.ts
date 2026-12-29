@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest";
-import type { ProjectPermissionsDto, SummaryBoardProjectDto, TaskDto } from "@kanset/shared";
+import type {
+  ProjectFieldSettingDto,
+  ProjectPermissionsDto,
+  SummaryBoardProjectDto,
+  TaskDto,
+} from "@kanset/shared";
 import {
   resolveSummaryCreateTask,
   resolveSummaryMoveRequest,
+  summaryBoardCanCreateTasks,
   summaryBoardCardProjects,
+  summaryBoardFieldSettings,
   summaryBoardPermissionsByProject,
   summaryBoardProjectName,
   summaryBoardProjectOptions,
@@ -163,5 +170,62 @@ describe("summary board helpers", () => {
     ]);
     expect(summaryBoardProjectName(projects, "p2")).toBe("Beta");
     expect(summaryBoardProjectName(projects, "missing")).toBe("Недоступный проект");
+  });
+
+  it("derives create permission from edit_tasks rather than project count", () => {
+    expect(summaryBoardCanCreateTasks(projects)).toBe(true);
+    expect(summaryBoardCanCreateTasks([projects[1]!])).toBe(false);
+    expect(summaryBoardCanCreateTasks([])).toBe(false);
+  });
+
+  it("merges project field settings for the summary filter menu", () => {
+    const makeSetting = (
+      projectId: string,
+      fieldId: string,
+      overrides: Partial<ProjectFieldSettingDto> = {},
+    ): ProjectFieldSettingDto => ({
+      projectId,
+      workspaceId: "ws-1",
+      fieldId,
+      field: {
+        id: fieldId,
+        workspaceId: "ws-1",
+        name: fieldId === "f1" ? "Срочно" : "Идея",
+        type: "checkbox",
+        options: [],
+        color: null,
+        icon: null,
+        createdBy: "user-1",
+        createdAt: "2026-12-01T10:00:00.000Z",
+        updatedAt: "2026-12-01T10:00:00.000Z",
+        archivedAt: null,
+      },
+      position: fieldId === "f1" ? 0 : 1,
+      visible: true,
+      label: null,
+      color: null,
+      icon: null,
+      required: false,
+      showOnCard: true,
+      createdAt: "2026-12-01T10:00:00.000Z",
+      updatedAt: "2026-12-01T10:00:00.000Z",
+      ...overrides,
+    });
+    const merged = summaryBoardFieldSettings({
+      p1: [makeSetting("p1", "f1", { label: "Срочно", showOnCard: false })],
+      p2: [
+        makeSetting("p2", "f1", { visible: false, color: "#ef4444" }),
+        makeSetting("p2", "f2", { icon: "💡" }),
+      ],
+    });
+    expect(merged.map((setting) => setting.fieldId)).toEqual(["f1", "f2"]);
+    expect(merged[0]).toMatchObject({
+      visible: true,
+      showOnCard: true,
+      label: "Срочно",
+      color: "#ef4444",
+    });
+    expect(merged[1]).toMatchObject({ icon: "💡" });
+    expect(summaryBoardFieldSettings({ p1: undefined })).toEqual([]);
   });
 });

@@ -76,20 +76,25 @@ export function WallpaperPanel({
     return registerEscapeLayer(() => onCloseRef.current(), ESCAPE_LAYER_PRIORITY.panel);
   }, []);
 
-  const activeCurrentId = scope === "workspace" ? workspaceCurrentId : currentId;
-  const activeVersion = scope === "workspace" ? workspaceWallpaperVersion : wallpaperVersion;
-  const activeMeta = scope === "workspace" ? workspaceUploadedMeta : uploadedMeta;
+  const activeCurrentId =
+    scope === "workspace" ? workspaceCurrentId : (currentId ?? workspaceCurrentId);
   const selection = resolveWallpaperSelection(activeCurrentId);
   const uploadProjectId = selection.kind === "upload" ? selection.projectId : null;
   const uploadWorkspaceId = selection.kind === "workspace-upload" ? selection.workspaceId : null;
-  const uploadActive =
-    scope === "workspace" ? uploadWorkspaceId !== null : uploadProjectId !== null;
-  const uploadUrl =
-    uploadActive && scope === "workspace"
-      ? workspaceWallpaperUrl(workspaceId ?? uploadWorkspaceId ?? "", activeVersion)
-      : uploadActive && uploadProjectId
-        ? projectWallpaperUrl(projectId ?? uploadProjectId, activeVersion)
-        : null;
+  const uploadActive = uploadWorkspaceId !== null || uploadProjectId !== null;
+  const activeVersion =
+    uploadWorkspaceId !== null || scope === "workspace"
+      ? workspaceWallpaperVersion
+      : wallpaperVersion;
+  const activeMeta =
+    uploadWorkspaceId !== null || scope === "workspace" ? workspaceUploadedMeta : uploadedMeta;
+  const uploadUrl = uploadWorkspaceId
+    ? workspaceWallpaperUrl(workspaceId ?? uploadWorkspaceId, activeVersion)
+    : uploadProjectId
+      ? projectWallpaperUrl(projectId ?? uploadProjectId, activeVersion)
+      : null;
+  const uploadScope: WallpaperScope = uploadWorkspaceId !== null ? "workspace" : "project";
+  const uploadCanEdit = uploadScope === "workspace" ? canEditWorkspace : canEdit;
 
   useEffect(() => {
     setConfirmingDelete(false);
@@ -98,6 +103,7 @@ export function WallpaperPanel({
 
   const scopeCanEdit = scope === "workspace" ? canEditWorkspace : canEdit;
   const disabled = !scopeCanEdit || saving || uploading;
+  const deleteDisabled = !uploadCanEdit || saving || uploading;
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -205,7 +211,11 @@ export function WallpaperPanel({
           <div className="wallpaper-upload-preview">
             <img
               src={uploadUrl}
-              alt="Загруженные обои проекта"
+              alt={
+                uploadScope === "workspace"
+                  ? "Загруженные обои пространства"
+                  : "Загруженные обои проекта"
+              }
               onError={() => setPreviewFailed(true)}
             />
             <div className="wallpaper-upload-meta">
@@ -252,7 +262,7 @@ export function WallpaperPanel({
             </span>
           ) : null}
         </div>
-        {uploadActive && onDeleteUpload ? (
+        {uploadActive && uploadCanEdit && onDeleteUpload ? (
           confirmingDelete ? (
             <div
               className="wallpaper-upload-confirm"
@@ -263,10 +273,10 @@ export function WallpaperPanel({
               <button
                 type="button"
                 className="danger small"
-                disabled={disabled}
+                disabled={deleteDisabled}
                 onClick={() => {
                   setConfirmingDelete(false);
-                  void onDeleteUpload(scope);
+                  void onDeleteUpload(uploadScope);
                 }}
               >
                 Удалить
@@ -274,7 +284,7 @@ export function WallpaperPanel({
               <button
                 type="button"
                 className="ghost small"
-                disabled={disabled}
+                disabled={deleteDisabled}
                 onClick={() => setConfirmingDelete(false)}
               >
                 Отмена
@@ -285,7 +295,7 @@ export function WallpaperPanel({
               <button
                 type="button"
                 className="ghost small"
-                disabled={disabled}
+                disabled={deleteDisabled}
                 onClick={() => setConfirmingDelete(true)}
               >
                 Удалить свои обои

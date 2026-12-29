@@ -3,6 +3,7 @@ import {
   resolveSummaryMoveColumnId,
   type BoardMoveRequest,
   type CreateTaskRequest,
+  type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
   type SummaryBoardProjectDto,
   type TaskDto,
@@ -36,6 +37,39 @@ export const summaryBoardCardProjects = (
   projects: readonly SummaryBoardProjectDto[],
 ): SummaryProjectOption[] =>
   projects.map((project) => ({ id: project.id, name: project.name, color: project.color }));
+
+export const summaryBoardFieldSettings = (
+  settingsByProject: Readonly<Record<string, readonly ProjectFieldSettingDto[] | undefined>>,
+): ProjectFieldSettingDto[] => {
+  const byFieldId = new Map<string, ProjectFieldSettingDto>();
+  for (const settings of Object.values(settingsByProject)) {
+    for (const setting of settings ?? []) {
+      const existing = byFieldId.get(setting.fieldId);
+      if (!existing) {
+        byFieldId.set(setting.fieldId, setting);
+        continue;
+      }
+      byFieldId.set(setting.fieldId, {
+        ...existing,
+        visible: existing.visible || setting.visible,
+        showOnCard: existing.showOnCard || setting.showOnCard,
+        required: existing.required || setting.required,
+        label: existing.label ?? setting.label,
+        color: existing.color ?? setting.color,
+        icon: existing.icon ?? setting.icon,
+      });
+    }
+  }
+  return [...byFieldId.values()].sort(
+    (left, right) =>
+      left.position - right.position ||
+      left.field.name.localeCompare(right.field.name, "ru") ||
+      left.fieldId.localeCompare(right.fieldId),
+  );
+};
+
+export const summaryBoardCanCreateTasks = (projects: readonly SummaryBoardProjectDto[]): boolean =>
+  projects.some((project) => project.permissions.projectFlags.edit_tasks);
 
 export const resolveSummaryCreateTask = (input: {
   readonly projects: readonly SummaryBoardProjectDto[];

@@ -8,6 +8,8 @@ import {
   validateBoardGroupField,
   validateColumnOrder,
   validateFieldOptions,
+  validateFieldType,
+  validateFieldValue,
   validateHiddenColumns,
   validateIdList,
   validatePinned,
@@ -24,7 +26,10 @@ import {
   type BoardGroupDto,
   type BoardGroupField,
   type BoardGroupingField,
+  type FieldDefinitionDto,
+  type FieldOptionDto,
   type FieldType,
+  type ProjectFieldSettingDto,
   type SavedViewDto,
   type SavedViewTasksResponse,
   type SummaryBoardProjectDto,
@@ -178,6 +183,42 @@ interface SummaryProjectRow {
   icon: string | null;
   prefix: string;
   archived_at: string | null;
+}
+
+interface SummaryFieldSettingRow {
+  workspace_id: string;
+  project_id: string;
+  field_id: string;
+  position: number;
+  visible: number;
+  label: string | null;
+  color: string | null;
+  icon: string | null;
+  required: number;
+  show_on_card: number;
+  created_at: string;
+  updated_at: string;
+  field_name: string;
+  field_type: string;
+  field_options: string;
+  field_color: string | null;
+  field_icon: string | null;
+  field_created_by: string;
+  field_created_at: string;
+  field_updated_at: string;
+  field_archived_at: string | null;
+}
+
+interface SummaryFieldValueRow {
+  task_id: string;
+  field_id: string;
+  value: string;
+}
+
+interface ParsedSummaryField {
+  readonly definition: FieldDefinitionDto;
+  readonly type: FieldType;
+  readonly options: FieldOptionDto[];
 }
 
 interface ViewAccess {
@@ -1405,6 +1446,135 @@ export class ViewsService {
     return groups;
   }
 
+  private loadSummaryFieldSettings(
+    workspaceId: string,
+    accessibleProjectIds: ReadonlySet<string>,
+  ): {
+    settingsByProject: Record<string, ProjectFieldSettingDto[]>;
+    fieldsById: Map<string, ParsedSummaryField>;
+    enabledFieldsByProject: Map<string, Set<string>>;
+  } {
+    const rows = this.db
+      .prepare(
+        "SELECT s.workspace_id, s.project_id, s.field_id, s.position, s.visible, s.label, " +
+          "s.color, s.icon, s.required, s.show_on_card, s.created_at, s.updated_at, " +
+          "f.name AS field_name, f.type AS field_type, f.options AS field_options, " +
+          "f.color AS field_color, f.icon AS field_icon, f.created_by AS field_created_by, " +
+          "f.created_at AS field_created_at, f.updated_at AS field_updated_at, " +
+          "f.archived_at AS field_archived_at " +
+          "FROM project_field_settings s " +
+          "JOIN sticker_definitions f ON f.id = s.field_id AND f.workspace_id = s.workspace_id " +
+          "WHERE s.workspace_id = ? AND f.archived_at IS NULL " +
+          "ORDER BY s.project_id ASC, s.position ASC, s.created_at ASC, s.field_id ASC",
+      )
+      .all(workspaceId) as unknown as SummaryFieldSettingRow[];
+    const settingsByProject: Record<string, ProjectFieldSettingDto[]> = {};
+    const enabledFieldsByProject = new Map<string, Set<string>>();
+    for (const projectId of accessibleProjectIds) {
+      settingsByProject[projectId] = [];
+      enabledFieldsByProject.set(projectId, new Set());
+    }
+    const fieldsById = new Map<string, ParsedSummaryField>();
+    for (const row of rows) {
+      if (!accessibleProjectIds.has(row.project_id)) {
+        continue;
+      }
+      const typeResult = validateFieldType(row.field_type);
+      if (!typeResult.ok) {
+        continue;
+      }
+      const optionsResult = validateFieldOptions(
+        this.parseJsonValue(row.field_options),
+        typeResult.value,
+      );
+      const options = optionsResult.ok ? optionsResult.value : [];
+      const definition: FieldDefinitionDto = {
+        id: row.field_id,
+        workspaceId: row.workspace_id,
+        name: row.field_name,
+        type: typeResult.value,
+        options,
+        color: row.field_color ?? null,
+        icon: row.field_icon ?? null,
+        createdBy: row.field_created_by,
+        createdAt: row.field_created_at,
+        updatedAt: row.field_updated_at,
+        archivedAt: row.field_archived_at,
+      };
+      fieldsById.set(row.field_id, { definition, type: typeResult.value, options });
+      enabledFieldsByProject.get(row.project_id)?.add(row.field_id);
+      const settings = settingsByProject[row.project_id];
+      if (!settings) {
+        continue;
+      }
+      settings.push({
+        projectId: row.project_id,
+        workspaceId: row.workspace_id,
+        fieldId: row.field_id,
+        field: definition,
+        position: Number(row.position),
+        visible: Number(row.visible) === 1,
+        label: row.label,
+        color: row.color,
+        icon: row.icon,
+        required: Number(row.required) === 1,
+        showOnCard: Number(row.show_on_card) === 1,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      });
+    }
+    return { settingsByProject, fieldsById, enabledFieldsByProject };
+  }
+
+  private loadSummaryFieldValues(
+    workspaceId: string,
+    taskProjects: ReadonlyMap<string, string>,
+    fieldsById: ReadonlyMap<string, ParsedSummaryField>,
+    enabledFieldsByProject: ReadonlyMap<string, Set<string>>,
+  ): Record<string, Record<string, unknown>> {
+    if (taskProjects.size === 0) {
+      return {};
+    }
+    const rows = this.db
+      .prepare(
+        "SELECT task_id, field_id, value FROM task_field_values " +
+          "WHERE workspace_id = ? ORDER BY task_id ASC, field_id ASC",
+      )
+      .all(workspaceId) as unknown as SummaryFieldValueRow[];
+    const memberRows = this.db
+      .prepare("SELECT user_id FROM workspace_members WHERE workspace_id = ?")
+      .all(workspaceId) as unknown as { user_id: string }[];
+    const members = new Set(memberRows.map((row) => row.user_id));
+    const valuesByTask: Record<string, Record<string, unknown>> = {};
+    for (const row of rows) {
+      const projectId = taskProjects.get(row.task_id);
+      if (!projectId || !enabledFieldsByProject.get(projectId)?.has(row.field_id)) {
+        continue;
+      }
+      const field = fieldsById.get(row.field_id);
+      if (!field) {
+        continue;
+      }
+      const validated = validateFieldValue({
+        type: field.type,
+        options: field.options,
+        value: this.parseJsonValue(row.value),
+      });
+      if (!validated.ok || validated.value === null || validated.value === undefined) {
+        continue;
+      }
+      if (field.type === "person") {
+        if (typeof validated.value !== "string" || !members.has(validated.value)) {
+          continue;
+        }
+      }
+      const taskValues = valuesByTask[row.task_id] ?? {};
+      taskValues[row.field_id] = validated.value;
+      valuesByTask[row.task_id] = taskValues;
+    }
+    return valuesByTask;
+  }
+
   getSummaryBoard(
     userId: string,
     workspaceId: string,
@@ -1453,10 +1623,24 @@ export class ViewsService {
         }),
       );
     }
+    const accessibleProjectIds = new Set(projects.map((project) => project.id));
+    const { settingsByProject, fieldsById, enabledFieldsByProject } = this.loadSummaryFieldSettings(
+      workspaceId,
+      accessibleProjectIds,
+    );
+    const taskProjects = new Map(tasks.map((task) => [task.id, task.projectId]));
     return {
       workspaceId,
       columns: buildSummaryBoardColumns({ projects, tasks }),
       projects,
+      tags: this.taskService.listTags(userId, workspaceId),
+      fieldSettingsByProject: settingsByProject,
+      fieldValuesByTask: this.loadSummaryFieldValues(
+        workspaceId,
+        taskProjects,
+        fieldsById,
+        enabledFieldsByProject,
+      ),
     };
   }
 

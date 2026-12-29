@@ -60,6 +60,7 @@ interface BoardViewProps {
   userId: string;
   movingTaskId: string | null;
   fieldSettings?: readonly ProjectFieldSettingDto[];
+  fieldSettingsByProject?: Readonly<Record<string, readonly ProjectFieldSettingDto[] | undefined>>;
   fieldValuesByTask?: Readonly<Record<string, Record<string, unknown> | undefined>>;
   columns?: readonly ColumnDto[];
   canManageColumns?: boolean;
@@ -100,6 +101,7 @@ export function BoardView({
   userId,
   movingTaskId,
   fieldSettings = [],
+  fieldSettingsByProject,
   fieldValuesByTask = {},
   columns = [],
   canManageColumns = false,
@@ -823,8 +825,10 @@ export function BoardView({
                       !task.completedAt &&
                       isDueDateOverdue(task.dueDate, task.dueTime);
                     const priorityLabel = `Приоритет: ${PRIORITY_LABELS[task.priority]}`;
+                    const taskFieldSettings =
+                      fieldSettingsByProject?.[task.projectId] ?? fieldSettings;
                     const fieldChips = buildCardFieldChips(
-                      fieldSettings,
+                      taskFieldSettings,
                       fieldValuesByTask[task.id],
                       { members },
                     );
