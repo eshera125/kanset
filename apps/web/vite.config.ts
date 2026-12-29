@@ -5,11 +5,11 @@ import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
 
 export const PUBLIC_ASSETS = [
-  "/favicon-cat.svg",
+  "/favicon-white.svg",
   "/manifest.webmanifest",
-  "/icons/cat-192.png",
-  "/icons/cat-512.png",
-  "/icons/cat-maskable-512.png",
+  "/icons/cat-white-192.png",
+  "/icons/cat-white-512.png",
+  "/icons/cat-white-maskable-512.png",
 ];
 
 export interface PrecacheHashEntry {
