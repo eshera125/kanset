@@ -7,13 +7,21 @@ import {
   type McpSettingsDto,
   type McpTokenDto,
   type McpTokenScope,
+  type ProjectDto,
   type UserDto,
+  type WorkspaceDto,
 } from "@kanset/shared";
 import { api } from "../api";
 import { describeApiError, errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { formatDateTime } from "../lib/format";
+import {
+  START_PAGE_VIEWS,
+  startPageLabel,
+  type StartPagePreference,
+  type StartPageView,
+} from "../lib/navigation";
 import type { InstallAffordance } from "../lib/pwa";
 import {
   MCP_TOKEN_SCOPE_LABELS,
@@ -35,6 +43,10 @@ interface AccountSettingsDialogProps {
   onThemeChange: (preference: ThemePreference) => void;
   installAffordance: InstallAffordance;
   onInstall: () => void;
+  selectedWorkspace?: WorkspaceDto | null;
+  activeProjects?: readonly ProjectDto[];
+  startPagePreference?: StartPagePreference | null;
+  onStartPageChange?: (preference: StartPagePreference | null) => void;
   onLogout: () => void;
   onClose: () => void;
 }
@@ -45,6 +57,10 @@ export function AccountSettingsDialog({
   onThemeChange,
   installAffordance,
   onInstall,
+  selectedWorkspace = null,
+  activeProjects = [],
+  startPagePreference = null,
+  onStartPageChange,
   onLogout,
   onClose,
 }: AccountSettingsDialogProps) {
@@ -231,6 +247,42 @@ export function AccountSettingsDialog({
     }
   };
 
+  const startPageValue =
+    startPagePreference?.view === "project" &&
+    startPagePreference.projectId !== null &&
+    activeProjects.some((project) => project.id === startPagePreference.projectId)
+      ? `project:${startPagePreference.projectId}`
+      : startPagePreference?.view === "project"
+        ? "summary"
+        : (startPagePreference?.view ?? "summary");
+
+  const handleStartPageSelect = (value: string) => {
+    if (!onStartPageChange) {
+      return;
+    }
+    if (value.startsWith("project:")) {
+      const projectId = value.slice("project:".length);
+      const project = activeProjects.find((item) => item.id === projectId);
+      if (project) {
+        onStartPageChange({
+          view: "project",
+          projectId: project.id,
+          workspaceId: selectedWorkspace?.id ?? null,
+        });
+        return;
+      }
+      onStartPageChange({ view: "summary", projectId: null, workspaceId: null });
+      return;
+    }
+    if ((START_PAGE_VIEWS as readonly string[]).includes(value)) {
+      onStartPageChange({
+        view: value as StartPageView,
+        projectId: null,
+        workspaceId: null,
+      });
+    }
+  };
+
   const content = (
     <div
       className="modal-backdrop"
@@ -318,6 +370,40 @@ export function AccountSettingsDialog({
               </section>
 
               <ThemeSwitcher value={themePreference} onChange={onThemeChange} />
+
+              <section className="settings-section-block">
+                <h3>Стартовая страница</h3>
+                <label className="field">
+                  <span>Страница при открытии приложения</span>
+                  <select
+                    value={startPageValue}
+                    disabled={!onStartPageChange}
+                    onChange={(event) => handleStartPageSelect(event.target.value)}
+                  >
+                    <option value="summary">Сводная</option>
+                    <option value="my-tasks">Мои задачи</option>
+                    <option value="notes">Заметки</option>
+                    <option value="places">Места</option>
+                    <option value="calendar">Календарь</option>
+                    {activeProjects.length > 0 ? (
+                      <optgroup label="Проект">
+                        {activeProjects.map((project) => (
+                          <option key={project.id} value={`project:${project.id}`}>
+                            Проект: {project.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ) : null}
+                  </select>
+                </label>
+                <p className="muted small">
+                  Сейчас: {startPageLabel(startPagePreference, activeProjects)}. По умолчанию в
+                  командном пространстве открывается «Сводная».
+                  {selectedWorkspace
+                    ? ` Проекты выбираются из пространства «${selectedWorkspace.name}».`
+                    : ""}
+                </p>
+              </section>
 
               <section className="settings-section-block">
                 <h3>Уведомления</h3>

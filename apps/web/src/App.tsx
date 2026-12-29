@@ -86,6 +86,20 @@ import {
 } from "./lib/wallpapers";
 import { SyncClient, type SyncStatus } from "./sync/client";
 import { projectDocumentName } from "./sync/documents";
+import {
+  chooseInitialWorkspaceId,
+  navStateKey,
+  parseNavState,
+  parseStartPage,
+  resolveEntryNavigation,
+  serializeNavState,
+  serializeStartPage,
+  startPageKey,
+  type NavMode,
+  type PersistedNavState,
+  type StartPagePreference,
+} from "./lib/navigation";
+import { NavIcon } from "./components/NavIcons";
 
 const SELECTED_WORKSPACE_KEY = "kanset.selectedWorkspace";
 const SELECTED_PROJECT_KEY = "kanset.selectedProject";
@@ -115,7 +129,29 @@ const removeStored = (key: string): void => {
   }
 };
 
-type NavMode = "summary" | "project" | "my-tasks" | "notes" | "places" | "calendar" | "members";
+const readSession = (key: string): string | null => {
+  try {
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+};
+
+const writeSession = (key: string, value: string): void => {
+  try {
+    window.sessionStorage.setItem(key, value);
+  } catch {
+    // storage may be unavailable
+  }
+};
+
+const removeSession = (key: string): void => {
+  try {
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // storage may be unavailable
+  }
+};
 
 export function App() {
   const [inviteToken, setInviteToken] = useState<string | null>(() =>
@@ -159,7 +195,8 @@ export function App() {
     }
     return parseStartupView(window.location.search);
   });
-  const [navMode, setNavMode] = useState<NavMode>(() => initialStartupView ?? "project");
+  const [navMode, setNavMode] = useState<NavMode>(() => initialStartupView ?? "summary");
+  const [startPagePreference, setStartPagePreference] = useState<StartPagePreference | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [notesFocus, setNotesFocus] = useState<NoteFocusRequest | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
@@ -196,6 +233,10 @@ export function App() {
   const sidebarRef = useRef<HTMLElement | null>(null);
   const pendingProjectRef = useRef<string | null>(null);
   const pendingStartupViewRef = useRef<StartupView | null>(initialStartupView);
+  const persistedNavRef = useRef<PersistedNavState | null>(null);
+  const startPagePreferenceRef = useRef<StartPagePreference | null>(null);
+  const entryNavigationAppliedRef = useRef(false);
+  const projectsLoadInFlightRef = useRef(false);
   const pendingUpdateActivationRef = useRef(false);
   const pwaUpdateStatusRef = useRef(pwa.updateStatus);
   pwaUpdateStatusRef.current = pwa.updateStatus;
@@ -457,9 +498,18 @@ export function App() {
       const list = await api.listWorkspaces();
       setWorkspaces(list);
       setSelectedWorkspaceId((current) => {
-        const candidate = preferredId ?? current ?? readStored(SELECTED_WORKSPACE_KEY);
+        const candidate = preferredId ?? current;
         if (candidate && list.some((workspace) => workspace.id === candidate)) {
           return candidate;
+        }
+        const chosen = chooseInitialWorkspaceId({
+          persistedNav: persistedNavRef.current,
+          startPage: startPagePreferenceRef.current,
+          storedWorkspaceId: readStored(SELECTED_WORKSPACE_KEY),
+          workspaces: list,
+        });
+        if (chosen && list.some((workspace) => workspace.id === chosen)) {
+          return chosen;
         }
         const team = list.find((workspace) => workspace.kind === "team");
         const first = list[0];
@@ -492,6 +542,12 @@ export function App() {
           return;
         }
         setUser(me);
+        const storedNav = parseNavState(readSession(navStateKey(me.id)), me.id);
+        persistedNavRef.current = storedNav;
+        const startPreference = parseStartPage(readStored(startPageKey(me.id)));
+        startPagePreferenceRef.current = startPreference;
+        setStartPagePreference(startPreference);
+        entryNavigationAppliedRef.current = false;
         setBootError(null);
         setOffline(false);
         await loadWorkspaces();
@@ -565,12 +621,14 @@ export function App() {
   useEffect(() => {
     if (!user || !selectedWorkspaceId) {
       pendingProjectRef.current = null;
+      projectsLoadInFlightRef.current = false;
       setProjects([]);
       setSelectedProjectId(null);
       return;
     }
     const isTeam = selectedWorkspaceKind === "team";
     let cancelled = false;
+    projectsLoadInFlightRef.current = true;
     setProjectsLoading(true);
     setProjectsError(null);
     setSelectedProjectId(null);
@@ -583,19 +641,44 @@ export function App() {
         setProjects(list);
         const pendingProject = pendingProjectRef.current;
         pendingProjectRef.current = null;
+        const activeList = splitProjectsByArchive(list).active;
         const stored =
           isTeam && pendingProject === null
             ? readStored(`${SELECTED_PROJECT_KEY}.${selectedWorkspaceId}`)
             : null;
-        const selection = resolveProjectSelectionAfterLoad({
-          isTeam,
-          projects: splitProjectsByArchive(list).active,
-          pendingProjectId: pendingProject,
-          storedProjectId: stored,
-        });
-        setSelectedProjectId(selection.projectId);
-        if (selection.unavailableMessage) {
-          setNotificationNotice(selection.unavailableMessage);
+        if (pendingProject === null && !entryNavigationAppliedRef.current) {
+          const persistedNav =
+            persistedNavRef.current && persistedNavRef.current.workspaceId === selectedWorkspaceId
+              ? persistedNavRef.current
+              : null;
+          const resolved = resolveEntryNavigation({
+            workspaceKind: selectedWorkspaceKind,
+            activeProjects: activeList,
+            persistedNav,
+            startPage: startPagePreferenceRef.current,
+            startupView: initialStartupView,
+            storedProjectId: stored,
+          });
+          entryNavigationAppliedRef.current = true;
+          setSelectedProjectId(resolved.projectId);
+          setNavMode(resolved.navMode);
+          if (resolved.unavailableMessage) {
+            setNotificationNotice(resolved.unavailableMessage);
+          }
+        } else {
+          if (pendingProject !== null) {
+            entryNavigationAppliedRef.current = true;
+          }
+          const selection = resolveProjectSelectionAfterLoad({
+            isTeam,
+            projects: activeList,
+            pendingProjectId: pendingProject,
+            storedProjectId: stored,
+          });
+          setSelectedProjectId(selection.projectId);
+          if (selection.unavailableMessage) {
+            setNotificationNotice(selection.unavailableMessage);
+          }
         }
       })
       .catch((caught) => {
@@ -608,6 +691,7 @@ export function App() {
       })
       .finally(() => {
         if (!cancelled) {
+          projectsLoadInFlightRef.current = false;
           setProjectsLoading(false);
         }
       });
@@ -622,12 +706,55 @@ export function App() {
     }
   }, [selectedWorkspaceId, selectedProjectId]);
 
+  useEffect(() => {
+    if (!user || !selectedWorkspaceId || projectsLoading || projectsLoadInFlightRef.current) {
+      return;
+    }
+    if (!entryNavigationAppliedRef.current) {
+      return;
+    }
+    writeSession(
+      navStateKey(user.id),
+      serializeNavState(user.id, {
+        workspaceId: selectedWorkspaceId,
+        navMode,
+        projectId: selectedProjectId,
+      }),
+    );
+  }, [user?.id, selectedWorkspaceId, navMode, selectedProjectId, projectsLoading]);
+
   const selectedWorkspace = workspaces.find((item) => item.id === selectedWorkspaceId) ?? null;
   const selectedProject = projects.find((item) => item.id === selectedProjectId) ?? null;
   const { active: activeProjects, archived: archivedProjects } = useMemo(
     () => splitProjectsByArchive(projects),
     [projects],
   );
+  const handleStartPageChange = (preference: StartPagePreference | null) => {
+    setStartPagePreference(preference);
+    startPagePreferenceRef.current = preference;
+    if (user) {
+      if (preference) {
+        writeStored(startPageKey(user.id), serializeStartPage(preference));
+      } else {
+        removeStored(startPageKey(user.id));
+      }
+    }
+    if (!preference) {
+      setNavMode("summary");
+      return;
+    }
+    if (preference.view === "project") {
+      const target = activeProjects.find((project) => project.id === preference.projectId);
+      if (target) {
+        setSelectedProjectId(target.id);
+        setNavMode("project");
+      } else {
+        setNavMode("summary");
+      }
+      return;
+    }
+    setNavMode(preference.view);
+  };
   useEffect(() => {
     let title = APP_DOCUMENT_TITLE;
     if (user && !inviteToken) {
@@ -734,6 +861,11 @@ export function App() {
   const handleAuthenticated = async (nextUser: UserDto, token?: string) => {
     authTokenRef.current = token ?? null;
     setUser(nextUser);
+    persistedNavRef.current = parseNavState(readSession(navStateKey(nextUser.id)), nextUser.id);
+    const startPreference = parseStartPage(readStored(startPageKey(nextUser.id)));
+    startPagePreferenceRef.current = startPreference;
+    setStartPagePreference(startPreference);
+    entryNavigationAppliedRef.current = false;
     setBootError(null);
     setOffline(false);
     setBooting(false);
@@ -820,6 +952,13 @@ export function App() {
         // local sync cleanup should not block logout
       }
     }
+    if (user) {
+      removeSession(navStateKey(user.id));
+    }
+    persistedNavRef.current = null;
+    startPagePreferenceRef.current = null;
+    setStartPagePreference(null);
+    entryNavigationAppliedRef.current = false;
     setUser(null);
     setWorkspaces([]);
     setWorkspaceError(null);
@@ -835,7 +974,7 @@ export function App() {
     notesDirtyRef.current = { dirty: false, noteId: null, draftVersion: 0 };
     pendingProjectRef.current = null;
     pendingStartupViewRef.current = null;
-    setNavMode("project");
+    setNavMode("summary");
     setSidebarOpen(false);
     setWorkspaceSettingsOpen(false);
     setWorkspaceSettingsFocusDelete(false);
@@ -1034,7 +1173,7 @@ export function App() {
     removeStored(`${SELECTED_PROJECT_KEY}.${workspaceId}`);
     if (selectedWorkspaceId === workspaceId) {
       setSelectedProjectId(null);
-      setNavMode("project");
+      setNavMode("summary");
     }
     void loadWorkspaces();
   };
@@ -1527,21 +1666,12 @@ export function App() {
           </div>
         );
       }
-      if (selectedWorkspace.kind === "personal") {
-        return (
-          <PersonalNotice
-            workspace={selectedWorkspace}
-            teamWorkspaces={teamWorkspaces}
-            onSelectWorkspace={handleSelectWorkspace}
-            onCreateWorkspace={handleCreateWorkspace}
-            heading="Сводная"
-          />
-        );
-      }
       return (
         <SummaryBoardWorkspace
           key={selectedWorkspace.id}
           workspace={selectedWorkspace}
+          workspaces={workspaces}
+          userId={user.id}
           refreshToken={refreshToken}
           onOpenTask={handleOpenTask}
           onCreateProject={handleCreateProject}
@@ -1809,13 +1939,11 @@ export function App() {
           aria-controls="app-sidebar"
           onClick={() => setSidebarOpen(true)}
         >
-          ☰
+          <NavIcon name="menu" size={20} />
         </button>
         <strong>KanSet</strong>
         <div className="mobile-topbar-actions">
-          {navMode === "summary" &&
-          selectedWorkspace?.kind === "team" &&
-          activeProjects.length > 0 ? (
+          {navMode === "summary" && selectedWorkspace ? (
             <button
               type="button"
               className={`icon-button mobile-summary-filter ${
@@ -1988,6 +2116,10 @@ export function App() {
           onThemeChange={handleThemeChange}
           installAffordance={pwa.installAffordance}
           onInstall={handleInstallApp}
+          selectedWorkspace={selectedWorkspace}
+          activeProjects={activeProjects}
+          startPagePreference={startPagePreference}
+          onStartPageChange={handleStartPageChange}
           onLogout={() => {
             void handleLogout();
           }}

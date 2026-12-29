@@ -4,16 +4,32 @@ import type {
   ProjectPermissionsDto,
   SummaryBoardProjectDto,
   TaskDto,
+  WorkspaceSummaryBoardDto,
 } from "@kanset/shared";
+import { buildSummaryBoardColumns } from "@kanset/shared";
 import {
+  mergeSummaryBoards,
+  normalizeSummarySelection,
+  parseSummaryColumnPrefs,
+  parseSummarySelection,
   resolveSummaryCreateTask,
   resolveSummaryMoveRequest,
+  resolveSummaryProjectIds,
+  selectAllSummaryProjects,
+  serializeSummaryColumnPrefs,
+  serializeSummarySelection,
+  setSummaryColumnCollapsed,
+  setSummaryColumnHidden,
   summaryBoardCanCreateTasks,
   summaryBoardCardProjects,
   summaryBoardFieldSettings,
   summaryBoardPermissionsByProject,
   summaryBoardProjectName,
   summaryBoardProjectOptions,
+  summaryColumnsStorageKey,
+  summarySelectionStorageKey,
+  toggleSummaryProject,
+  toggleSummaryWorkspace,
 } from "./summary-board";
 
 const permissions = (projectId: string, editTasks: boolean): ProjectPermissionsDto => {
@@ -262,5 +278,193 @@ describe("summary board helpers", () => {
     });
     expect(merged[1]).toMatchObject({ icon: "💡" });
     expect(summaryBoardFieldSettings({ p1: undefined })).toEqual([]);
+  });
+});
+
+describe("summary selection helpers", () => {
+  const workspaces = [
+    { id: "w1", kind: "team" as const },
+    { id: "w2", kind: "team" as const },
+    { id: "personal", kind: "personal" as const },
+  ];
+  const activeByWorkspace = {
+    w1: ["p1", "p2"],
+    w2: ["p3"],
+    personal: [],
+  };
+
+  it("parses and serializes selection stored per user", () => {
+    expect(summarySelectionStorageKey("u1")).toBe("kanset.summarySelection.u1");
+    const selection = { workspaceIds: ["w1", "w2"], projectSelection: ["p1"] as string[] };
+    expect(parseSummarySelection(serializeSummarySelection(selection))).toEqual(selection);
+    expect(
+      parseSummarySelection(JSON.stringify({ workspaceIds: ["w1"], projectSelection: "all" })),
+    ).toEqual({
+      workspaceIds: ["w1"],
+      projectSelection: "all",
+    });
+    expect(parseSummarySelection("broken")).toBeNull();
+    expect(parseSummarySelection(JSON.stringify({ workspaceIds: "w1" }))).toBeNull();
+  });
+
+  it("defaults to the current workspace with all active projects and drops unavailable entries", () => {
+    expect(
+      normalizeSummarySelection({
+        stored: null,
+        currentWorkspaceId: "w1",
+        workspaces,
+        activeProjectIdsByWorkspace: activeByWorkspace,
+      }),
+    ).toEqual({ workspaceIds: ["w1"], projectSelection: "all" });
+
+    expect(
+      normalizeSummarySelection({
+        stored: null,
+        currentWorkspaceId: "personal",
+        workspaces,
+        activeProjectIdsByWorkspace: activeByWorkspace,
+      }),
+    ).toEqual({ workspaceIds: ["w1"], projectSelection: "all" });
+
+    expect(
+      normalizeSummarySelection({
+        stored: {
+          workspaceIds: ["gone", "w2"],
+          projectSelection: ["p1", "p2", "p3", "gone"],
+        },
+        currentWorkspaceId: "w1",
+        workspaces,
+        activeProjectIdsByWorkspace: activeByWorkspace,
+      }),
+    ).toEqual({ workspaceIds: ["w2"], projectSelection: ["p3"] });
+  });
+
+  it("resolves project ids, toggles workspace and project selection and keeps last workspace", () => {
+    const selection = { workspaceIds: ["w1"], projectSelection: "all" as const };
+    expect(resolveSummaryProjectIds(selection, activeByWorkspace)).toEqual(["p1", "p2"]);
+
+    const withSecond = toggleSummaryWorkspace(selection, "w2", activeByWorkspace);
+    expect(withSecond).toEqual({ workspaceIds: ["w1", "w2"], projectSelection: "all" });
+    expect(resolveSummaryProjectIds(withSecond, activeByWorkspace)).toEqual(["p1", "p2", "p3"]);
+
+    expect(
+      toggleSummaryWorkspace(
+        { workspaceIds: ["w1"], projectSelection: "all" },
+        "w1",
+        activeByWorkspace,
+      ),
+    ).toEqual({
+      workspaceIds: ["w1"],
+      projectSelection: "all",
+    });
+
+    const withoutP2 = toggleSummaryProject(withSecond, "p2", activeByWorkspace);
+    expect(withoutP2).toEqual({
+      workspaceIds: ["w1", "w2"],
+      projectSelection: ["p1", "p3"],
+    });
+    expect(toggleSummaryProject(withoutP2, "p2", activeByWorkspace)).toEqual({
+      workspaceIds: ["w1", "w2"],
+      projectSelection: ["p1", "p2", "p3"],
+    });
+
+    const explicit = toggleSummaryWorkspace(
+      { workspaceIds: ["w1"], projectSelection: ["p1"] },
+      "w2",
+      activeByWorkspace,
+    );
+    expect(explicit).toEqual({
+      workspaceIds: ["w1", "w2"],
+      projectSelection: ["p1", "p3"],
+    });
+    expect(selectAllSummaryProjects(explicit).projectSelection).toBe("all");
+  });
+
+  it("merges boards from several workspaces and filters selected projects", () => {
+    const makeBoard = (
+      workspaceId: string,
+      projectList: SummaryBoardProjectDto[],
+      taskList: TaskDto[],
+    ): WorkspaceSummaryBoardDto => ({
+      workspaceId,
+      columns: buildSummaryBoardColumns({ projects: projectList, tasks: taskList }),
+      projects: projectList,
+      tags: [
+        {
+          id: `${workspaceId}-tag`,
+          workspaceId,
+          name: `Tag ${workspaceId}`,
+          color: null,
+          createdAt: "2026-12-01T10:00:00.000Z",
+          updatedAt: "2026-12-01T10:00:00.000Z",
+        },
+      ],
+      fieldSettingsByProject: {},
+      fieldValuesByTask: {},
+    });
+    const p1 = project("p1", "Alpha", true, [
+      {
+        id: "p1-todo",
+        name: "To Do",
+        color: null,
+        position: 0,
+        isDoneColumn: false,
+        hidden: false,
+      },
+    ]);
+    const p2 = project("p2", "Beta", true, [
+      { id: "p2-done", name: "Done", color: null, position: 0, isDoneColumn: true, hidden: false },
+    ]);
+    const p3 = project("p3", "Gamma", false, [
+      {
+        id: "p3-todo",
+        name: "To Do",
+        color: null,
+        position: 0,
+        isDoneColumn: false,
+        hidden: false,
+      },
+    ]);
+    const boards = [
+      makeBoard(
+        "w1",
+        [p1, p2],
+        [
+          { ...task, id: "t1", projectId: "p1", columnId: "p1-todo" },
+          { ...task, id: "t2", projectId: "p2", columnId: "p2-done" },
+        ],
+      ),
+      makeBoard("w2", [p3], [{ ...task, id: "t3", projectId: "p3", columnId: "p3-todo" }]),
+    ];
+
+    const merged = mergeSummaryBoards(boards);
+    expect(merged.projects.map((item) => item.id)).toEqual(["p1", "p2", "p3"]);
+    expect(merged.columns.map((column) => column.title)).toEqual(["To Do", "Done"]);
+    expect(merged.columns.map((column) => column.tasks.map((item) => item.id))).toEqual([
+      ["t1", "t3"],
+      ["t2"],
+    ]);
+    expect(merged.tags.map((tag) => tag.id)).toEqual(["w1-tag", "w2-tag"]);
+
+    const filtered = mergeSummaryBoards(boards, { selectedProjectIds: new Set(["p1"]) });
+    expect(filtered.projects.map((item) => item.id)).toEqual(["p1"]);
+    expect(filtered.columns.flatMap((column) => column.tasks).map((item) => item.id)).toEqual([
+      "t1",
+    ]);
+    expect(filtered.columns.map((column) => column.title)).toEqual(["To Do"]);
+  });
+
+  it("persists summary column collapse and hide state", () => {
+    expect(summaryColumnsStorageKey("u1", ["w2", "w1"])).toBe("kanset.summaryColumns.u1.w1,w2");
+    const collapsed = setSummaryColumnCollapsed({ collapsed: [], hidden: [] }, "name:todo", true);
+    expect(collapsed.collapsed).toEqual(["name:todo"]);
+    const hidden = setSummaryColumnHidden(collapsed, "name:todo", true);
+    expect(hidden).toEqual({ collapsed: [], hidden: ["name:todo"] });
+    expect(setSummaryColumnCollapsed(hidden, "name:done", true)).toEqual({
+      collapsed: ["name:done"],
+      hidden: ["name:todo"],
+    });
+    expect(parseSummaryColumnPrefs(serializeSummaryColumnPrefs(hidden))).toEqual(hidden);
+    expect(parseSummaryColumnPrefs("bad")).toEqual({ collapsed: [], hidden: [] });
   });
 });
