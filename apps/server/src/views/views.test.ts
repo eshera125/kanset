@@ -2022,6 +2022,51 @@ describe("workspace summary board", () => {
     expect(ownerBoard.fieldSettingsByProject[secret.id]?.[0]?.field.name).toBe("Секретное поле");
     expect(ownerBoard.fieldValuesByTask[secretTask.id]).toEqual({ [secretField.id]: true });
   });
+
+  it("hides archived projects from the active summary board and restores them on unarchive", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const team = await createTeam(app, owner.token);
+    const active = await createProject(app, owner.token, team.id, {
+      name: "Active",
+      prefix: "ACT",
+    });
+    const archived = await createProject(app, owner.token, team.id, {
+      name: "Archived",
+      prefix: "ARC",
+    });
+    const activeTask = await createTask(app, owner.token, active.id, { title: "Active task" });
+    const archivedTask = await createTask(app, owner.token, archived.id, {
+      title: "Archived task",
+    });
+
+    const archiveResponse = await app.request(
+      `/api/projects/${archived.id}/archive`,
+      methodRequest("POST", owner.token),
+    );
+    expect(archiveResponse.status).toBe(200);
+
+    const withoutArchived = await getSummaryBoard(app, owner.token, team.id);
+    expect(withoutArchived.projects.map((project) => project.id)).toEqual([active.id]);
+    expect(JSON.stringify(withoutArchived)).not.toContain(archivedTask.id);
+    const activeTaskIds = withoutArchived.columns
+      .flatMap((column) => column.tasks)
+      .map((task) => task.id);
+    expect(activeTaskIds).toEqual([activeTask.id]);
+
+    const restoreResponse = await app.request(
+      `/api/projects/${archived.id}/restore`,
+      methodRequest("POST", owner.token),
+    );
+    expect(restoreResponse.status).toBe(200);
+    const withRestored = await getSummaryBoard(app, owner.token, team.id);
+    expect(withRestored.projects.map((project) => project.id)).toEqual([active.id, archived.id]);
+    const restoredTaskIds = withRestored.columns
+      .flatMap((column) => column.tasks)
+      .map((task) => task.id)
+      .sort();
+    expect(restoredTaskIds).toEqual([activeTask.id, archivedTask.id].sort());
+  });
 });
 
 describe("participant project isolation", () => {

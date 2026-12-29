@@ -2404,4 +2404,38 @@ export const migrations: readonly Migration[] = [
       CREATE INDEX idx_invites_project_id ON invites (project_id);
     `,
   },
+  {
+    version: 30,
+    name: "localize_legacy_default_columns",
+    sql: `
+      UPDATE columns
+      SET name = CASE name
+          WHEN 'To do' THEN 'К выполнению'
+          WHEN 'In progress' THEN 'В работе'
+          WHEN 'Done' THEN 'Готово'
+        END,
+        updated_at = ${NOW}
+      WHERE (
+          name = 'To do'
+          AND NOT EXISTS (
+            SELECT 1 FROM columns AS existing
+            WHERE existing.project_id = columns.project_id AND existing.name = 'К выполнению'
+          )
+        )
+        OR (
+          name = 'In progress'
+          AND NOT EXISTS (
+            SELECT 1 FROM columns AS existing
+            WHERE existing.project_id = columns.project_id AND existing.name = 'В работе'
+          )
+        )
+        OR (
+          name = 'Done'
+          AND NOT EXISTS (
+            SELECT 1 FROM columns AS existing
+            WHERE existing.project_id = columns.project_id AND existing.name = 'Готово'
+          )
+        );
+    `,
+  },
 ];

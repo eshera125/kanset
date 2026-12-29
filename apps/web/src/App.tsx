@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { InvitePreviewResponse, ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
 import { api } from "./api";
 import { AuthScreen } from "./components/AuthScreen";
@@ -19,6 +19,7 @@ import { NotificationBell, NotificationCenter } from "./components/NotificationC
 import { EmptyProjectNotice, PersonalNotice } from "./components/PersonalNotice";
 import { PlacesPanel } from "./components/PlacesPanel";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
+import { DeleteProjectDialog } from "./components/DeleteProjectDialog";
 import { SummaryBoardWorkspace } from "./components/SummaryBoardWorkspace";
 import { Sidebar } from "./components/Sidebar";
 import { WorkspaceMobileTabs } from "./components/WorkspaceMobileTabs";
@@ -31,6 +32,7 @@ import { TaskPanel, type TaskPanelGuardHandle } from "./components/TaskPanel";
 import { ThemeSwitcher } from "./components/ThemeSwitcher";
 import { WorkspaceCalendar } from "./components/WorkspaceCalendar";
 import { errorMessage } from "./lib/errors";
+import { splitProjectsByArchive } from "./lib/project-archive";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "./lib/escape-stack";
 import { APP_DOCUMENT_TITLE, projectDocumentTitle, sectionDocumentTitle } from "./lib/format";
 import { attachFocusTrap } from "./lib/focus-trap";
@@ -175,6 +177,9 @@ export function App() {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
   const [notificationNotice, setNotificationNotice] = useState<string | null>(null);
+  const [summaryFiltersOpen, setSummaryFiltersOpen] = useState(false);
+  const [summaryFilterCount, setSummaryFilterCount] = useState(0);
+  const [deleteProjectTarget, setDeleteProjectTarget] = useState<ProjectDto | null>(null);
   const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
     readThemePreference(),
   );
@@ -584,7 +589,7 @@ export function App() {
             : null;
         const selection = resolveProjectSelectionAfterLoad({
           isTeam,
-          projects: list,
+          projects: splitProjectsByArchive(list).active,
           pendingProjectId: pendingProject,
           storedProjectId: stored,
         });
@@ -619,6 +624,10 @@ export function App() {
 
   const selectedWorkspace = workspaces.find((item) => item.id === selectedWorkspaceId) ?? null;
   const selectedProject = projects.find((item) => item.id === selectedProjectId) ?? null;
+  const { active: activeProjects, archived: archivedProjects } = useMemo(
+    () => splitProjectsByArchive(projects),
+    [projects],
+  );
   useEffect(() => {
     let title = APP_DOCUMENT_TITLE;
     if (user && !inviteToken) {
@@ -709,6 +718,18 @@ export function App() {
       void client.closeDocument(documentName);
     };
   }, [user?.id, navMode, selectedWorkspace?.id, selectedWorkspace?.kind, selectedProject?.id]);
+
+  useEffect(() => {
+    if (navMode !== "summary") {
+      setSummaryFiltersOpen(false);
+      setSummaryFilterCount(0);
+    }
+  }, [navMode]);
+
+  useEffect(() => {
+    setSummaryFiltersOpen(false);
+    setSummaryFilterCount(0);
+  }, [selectedWorkspaceId]);
 
   const handleAuthenticated = async (nextUser: UserDto, token?: string) => {
     authTokenRef.current = token ?? null;
@@ -819,6 +840,9 @@ export function App() {
     setWorkspaceSettingsOpen(false);
     setWorkspaceSettingsFocusDelete(false);
     setProjectAction(null);
+    setDeleteProjectTarget(null);
+    setSummaryFiltersOpen(false);
+    setSummaryFilterCount(0);
     setAccountSettingsOpen(false);
     setSearchOpen(false);
     setNotificationsOpen(false);
@@ -1019,6 +1043,7 @@ export function App() {
     updated: ProjectDto,
     options?: { readonly wallpaperChecksum?: string | null },
   ) => {
+    const previous = projects.find((project) => project.id === updated.id);
     setProjects((current) =>
       current.map((project) => (project.id === updated.id ? updated : project)),
     );
@@ -1035,6 +1060,74 @@ export function App() {
         return next;
       });
     }
+    if (previous && previous.archivedAt !== updated.archivedAt) {
+      setRefreshToken((value) => value + 1);
+    }
+    if (previous && previous.archivedAt === null && updated.archivedAt !== null) {
+      if (selectedProjectId === updated.id) {
+        setSelectedProjectId(null);
+        setProjectAction(null);
+        setSelectedTaskId(null);
+        setNotesFocus(null);
+        setNavMode("summary");
+        setSidebarOpen(false);
+        if (selectedWorkspaceId) {
+          removeStored(`${SELECTED_PROJECT_KEY}.${selectedWorkspaceId}`);
+        }
+      }
+      setNotificationNotice(`Проект «${updated.name}» перемещён в архив.`);
+    }
+  };
+
+  const handleRestoreProject = async (projectId: string) => {
+    try {
+      const updated = await api.restoreProject(projectId);
+      handleProjectUpdated(updated);
+      setNotificationNotice(`Проект «${updated.name}» восстановлен из архива.`);
+    } catch (caught) {
+      setNotificationNotice(errorMessage(caught));
+    }
+  };
+
+  const handleProjectDeleted = (project: ProjectDto) => {
+    const wasSelected = selectedProjectId === project.id;
+    setDeleteProjectTarget(null);
+    setProjects((current) => current.filter((item) => item.id !== project.id));
+    setWallpaperChecksums((current) => {
+      if (!(project.id in current)) {
+        return current;
+      }
+      const next = { ...current };
+      delete next[project.id];
+      return next;
+    });
+    if (wasSelected && selectedWorkspaceId) {
+      removeStored(`${SELECTED_PROJECT_KEY}.${selectedWorkspaceId}`);
+    }
+    if (wasSelected) {
+      setSelectedProjectId(null);
+      setProjectAction(null);
+      if (navMode === "project") {
+        setSelectedTaskId(null);
+        setNotesFocus(null);
+        setNavMode("summary");
+        setSidebarOpen(false);
+      }
+    }
+    setRefreshToken((value) => value + 1);
+    setNotificationNotice(`Проект «${project.name}» удалён.`);
+  };
+
+  const handleSidebarProjectAction = (projectId: string, action: ProjectMenuAction) => {
+    if (action === "delete") {
+      const target = projects.find((project) => project.id === projectId) ?? null;
+      if (target) {
+        setSidebarOpen(false);
+        setDeleteProjectTarget(target);
+      }
+      return;
+    }
+    handleSelectProject(projectId, { action });
   };
 
   const handleCreateProject = async (name: string, prefix: string | undefined) => {
@@ -1452,6 +1545,9 @@ export function App() {
           refreshToken={refreshToken}
           onOpenTask={handleOpenTask}
           onCreateProject={handleCreateProject}
+          filtersOpen={summaryFiltersOpen}
+          onFiltersOpenChange={setSummaryFiltersOpen}
+          onActiveFilterCountChange={setSummaryFilterCount}
         />
       );
     }
@@ -1520,7 +1616,7 @@ export function App() {
           </header>
           <NotesPanel
             workspace={selectedWorkspace}
-            projects={projects}
+            projects={activeProjects}
             refreshToken={refreshToken}
             currentUserId={user.id}
             initialNoteFocus={notesFocus}
@@ -1554,7 +1650,7 @@ export function App() {
       return (
         <MyTasksView
           workspace={selectedWorkspace}
-          projects={projects}
+          projects={activeProjects}
           refreshToken={refreshToken}
           onOpenTask={handleOpenTask}
         />
@@ -1657,7 +1753,7 @@ export function App() {
       return (
         <EmptyProjectNotice
           workspace={selectedWorkspace}
-          projects={projects}
+          projects={activeProjects}
           projectsError={projectsError}
           onSelectProject={handleSelectProject}
           onCreateProject={handleCreateProject}
@@ -1668,7 +1764,7 @@ export function App() {
       <ProjectWorkspace
         key={`${selectedWorkspace.id}:${selectedProject.id}`}
         project={selectedProject}
-        projects={projects}
+        projects={activeProjects}
         workspace={selectedWorkspace}
         refreshToken={refreshToken}
         theme={resolvedTheme}
@@ -1682,6 +1778,7 @@ export function App() {
         onColumnsChanged={handleColumnsChanged}
         onProjectUpdated={handleProjectUpdated}
         onWorkspaceUpdated={handleWorkspaceUpdated}
+        onRequestDeleteProject={setDeleteProjectTarget}
       />
     );
   };
@@ -1716,6 +1813,34 @@ export function App() {
         </button>
         <strong>KanSet</strong>
         <div className="mobile-topbar-actions">
+          {navMode === "summary" &&
+          selectedWorkspace?.kind === "team" &&
+          activeProjects.length > 0 ? (
+            <button
+              type="button"
+              className={`icon-button mobile-summary-filter ${
+                summaryFilterCount > 0 ? "has-active" : ""
+              }`.trim()}
+              aria-label={
+                summaryFilterCount > 0
+                  ? `Фильтры и сортировка (${summaryFilterCount})`
+                  : "Фильтры и сортировка"
+              }
+              title="Фильтры и сортировка"
+              aria-haspopup="dialog"
+              aria-expanded={summaryFiltersOpen}
+              onClick={() => setSummaryFiltersOpen(true)}
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">
+                <path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z" fill="currentColor" />
+              </svg>
+              {summaryFilterCount > 0 ? (
+                <span className="filter-badge" aria-hidden="true">
+                  {summaryFilterCount}
+                </span>
+              ) : null}
+            </button>
+          ) : null}
           <button
             type="button"
             className="icon-button mobile-topbar-search"
@@ -1749,7 +1874,7 @@ export function App() {
       </header>
       {selectedWorkspace?.kind === "team" ? (
         <WorkspaceMobileTabs
-          projects={projects}
+          projects={activeProjects}
           summaryActive={navMode === "summary"}
           projectActive={navMode === "project"}
           selectedProjectId={selectedProjectId}
@@ -1784,13 +1909,15 @@ export function App() {
           setWorkspaceSettingsFocusDelete(true);
           setWorkspaceSettingsOpen(true);
         }}
-        projects={projects}
+        projects={activeProjects}
+        archivedProjects={archivedProjects}
         projectsLoading={projectsLoading}
         projectsError={projectsError}
         selectedProjectId={selectedProjectId}
         onSelectProject={handleSelectProject}
         onCreateProject={handleCreateProject}
-        onProjectAction={(projectId, action) => handleSelectProject(projectId, { action })}
+        onProjectAction={handleSidebarProjectAction}
+        onRestoreProject={handleRestoreProject}
         navMode={navMode}
         syncStatus={syncStatus}
         onSelectSummary={handleSelectSummary}
@@ -1831,6 +1958,14 @@ export function App() {
         installAffordance={pwa.installAffordance}
         onInstall={handleInstallApp}
       />
+      {deleteProjectTarget ? (
+        <DeleteProjectDialog
+          key={deleteProjectTarget.id}
+          project={deleteProjectTarget}
+          onCancel={() => setDeleteProjectTarget(null)}
+          onDeleted={handleProjectDeleted}
+        />
+      ) : null}
       {workspaceSettingsOpen && selectedWorkspace ? (
         <WorkspaceSettingsDialog
           key={selectedWorkspace.id}

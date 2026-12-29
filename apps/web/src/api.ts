@@ -342,6 +342,8 @@ export const api = {
     ok<ProjectResponse>(`/api/projects/${segment(projectId)}/restore`, {}).then(
       (res) => res.project,
     ),
+  deleteProject: (projectId: string): Promise<void> =>
+    remove<{ ok: boolean }>(`/api/projects/${segment(projectId)}`).then(() => undefined),
   listProjectMembers: (projectId: string): Promise<ProjectMemberDto[]> =>
     request<ProjectMembersResponse>(`/api/projects/${segment(projectId)}/members`).then(
       (res) => res.members,

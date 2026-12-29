@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   ARCHIVED_FILTERS,
@@ -22,7 +29,7 @@ import {
   setFieldFilterValues,
   toggleFieldFilterValue,
 } from "../lib/fields";
-import { activeFilterKeys } from "../lib/filters";
+import { activeFilterCount, activeFilterKeys } from "../lib/filters";
 import { ARCHIVED_LABELS, PRIORITY_LABELS } from "../lib/view-utils";
 
 export interface TaskSortOption {
@@ -58,6 +65,10 @@ interface Props {
   groupOptions?: readonly TaskGroupOption[];
   defaultGroupBy?: BoardGroupingField;
   onGroupByChange?: (groupBy: BoardGroupingField) => void;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  hideTrigger?: boolean;
+  anchorRef?: RefObject<HTMLButtonElement | null>;
 }
 
 const DEFAULT_SORT: ViewSortDto = { field: "position", direction: "asc" };
@@ -91,8 +102,14 @@ export function TaskFilterBar({
   groupOptions,
   defaultGroupBy = "status",
   onGroupByChange,
+  open,
+  onOpenChange,
+  hideTrigger = false,
+  anchorRef,
 }: Props) {
-  const [open, setOpen] = useState(false);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const isControlled = open !== undefined;
+  const isOpen = open ?? uncontrolledOpen;
   const [draft, setDraft] = useState(filters);
   const [draftSort, setDraftSort] = useState<ViewSortDto>(sort ?? DEFAULT_SORT);
   const [draftGroupBy, setDraftGroupBy] = useState<BoardGroupingField>(groupBy ?? defaultGroupBy);
@@ -102,7 +119,7 @@ export function TaskFilterBar({
   const keys = activeFilterKeys(filters);
   const fieldFilterEntries = Object.entries(filters.fieldFilters ?? {});
   const activeKeys = keys.filter((key) => key !== "fieldFilters");
-  const activeCount = activeKeys.length + fieldFilterEntries.length;
+  const activeCount = activeFilterCount(filters);
   const filterableFields = fieldSettings.filter(
     (setting) =>
       setting.visible &&
@@ -114,14 +131,27 @@ export function TaskFilterBar({
   const hasSortControl = Boolean(sortOptions && sortOptions.length > 0 && onSortChange);
   const hasGroupControl = Boolean(groupOptions && groupOptions.length > 0 && onGroupByChange);
 
+  const setOpenState = (next: boolean) => {
+    if (isControlled) {
+      onOpenChange?.(next);
+    } else {
+      setUncontrolledOpen(next);
+    }
+  };
+
+  const resolveAnchor = () => anchorRef?.current ?? trigger.current;
+
   const close = () => {
-    setOpen(false);
-    trigger.current?.focus();
+    setOpenState(false);
+    resolveAnchor()?.focus();
   };
 
   useEffect(() => {
-    if (!open) return;
-    const updatePosition = () => setPopoverStyle(computePopoverStyle(trigger.current));
+    if (!isOpen) return;
+    setDraft(filters);
+    setDraftSort(sort ?? DEFAULT_SORT);
+    setDraftGroupBy(groupBy ?? defaultGroupBy);
+    const updatePosition = () => setPopoverStyle(computePopoverStyle(resolveAnchor()));
     updatePosition();
     dialog.current?.querySelector<HTMLElement>("input, select, button")?.focus();
     window.addEventListener("resize", updatePosition);
@@ -130,7 +160,7 @@ export function TaskFilterBar({
       window.removeEventListener("resize", updatePosition);
       unregisterEscape();
     };
-  }, [open]);
+  }, [isOpen]);
 
   const trapFocus = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "Tab") return;
@@ -196,34 +226,36 @@ export function TaskFilterBar({
     `icon-button toolbar-icon-btn filter-trigger-btn ${activeCount > 0 ? "has-active" : ""}`.trim();
   return (
     <>
-      <button
-        ref={trigger}
-        type="button"
-        className={triggerClass}
-        disabled={disabled}
-        aria-label={triggerLabel}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        title={triggerTooltip}
-        data-tooltip={triggerTooltip}
-        onClick={() => {
-          setDraft(filters);
-          setDraftSort(sort ?? DEFAULT_SORT);
-          setDraftGroupBy(groupBy ?? defaultGroupBy);
-          setPopoverStyle(computePopoverStyle(trigger.current));
-          setOpen(true);
-        }}
-      >
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-          <path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z" fill="currentColor" />
-        </svg>
-        {activeCount > 0 ? (
-          <span className="filter-badge" aria-hidden="true">
-            {activeCount}
-          </span>
-        ) : null}
-      </button>
-      {activeCount > 0 ? (
+      {!hideTrigger ? (
+        <button
+          ref={trigger}
+          type="button"
+          className={triggerClass}
+          disabled={disabled}
+          aria-label={triggerLabel}
+          aria-expanded={isOpen}
+          aria-haspopup="dialog"
+          title={triggerTooltip}
+          data-tooltip={triggerTooltip}
+          onClick={() => {
+            setDraft(filters);
+            setDraftSort(sort ?? DEFAULT_SORT);
+            setDraftGroupBy(groupBy ?? defaultGroupBy);
+            setPopoverStyle(computePopoverStyle(trigger.current));
+            setOpenState(true);
+          }}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+            <path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z" fill="currentColor" />
+          </svg>
+          {activeCount > 0 ? (
+            <span className="filter-badge" aria-hidden="true">
+              {activeCount}
+            </span>
+          ) : null}
+        </button>
+      ) : null}
+      {!hideTrigger && activeCount > 0 ? (
         <div className="active-filter-chips" aria-label="Активные фильтры">
           {activeKeys.map((key) => (
             <button
@@ -269,7 +301,7 @@ export function TaskFilterBar({
           ) : null}
         </div>
       ) : null}
-      {open
+      {isOpen
         ? createPortal(
             <div
               className={`filter-overlay ${popoverStyle ? "is-popover" : ""}`.trim()}

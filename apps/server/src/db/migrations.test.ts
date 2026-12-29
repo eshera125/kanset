@@ -631,7 +631,7 @@ describe("migration runner", () => {
           .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
           .get("idx_reseed_operations_workspace_created"),
       ).toBeDefined();
-      expect(migrations[migrations.length - 1]?.version).toBe(29);
+      expect(migrations[migrations.length - 1]?.version).toBe(30);
       expect(columnNames(db, "instance_entitlements")).toEqual([
         "id",
         "plan_id",
@@ -1805,7 +1805,7 @@ describe("migration runner", () => {
 
       const upgraded = runMigrations(db, migrations);
       expect(upgraded.applied).toEqual([
-        10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
       ]);
       expect(
         db
@@ -2765,7 +2765,7 @@ describe("migration runner", () => {
       );
 
       const upgraded = runMigrations(db, migrations);
-      expect(upgraded.applied).toEqual([18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
+      expect(upgraded.applied).toEqual([18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]);
 
       const backfilled = db.prepare("SELECT project_id FROM comments WHERE id = 'c1'").get() as {
         project_id: string | null;
@@ -2960,7 +2960,7 @@ describe("migration runner", () => {
 
       // Step 2: Upgrade v18 -> v21 repairs all transferred-task comments and sets activity source_project_id.
       expect(runMigrations(db, migrations).applied).toEqual([
-        19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
       ]);
       const getCommentOrigin = (id: string) =>
         db.prepare("SELECT project_id, content_project_id FROM comments WHERE id = ?").get(id) as {
@@ -3125,7 +3125,7 @@ describe("migration runner", () => {
 
       // Step 2: Upgrade v19 -> v21 repairs both field-level comment provenance and transferred-task activity sources
       expect(runMigrations(db, migrations).applied).toEqual([
-        20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
       ]);
 
       const getComment = (id: string) =>
@@ -3314,7 +3314,7 @@ describe("migration runner", () => {
       );
       seedTransferredWsEditedComments(dbV16, {});
       expect(runMigrations(dbV16, migrations).applied).toEqual([
-        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
       ]);
       assertRepaired(dbV16, null);
     } finally {
@@ -3330,7 +3330,7 @@ describe("migration runner", () => {
       );
       seedTransferredWsEditedComments(dbV19, { withV19ProjectIds: true });
       expect(runMigrations(dbV19, migrations).applied).toEqual([
-        20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
       ]);
       assertRepaired(dbV19, "p2");
     } finally {
@@ -3346,7 +3346,7 @@ describe("migration runner", () => {
       );
       seedTransferredWsEditedComments(dbV20, { withPollutedV20: true });
       expect(runMigrations(dbV20, migrations).applied).toEqual([
-        21, 22, 23, 24, 25, 26, 27, 28, 29,
+        21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
       ]);
       assertRepaired(dbV20, "p2");
 
@@ -3383,7 +3383,7 @@ describe("migration runner", () => {
         "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
       );
       run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
-      expect(runMigrations(db, migrations).applied).toEqual([27, 28, 29]);
+      expect(runMigrations(db, migrations).applied).toEqual([27, 28, 29, 30]);
       expect(columnNames(db, "workspaces")).toContain("background");
       expect(db.prepare("SELECT background FROM workspaces WHERE id = 'w1'").get()).toEqual({
         background: null,
@@ -3417,7 +3417,7 @@ describe("migration runner", () => {
         "INSERT INTO sticker_definitions (id, workspace_id, name, type, created_by) " +
           "VALUES ('f1', 'w1', 'Sticker', 'checkbox', 'u1')",
       );
-      expect(runMigrations(db, migrations).applied).toEqual([28, 29]);
+      expect(runMigrations(db, migrations).applied).toEqual([28, 29, 30]);
       expect(
         db.prepare("SELECT id, color, icon FROM sticker_definitions WHERE id = 'f1'").get(),
       ).toEqual({ id: "f1", color: null, icon: null });
@@ -3443,7 +3443,7 @@ describe("migration runner", () => {
         "INSERT INTO invites (id, workspace_id, token_hash, role, expires_at, created_by) " +
           "VALUES ('i1', 'w1', 'hash-1', 'member', '2027-01-01T00:00:00.000Z', 'u1')",
       );
-      expect(runMigrations(db, migrations).applied).toEqual([29]);
+      expect(runMigrations(db, migrations).applied).toEqual([29, 30]);
       expect(
         db.prepare("SELECT project_id, project_role_id FROM invites WHERE id = 'i1'").get(),
       ).toEqual({ project_id: null, project_role_id: null });
@@ -3452,6 +3452,80 @@ describe("migration runner", () => {
           .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
           .get("idx_invites_project_id"),
       ).toBeDefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("localizes only exact legacy default column names forward-only", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 29),
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'Legacy', 'LEG')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p2', 'w1', 'Custom', 'CUS')",
+      );
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p3', 'w1', 'Collision', 'COL')",
+      );
+      run(
+        db,
+        `INSERT INTO columns (id, workspace_id, project_id, name, position, is_done_column) VALUES
+          ('c1', 'w1', 'p1', 'To do', 0, 0),
+          ('c2', 'w1', 'p1', 'In progress', 1, 0),
+          ('c3', 'w1', 'p1', 'Done', 2, 1),
+          ('c4', 'w1', 'p1', 'To do later', 3, 0),
+          ('c5', 'w1', 'p1', 'to do', 4, 0),
+          ('c6', 'w1', 'p1', 'Моя колонка', 5, 0),
+          ('c7', 'w1', 'p2', 'In progress', 0, 0),
+          ('c8', 'w1', 'p3', 'To do', 0, 0),
+          ('c9', 'w1', 'p3', 'К выполнению', 1, 0),
+          ('c10', 'w1', 'p3', 'In progress', 2, 0),
+          ('c11', 'w1', 'p3', 'В работе', 3, 0),
+          ('c12', 'w1', 'p3', 'Done', 4, 1),
+          ('c13', 'w1', 'p3', 'Готово', 5, 1)`,
+      );
+
+      expect(runMigrations(db, migrations).applied).toEqual([30]);
+      const names = (projectId: string) => {
+        const rows = db
+          .prepare("SELECT id, name FROM columns WHERE project_id = ? ORDER BY position ASC")
+          .all(projectId) as unknown as { id: string; name: string }[];
+        return rows.map((row) => ({ id: row.id, name: row.name }));
+      };
+      expect(names("p1")).toEqual([
+        { id: "c1", name: "К выполнению" },
+        { id: "c2", name: "В работе" },
+        { id: "c3", name: "Готово" },
+        { id: "c4", name: "To do later" },
+        { id: "c5", name: "to do" },
+        { id: "c6", name: "Моя колонка" },
+      ]);
+      expect(names("p2")).toEqual([{ id: "c7", name: "В работе" }]);
+      expect(names("p3")).toEqual([
+        { id: "c8", name: "To do" },
+        { id: "c9", name: "К выполнению" },
+        { id: "c10", name: "In progress" },
+        { id: "c11", name: "В работе" },
+        { id: "c12", name: "Done" },
+        { id: "c13", name: "Готово" },
+      ]);
+
+      expect(runMigrations(db, migrations).applied).toEqual([]);
+      expect(names("p1")[0]).toEqual({ id: "c1", name: "К выполнению" });
     } finally {
       db.close();
     }

@@ -149,6 +149,7 @@ interface ProjectWorkspaceProps {
     workspace: WorkspaceDto,
     options?: { readonly wallpaperChecksum?: string | null },
   ) => void;
+  onRequestDeleteProject?: (project: ProjectDto) => void;
 }
 
 const defaultFilters = (): ViewFiltersDto => ({ archived: "active" });
@@ -170,6 +171,7 @@ export function ProjectWorkspace({
   onColumnsChanged,
   onProjectUpdated,
   onWorkspaceUpdated,
+  onRequestDeleteProject,
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
   const defaultGroupField = defaultBoardGroupField(project.boardSettings.defaultGroupField);
@@ -795,7 +797,7 @@ export function ProjectWorkspace({
       } else if (action.action === "automations") {
         setActionError(null);
         setAutomationOpen(true);
-      } else {
+      } else if (action.action === "wallpaper") {
         setWallpaperError(null);
         setWallpaperOpen(true);
       }
@@ -1384,6 +1386,14 @@ export function ProjectWorkspace({
           permissions={permissions}
           onClose={() => setSettingsOpen(false)}
           onProjectUpdated={(updated) => onProjectUpdated?.(updated)}
+          onRequestDeleteProject={
+            onRequestDeleteProject
+              ? (target) => {
+                  setSettingsOpen(false);
+                  onRequestDeleteProject(target);
+                }
+              : undefined
+          }
         />
       ) : null}
       {automationOpen && permissions ? (

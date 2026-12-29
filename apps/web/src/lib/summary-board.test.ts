@@ -178,6 +178,41 @@ describe("summary board helpers", () => {
     expect(summaryBoardCanCreateTasks([])).toBe(false);
   });
 
+  it("ignores archived projects in summary selectors and create/move resolution", () => {
+    const archived: SummaryBoardProjectDto = {
+      ...project("p3", "Archive", true, [
+        {
+          id: "p3-todo",
+          name: "To do",
+          color: null,
+          position: 0,
+          isDoneColumn: false,
+          hidden: false,
+        },
+      ]),
+      archivedAt: "2026-12-02T00:00:00.000Z",
+    };
+    const all = [...projects, archived];
+    expect(Object.keys(summaryBoardPermissionsByProject(all))).toEqual(["p1", "p2"]);
+    expect(summaryBoardProjectOptions(all).map((item) => item.id)).toEqual(["p1", "p2"]);
+    expect(summaryBoardCardProjects(all).map((item) => item.id)).toEqual(["p1", "p2"]);
+    expect(
+      resolveSummaryCreateTask({
+        projects: all,
+        projectId: "p3",
+        columnKey: "name:todo",
+        title: "Blocked",
+      }),
+    ).toBeNull();
+    expect(
+      resolveSummaryMoveRequest(
+        all,
+        { ...task, projectId: "p3", columnId: "p3-todo" },
+        "name:todo",
+      ),
+    ).toBeNull();
+  });
+
   it("merges project field settings for the summary filter menu", () => {
     const makeSetting = (
       projectId: string,

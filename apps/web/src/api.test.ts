@@ -1,6 +1,7 @@
 import { TASK_FIELDS_BATCH_MAX_IDS } from "@kanset/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "./api";
+import { ApiError } from "./lib/errors";
 import {
   collectBoardTaskIds,
   loadTaskFieldValuesBatch,
@@ -149,5 +150,39 @@ describe("batch task fields", () => {
     ).toEqual(values);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(extractPostedBody(fetchMock.mock.calls[0])).toEqual({ taskIds: ["task-a"] });
+  });
+});
+
+describe("project deletion API", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("sends DELETE to the existing project endpoint", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(api.deleteProject("p 1")).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/projects/p%201");
+    const init = fetchMock.mock.calls[0]?.[1] as RequestInit | undefined;
+    expect(init?.method).toBe("DELETE");
+    expect(init?.credentials).toBe("include");
+  });
+
+  it("surfaces backend permission and not-found errors", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse({ error: "forbidden" }, 403)));
+    await expect(api.deleteProject("p1")).rejects.toMatchObject({
+      status: 403,
+      code: "forbidden",
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(jsonResponse({ error: "project_not_found" }, 404)),
+    );
+    const error = await api.deleteProject("missing").catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 404, code: "project_not_found" });
   });
 });
