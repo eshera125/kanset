@@ -20,7 +20,9 @@ import { buildSummaryBoardParams } from "../lib/query";
 import {
   resolveSummaryCreateTask,
   resolveSummaryMoveRequest,
+  summaryBoardCanCreateTasks,
   summaryBoardCardProjects,
+  summaryBoardFieldSettings,
   summaryBoardPermissionsByProject,
   summaryBoardProjectName,
   summaryBoardProjectOptions,
@@ -136,6 +138,20 @@ export function SummaryBoardWorkspace({
     () => projects.map((project) => ({ id: project.id, name: project.name, color: project.color })),
     [projects],
   );
+  const tags = useMemo(() => board?.tags ?? [], [board?.tags]);
+  const fieldSettingsByProject = useMemo(
+    () => board?.fieldSettingsByProject ?? {},
+    [board?.fieldSettingsByProject],
+  );
+  const fieldValuesByTask = useMemo(
+    () => board?.fieldValuesByTask ?? {},
+    [board?.fieldValuesByTask],
+  );
+  const filterFieldSettings = useMemo(
+    () => summaryBoardFieldSettings(fieldSettingsByProject),
+    [fieldSettingsByProject],
+  );
+  const canCreateTasks = useMemo(() => summaryBoardCanCreateTasks(projects), [projects]);
   const pseudoBoard = useMemo<BoardDto | null>(() => {
     if (!board) {
       return null;
@@ -158,7 +174,7 @@ export function SummaryBoardWorkspace({
     };
   }, [board, workspace.id]);
   const displayedGroups = pseudoBoard
-    ? applyViewToBoard(pseudoBoard, null, true, { filters, sort })
+    ? applyViewToBoard(pseudoBoard, null, true, { filters, sort, fieldValuesByTask })
     : [];
   const hasTasks = displayedGroups.some((group) => group.tasks.length > 0);
 
@@ -430,7 +446,8 @@ export function SummaryBoardWorkspace({
               filters={filters}
               columns={[]}
               members={members}
-              tags={[]}
+              tags={tags}
+              fieldSettings={filterFieldSettings}
               projects={filterProjects}
               showStatusFilter={false}
               onChange={(next) => {
@@ -453,7 +470,7 @@ export function SummaryBoardWorkspace({
                   ? "В выбранных проектах пока нет задач."
                   : "Задач пока нет. Добавьте первую задачу в колонке ниже."}
               </p>
-              {board.columns.length > 0 ? (
+              {canCreateTasks && board.columns.length > 0 ? (
                 <button type="button" className="primary small" onClick={openFirstTaskComposer}>
                   Добавить задачу
                 </button>
@@ -473,9 +490,12 @@ export function SummaryBoardWorkspace({
               columnsByProject={columnsByProject}
               userId={currentUserId}
               movingTaskId={movingTaskId}
+              fieldSettings={filterFieldSettings}
+              fieldSettingsByProject={fieldSettingsByProject}
+              fieldValuesByTask={fieldValuesByTask}
               columns={[]}
               canManageColumns={false}
-              canCreateTasks={board.projects.length > 0}
+              canCreateTasks={canCreateTasks}
               projectOptions={projectOptions}
               cardProjects={cardProjects}
               resolveMoveRequest={handleResolveMove}

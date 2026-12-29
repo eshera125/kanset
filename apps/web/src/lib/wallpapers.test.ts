@@ -6,6 +6,7 @@ import {
   projectWallpaperUrl,
   resolveActiveUploadWallpaperUrl,
   resolveEffectiveWallpaper,
+  resolveWallpaperScreenState,
   resolveWallpaperSelection,
   validateWallpaperFile,
   WALLPAPERS,
@@ -143,6 +144,14 @@ describe("wallpaper helpers", () => {
     ).toBeNull();
     expect(
       resolveActiveUploadWallpaperUrl({
+        projectId: null,
+        workspaceId: "w1",
+        workspaceBackground: "upload:workspace:w1",
+        workspaceChecksum: "ws-sha",
+      }),
+    ).toBe("/api/workspaces/w1/wallpaper?v=ws-sha");
+    expect(
+      resolveActiveUploadWallpaperUrl({
         projectId: "p1",
         workspaceId: "w1",
         projectBackground: null,
@@ -177,6 +186,46 @@ describe("wallpaper helpers", () => {
         workspaceChecksum: "ws-sha",
       }),
     ).toBeNull();
+  });
+
+  it("shows shared workspace wallpaper on the summary and other workspace views", () => {
+    expect(
+      resolveWallpaperScreenState({
+        isProjectView: false,
+        project: { id: "p1", background: "sunset" },
+        workspace: { id: "w1", background: "ocean" },
+      }),
+    ).toEqual({
+      enabled: true,
+      projectId: null,
+      projectBackground: null,
+      workspaceId: "w1",
+      workspaceBackground: "ocean",
+      effective: { background: "ocean", origin: "workspace" },
+    });
+    expect(
+      resolveWallpaperScreenState({
+        isProjectView: true,
+        project: { id: "p1", background: null },
+        workspace: { id: "w1", background: "ocean" },
+      }),
+    ).toMatchObject({
+      enabled: true,
+      projectId: "p1",
+      projectBackground: null,
+      workspaceId: "w1",
+      effective: { background: "ocean", origin: "workspace" },
+    });
+    expect(
+      resolveWallpaperScreenState({
+        isProjectView: true,
+        project: { id: "p1", background: "none" },
+        workspace: { id: "w1", background: "ocean" },
+      }).effective,
+    ).toEqual({ background: null, origin: "none" });
+    expect(
+      resolveWallpaperScreenState({ isProjectView: false, project: null, workspace: null }).enabled,
+    ).toBe(false);
   });
 
   it("validates uploaded wallpaper files on the client", () => {

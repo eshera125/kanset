@@ -78,7 +78,7 @@ import {
 } from "./lib/theme";
 import {
   resolveActiveUploadWallpaperUrl,
-  resolveEffectiveWallpaper,
+  resolveWallpaperScreenState,
   wallpaperBackground,
   wallpaperUploadBackground,
 } from "./lib/wallpapers";
@@ -640,18 +640,22 @@ export function App() {
     }
     document.title = title;
   }, [user, inviteToken, navMode, selectedWorkspace?.kind, selectedProject?.name]);
-  const effectiveWallpaper = resolveEffectiveWallpaper(
-    navMode === "project" ? selectedProject?.background : null,
-    selectedWorkspace?.background ?? null,
-  );
+  const wallpaperScreen = resolveWallpaperScreenState({
+    isProjectView: navMode === "project",
+    project: selectedProject,
+    workspace: selectedWorkspace,
+  });
+  const effectiveWallpaper = wallpaperScreen.effective;
   const uploadWallpaperUrl = resolveActiveUploadWallpaperUrl({
-    projectId: navMode === "project" ? selectedProject?.id : null,
-    workspaceId: selectedWorkspace?.id ?? null,
-    projectBackground: selectedProject?.background,
-    workspaceBackground: selectedWorkspace?.background,
-    projectChecksum: selectedProject ? (wallpaperChecksums[selectedProject.id] ?? null) : null,
-    workspaceChecksum: selectedWorkspace
-      ? (workspaceWallpaperChecksums[selectedWorkspace.id] ?? null)
+    projectId: wallpaperScreen.projectId,
+    workspaceId: wallpaperScreen.workspaceId,
+    projectBackground: wallpaperScreen.projectBackground,
+    workspaceBackground: wallpaperScreen.workspaceBackground,
+    projectChecksum: wallpaperScreen.projectId
+      ? (wallpaperChecksums[wallpaperScreen.projectId] ?? null)
+      : null,
+    workspaceChecksum: wallpaperScreen.workspaceId
+      ? (workspaceWallpaperChecksums[wallpaperScreen.workspaceId] ?? null)
       : null,
   });
 
@@ -679,18 +683,16 @@ export function App() {
     };
   }, [uploadWallpaperUrl]);
 
-  const presetWallpaperImage =
-    navMode === "project" && selectedProject
-      ? wallpaperBackground(effectiveWallpaper.background, resolvedTheme)
-      : undefined;
+  const wallpaperContext = wallpaperScreen.enabled;
+  const presetWallpaperImage = wallpaperContext
+    ? wallpaperBackground(effectiveWallpaper.background, resolvedTheme)
+    : undefined;
   const uploadBackground =
     uploadWallpaperUrl && failedWallpaperUrl !== uploadWallpaperUrl
       ? wallpaperUploadBackground(uploadWallpaperUrl)
       : undefined;
-  const wallpaperImage =
-    navMode === "project" && selectedProject
-      ? (presetWallpaperImage ?? uploadBackground)
-      : undefined;
+  const wallpaperFallback = presetWallpaperImage ?? uploadBackground;
+  const wallpaperImage = wallpaperContext ? wallpaperFallback : undefined;
   const teamWorkspaces = workspaces.filter((item) => item.kind === "team");
 
   useEffect(() => {

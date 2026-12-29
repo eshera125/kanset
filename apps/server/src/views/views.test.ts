@@ -1925,6 +1925,103 @@ describe("workspace summary board", () => {
     expect(personalRes.status).toBe(400);
     expect(await personalRes.json()).toEqual({ error: "workspace_not_team" });
   });
+
+  it("returns tags and field data only for accessible projects and tasks", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const alice = await register(app, "alice@example.com", "Alice");
+    const team = await createTeam(app, owner.token);
+    await addWorkspaceMember(app, owner.token, team.id, alice.id);
+    const visible = await createProject(app, owner.token, team.id, {
+      name: "Visible",
+      prefix: "VIS",
+    });
+    const secret = await createProject(app, owner.token, team.id, {
+      name: "Secret",
+      prefix: "SEC",
+    });
+    const roles = await listRoles(app, owner.token, visible.id);
+    await addProjectMember(
+      app,
+      owner.token,
+      visible.id,
+      alice.id,
+      roleByPreset(roles, "member").id,
+    );
+
+    const tag = await createTag(app, owner.token, team.id, "Urgent", "#e5484d");
+    const fieldRes = await app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Срочно",
+          type: "checkbox",
+          color: "#ef4444",
+          icon: "🔥",
+          projectId: visible.id,
+        },
+        owner.token,
+      ),
+    );
+    expect(fieldRes.status).toBe(201);
+    const field = ((await fieldRes.json()) as { field: { id: string } }).field;
+    const secretFieldRes = await app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest(
+        {
+          name: "Секретное поле",
+          type: "checkbox",
+          color: "#22c55e",
+          icon: "🛡️",
+          projectId: secret.id,
+        },
+        owner.token,
+      ),
+    );
+    expect(secretFieldRes.status).toBe(201);
+    const secretField = ((await secretFieldRes.json()) as { field: { id: string } }).field;
+
+    const visibleTask = await createTask(app, owner.token, visible.id, {
+      title: "Visible task",
+      tags: [tag.id],
+    });
+    const secretTask = await createTask(app, owner.token, secret.id, {
+      title: "Secret task",
+    });
+    const visibleValuesRes = await app.request(
+      `/api/tasks/${visibleTask.id}/fields`,
+      methodRequest("PATCH", owner.token, { [field.id]: true }),
+    );
+    expect(visibleValuesRes.status).toBe(200);
+    const secretValuesRes = await app.request(
+      `/api/tasks/${secretTask.id}/fields`,
+      methodRequest("PATCH", owner.token, { [secretField.id]: true }),
+    );
+    expect(secretValuesRes.status).toBe(200);
+
+    const aliceBoard = await getSummaryBoard(app, alice.token, team.id);
+    expect(aliceBoard.tags.map((item) => item.id)).toEqual([tag.id]);
+    expect(Object.keys(aliceBoard.fieldSettingsByProject)).toEqual([visible.id]);
+    expect(aliceBoard.fieldSettingsByProject[visible.id]?.[0]?.field).toMatchObject({
+      id: field.id,
+      name: "Срочно",
+      color: "#ef4444",
+      icon: "🔥",
+    });
+    expect(aliceBoard.fieldValuesByTask).toEqual({ [visibleTask.id]: { [field.id]: true } });
+    expect(
+      aliceBoard.columns
+        .flatMap((column) => column.tasks)
+        .find((task) => task.id === visibleTask.id)
+        ?.tags.map((item) => item.id),
+    ).toEqual([tag.id]);
+    expect(JSON.stringify(aliceBoard)).not.toContain("Секретное поле");
+    expect(JSON.stringify(aliceBoard)).not.toContain(secretTask.id);
+
+    const ownerBoard = await getSummaryBoard(app, owner.token, team.id);
+    expect(ownerBoard.fieldSettingsByProject[secret.id]?.[0]?.field.name).toBe("Секретное поле");
+    expect(ownerBoard.fieldValuesByTask[secretTask.id]).toEqual({ [secretField.id]: true });
+  });
 });
 
 describe("participant project isolation", () => {
