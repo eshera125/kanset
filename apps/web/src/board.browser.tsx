@@ -3958,7 +3958,9 @@ async function run() {
       members={[]}
       movingTaskId={null}
       columnsByProject={{ [task.projectId]: [{ id: "next" }, { id: task.columnId }] }}
-      permissionsByProject={{ [task.projectId]: reader ? readOnly : permissions }}
+      permissionsByProject={{
+        [task.projectId]: reader ? { ...readOnly, workspaceRole: "guest" } : permissions,
+      }}
       columns={managed ? columns : undefined}
       canManageColumns={managed && !reader}
       onCreateColumn={managed ? async () => {} : undefined}
@@ -4266,6 +4268,11 @@ async function run() {
   await settle();
   assert(!document.querySelector(".quick-move-trigger"), "reader can move");
   assert(!document.querySelector('[aria-label^="Добавить задачу"]'), "reader can create");
+  root.render(board("status", true, null, true));
+  await settle();
+  assert(!document.querySelector(".column-menu-trigger"), "guest can manage columns");
+  assert(!document.querySelector('[aria-label^="Добавить задачу"]'), "guest can create task");
+  assert(!document.querySelector('[aria-label^="Выполнить задачу"]'), "guest can complete task");
   root.render(board("tag"));
   await settle();
   const triggers = document.querySelectorAll<HTMLButtonElement>(".quick-move-trigger");
@@ -4560,8 +4567,8 @@ async function run() {
   }
   const myTasksQueries: string[] = [];
   let createdNotesCount = 0;
-  let toolMenuRole: "owner" | "member" = "owner";
-  const toolTeamWorkspace = (role: "owner" | "member"): WorkspaceDto => ({
+  let toolMenuRole: "owner" | "member" | "guest" = "owner";
+  const toolTeamWorkspace = (role: "owner" | "member" | "guest"): WorkspaceDto => ({
     id: "ws",
     name: "Команда",
     kind: "team",
@@ -4859,6 +4866,74 @@ async function run() {
   } finally {
     root.render(null);
     await settle();
+  }
+
+  for (const key of [
+    "kanset.selectedWorkspace",
+    "kanset.selectedProject",
+    "kanset.selectedProject.ws",
+    "kanset.navState.u",
+    "kanset.summarySelection.u",
+  ]) {
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
+  }
+  toolMenuRole = "guest";
+  setupToolMenuFetch();
+  try {
+    root.render(<App />);
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector('[aria-label="Действия раздела Заметки"]');
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    const guestProjectCreate = find('[aria-label="Создать проект"]') as HTMLButtonElement;
+    assert(guestProjectCreate.disabled, "guest project create button should be disabled");
+    assert(
+      !document.querySelector('[aria-label^="Действия проекта"]'),
+      "guest project menu should be hidden",
+    );
+    await openToolMenu("Действия раздела Заметки");
+    const guestNoteCreate = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((button) => button.textContent?.trim() === "Создать заметку");
+    assert(Boolean(guestNoteCreate?.disabled), "guest note create action should be disabled");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    await openToolMenu("Действия раздела Места");
+    const guestPlaceCreate = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((button) => button.textContent?.trim() === "Добавить место");
+    assert(Boolean(guestPlaceCreate?.disabled), "guest place create action should be disabled");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    await openToolMenu("Действия раздела Участники");
+    const guestInvite = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((button) => button.textContent?.trim() === "Пригласить участника");
+    assert(Boolean(guestInvite?.disabled), "guest invite action should be disabled");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    find('nav[aria-label="Навигация"] [aria-label="Участники"]').click();
+    for (
+      let i = 0;
+      i < 60 && document.body.textContent?.includes("Только просмотр") !== true;
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(
+      document.body.textContent?.includes("Только просмотр") === true,
+      "guest members view should be read-only",
+    );
+    assert(!document.querySelector(".members-invite-form"), "guest invite form should be hidden");
+  } finally {
+    root.render(null);
+    await settle();
     window.fetch = originalFetch;
   }
 
@@ -4882,6 +4957,54 @@ async function run() {
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
   await settle();
   assert(!document.querySelector(".bottom-sheet") && !document.body.style.overflow, "cleanup");
+  const guestPermissions: ProjectPermissionsDto = {
+    ...permissions,
+    workspaceRole: "guest",
+    projectFlags: readerFlags,
+    taskFlags: { assigned: readerFlags, unassigned: readerFlags },
+  };
+  window.fetch = async (url) => {
+    if (url === `/api/tasks/${task.id}`) return Response.json({ task });
+    if (url === `/api/projects/${task.projectId}/permissions`) {
+      return Response.json({ permissions: guestPermissions });
+    }
+    return new Response(null, { status: 503 });
+  };
+  try {
+    root.render(
+      <TaskPanel
+        taskId={task.id}
+        userId="u"
+        onClose={() => {}}
+        onChanged={() => {}}
+        onOpenTask={() => {}}
+      />,
+    );
+    await settle();
+    await settle();
+    const guestTitle = find('[data-task-field="title"]');
+    assert(guestTitle.matches(":disabled"), "guest task title should be disabled");
+    const completeButton = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".task-actions button"),
+    ).find((button) => button.textContent?.trim() === "Выполнить");
+    assert(Boolean(completeButton?.disabled), "guest complete action should be disabled");
+    assert(
+      document.body.textContent?.includes("Только просмотр: нет прав на редактирование.") === true,
+      "guest task panel read-only banner missing",
+    );
+    assert(
+      !document.querySelector('[aria-label="Новый комментарий"]'),
+      "guest comment composer should be hidden",
+    );
+    assert(
+      document.body.textContent?.includes("Нет прав на комментирование.") === true,
+      "guest comment read-only message missing",
+    );
+  } finally {
+    root.render(null);
+    await settle();
+    window.fetch = originalFetch;
+  }
   window.fetch = async (url) => {
     if (url === `/api/tasks/${task.id}`) return Response.json({ task });
     if (url === `/api/projects/${task.projectId}/permissions`) {

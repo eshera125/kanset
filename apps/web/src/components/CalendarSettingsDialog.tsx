@@ -86,6 +86,7 @@ export function CalendarSettingsDialog({
     draft: emptySubscriptionDraft(),
   }));
   const { editor, draft } = editorState;
+  const readOnly = workspace.role === "guest";
   const [editorError, setEditorError] = useState<string | null>(null);
   const [subscriptionLock, setSubscriptionLock] = useState<CalendarSubscriptionLockState>(() =>
     createSubscriptionLockState(),
@@ -175,6 +176,7 @@ export function CalendarSettingsDialog({
       try {
         const created = await api.createFeedToken(
           validated.value === null ? {} : { label: validated.value },
+          workspace.id,
         );
         setTokens((current) => [
           created.token,
@@ -205,7 +207,7 @@ export function CalendarSettingsDialog({
         setTokenError(null);
         setTokenNotice(null);
         try {
-          const updated = await api.revokeFeedToken(token.id);
+          const updated = await api.revokeFeedToken(token.id, workspace.id);
           setTokens((current) => current.map((item) => (item.id === updated.id ? updated : item)));
           setCreatedToken((current) => applyFeedTokenRevokeToCreatedToken(current, updated));
           if (createdToken?.token.id === updated.id) {
@@ -268,13 +270,17 @@ export function CalendarSettingsDialog({
       setEditorError(null);
       try {
         if (editor.mode === "edit") {
-          const updated = await api.updateSubscription(editor.subscription.id, validated.value);
+          const updated = await api.updateSubscription(
+            editor.subscription.id,
+            validated.value,
+            workspace.id,
+          );
           setSubscriptions((current) =>
             current.map((item) => (item.id === updated.id ? updated : item)),
           );
           setSubscriptionNotice("Подписка сохранена.");
         } else {
-          const created = await api.createSubscription(validated.value);
+          const created = await api.createSubscription(validated.value, workspace.id);
           setSubscriptions((current) => [...current, created]);
           setSubscriptionNotice("Подписка добавлена.");
         }
@@ -297,7 +303,7 @@ export function CalendarSettingsDialog({
         setSubscriptionError(null);
         setSubscriptionNotice(null);
         try {
-          const updated = await api.updateSubscription(subscription.id, { enabled });
+          const updated = await api.updateSubscription(subscription.id, { enabled }, workspace.id);
           setSubscriptions((current) =>
             current.map((item) => (item.id === updated.id ? updated : item)),
           );
@@ -324,7 +330,7 @@ export function CalendarSettingsDialog({
         setSubscriptionError(null);
         setSubscriptionNotice(null);
         try {
-          await api.deleteSubscription(subscription.id);
+          await api.deleteSubscription(subscription.id, workspace.id);
           setSubscriptions((current) => current.filter((item) => item.id !== subscription.id));
           setEditorState((current) =>
             current.editor?.mode === "edit" && current.editor.subscription.id === subscription.id
@@ -348,7 +354,7 @@ export function CalendarSettingsDialog({
         setSubscriptionError(null);
         setSubscriptionNotice(null);
         try {
-          const result = await api.refreshSubscription(subscription.id);
+          const result = await api.refreshSubscription(subscription.id, workspace.id);
           setSubscriptionNotice(
             `Календарь «${subscription.name}» обновлён: событий — ${result.events.length}.`,
           );
@@ -400,6 +406,11 @@ export function CalendarSettingsDialog({
             <NavIcon name="close" size={18} />
           </button>
         </header>
+        {readOnly ? (
+          <p className="banner muted-banner" role="status">
+            Только просмотр: гостевой роли недоступно изменение календарных токенов и подписок.
+          </p>
+        ) : null}
         {loading ? (
           <div className="state-card">Загрузка настроек календаря…</div>
         ) : loadError ? (
@@ -439,7 +450,7 @@ export function CalendarSettingsDialog({
                   <input
                     type="text"
                     value={tokenLabel}
-                    disabled={tokenBusy}
+                    disabled={readOnly || tokenBusy}
                     placeholder="Например, Ноутбук"
                     onChange={(event) => {
                       setTokenLabel(event.target.value);
@@ -447,7 +458,7 @@ export function CalendarSettingsDialog({
                     }}
                   />
                 </label>
-                <button type="submit" className="primary small" disabled={tokenBusy}>
+                <button type="submit" className="primary small" disabled={readOnly || tokenBusy}>
                   {tokenSubmitting ? "Создание…" : "Создать токен"}
                 </button>
               </form>
@@ -557,7 +568,7 @@ export function CalendarSettingsDialog({
                             <button
                               type="button"
                               className="danger small"
-                              disabled={tokenBusy}
+                              disabled={readOnly || tokenBusy}
                               onClick={() => void handleRevokeToken(token)}
                             >
                               {revokingId === token.id ? "Отзыв…" : "Отозвать"}
@@ -585,7 +596,7 @@ export function CalendarSettingsDialog({
                 <button
                   type="button"
                   className="primary small"
-                  disabled={subscriptionsBusy}
+                  disabled={readOnly || subscriptionsBusy}
                   onClick={openCreateSubscription}
                 >
                   Добавить подписку
@@ -632,7 +643,7 @@ export function CalendarSettingsDialog({
                             <input
                               type="checkbox"
                               checked={subscription.enabled}
-                              disabled={subscriptionsBusy}
+                              disabled={readOnly || subscriptionsBusy}
                               onChange={(event) =>
                                 void handleToggleSubscription(subscription, event.target.checked)
                               }
@@ -644,7 +655,7 @@ export function CalendarSettingsDialog({
                           <button
                             type="button"
                             className="ghost small"
-                            disabled={subscriptionsBusy}
+                            disabled={readOnly || subscriptionsBusy}
                             onClick={() => void handleRefreshSubscription(subscription)}
                           >
                             {rowBusy ? "Обновление…" : "Обновить"}
@@ -652,7 +663,7 @@ export function CalendarSettingsDialog({
                           <button
                             type="button"
                             className="ghost small"
-                            disabled={subscriptionsBusy}
+                            disabled={readOnly || subscriptionsBusy}
                             onClick={() => openEditSubscription(subscription)}
                           >
                             Изменить
@@ -660,7 +671,7 @@ export function CalendarSettingsDialog({
                           <button
                             type="button"
                             className="danger small"
-                            disabled={subscriptionsBusy}
+                            disabled={readOnly || subscriptionsBusy}
                             onClick={() => void handleDeleteSubscription(subscription)}
                           >
                             Удалить
@@ -671,7 +682,7 @@ export function CalendarSettingsDialog({
                   })}
                 </ul>
               )}
-              {editor ? (
+              {editor && !readOnly ? (
                 <form
                   noValidate
                   className="calendar-settings-form calendar-subscription-editor"

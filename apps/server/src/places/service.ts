@@ -176,6 +176,9 @@ export class PlacesService {
     placeId: string,
   ): { row: PlaceRow; workspaceRole: string } {
     const access = this.requirePlaceRead(userId, placeId);
+    if (access.workspaceRole === "guest") {
+      throw new PlaceError("forbidden", 403);
+    }
     if (
       access.row.created_by !== userId &&
       access.workspaceRole !== "owner" &&
@@ -233,6 +236,9 @@ export class PlacesService {
 
   createPlace(userId: string, workspaceId: string, input: CreatePlaceInput): PlaceDto {
     const membership = this.requireWorkspaceMembership(userId, workspaceId);
+    if (membership.role === "guest") {
+      throw new PlaceError("forbidden", 403);
+    }
     const name = unwrap(validatePlaceName(input.name));
     const address = unwrap(validatePlaceAddress(input.address));
     const coordinates = unwrap(validatePlaceCoordinates(input.lat, input.lon));

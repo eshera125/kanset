@@ -808,7 +808,10 @@ export class ProjectService {
   }
 
   createProject(userId: string, workspaceId: string, input: CreateProjectInput): ProjectDto {
-    this.requireWorkspaceMembership(userId, workspaceId);
+    const membership = this.requireWorkspaceMembership(userId, workspaceId);
+    if (membership.role === "guest") {
+      throw new ProjectError("forbidden", 403);
+    }
     const name = unwrap(validateProjectName(input.name));
     const explicitPrefix =
       input.prefix !== undefined && input.prefix !== null

@@ -660,7 +660,9 @@ export function NotesPanel({
   const canEditSelected = selectedNote
     ? canEditNote(selectedNote, currentUserId, workspace.role, effectiveProjectPermissions)
     : false;
-  const canCreate = scopeProjectId ? projectNotesWritable(projectPermissions ?? null) : true;
+  const canCreate = scopeProjectId
+    ? projectNotesWritable(projectPermissions ?? null)
+    : workspace.role !== "guest";
   const dirty = isNoteDraftDirty(selectedNote, draft);
   dirtyRef.current = dirty;
 

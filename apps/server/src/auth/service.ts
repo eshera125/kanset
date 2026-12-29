@@ -748,7 +748,7 @@ export class AuthService {
     }
 
     const manager = this.requireInviteManager(input.userId, input.workspaceId);
-    if (manager.role === "admin" && invitedRole !== "member") {
+    if (manager.role === "admin" && invitedRole !== "member" && invitedRole !== "guest") {
       throw new AuthError("forbidden", 403);
     }
     const workspaceId = manager.workspaceId;
@@ -784,11 +784,12 @@ export class AuthService {
           .prepare(
             "SELECT id, name, preset FROM project_roles " +
               "WHERE project_id = ? AND workspace_id = ? " +
-              "ORDER BY CASE WHEN builtin = 1 AND preset = 'member' THEN 0 " +
+              "ORDER BY CASE WHEN builtin = 1 AND preset = ? THEN 0 " +
               "WHEN preset = 'viewer' THEN 1 WHEN preset = 'manager' THEN 2 ELSE 3 END, " +
               "created_at ASC, id ASC LIMIT 1",
           )
-          .get(project.id, workspaceId) as ProjectRoleRow | undefined;
+          .get(project.id, workspaceId, invitedRole === "guest" ? "viewer" : "member") as
+          ProjectRoleRow | undefined;
         if (!role) {
           throw new AuthError("invalid_input", 400);
         }
@@ -1022,15 +1023,19 @@ export class AuthService {
             const fallback = this.db
               .prepare(
                 "SELECT id FROM project_roles WHERE project_id = ? AND workspace_id = ? " +
-                  "ORDER BY CASE WHEN builtin = 1 AND preset = 'member' THEN 0 " +
+                  "ORDER BY CASE WHEN builtin = 1 AND preset = ? THEN 0 " +
                   "WHEN preset = 'viewer' THEN 1 WHEN preset = 'manager' THEN 2 ELSE 3 END, " +
                   "created_at ASC, id ASC LIMIT 1",
               )
-              .get(project.id, invite.workspace_id) as { id: string } | undefined;
+              .get(
+                project.id,
+                invite.workspace_id,
+                membership.role === "guest" ? "viewer" : "member",
+              ) as { id: string } | undefined;
             roleId = fallback?.id ?? null;
           }
           if (roleId !== null) {
-            if (membership.role === "member") {
+            if (membership.role === "member" || membership.role === "guest") {
               const existing = this.db
                 .prepare("SELECT id FROM project_members WHERE project_id = ? AND user_id = ?")
                 .get(project.id, input.userId);

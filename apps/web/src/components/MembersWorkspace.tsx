@@ -45,7 +45,7 @@ interface MembersWorkspaceProps {
   readonly onMembershipChange: () => void;
 }
 
-const WORKSPACE_ROLE_OPTIONS: readonly WorkspaceRole[] = ["owner", "admin", "member"];
+const WORKSPACE_ROLE_OPTIONS: readonly WorkspaceRole[] = ["owner", "admin", "member", "guest"];
 
 export function MembersWorkspace({
   workspace,
@@ -534,7 +534,11 @@ export function MembersWorkspace({
                       </div>
                     </div>
                     <div className="member-card-actions">
-                      {isTeam && workspace.role === "owner" ? (
+                      {isTeam &&
+                      (workspace.role === "owner" || workspace.role === "admin") &&
+                      (workspace.role === "owner" ||
+                        member.role === "member" ||
+                        member.role === "guest") ? (
                         <label className="field compact-field">
                           <span>Роль в пространстве</span>
                           <select
@@ -665,6 +669,7 @@ export function MembersWorkspace({
                 }}
               >
                 <option value="member">Участник</option>
+                <option value="guest">Гость</option>
                 {workspace.role === "owner" ? <option value="admin">Администратор</option> : null}
               </select>
             </label>

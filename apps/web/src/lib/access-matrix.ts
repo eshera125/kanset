@@ -172,19 +172,25 @@ export const defaultProjectRoleId = (project: AccessMatrixProjectDto): string =>
   return preferred?.id ?? "";
 };
 
+const isGuestManageableRole = (role: WorkspaceRole): boolean =>
+  role === "member" || role === "guest";
+
 export const canChangeWorkspaceRole = (
   currentUserRole: WorkspaceRole,
   targetRole: WorkspaceRole,
   nextRole: WorkspaceRole,
   ownerCount: number,
 ): boolean => {
-  if (currentUserRole !== "owner" || targetRole === nextRole) {
+  if (targetRole === nextRole) {
     return false;
   }
-  if (targetRole === "owner" && nextRole !== "owner" && ownerCount <= 1) {
-    return false;
+  if (currentUserRole === "owner") {
+    return !(targetRole === "owner" && nextRole !== "owner" && ownerCount <= 1);
   }
-  return true;
+  if (currentUserRole === "admin") {
+    return isGuestManageableRole(targetRole) && isGuestManageableRole(nextRole);
+  }
+  return false;
 };
 
 export const canRemoveWorkspaceMember = (
@@ -196,7 +202,7 @@ export const canRemoveWorkspaceMember = (
     return !(targetRole === "owner" && ownerCount <= 1);
   }
   if (currentUserRole === "admin") {
-    return targetRole === "member";
+    return isGuestManageableRole(targetRole);
   }
   return false;
 };
@@ -206,4 +212,6 @@ export const canManageProjectAccessCell = (
   member: AccessMatrixMemberDto,
   entry: AccessMatrixEntryDto | null,
 ): boolean =>
-  canManage && member.role === "member" && (entry === null || entry.source === "direct");
+  canManage &&
+  (member.role === "member" || member.role === "guest") &&
+  (entry === null || entry.source === "direct");

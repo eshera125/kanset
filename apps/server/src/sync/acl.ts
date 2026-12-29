@@ -278,7 +278,8 @@ const resolveNoteAccess = (
   }
   const role = row.workspace_role;
   if (row.project_id === null) {
-    const canWrite = row.created_by === userId || role === "owner" || role === "admin";
+    const canWrite =
+      role !== "guest" && (row.created_by === userId || role === "owner" || role === "admin");
     return {
       allowed: true,
       userId,

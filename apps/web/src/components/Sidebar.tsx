@@ -184,7 +184,9 @@ export const buildSidebarPermanentTools = ({
         {
           key: "notes-create",
           label: "Создать заметку",
-          disabled: !hasWorkspace || !onCreateNote,
+          disabled: !hasWorkspace || !onCreateNote || selectedWorkspace?.role === "guest",
+          title:
+            selectedWorkspace?.role === "guest" ? "Гость не может создавать заметки" : undefined,
           onClick: () => onCreateNote?.(),
         },
       ],
@@ -200,7 +202,8 @@ export const buildSidebarPermanentTools = ({
         {
           key: "places-create",
           label: "Добавить место",
-          disabled: !hasWorkspace || !onCreatePlace,
+          disabled: !hasWorkspace || !onCreatePlace || selectedWorkspace?.role === "guest",
+          title: selectedWorkspace?.role === "guest" ? "Гость не может добавлять места" : undefined,
           onClick: () => onCreatePlace?.(),
         },
         {
@@ -363,6 +366,10 @@ export function Sidebar({
   };
 
   const handleCreateProject = async () => {
+    if (selectedWorkspace?.role === "guest") {
+      setProjectFormError("Гость не может создавать проекты.");
+      return;
+    }
     const name = projectName.trim();
     if (!name) {
       setProjectFormError("Укажите название проекта.");
@@ -605,14 +612,18 @@ export function Sidebar({
             type="button"
             className="icon-button sidebar-create-btn"
             aria-label="Создать проект"
-            title="Новый проект"
-            disabled={!selectedWorkspace}
+            title={
+              selectedWorkspace?.role === "guest"
+                ? "Гость не может создавать проекты"
+                : "Новый проект"
+            }
+            disabled={!selectedWorkspace || selectedWorkspace.role === "guest"}
             onClick={() => setProjectFormOpen((open) => !open)}
           >
             <NavIcon name="plus" size={16} />
           </button>
         </div>
-        {projectFormOpen ? (
+        {projectFormOpen && selectedWorkspace?.role !== "guest" ? (
           <form
             className="compact-form"
             onSubmit={(event) => {
@@ -676,12 +687,14 @@ export function Sidebar({
                   <span className="item-title">{project.name}</span>
                   <span className="item-prefix">{project.prefix}</span>
                 </button>
-                <SidebarProjectMenu
-                  projectId={project.id}
-                  projectName={project.name}
-                  canManageWorkspaceFields={canManageWorkspaceFields(selectedWorkspace?.role)}
-                  onAction={onProjectAction}
-                />
+                {selectedWorkspace?.role !== "guest" ? (
+                  <SidebarProjectMenu
+                    projectId={project.id}
+                    projectName={project.name}
+                    canManageWorkspaceFields={canManageWorkspaceFields(selectedWorkspace?.role)}
+                    onAction={onProjectAction}
+                  />
+                ) : null}
               </div>
             );
           })}
@@ -708,21 +721,25 @@ export function Sidebar({
                       <span className="item-title">{project.name}</span>
                       <span className="badge">архив</span>
                     </button>
-                    <button
-                      type="button"
-                      className="ghost small sidebar-archive-restore"
-                      disabled={restoringProjectId !== null}
-                      aria-label={`Восстановить проект ${project.name}`}
-                      onClick={() => void handleRestoreProject(project.id)}
-                    >
-                      {restoringProjectId === project.id ? "…" : "Восстановить"}
-                    </button>
-                    <SidebarProjectMenu
-                      projectId={project.id}
-                      projectName={project.name}
-                      canManageWorkspaceFields={canManageWorkspaceFields(selectedWorkspace?.role)}
-                      onAction={onProjectAction}
-                    />
+                    {selectedWorkspace?.role !== "guest" ? (
+                      <button
+                        type="button"
+                        className="ghost small sidebar-archive-restore"
+                        disabled={restoringProjectId !== null}
+                        aria-label={`Восстановить проект ${project.name}`}
+                        onClick={() => void handleRestoreProject(project.id)}
+                      >
+                        {restoringProjectId === project.id ? "…" : "Восстановить"}
+                      </button>
+                    ) : null}
+                    {selectedWorkspace?.role !== "guest" ? (
+                      <SidebarProjectMenu
+                        projectId={project.id}
+                        projectName={project.name}
+                        canManageWorkspaceFields={canManageWorkspaceFields(selectedWorkspace?.role)}
+                        onAction={onProjectAction}
+                      />
+                    ) : null}
                   </div>
                 );
               })}

@@ -1038,7 +1038,7 @@ export const formatNoteMeta = (
 };
 
 export const projectNotesWritable = (permissions: ProjectPermissionsDto | null): boolean => {
-  if (!permissions || permissions.ownOnly) {
+  if (!permissions || permissions.ownOnly || permissions.workspaceRole === "guest") {
     return false;
   }
   return permissions.projectFlags.edit_tasks || permissions.projectFlags.manage_board;
@@ -1067,6 +1067,9 @@ export const canEditNote = (
   workspaceRole: WorkspaceRole | null,
   projectPermissions?: ProjectPermissionsDto | null,
 ): boolean => {
+  if (workspaceRole === "guest") {
+    return false;
+  }
   if (note.projectId === null) {
     return note.createdBy === userId || workspaceRole === "owner" || workspaceRole === "admin";
   }

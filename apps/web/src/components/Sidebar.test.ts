@@ -203,6 +203,50 @@ describe("Sidebar navigation", () => {
     expect(actionsByLabel.get("Пригласить участника")?.disabled).toBe(true);
   });
 
+  it("disables guest write actions and hides project management", () => {
+    const guestWorkspace: WorkspaceDto = { ...teamWorkspace, role: "guest" };
+    const html = renderToStaticMarkup(
+      createElement(
+        Sidebar,
+        createProps({
+          workspaces: [guestWorkspace, personalWorkspace],
+          selectedWorkspaceId: "ws",
+          projects: [project],
+          selectedProjectId: project.id,
+        }),
+      ),
+    );
+    expect(html).toContain('aria-label="Создать проект"');
+    expect(html).toMatch(/aria-label="Создать проект"[^>]*disabled/);
+    expect(html).not.toContain('aria-label="Действия проекта Alpha"');
+
+    const tools = buildSidebarPermanentTools({
+      selectedWorkspace: guestWorkspace,
+      myTasksShowArchived: false,
+      onSummarySettings: () => {},
+      onSelectSummary: () => {},
+      onSelectMyTasks: () => {},
+      onSelectNotes: () => {},
+      onSelectPlaces: () => {},
+      onSelectCalendar: () => {},
+      onManageMembers: () => {},
+      onToggleMyTasksArchived: () => {},
+      onResetMyTasksFilters: () => {},
+      onCreateNote: () => {},
+      onCreatePlace: () => {},
+      onSearchPlaces: () => {},
+      onOpenCalendarSettings: () => {},
+      onInviteMember: () => {},
+    });
+    const actionsByLabel = new Map(
+      tools.flatMap((tool) => tool.actions.map((action) => [action.label, action] as const)),
+    );
+    expect(actionsByLabel.get("Создать заметку")?.disabled).toBe(true);
+    expect(actionsByLabel.get("Добавить место")?.disabled).toBe(true);
+    expect(actionsByLabel.get("Пригласить участника")?.disabled).toBe(true);
+    expect(actionsByLabel.get("Настройки календаря")?.disabled).toBe(false);
+  });
+
   it("keeps permanent tools visible when only a personal workspace exists", () => {
     const html = renderToStaticMarkup(
       createElement(

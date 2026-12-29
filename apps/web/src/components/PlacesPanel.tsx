@@ -96,12 +96,14 @@ export function PlacesPanel({
     handledActionNonceRef.current = action.nonce;
     onActionHandledRef.current?.();
     if (action.kind === "create") {
-      setActionError(null);
-      setEditor({ mode: "create" });
+      if (workspace.role !== "guest") {
+        setActionError(null);
+        setEditor({ mode: "create" });
+      }
       return;
     }
     searchInputRef.current?.focus();
-  }, [action, listError]);
+  }, [action, listError, workspace.role]);
 
   const hasSearch = search.trim().length > 0;
   const cacheKey = `${workspace.id}:${reloadVersion}`;
@@ -119,6 +121,7 @@ export function PlacesPanel({
     hasSearch && !searchReady ? null : resolveSelectedPlace(selectedPlace, visiblePlaces);
   const activePlaceId = activePlace?.id ?? null;
   const tasksPlaceId = shouldLoadPlaceTasks(activePlaceId) ? activePlaceId : null;
+  const canCreatePlace = workspace.role !== "guest";
   const canEditSelected =
     activePlace !== null && canEditPlace(activePlace, currentUserId, workspace.role);
   selectedPlaceIdRef.current = activePlace?.id ?? null;
@@ -295,6 +298,9 @@ export function PlacesPanel({
   }, [tasksPlaceId, refreshToken]);
 
   const handleOpenCreate = () => {
+    if (!canCreatePlace) {
+      return;
+    }
     setActionError(null);
     setEditor({ mode: "create" });
   };
@@ -448,10 +454,21 @@ export function PlacesPanel({
               : `Мест: ${total}`}
           </span>
         </div>
-        <button type="button" className="primary small" onClick={handleOpenCreate}>
+        <button
+          type="button"
+          className="primary small"
+          disabled={!canCreatePlace}
+          title={!canCreatePlace ? "Гость не может добавлять места." : undefined}
+          onClick={handleOpenCreate}
+        >
           Новое место
         </button>
       </header>
+      {!canCreatePlace ? (
+        <p className="banner muted-banner" role="status">
+          Только просмотр: гостевой роли недоступно добавление и изменение мест.
+        </p>
+      ) : null}
       {actionError ? (
         <div className="banner error" role="alert">
           <span>{actionError}</span>

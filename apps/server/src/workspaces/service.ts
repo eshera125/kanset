@@ -513,6 +513,22 @@ export class WorkspaceService {
 
     const members: AccessMatrixMemberDto[] = memberRows.map((row) => {
       const isWorkspaceAdmin = row.role === "owner" || row.role === "admin";
+      const isGuest = row.role === "guest";
+      const grantedAccess = sortEntries([...(grantsByUser.get(row.user_id) ?? [])]);
+      const effectiveAccess = isGuest
+        ? grantedAccess.map((entry) => ({
+            ...entry,
+            flags: {
+              view_project: entry.flags.view_project,
+              edit_tasks: false,
+              manage_board: false,
+              manage_fields: false,
+              manage_automations: false,
+              manage_members: false,
+              comment: false,
+            },
+          }))
+        : grantedAccess;
       const access: AccessMatrixEntryDto[] = isWorkspaceAdmin
         ? visibleProjects.map((project) => ({
             projectId: project.id,
@@ -534,7 +550,7 @@ export class WorkspaceService {
             groupId: null,
             groupName: null,
           }))
-        : sortEntries([...(grantsByUser.get(row.user_id) ?? [])]);
+        : effectiveAccess;
       const status = isWorkspaceMemberStatus(row.state) ? row.state : "active";
       return {
         userId: row.user_id,
@@ -987,7 +1003,7 @@ export class WorkspaceService {
       const workspace = this.requireWorkspaceAccess(userId, workspaceId);
       this.requireManagerRole(workspace);
       this.requireTeamKind(workspace);
-      if (workspace.role === "admin" && role !== "member") {
+      if (workspace.role === "admin" && role !== "member" && role !== "guest") {
         throw new WorkspaceError("forbidden", 403);
       }
       const target = this.db
@@ -1042,7 +1058,12 @@ export class WorkspaceService {
       if (!target) {
         throw new WorkspaceError("member_not_found", 404);
       }
-      if (workspace.role === "admin" && (target.role !== "member" || nextRole !== "member")) {
+      const adminManageableRole = (role: WorkspaceRole): boolean =>
+        role === "member" || role === "guest";
+      if (
+        workspace.role === "admin" &&
+        (!adminManageableRole(target.role) || !adminManageableRole(nextRole))
+      ) {
         throw new WorkspaceError("forbidden", 403);
       }
       if (target.role === nextRole) {
@@ -1081,7 +1102,7 @@ export class WorkspaceService {
       if (!target) {
         throw new WorkspaceError("member_not_found", 404);
       }
-      if (workspace.role === "admin" && target.role !== "member") {
+      if (workspace.role === "admin" && target.role !== "member" && target.role !== "guest") {
         throw new WorkspaceError("forbidden", 403);
       }
       if (target.role === "owner" && this.countOwners(workspaceId) <= 1) {

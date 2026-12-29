@@ -6,6 +6,7 @@ export const workspaceRoleLabels: Record<WorkspaceRole, string> = {
   owner: "Владелец",
   admin: "Администратор",
   member: "Участник",
+  guest: "Гость",
 };
 
 export const locationWithoutInvite = (href: string): string => {
@@ -33,9 +34,10 @@ export const inviteTokenFromLocation = (pathname: string, search: string): strin
   }
 };
 
-export const canManageInvites = (role: WorkspaceRole): boolean => role !== "member";
+export const canManageInvites = (role: WorkspaceRole): boolean =>
+  role === "owner" || role === "admin";
 export const canRemoveMember = (role: WorkspaceRole, target: WorkspaceRole): boolean =>
-  role === "owner" || (role === "admin" && target === "member");
+  role === "owner" || (role === "admin" && (target === "member" || target === "guest"));
 export const isActiveInvite = (invite: WorkspaceInviteDto, now: number): boolean =>
   !invite.usedAt && !invite.revokedAt && Date.parse(invite.expiresAt) > now;
 

@@ -1918,7 +1918,10 @@ export class TaskService {
   }
 
   createTag(userId: string, workspaceId: string, input: CreateTagInput): TagDto {
-    this.requireWorkspaceMember(userId, workspaceId);
+    const member = this.requireWorkspaceMember(userId, workspaceId);
+    if (member.role === "guest") {
+      throw new TaskError("forbidden", 403);
+    }
     const name = unwrap(validateTagName(input.name));
     const color = unwrap(validateTagColor(input.color));
     return this.transaction(() => {
@@ -1945,7 +1948,10 @@ export class TaskService {
   }
 
   updateTag(userId: string, workspaceId: string, tagId: string, input: UpdateTagInput): TagDto {
-    this.requireWorkspaceMember(userId, workspaceId);
+    const member = this.requireWorkspaceMember(userId, workspaceId);
+    if (member.role === "guest") {
+      throw new TaskError("forbidden", 403);
+    }
     const nextName = input.name === undefined ? undefined : unwrap(validateTagName(input.name));
     const nextColor = input.color === undefined ? undefined : unwrap(validateTagColor(input.color));
     return this.transaction(() => {

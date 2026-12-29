@@ -231,6 +231,9 @@ const uploadBinary = async <T>(
 
 const segment = (value: string): string => encodeURIComponent(value);
 
+const calendarWorkspaceQuery = (workspaceId?: string): URLSearchParams | undefined =>
+  workspaceId ? new URLSearchParams({ workspaceId }) : undefined;
+
 const ok = <T>(path: string, body: unknown): Promise<T> =>
   request<T>(path, { method: "POST", body });
 
@@ -853,38 +856,52 @@ export const api = {
     request<CalendarFeedTokenListResponse>("/api/calendar/feed-tokens").then((res) => res.tokens),
   createFeedToken: (
     input: CreateCalendarFeedTokenRequest = {},
+    workspaceId?: string,
   ): Promise<CreateCalendarFeedTokenResponse> =>
-    ok<CreateCalendarFeedTokenResponse>("/api/calendar/feed-tokens", input),
-  revokeFeedToken: (tokenId: string): Promise<CalendarFeedTokenDto> =>
-    remove<RevokeCalendarFeedTokenResponse>(`/api/calendar/feed-tokens/${segment(tokenId)}`).then(
-      (res) => res.token,
-    ),
+    request<CreateCalendarFeedTokenResponse>("/api/calendar/feed-tokens", {
+      method: "POST",
+      body: input,
+      query: calendarWorkspaceQuery(workspaceId),
+    }),
+  revokeFeedToken: (tokenId: string, workspaceId?: string): Promise<CalendarFeedTokenDto> =>
+    request<RevokeCalendarFeedTokenResponse>(`/api/calendar/feed-tokens/${segment(tokenId)}`, {
+      method: "DELETE",
+      query: calendarWorkspaceQuery(workspaceId),
+    }).then((res) => res.token),
   listSubscriptions: (): Promise<CalendarSubscriptionDto[]> =>
     request<CalendarSubscriptionListResponse>("/api/calendar/subscriptions").then(
       (res) => res.subscriptions,
     ),
   createSubscription: (
     input: CreateCalendarSubscriptionRequest,
+    workspaceId?: string,
   ): Promise<CalendarSubscriptionDto> =>
-    ok<CalendarSubscriptionResponse>("/api/calendar/subscriptions", input).then(
-      (res) => res.subscription,
-    ),
+    request<CalendarSubscriptionResponse>("/api/calendar/subscriptions", {
+      method: "POST",
+      body: input,
+      query: calendarWorkspaceQuery(workspaceId),
+    }).then((res) => res.subscription),
   updateSubscription: (
     subscriptionId: string,
     input: UpdateCalendarSubscriptionRequest,
+    workspaceId?: string,
   ): Promise<CalendarSubscriptionDto> =>
-    patch<CalendarSubscriptionResponse>(
+    request<CalendarSubscriptionResponse>(
       `/api/calendar/subscriptions/${segment(subscriptionId)}`,
-      input,
+      { method: "PATCH", body: input, query: calendarWorkspaceQuery(workspaceId) },
     ).then((res) => res.subscription),
-  deleteSubscription: (subscriptionId: string): Promise<void> =>
-    remove<{ ok: boolean }>(`/api/calendar/subscriptions/${segment(subscriptionId)}`).then(
-      () => undefined,
-    ),
-  refreshSubscription: (subscriptionId: string): Promise<CalendarSubscriptionRefreshResponse> =>
-    ok<CalendarSubscriptionRefreshResponse>(
+  deleteSubscription: (subscriptionId: string, workspaceId?: string): Promise<void> =>
+    request<{ ok: boolean }>(`/api/calendar/subscriptions/${segment(subscriptionId)}`, {
+      method: "DELETE",
+      query: calendarWorkspaceQuery(workspaceId),
+    }).then(() => undefined),
+  refreshSubscription: (
+    subscriptionId: string,
+    workspaceId?: string,
+  ): Promise<CalendarSubscriptionRefreshResponse> =>
+    request<CalendarSubscriptionRefreshResponse>(
       `/api/calendar/subscriptions/${segment(subscriptionId)}/refresh`,
-      {},
+      { method: "POST", body: {}, query: calendarWorkspaceQuery(workspaceId) },
     ),
   getCalendarEvents: (query: URLSearchParams): Promise<CalendarEventsResponse> =>
     request<CalendarEventsResponse>("/api/calendar/events", { query }),

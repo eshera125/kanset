@@ -669,6 +669,9 @@ export class ViewsService {
     role: WorkspaceRole,
     accessible: Set<string>,
   ): boolean {
+    if (role === "guest") {
+      return false;
+    }
     if (role === "owner" || role === "admin") {
       return true;
     }
@@ -790,7 +793,10 @@ export class ViewsService {
   }
 
   createProjectView(userId: string, projectId: string, input: CreateSavedViewInput): SavedViewDto {
-    const { project } = this.requireProjectAccess(userId, projectId);
+    const { project, permissions } = this.requireProjectAccess(userId, projectId);
+    if (permissions.workspaceRole === "guest") {
+      throw new ViewError("forbidden", 403);
+    }
     return this.createViewInWorkspace(userId, project.workspace_id, input, projectId);
   }
 
@@ -799,7 +805,10 @@ export class ViewsService {
     workspaceId: string,
     input: CreateSavedViewInput,
   ): SavedViewDto {
-    this.requireWorkspaceMembership(userId, workspaceId);
+    const membership = this.requireWorkspaceMembership(userId, workspaceId);
+    if (membership.role === "guest") {
+      throw new ViewError("forbidden", 403);
+    }
     return this.createViewInWorkspace(userId, workspaceId, input);
   }
 

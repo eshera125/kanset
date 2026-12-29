@@ -68,7 +68,7 @@ const jsonRequest = (body: unknown, token?: string): RequestInit => ({
 });
 
 const methodRequest = (
-  method: "PATCH" | "DELETE",
+  method: "POST" | "PATCH" | "PUT" | "DELETE",
   token?: string,
   body?: unknown,
 ): RequestInit => ({
@@ -564,7 +564,7 @@ describe("workspace members and role matrix", () => {
 
     const invalidRole = await app.request(
       `/api/workspaces/${team.id}/members/${admin.id}`,
-      methodRequest("PATCH", owner.token, { role: "guest" }),
+      methodRequest("PATCH", owner.token, { role: "viewer" }),
     );
     expect(invalidRole.status).toBe(400);
 
@@ -1624,6 +1624,391 @@ describe("workspace invite flow", () => {
     expect(await fetched.json()).toMatchObject({
       workspace: { id: team.id, role: "member" },
     });
+  });
+
+  it("enforces guest read-only role, member management and private project isolation", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const admin = await register(app, "admin@example.com", "Admin");
+    const member = await register(app, "member@example.com", "Member");
+    const guest = await register(app, "guest@example.com", "Guest");
+    const outsiderGuest = await register(app, "outside-guest@example.com", "Outside Guest");
+    const team = await createTeam(app, owner.token);
+
+    expect((await addWorkspaceMember(app, owner.token, team.id, admin.id, "admin")).status).toBe(
+      201,
+    );
+    expect((await addWorkspaceMember(app, owner.token, team.id, member.id, "member")).status).toBe(
+      201,
+    );
+    const adminAddsGuest = await addWorkspaceMember(app, admin.token, team.id, guest.id, "guest");
+    expect(adminAddsGuest.status).toBe(201);
+    expect(await adminAddsGuest.json()).toMatchObject({
+      member: { userId: guest.id, role: "guest" },
+    });
+    expect(
+      (await addWorkspaceMember(app, admin.token, team.id, outsiderGuest.id, "guest")).status,
+    ).toBe(201);
+    expect(
+      (
+        await app.request(
+          `/api/workspaces/${team.id}/members/${guest.id}`,
+          methodRequest("PATCH", admin.token, { role: "member" }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await app.request(
+          `/api/workspaces/${team.id}/members/${guest.id}`,
+          methodRequest("PATCH", admin.token, { role: "guest" }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await app.request(
+          `/api/workspaces/${team.id}/members/${guest.id}`,
+          methodRequest("PATCH", admin.token, { role: "admin" }),
+        )
+      ).status,
+    ).toBe(403);
+
+    const adminGuestInvite = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest({ role: "guest" }, admin.token),
+    );
+    expect(adminGuestInvite.status).toBe(201);
+    expect(((await adminGuestInvite.json()) as CreateInviteResponse).role).toBe("guest");
+    expect(
+      (
+        await app.request(
+          `/api/workspaces/${team.id}/invites`,
+          jsonRequest({ role: "admin" }, admin.token),
+        )
+      ).status,
+    ).toBe(403);
+
+    const mainProject = await createProject(app, owner.token, team.id, "Main");
+    const privateProject = await createProject(app, owner.token, team.id, "Secret");
+    const roles = await listProjectRoles(app, owner.token, mainProject.id);
+    const managerRole = roles.find((role) => role.preset === "manager")!;
+    const viewerRole = roles.find((role) => role.preset === "viewer")!;
+
+    const guestGrant = await app.request(
+      `/api/projects/${mainProject.id}/members`,
+      jsonRequest({ userId: guest.id, roleId: managerRole.id }, owner.token),
+    );
+    expect(guestGrant.status).toBe(201);
+
+    const visibleProjects = await app.request(`/api/workspaces/${team.id}/projects`, {
+      headers: authHeaders(guest.token),
+    });
+    expect(visibleProjects.status).toBe(200);
+    const visibleBody = (await visibleProjects.json()) as { projects: ProjectDto[] };
+    expect(visibleBody.projects.map((project) => project.id)).toEqual([mainProject.id]);
+    expect(JSON.stringify(visibleBody)).not.toContain("Secret");
+
+    expect(
+      (await app.request(`/api/projects/${mainProject.id}`, { headers: authHeaders(guest.token) }))
+        .status,
+    ).toBe(200);
+    expect(
+      (
+        await app.request(`/api/projects/${privateProject.id}`, {
+          headers: authHeaders(guest.token),
+        })
+      ).status,
+    ).toBe(404);
+    const permissionsResponse = await app.request(`/api/projects/${mainProject.id}/permissions`, {
+      headers: authHeaders(guest.token),
+    });
+    expect(permissionsResponse.status).toBe(200);
+    const permissionsBody = (await permissionsResponse.json()) as {
+      permissions: {
+        workspaceRole: string;
+        projectFlags: Record<string, boolean>;
+        taskFlags: { assigned: Record<string, boolean>; unassigned: Record<string, boolean> };
+      };
+    };
+    expect(permissionsBody.permissions.workspaceRole).toBe("guest");
+    expect(permissionsBody.permissions.projectFlags).toMatchObject({
+      view_project: true,
+      edit_tasks: false,
+      manage_board: false,
+      manage_fields: false,
+      manage_automations: false,
+      manage_members: false,
+      comment: false,
+    });
+    expect(permissionsBody.permissions.taskFlags.assigned.edit_tasks).toBe(false);
+    expect(permissionsBody.permissions.taskFlags.assigned.comment).toBe(false);
+    expect(
+      (
+        await app.request(`/api/projects/${privateProject.id}/permissions`, {
+          headers: authHeaders(guest.token),
+        })
+      ).status,
+    ).toBe(404);
+
+    const matrixResponse = await app.request(`/api/workspaces/${team.id}/access-matrix`, {
+      headers: authHeaders(guest.token),
+    });
+    expect(matrixResponse.status).toBe(200);
+    const matrix = (await matrixResponse.json()) as WorkspaceAccessMatrixResponse;
+    expect(matrix.canManage).toBe(false);
+    expect(matrix.projects.map((project) => project.id)).toEqual([mainProject.id]);
+    expect(
+      matrix.members.find((entry) => entry.userId === guest.id)?.access[0]?.flags,
+    ).toMatchObject({
+      view_project: true,
+      edit_tasks: false,
+      manage_board: false,
+      comment: false,
+    });
+    expect(
+      (
+        await app.request(`/api/workspaces/${team.id}/access-matrix`, {
+          headers: authHeaders(outsiderGuest.token),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await app.request(`/api/projects/${privateProject.id}`, {
+          headers: authHeaders(outsiderGuest.token),
+        })
+      ).status,
+    ).toBe(404);
+
+    const createTaskAsOwner = await app.request(
+      `/api/projects/${mainProject.id}/tasks`,
+      jsonRequest({ title: "Owner task" }, owner.token),
+    );
+    expect(createTaskAsOwner.status).toBe(201);
+    const taskBody = (await createTaskAsOwner.json()) as { task: { id: string } };
+    const createNoteAsOwner = await app.request(
+      `/api/workspaces/${team.id}/notes`,
+      jsonRequest({ title: "Owner note" }, owner.token),
+    );
+    expect(createNoteAsOwner.status).toBe(201);
+    const noteBody = (await createNoteAsOwner.json()) as { note: { id: string } };
+    const createPlaceAsOwner = await app.request(
+      `/api/workspaces/${team.id}/places`,
+      jsonRequest({ name: "Owner place" }, owner.token),
+    );
+    expect(createPlaceAsOwner.status).toBe(201);
+    const placeBody = (await createPlaceAsOwner.json()) as { place: { id: string } };
+    const createTagAsOwner = await app.request(
+      `/api/workspaces/${team.id}/tags`,
+      jsonRequest({ name: "Owner tag" }, owner.token),
+    );
+    expect(createTagAsOwner.status).toBe(201);
+    const tagBody = (await createTagAsOwner.json()) as { tag: { id: string } };
+    const createColumnAsOwner = await app.request(
+      `/api/projects/${mainProject.id}/columns`,
+      jsonRequest({ name: "Owner column" }, owner.token),
+    );
+    expect(createColumnAsOwner.status).toBe(201);
+    const createViewAsOwner = await app.request(
+      `/api/projects/${mainProject.id}/views`,
+      jsonRequest({ name: "Owner view", kind: "board" }, owner.token),
+    );
+    expect(createViewAsOwner.status).toBe(201);
+    const ownerViewBody = (await createViewAsOwner.json()) as { view: { id: string } };
+
+    for (const path of [
+      `/api/workspaces/${team.id}/members`,
+      `/api/workspaces/${team.id}/access-matrix`,
+      `/api/projects/${mainProject.id}/columns`,
+      `/api/projects/${mainProject.id}/tasks`,
+      `/api/tasks/${taskBody.task.id}`,
+      `/api/tasks/${taskBody.task.id}/comments`,
+      `/api/workspaces/${team.id}/notes`,
+      `/api/notes/${noteBody.note.id}`,
+      `/api/workspaces/${team.id}/places`,
+      `/api/places/${placeBody.place.id}`,
+      `/api/workspaces/${team.id}/tags`,
+      `/api/workspaces/${team.id}/fields`,
+      `/api/workspaces/${team.id}/views`,
+      `/api/projects/${mainProject.id}/views`,
+      `/api/views/${ownerViewBody.view.id}`,
+      `/api/projects/${mainProject.id}/automations/settings`,
+      `/api/calendar/events?workspaceId=${team.id}`,
+    ]) {
+      const response = await app.request(path, { headers: authHeaders(guest.token) });
+      expect(response.status, path).toBe(200);
+    }
+
+    const forbiddenWrites: [string, RequestInit][] = [
+      [`/api/workspaces/${team.id}/projects`, jsonRequest({ name: "Guest project" }, guest.token)],
+      [`/api/projects/${mainProject.id}`, methodRequest("PATCH", guest.token, { name: "Changed" })],
+      [`/api/projects/${mainProject.id}`, methodRequest("DELETE", guest.token)],
+      [`/api/workspaces/${team.id}`, methodRequest("PATCH", guest.token, { background: "aurora" })],
+      [
+        `/api/projects/${mainProject.id}/columns`,
+        jsonRequest({ name: "Guest column" }, guest.token),
+      ],
+      [
+        `/api/projects/${mainProject.id}/columns/col-x`,
+        methodRequest("PATCH", guest.token, { name: "Guest column" }),
+      ],
+      [`/api/projects/${mainProject.id}/tasks`, jsonRequest({ title: "Guest task" }, guest.token)],
+      [`/api/tasks/${taskBody.task.id}`, methodRequest("PATCH", guest.token, { title: "Guest" })],
+      [`/api/tasks/${taskBody.task.id}/complete`, methodRequest("POST", guest.token)],
+      [`/api/tasks/${taskBody.task.id}/uncomplete`, methodRequest("POST", guest.token)],
+      [`/api/tasks/${taskBody.task.id}`, methodRequest("DELETE", guest.token)],
+      [
+        `/api/tasks/${taskBody.task.id}/comments`,
+        jsonRequest({ body: "Guest comment" }, guest.token),
+      ],
+      [
+        `/api/tasks/${taskBody.task.id}/checklists`,
+        jsonRequest({ title: "Guest checklist" }, guest.token),
+      ],
+      [`/api/workspaces/${team.id}/notes`, jsonRequest({ title: "Guest note" }, guest.token)],
+      [`/api/notes/${noteBody.note.id}`, methodRequest("PATCH", guest.token, { title: "Guest" })],
+      [`/api/notes/${noteBody.note.id}`, methodRequest("DELETE", guest.token)],
+      [`/api/workspaces/${team.id}/places`, jsonRequest({ name: "Guest place" }, guest.token)],
+      [`/api/places/${placeBody.place.id}`, methodRequest("PATCH", guest.token, { name: "Guest" })],
+      [`/api/places/${placeBody.place.id}`, methodRequest("DELETE", guest.token)],
+      [`/api/workspaces/${team.id}/tags`, jsonRequest({ name: "Guest tag" }, guest.token)],
+      [
+        `/api/workspaces/${team.id}/tags/${tagBody.tag.id}`,
+        methodRequest("PATCH", guest.token, { name: "Guest tag" }),
+      ],
+      [`/api/workspaces/${team.id}/tags/${tagBody.tag.id}`, methodRequest("DELETE", guest.token)],
+      [
+        `/api/workspaces/${team.id}/fields`,
+        jsonRequest({ name: "Guest field", type: "text" }, guest.token),
+      ],
+      [
+        `/api/projects/${mainProject.id}/views`,
+        jsonRequest({ name: "Guest view", kind: "board" }, guest.token),
+      ],
+      [
+        `/api/workspaces/${team.id}/views`,
+        jsonRequest({ name: "Guest workspace view", kind: "table" }, guest.token),
+      ],
+      [
+        `/api/views/${ownerViewBody.view.id}`,
+        methodRequest("PATCH", guest.token, { name: "Guest view edit" }),
+      ],
+      [`/api/views/${ownerViewBody.view.id}`, methodRequest("DELETE", guest.token)],
+      [
+        `/api/projects/${mainProject.id}/automations/settings`,
+        methodRequest("PUT", guest.token, {}),
+      ],
+      [
+        `/api/projects/${mainProject.id}/automations/settings`,
+        methodRequest("PATCH", guest.token, {}),
+      ],
+      [
+        `/api/projects/${mainProject.id}/members`,
+        jsonRequest({ userId: outsiderGuest.id, roleId: viewerRole.id }, guest.token),
+      ],
+      [
+        `/api/projects/${mainProject.id}/roles`,
+        jsonRequest({ name: "Guest role", flags: {} }, guest.token),
+      ],
+      [
+        `/api/workspaces/${team.id}/members`,
+        jsonRequest({ userId: outsiderGuest.id, role: "member" }, guest.token),
+      ],
+      [
+        `/api/workspaces/${team.id}/members/${guest.id}`,
+        methodRequest("PATCH", guest.token, { role: "admin" }),
+      ],
+      [`/api/workspaces/${team.id}/members/${member.id}`, methodRequest("DELETE", guest.token)],
+      [`/api/workspaces/${team.id}/invites`, jsonRequest({ role: "member" }, guest.token)],
+      [`/api/workspaces/${team.id}/invites/i-x`, methodRequest("DELETE", guest.token)],
+      [`/api/workspaces/${team.id}/groups`, jsonRequest({ name: "Guest group" }, guest.token)],
+      [`/api/workspaces/${team.id}/groups/g-x`, methodRequest("DELETE", guest.token)],
+      [
+        `/api/calendar/subscriptions?workspaceId=${team.id}`,
+        jsonRequest({ name: "Guest calendar", url: "https://example.com/guest.ics" }, guest.token),
+      ],
+      [
+        `/api/calendar/feed-tokens?workspaceId=${team.id}`,
+        jsonRequest({ label: "Guest" }, guest.token),
+      ],
+      [`/api/projects/${mainProject.id}/wallpaper`, methodRequest("POST", guest.token)],
+    ];
+    for (const [path, init] of forbiddenWrites) {
+      const response = await app.request(path, init);
+      expect(response.status, `${init.method ?? "GET"} ${path}`).toBe(403);
+    }
+
+    // Member and owner/admin keep their previous behavior.
+    const memberProject = await createProject(app, owner.token, team.id, "Member project");
+    expect(memberProject.id).toBeTruthy();
+    const memberTask = await app.request(
+      `/api/projects/${memberProject.id}/tasks`,
+      jsonRequest({ title: "Member task" }, owner.token),
+    );
+    expect(memberTask.status).toBe(201);
+  });
+
+  it("accepts a guest invite with project binding without granting write access", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const invitee = await register(app, "invitee@example.com", "Invitee");
+    const team = await createTeam(app, owner.token);
+    const project = await createProject(app, owner.token, team.id, "Guest invite project");
+    const privateProject = await createProject(app, owner.token, team.id, "Private invite target");
+    const roles = await listProjectRoles(app, owner.token, project.id);
+    const managerRole = roles.find((role) => role.preset === "manager")!;
+    const created = await app.request(
+      `/api/workspaces/${team.id}/invites`,
+      jsonRequest(
+        {
+          role: "guest",
+          projectId: project.id,
+          projectRoleId: managerRole.id,
+          expiresInHours: 24,
+        },
+        owner.token,
+      ),
+    );
+    expect(created.status).toBe(201);
+    const invite = (await created.json()) as CreateInviteResponse;
+    expect(invite.role).toBe("guest");
+    expect(invite.projectRolePreset).toBe("manager");
+
+    const accepted = await app.request(
+      "/api/invites/accept",
+      jsonRequest({ token: invite.token }, invitee.token),
+    );
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({
+      workspaceId: team.id,
+      role: "guest",
+      projectId: project.id,
+    });
+
+    const readProject = await app.request(`/api/projects/${project.id}`, {
+      headers: authHeaders(invitee.token),
+    });
+    expect(readProject.status).toBe(200);
+    const hiddenPrivate = await app.request(`/api/projects/${privateProject.id}`, {
+      headers: authHeaders(invitee.token),
+    });
+    expect(hiddenPrivate.status).toBe(404);
+    const permissions = await app.request(`/api/projects/${project.id}/permissions`, {
+      headers: authHeaders(invitee.token),
+    });
+    expect(permissions.status).toBe(200);
+    expect(await permissions.json()).toMatchObject({
+      permissions: {
+        workspaceRole: "guest",
+        projectFlags: { view_project: true, edit_tasks: false, manage_board: false },
+      },
+    });
+    const writeAttempt = await app.request(
+      `/api/projects/${project.id}`,
+      methodRequest("PATCH", invitee.token, { name: "Changed by guest" }),
+    );
+    expect(writeAttempt.status).toBe(403);
   });
 
   describe("workspace wallpapers", () => {

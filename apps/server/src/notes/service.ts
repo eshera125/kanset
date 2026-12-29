@@ -350,6 +350,9 @@ export class NotesService {
     noteId: string,
   ): { row: NoteRow; workspaceRole: string; projectPermissions: ProjectPermissions | null } {
     const access = this.requireNoteRead(userId, noteId);
+    if (access.workspaceRole === "guest") {
+      throw new NoteError("forbidden", 403);
+    }
     if (access.row.project_id !== null) {
       if (!access.projectPermissions || !this.canWriteProjectNotes(access.projectPermissions)) {
         throw new NoteError("forbidden", 403);
@@ -493,6 +496,9 @@ export class NotesService {
 
   createWorkspaceNote(userId: string, workspaceId: string, input: CreateNoteInput): NoteDto {
     const membership = this.requireWorkspaceMembership(userId, workspaceId);
+    if (membership.role === "guest") {
+      throw new NoteError("forbidden", 403);
+    }
     if (input.projectId !== undefined && input.projectId !== null) {
       invalidInput();
     }

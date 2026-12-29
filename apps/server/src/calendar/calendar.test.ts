@@ -1359,6 +1359,89 @@ describe("calendar subscriptions API", () => {
     expect(overLimit.status).toBe(409);
     expect(await overLimit.json()).toEqual({ error: "subscription_limit_reached" });
   });
+
+  it("scopes guest write restrictions to the selected workspace", async () => {
+    const { app } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const multi = await register(app, "multi@example.com", "Multi");
+    const personal = await getPersonalWorkspace(app, multi.token);
+    const teamMember = await createTeam(app, owner.token, "Member team");
+    const teamGuest = await createTeam(app, owner.token, "Guest team");
+    const privateTeam = await createTeam(app, owner.token, "Private team");
+    await addWorkspaceMember(app, owner.token, teamMember.id, multi.id, "member");
+    await addWorkspaceMember(app, owner.token, teamGuest.id, multi.id, "guest");
+
+    const personalQuery = `?workspaceId=${personal.id}`;
+    const memberQuery = `?workspaceId=${teamMember.id}`;
+    const guestQuery = `?workspaceId=${teamGuest.id}`;
+
+    const createdByMember = await app.request(
+      `/api/calendar/feed-tokens${memberQuery}`,
+      jsonRequest({ label: "Member" }, multi.token),
+    );
+    expect(createdByMember.status).toBe(201);
+    const feedToken = ((await createdByMember.json()) as CreateCalendarFeedTokenResponse).token;
+
+    const createdSubscription = await app.request(
+      `/api/calendar/subscriptions${personalQuery}`,
+      jsonRequest({ name: "Personal", url: "https://example.com/personal.ics" }, multi.token),
+    );
+    expect(createdSubscription.status).toBe(201);
+    const subscription = (
+      (await createdSubscription.json()) as { subscription: CalendarSubscriptionDto }
+    ).subscription;
+
+    const updated = await app.request(
+      `/api/calendar/subscriptions/${subscription.id}${memberQuery}`,
+      methodRequest("PATCH", multi.token, { enabled: false }),
+    );
+    expect(updated.status).toBe(200);
+
+    const forbiddenWrites: [string, RequestInit][] = [
+      [`/api/calendar/feed-tokens${guestQuery}`, jsonRequest({ label: "Guest" }, multi.token)],
+      [
+        `/api/calendar/feed-tokens/${feedToken.id}${guestQuery}`,
+        methodRequest("DELETE", multi.token),
+      ],
+      [
+        `/api/calendar/subscriptions${guestQuery}`,
+        jsonRequest({ name: "Guest", url: "https://example.com/guest.ics" }, multi.token),
+      ],
+      [
+        `/api/calendar/subscriptions/${subscription.id}${guestQuery}`,
+        methodRequest("PATCH", multi.token, { enabled: true }),
+      ],
+      [
+        `/api/calendar/subscriptions/${subscription.id}${guestQuery}`,
+        methodRequest("DELETE", multi.token),
+      ],
+      [
+        `/api/calendar/subscriptions/${subscription.id}/refresh${guestQuery}`,
+        methodRequest("POST", multi.token),
+      ],
+    ];
+    for (const [path, init] of forbiddenWrites) {
+      const response = await app.request(path, init);
+      expect(response.status, `${init.method ?? "GET"} ${path}`).toBe(403);
+    }
+
+    const outsider = await app.request(
+      `/api/calendar/feed-tokens?workspaceId=${privateTeam.id}`,
+      jsonRequest({ label: "Outsider" }, multi.token),
+    );
+    expect(outsider.status).toBe(404);
+
+    const deleted = await app.request(
+      `/api/calendar/subscriptions/${subscription.id}${personalQuery}`,
+      methodRequest("DELETE", multi.token),
+    );
+    expect(deleted.status).toBe(200);
+    const revoked = await app.request(
+      `/api/calendar/feed-tokens/${feedToken.id}${memberQuery}`,
+      methodRequest("DELETE", multi.token),
+    );
+    expect(revoked.status).toBe(200);
+  });
 });
 
 describe("calendar events API", () => {

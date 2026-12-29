@@ -10,6 +10,7 @@ import { api } from "../api";
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { attachFocusTrap } from "../lib/focus-trap";
+import { canChangeWorkspaceRole } from "../lib/access-matrix";
 import {
   canManageInvites,
   canRemoveMember,
@@ -99,6 +100,9 @@ export function WorkspaceMembersDialog({ workspace, userId, onClose, onMembershi
     }
   };
   const activeInvites = invites.filter((invite) => isActiveInvite(invite, Date.now()));
+  const ownerCount = members.filter((member) => member.role === "owner").length;
+  const canManageRoles =
+    workspace.kind === "team" && (workspace.role === "owner" || workspace.role === "admin");
 
   return (
     <div className="modal-backdrop" role="presentation">
@@ -136,7 +140,8 @@ export function WorkspaceMembersDialog({ workspace, userId, onClose, onMembershi
               <br />
               <span>{member.email}</span>
             </div>
-            {workspace.role === "owner" && workspace.kind === "team" ? (
+            {canManageRoles &&
+            (workspace.role === "owner" || member.role === "member" || member.role === "guest") ? (
               <label>
                 Роль
                 <select
@@ -144,6 +149,11 @@ export function WorkspaceMembersDialog({ workspace, userId, onClose, onMembershi
                   disabled={busy}
                   onChange={(event) => {
                     const nextRole = event.target.value as WorkspaceRole;
+                    if (
+                      !canChangeWorkspaceRole(workspace.role, member.role, nextRole, ownerCount)
+                    ) {
+                      return;
+                    }
                     void run(async () => {
                       const updated = await api.updateWorkspaceMember(workspace.id, member.userId, {
                         role: nextRole,
@@ -155,9 +165,14 @@ export function WorkspaceMembersDialog({ workspace, userId, onClose, onMembershi
                     });
                   }}
                 >
-                  <option value="owner">Владелец</option>
-                  <option value="admin">Администратор</option>
+                  <option value="owner" disabled={workspace.role !== "owner"}>
+                    Владелец
+                  </option>
+                  <option value="admin" disabled={workspace.role !== "owner"}>
+                    Администратор
+                  </option>
                   <option value="member">Участник</option>
+                  <option value="guest">Гость</option>
                 </select>
               </label>
             ) : (
@@ -234,6 +249,7 @@ export function WorkspaceMembersDialog({ workspace, userId, onClose, onMembershi
                   onChange={(event) => setRole(event.target.value as InviteRole)}
                 >
                   <option value="member">Участник</option>
+                  <option value="guest">Гость</option>
                   {workspace.role === "owner" ? <option value="admin">Администратор</option> : null}
                 </select>
               </label>

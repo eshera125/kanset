@@ -976,8 +976,14 @@ export function SummaryBoardWorkspace({
     return resolveSummaryMoveRequest(board?.projects ?? [], task, target.key);
   };
 
+  const canCreateProject = workspace.role !== "guest";
+
   const handleCreateProjectSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (!canCreateProject) {
+      setProjectFormError("Гость не может создавать проекты.");
+      return;
+    }
     const name = projectName.trim();
     if (!name) {
       setProjectFormError("Укажите название проекта.");
@@ -1248,7 +1254,11 @@ export function SummaryBoardWorkspace({
                   Пока нет доступных проектов. Создайте проект, чтобы видеть задачи всех проектов
                   пространства на одной доске.
                 </p>
-                {projectFormOpen ? (
+                {!canCreateProject ? (
+                  <p className="muted small" role="status">
+                    Только просмотр: гостевой роли недоступно создание проектов.
+                  </p>
+                ) : projectFormOpen ? (
                   <form
                     className="form-stack onboarding-form"
                     onSubmit={(event) => void handleCreateProjectSubmit(event)}

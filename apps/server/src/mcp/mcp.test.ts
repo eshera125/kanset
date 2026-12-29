@@ -897,6 +897,57 @@ describe("MCP read tools, scope enforcement, and ACL/own_only", () => {
 });
 
 describe("MCP write opt-in, attribution, rollback, audit, rate limiting, E2EE isolation, no outbound", () => {
+  it("treats workspace guests as read-only for MCP write tools", async () => {
+    const h = await setupHarness({ mcpConfig: { writeEnabled: true } });
+    try {
+      const guest = await registerUser(h.app, "guest@example.com", "Guest");
+      await authedJson(h.app, h.alice.cookie, `/api/workspaces/${h.wsA.id}/members`, {
+        method: "POST",
+        body: { userId: guest.id, role: "guest" },
+      });
+      const roles = (
+        await authedJson<{ roles: { id: string; preset: string | null }[] }>(
+          h.app,
+          h.alice.cookie,
+          `/api/projects/${h.p1.id}/roles`,
+        )
+      ).body.roles;
+      const memberRole = roles.find((role) => role.preset === "member");
+      expect(memberRole).toBeDefined();
+      await authedJson(h.app, h.alice.cookie, `/api/projects/${h.p1.id}/members`, {
+        method: "POST",
+        body: { userId: guest.id, roleId: memberRole!.id },
+      });
+      await authedJson(h.app, guest.cookie, "/api/mcp/settings", {
+        method: "PATCH",
+        body: { writeEnabled: true },
+      });
+      const guestToken = (
+        await authedJson<CreateMcpTokenResponse>(h.app, guest.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "Guest agent", scope: "agent" },
+        })
+      ).body.plaintext;
+
+      const readResult = await callTool(h.app, guestToken, "list_tasks", { projectId: h.p1.id });
+      expect((readResult.json?.result as { isError?: boolean }).isError).not.toBe(true);
+
+      const guestWrites: [string, Record<string, unknown>][] = [
+        ["create_task", { projectId: h.p1.id, title: "Guest task" }],
+        ["update_task", { taskId: h.t1.id, title: "Guest edit" }],
+        ["add_comment", { taskId: h.t1.id, body: "Guest comment" }],
+      ];
+      for (const [name, args] of guestWrites) {
+        const result = await callTool(h.app, guestToken, name, args);
+        expect(result.json?.result).toEqual(
+          expect.objectContaining({ isError: true, structuredContent: { error: "forbidden" } }),
+        );
+      }
+    } finally {
+      h.db.close();
+    }
+  });
+
   it("enforces triple opt-in (instance + user + agent token) and supports reversible writes with attribution", async () => {
     // 1. Instance write disabled by default: even user opt-in + agent token cannot write
     const hDisabled = await setupHarness({ mcpConfig: { writeEnabled: false } });
@@ -4768,7 +4819,7 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
 
       // Upgrade v19 -> latest
       expect(runMigrations(db, migrations).applied).toEqual([
-        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
       ]);
 
       const app = createApp({
@@ -5797,11 +5848,11 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
         // Upgrade to latest
         const applied = runMigrations(db, migrations).applied;
         if (scenario === "v16") {
-          expect(applied).toEqual([17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+          expect(applied).toEqual([17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]);
         } else if (scenario === "v19") {
-          expect(applied).toEqual([20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+          expect(applied).toEqual([20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]);
         } else {
-          expect(applied).toEqual([21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+          expect(applied).toEqual([21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]);
         }
 
         // Minor R1: in-place rebuildDocument (without deleting rows) must preserve c-p2-ctrl
