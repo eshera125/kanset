@@ -8,6 +8,7 @@ import type {
   ProjectPermissionsDto,
   TaskDto,
 } from "@kanset/shared";
+import type { ColumnPreferences } from "../lib/column-preferences";
 import {
   matchesExpandedComposerGroup,
   resolveRestorableComposerDraft,
@@ -78,6 +79,15 @@ const renderBoard = (
       Record<string, readonly Pick<ColumnDto, "id">[] | undefined>
     >;
     readonly cardProjects?: readonly BoardViewProjectOption[];
+    readonly sortProjects?: readonly BoardViewProjectOption[];
+    readonly columnPreferences?: ColumnPreferences;
+    readonly onColumnPreferencesChange?: (preferences: ColumnPreferences) => void;
+    readonly onSetGroupColor?: (group: BoardGroupDto, color: string | null) => void;
+    readonly onCompleteTask?: (
+      task: TaskDto,
+      source: BoardGroupDto,
+      target: BoardGroupDto,
+    ) => Promise<string | void> | string | void;
   } = {},
 ) =>
   renderToStaticMarkup(
@@ -95,6 +105,32 @@ const renderBoard = (
       ...options,
     }),
   );
+
+const makeBoardPermissions = (canEditTasks: boolean): ProjectPermissionsDto => {
+  const flags = {
+    view_project: true,
+    edit_tasks: canEditTasks,
+    manage_board: false,
+    manage_fields: false,
+    manage_automations: false,
+    manage_members: false,
+    comment: true,
+  };
+  return {
+    projectId: task.projectId,
+    workspaceId: "ws-1",
+    userId: "u-1",
+    workspaceRole: "member",
+    workspaceAdmin: false,
+    ownOnly: false,
+    projectFlags: flags,
+    taskFlags: {
+      assigned: flags,
+      unassigned: flags,
+    },
+    roles: [],
+  };
+};
 
 describe("BoardView hidden columns", () => {
   it("renders a hidden project column as a narrow stripe without tasks", () => {
@@ -315,7 +351,18 @@ describe("BoardView hidden columns", () => {
     expect(html).toContain('aria-label="Действия с колонкой Готово"');
   });
 
-  it("offers creation above and below cards only to users allowed to create tasks", () => {
+  it("shows local sort and color menu without manage_board permission", () => {
+    const html = renderBoard([makeGroup({ tasks: [task] })], {
+      canManageColumns: false,
+      columnPreferences: { sort: {}, colors: {} },
+      onColumnPreferencesChange: () => {},
+      onSetGroupColor: () => {},
+    });
+    expect(html).toContain('aria-label="Действия с колонкой Готово"');
+    expect(html).not.toContain('aria-label="Добавить колонку"');
+  });
+
+  it("offers creation only in the column header without a duplicate bottom trigger", () => {
     const group = makeGroup({ tasks: [task] });
     const html = renderBoard([group], {
       canCreateTasks: true,
@@ -325,12 +372,68 @@ describe("BoardView hidden columns", () => {
     expect(html.indexOf('aria-label="Добавить задачу в начало колонки Готово"')).toBeLessThan(
       html.indexOf("Скрытая задача"),
     );
-    expect(html.indexOf('aria-label="Добавить задачу в колонку Готово"')).toBeGreaterThan(
-      html.indexOf("Скрытая задача"),
-    );
+    expect(html).not.toContain("Добавить задачу в колонку Готово");
+    expect(html).not.toContain("+ Добавить задачу");
+    const emptyHtml = renderBoard([makeGroup({ tasks: [] })], {
+      canCreateTasks: true,
+      onCreateTask: async () => {},
+    });
+    expect(emptyHtml).toContain('aria-label="Добавить задачу в начало колонки Готово"');
+    expect(emptyHtml).not.toContain("Добавить задачу в колонку Готово");
     const reader = renderBoard([group, makeGroup({ id: "next", key: "next" })]);
     expect(reader).not.toContain("Добавить задачу в начало колонки");
     expect(reader).not.toContain("quick-move-trigger");
+  });
+
+  it("shows a task completion button only for editable active tasks with a done column", () => {
+    const doneGroup = makeGroup({
+      id: "col-done",
+      key: "col-done",
+      title: "Выполнено",
+      isDone: true,
+      tasks: [],
+    });
+    const activeTask: TaskDto = { ...task, id: "t-active", humanId: "P-10" };
+    const completedTask: TaskDto = {
+      ...task,
+      id: "t-completed",
+      humanId: "P-11",
+      completedAt: "2026-12-02T10:00:00.000Z",
+    };
+    const html = renderBoard([makeGroup({ tasks: [activeTask, completedTask] }), doneGroup], {
+      permissionsByProject: { [task.projectId]: makeBoardPermissions(true) },
+      columnsByProject: {
+        [task.projectId]: [{ id: "col-1" }, { id: "col-done" }],
+      },
+      onCompleteTask: async () => {},
+    });
+    expect(html).toContain('aria-label="Выполнить задачу P-10"');
+    expect(html).not.toContain('aria-label="Выполнить задачу P-11"');
+
+    const readerHtml = renderBoard([makeGroup({ tasks: [activeTask] }), doneGroup], {
+      permissionsByProject: { [task.projectId]: makeBoardPermissions(false) },
+      columnsByProject: {
+        [task.projectId]: [{ id: "col-1" }, { id: "col-done" }],
+      },
+      onCompleteTask: async () => {},
+    });
+    expect(readerHtml).not.toContain('aria-label="Выполнить задачу P-10"');
+  });
+
+  it("sorts tasks in a column by configured project order and applies color overrides", () => {
+    const first: TaskDto = { ...task, id: "t-a", projectId: "p-1", title: "Задача A" };
+    const second: TaskDto = { ...task, id: "t-b", projectId: "p-2", title: "Задача B" };
+    const preferences: ColumnPreferences = {
+      sort: {
+        "col-1": { mode: "project", projectOrder: ["p-2", "p-1"] },
+      },
+      colors: { "col-1": "#30a46c" },
+    };
+    const html = renderBoard([makeGroup({ tasks: [first, second] })], {
+      columnPreferences: preferences,
+    });
+    expect(html.indexOf("Задача B")).toBeLessThan(html.indexOf("Задача A"));
+    expect(html).toContain("#30a46c");
   });
 });
 

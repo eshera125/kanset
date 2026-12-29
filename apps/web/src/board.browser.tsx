@@ -5,6 +5,7 @@ import {
   type ProjectDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
+  type TaskDto,
   type WorkspaceDto,
   type WorkspaceSummaryBoardDto,
 } from "@kanset/shared";
@@ -23,6 +24,7 @@ import {
 } from "./components/SummaryBoardWorkspace";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { TaskPanel } from "./components/TaskPanel";
+import type { ColumnPreferences } from "./lib/column-preferences";
 import { summaryBoardProjectOptions } from "./lib/summary-board";
 import { SyncClient } from "./sync/client";
 import "./styles.css";
@@ -414,6 +416,18 @@ async function run() {
         await frame();
       }
       await settle();
+      assert(
+        getComputedStyle(find(".sidebar")).scrollbarWidth === "none",
+        "sidebar scrollbar visible",
+      );
+      const boardScroll = find(`${selector} .board-scroll`);
+      assert(getComputedStyle(boardScroll).scrollbarWidth === "none", "board scrollbar visible");
+      assert(getComputedStyle(boardScroll).overflowX === "auto", "board scroll broken");
+      assert(!document.querySelector(`${selector} .column-add-task-trigger`), "add trigger kept");
+      assert(
+        !document.querySelector(`${selector} [aria-label^="Добавить задачу в колонку"]`),
+        "duplicate add button kept",
+      );
       const column = find(`${selector} .board-column`).getBoundingClientRect();
       const card = find(`${selector} .task-card`).getBoundingClientRect();
       const visibleCards = Array.from(
@@ -2414,6 +2428,323 @@ async function run() {
   assert(triggers[1]!.getAttribute("aria-expanded") === "true", "missing source");
   await goBack();
   assert(document.activeElement === triggers[1], "quick move focus not restored");
+
+  const completionCalls: string[] = [];
+  let completionOpened = 0;
+  const CompletionFixture = () => {
+    const [tasks, setTasks] = useState([{ ...task, id: "complete-task", humanId: "P-20" }]);
+    return (
+      <BoardView
+        groups={[
+          makeGroup({ tasks }),
+          makeGroup({ id: "done", key: "done", title: "Выполнено", isDone: true, tasks: [] }),
+        ]}
+        groupBy="status"
+        members={[]}
+        permissionsByProject={{ [task.projectId]: permissions }}
+        columnsByProject={{ [task.projectId]: [{ id: "col-1" }, { id: "done" }] }}
+        userId="u"
+        movingTaskId={null}
+        onOpenTask={() => {
+          completionOpened += 1;
+        }}
+        onMove={() => {}}
+        onCompleteTask={async (clicked, _source, target) => {
+          completionCalls.push(target.key);
+          if (completionCalls.length === 1) {
+            return "Не удалось выполнить задачу: Offline";
+          }
+          setTasks((current) => current.filter((item) => item.id !== clicked.id));
+        }}
+      />
+    );
+  };
+  root.render(<CompletionFixture />);
+  await settle();
+  find('[aria-label="Выполнить задачу P-20"]').click();
+  await settle();
+  assert(completionCalls.length === 1 && completionCalls[0] === "done", "completion target wrong");
+  assert(
+    find(".banner.error").textContent?.includes("Не удалось выполнить задачу") === true,
+    "completion error missing",
+  );
+  assert(completionOpened === 0, "complete opened card");
+  assert(Boolean(document.querySelector('[aria-label="Выполнить задачу P-20"]')), "task lost");
+  find('[aria-label="Выполнить задачу P-20"]').click();
+  await settle();
+  assert(completionCalls.length === 2, "completion retry failed");
+  assert(!document.querySelector('[aria-label="Выполнить задачу P-20"]'), "completed button kept");
+  assert(!document.querySelector(".task-card"), "completed card not removed");
+  root.render(null);
+  await settle();
+
+  const sortFixtureProjects = [
+    { id: "p-1", name: "Первый" },
+    { id: "p-2", name: "Второй" },
+  ];
+  const SortFixture = () => {
+    const [preferences, setPreferences] = useState<ColumnPreferences>({ sort: {}, colors: {} });
+    const tasks = [
+      { ...task, id: "sort-1", projectId: "p-1", title: "Задача P1" },
+      { ...task, id: "sort-2", projectId: "p-2", title: "Задача P2" },
+    ];
+    return (
+      <BoardView
+        groups={[makeGroup({ tasks })]}
+        groupBy="status"
+        members={[]}
+        permissionsByProject={{ "p-1": permissions, "p-2": permissions }}
+        columnsByProject={{ "p-1": [{ id: "col-1" }], "p-2": [{ id: "col-1" }] }}
+        sortProjects={sortFixtureProjects}
+        columnPreferences={preferences}
+        onColumnPreferencesChange={setPreferences}
+        onSetGroupColor={(group, color) =>
+          setPreferences((current) => ({
+            ...current,
+            colors: { ...current.colors, [group.key]: color },
+          }))
+        }
+        userId="u"
+        movingTaskId={null}
+        onOpenTask={() => {}}
+        onMove={() => {}}
+      />
+    );
+  };
+  root.render(<SortFixture />);
+  await settle();
+  find(".column-menu-trigger").click();
+  await settle();
+  const sortButton = Array.from(
+    document.querySelectorAll<HTMLButtonElement>(".column-sort-option"),
+  ).find((button) => button.textContent?.trim() === "По проектам");
+  assert(Boolean(sortButton), "missing project sort option");
+  sortButton!.click();
+  await settle();
+  assert(Boolean(document.querySelector(".column-project-order")), "missing project order");
+  (find('[aria-label="Опустить проект Первый"]') as HTMLButtonElement).click();
+  await settle();
+  const sortedTitles = Array.from(document.querySelectorAll(".column-cards .card-title")).map(
+    (element) => element.textContent?.trim(),
+  );
+  assert(
+    sortedTitles[0] === "Задача P2" && sortedTitles[1] === "Задача P1",
+    "project sort order wrong",
+  );
+  find(".column-menu-item[aria-expanded]").click();
+  await settle();
+  find('[aria-label="Зелёный"]').click();
+  await settle();
+  assert(
+    getComputedStyle(find(".column-color")).backgroundColor === "rgb(48, 164, 108)",
+    "summary column color not applied",
+  );
+  find(".column-menu-trigger").click();
+  await settle();
+  find(".column-menu-item[aria-expanded]").click();
+  await settle();
+  assert(Boolean(document.querySelector(".column-color-row")), "column color picker did not open");
+  document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  await settle();
+  assert(!document.querySelector(".column-menu"), "column menu survived outside click");
+  find(".column-menu-trigger").click();
+  await settle();
+  assert(
+    !document.querySelector(".column-color-row"),
+    "column color picker kept after outside close",
+  );
+  find(".column-menu-item[aria-expanded]").click();
+  await settle();
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await settle();
+  assert(!document.querySelector(".column-menu"), "column menu survived Escape");
+  find(".column-menu-trigger").click();
+  await settle();
+  assert(!document.querySelector(".column-color-row"), "column color picker kept after Escape");
+  root.render(null);
+  await settle();
+
+  const localPreferencesKey = "kanset.columnPreferences.u.project:9";
+  localStorage.removeItem(localPreferencesKey);
+  const completionTask: TaskDto = {
+    ...task,
+    id: "api-complete-task",
+    projectId: project.id,
+    humanId: "P-30",
+    title: "Complete via API",
+    columnId: "col-1",
+    status: "col-1",
+  };
+  const completionColumns = columns.slice(0, 2).map((column, index) => ({
+    ...column,
+    isDoneColumn: index === 1,
+  }));
+  const completionBoard: BoardDto = {
+    ...projectBoard,
+    boardSettings: { defaultGroupField: "status", doneColumnId: "col-2" },
+    columns: [
+      makeGroup({
+        id: "col-1",
+        key: "col-1",
+        title: "Column 1",
+        position: 0,
+        tasks: [completionTask],
+      }),
+      makeGroup({
+        id: "col-2",
+        key: "col-2",
+        title: "Done",
+        position: 1,
+        isDone: true,
+        tasks: [],
+      }),
+    ],
+  };
+  let completionApiAttempts = 0;
+  window.fetch = async (input, init) => {
+    const path = String(input).split("?")[0];
+    const method = init?.method ?? "GET";
+    if (path === "/api/projects/9/permissions") return Response.json({ permissions: editor });
+    if (path === "/api/workspaces/ws/members") return Response.json({ members: [] });
+    if (path === "/api/workspaces/ws/tags") return Response.json({ tags: [] });
+    if (path === "/api/projects/9/columns") return Response.json({ columns: completionColumns });
+    if (path === "/api/projects/9/fields") return Response.json({ fields: [] });
+    if (path === "/api/task-fields/batch") return Response.json({ fieldValuesByTask: {} });
+    if (path === "/api/projects/9/board") return Response.json({ board: completionBoard });
+    if (path === "/api/tasks/api-complete-task/complete" && method === "POST") {
+      completionApiAttempts += 1;
+      return new Response(null, { status: 503 });
+    }
+    return new Response(null, { status: 503 });
+  };
+  const rolloutSlot = document.createElement("div");
+  document.body.append(rolloutSlot);
+  let completionApiOpened = 0;
+  const renderRolloutWorkspace = () => (
+    <ProjectWorkspace
+      columnsSlot={rolloutSlot}
+      project={project}
+      projects={projects}
+      workspace={workspaces[0]!}
+      refreshToken={0}
+      action={null}
+      onActionHandled={() => {}}
+      onOpenTask={() => {
+        completionApiOpened += 1;
+      }}
+    />
+  );
+  try {
+    root.render(renderRolloutWorkspace());
+    for (let i = 0; i < 60 && !document.querySelector("#workspace-tabpanel .task-card"); i++) {
+      await frame();
+    }
+    await settle();
+    find(".column-menu-trigger").click();
+    await settle();
+    const projectSortButton = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".column-sort-option"),
+    ).find((button) => button.textContent?.trim() === "По проектам");
+    assert(Boolean(projectSortButton), "missing project sort option in project board");
+    projectSortButton!.click();
+    await settle();
+    const moveProjectDown = find(
+      '[aria-label="Опустить проект Project with a long title 0"]',
+    ) as HTMLButtonElement;
+    moveProjectDown.click();
+    await settle();
+    find(".column-menu-item[aria-expanded]").click();
+    await settle();
+    find('[aria-label="Зелёный"]').click();
+    await settle();
+    assert(
+      getComputedStyle(find("#workspace-tabpanel .column-color")).backgroundColor ===
+        "rgb(48, 164, 108)",
+      "project column color not applied",
+    );
+    const storedPreferences = localStorage.getItem(localPreferencesKey);
+    assert(Boolean(storedPreferences), "column preferences not persisted");
+    const parsedPreferences = JSON.parse(storedPreferences ?? "{}") as {
+      sort?: Record<string, { mode?: string; projectOrder?: string[] }>;
+      colors?: Record<string, string | null>;
+    };
+    assert(
+      parsedPreferences.sort?.["col-1"]?.mode === "project" &&
+        parsedPreferences.sort?.["col-1"]?.projectOrder?.[0] === "1" &&
+        parsedPreferences.colors?.["col-1"] === "#30a46c",
+      "persisted column preferences wrong",
+    );
+    root.render(null);
+    await settle();
+    root.render(renderRolloutWorkspace());
+    for (let i = 0; i < 60 && !document.querySelector("#workspace-tabpanel .task-card"); i++) {
+      await frame();
+    }
+    for (
+      let i = 0;
+      i < 60 &&
+      getComputedStyle(find("#workspace-tabpanel .column-color")).backgroundColor !==
+        "rgb(48, 164, 108)";
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(
+      getComputedStyle(find("#workspace-tabpanel .column-color")).backgroundColor ===
+        "rgb(48, 164, 108)",
+      "project column color lost after reload",
+    );
+    find(".column-menu-trigger").click();
+    await settle();
+    const restoredSort = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".column-sort-option"),
+    ).find((button) => button.textContent?.trim() === "По проектам");
+    assert(restoredSort?.getAttribute("aria-checked") === "true", "column sort lost after reload");
+    assert(
+      find(".column-project-order-name").textContent?.trim() === "Project with a long title 1",
+      "project order lost after reload",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".column-menu"), "column menu did not close");
+    find('[aria-label="Выполнить задачу P-30"]').click();
+    for (
+      let i = 0;
+      i < 60 &&
+      !(
+        completionApiAttempts === 1 &&
+        document.querySelector("#workspace-tabpanel .banner.error") &&
+        document.querySelector('[aria-label="Выполнить задачу P-30"]')
+      );
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(completionApiAttempts === 1, "completion API not called");
+    assert(
+      find("#workspace-tabpanel .banner.error").textContent?.includes(
+        "Не удалось выполнить задачу",
+      ) === true,
+      "completion API error missing",
+    );
+    assert(
+      Boolean(
+        document.querySelector(
+          "#workspace-tabpanel .board-column:first-child .task-card [aria-label='Выполнить задачу P-30']",
+        ),
+      ),
+      "optimistic completion not rolled back",
+    );
+    assert(completionApiOpened === 0, "completion error opened task");
+  } finally {
+    root.render(null);
+    await settle();
+    rolloutSlot.remove();
+    localStorage.removeItem(localPreferencesKey);
+    window.fetch = originalFetch;
+  }
 
   root.render(
     <PopoverMenu label="outer" triggerContent="outer">

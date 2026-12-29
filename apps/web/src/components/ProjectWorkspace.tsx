@@ -40,6 +40,14 @@ import {
   type ExpandedComposerTarget,
 } from "../lib/composer";
 import { removeDeletedColumnFromFilters } from "../lib/columns";
+import {
+  columnPreferencesStorageKey,
+  emptyColumnPreferences,
+  readStoredColumnPreferences,
+  setColumnColorPreference,
+  writeStoredColumnPreferences,
+  type ColumnPreferences,
+} from "../lib/column-preferences";
 import { ApiError, describeApiError, errorMessage, isAccessError } from "../lib/errors";
 import { TASK_SORT_LABELS } from "../lib/format";
 import {
@@ -186,6 +194,9 @@ export function ProjectWorkspace({
   const [boardGroupBy, setBoardGroupBy] = useState<BoardGroupingField>(defaultGroupField);
   const [boardFilters, setBoardFilters] = useState<ViewFiltersDto>(defaultFilters);
   const [boardSort, setBoardSort] = useState<ViewSortDto[]>(defaultSort);
+  const [columnPreferences, setColumnPreferences] =
+    useState<ColumnPreferences>(emptyColumnPreferences);
+  const columnPreferencesKeyRef = useRef<string | null>(null);
   const [board, setBoard] = useState<BoardDto | null>(null);
   const [boardLoading, setBoardLoading] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
@@ -606,6 +617,34 @@ export function ProjectWorkspace({
   }, [project.id, columns, board]);
 
   const currentUserId = permissions?.userId ?? "";
+  const columnPreferencesKey = currentUserId
+    ? columnPreferencesStorageKey(currentUserId, `project:${project.id}`)
+    : null;
+
+  useEffect(() => {
+    if (!columnPreferencesKey) {
+      columnPreferencesKeyRef.current = null;
+      setColumnPreferences(emptyColumnPreferences());
+      return;
+    }
+    if (columnPreferencesKeyRef.current === columnPreferencesKey) {
+      return;
+    }
+    columnPreferencesKeyRef.current = columnPreferencesKey;
+    setColumnPreferences(readStoredColumnPreferences(columnPreferencesKey));
+  }, [columnPreferencesKey]);
+
+  const updateColumnPreferences = (next: ColumnPreferences) => {
+    setColumnPreferences(next);
+    if (columnPreferencesKey) {
+      writeStoredColumnPreferences(columnPreferencesKey, next);
+    }
+  };
+
+  const sortProjects = useMemo(
+    () => projectList.map((item) => ({ id: item.id, name: item.name, color: item.color })),
+    [projectList],
+  );
 
   const handleMoveTask = async (
     task: TaskDto,
@@ -664,6 +703,74 @@ export function ProjectWorkspace({
       setBoard((current) => (current === optimisticBoard ? previousBoard : current));
       setActionError(errorMessage(caught));
       setLocalRefresh((value) => value + 1);
+    } finally {
+      setMovingTaskId(null);
+    }
+  };
+
+  const handleCompleteTask = async (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target: BoardGroupDto,
+  ): Promise<string | void> => {
+    if (!board || source.key === target.key) {
+      return;
+    }
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для выполнения этой задачи.";
+    }
+    if (movingTaskId !== null) {
+      return "Дождитесь завершения предыдущего действия.";
+    }
+    if (target.kind !== "column") {
+      return "Колонка «Выполнено» недоступна.";
+    }
+    const doneColumnId = target.id;
+    const optimisticTask: TaskDto = {
+      ...task,
+      completedAt: new Date().toISOString(),
+      columnId: doneColumnId,
+      status: doneColumnId,
+    };
+    setActionError(null);
+    setMovingTaskId(task.id);
+    const previousBoard = board;
+    const optimisticBoard = {
+      ...board,
+      columns: board.columns.map((group) => {
+        if (group.key === source.key) {
+          return { ...group, tasks: group.tasks.filter((item) => item.id !== task.id) };
+        }
+        if (group.key === target.key) {
+          return {
+            ...group,
+            tasks: [...group.tasks.filter((item) => item.id !== task.id), optimisticTask],
+          };
+        }
+        return group;
+      }),
+    };
+    setBoard(optimisticBoard);
+    try {
+      const completed = await api.completeTask(task.id);
+      if (completed.columnId !== doneColumnId) {
+        const moveRequest = buildBoardMoveRequest(
+          completed,
+          board.groupBy,
+          completed.columnId,
+          target,
+          columnsByProject,
+        );
+        if (!moveRequest) {
+          throw new Error("Не удалось определить колонку «Выполнено».");
+        }
+        await api.moveBoardTask(task.projectId, moveRequest);
+      }
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      setBoard((current) => (current === optimisticBoard ? previousBoard : current));
+      setLocalRefresh((value) => value + 1);
+      return `Не удалось выполнить задачу: ${errorMessage(caught)}`;
     } finally {
       setMovingTaskId(null);
     }
@@ -1339,6 +1446,13 @@ export function ProjectWorkspace({
           members={members}
           permissionsByProject={permissionsByProject}
           columnsByProject={columnsByProject}
+          sortProjects={sortProjects}
+          columnPreferences={columnPreferences}
+          onColumnPreferencesChange={updateColumnPreferences}
+          onSetGroupColor={(group, color) =>
+            updateColumnPreferences(setColumnColorPreference(columnPreferences, group.key, color))
+          }
+          onCompleteTask={handleCompleteTask}
           userId={permissions?.userId ?? ""}
           movingTaskId={movingTaskId}
           fieldSettings={fieldSettings}

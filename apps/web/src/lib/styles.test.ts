@@ -27,6 +27,30 @@ describe("board layout css regressions", () => {
       /\.sidebar\.collapsed\s+\.sidebar-collapse,\s*\.sidebar\.collapsed\s+\.sidebar-search-trigger,\s*\.sidebar\.collapsed\s+\.sidebar-item\s*\{[^}]*width:\s*40px;[^}]*height:\s*40px;[^}]*justify-content:\s*center;/s,
     );
   });
+
+  it("hides board, summary, and sidebar scrollbars while keeping scrolling containers", () => {
+    expect(styles).toMatch(
+      /\.board-scroll,\s*\.sidebar,\s*\.summary-scope-list,\s*\.summary-columns-list,\s*\.columns-manager-list\s*\{[^}]*scrollbar-width:\s*none;[^}]*\}/s,
+    );
+    expect(styles).toMatch(
+      /\.board-scroll::-webkit-scrollbar,\s*\.sidebar::-webkit-scrollbar,\s*\.summary-scope-list::-webkit-scrollbar,\s*\.summary-columns-list::-webkit-scrollbar,\s*\.columns-manager-list::-webkit-scrollbar\s*\{[^}]*display:\s*none;[^}]*\}/s,
+    );
+    expect(styles).toMatch(/\.board-scroll\s*\{[^}]*overflow-x:\s*auto;/s);
+    expect(styles).toMatch(/\.sidebar\s*\{[^}]*overflow-y:\s*auto;/s);
+  });
+
+  it("does not style the removed duplicate add-task trigger below cards", () => {
+    expect(styles).not.toContain("column-add-task-trigger");
+  });
+
+  it("keeps the card completion button compact with a separate hit area", () => {
+    expect(styles).toMatch(
+      /\.card-complete\s*\{[^}]*width:\s*26px;[^}]*height:\s*26px;[^}]*border-radius:\s*50%;/s,
+    );
+    expect(styles).toMatch(
+      /@media \(max-width: 900px\)[\s\S]*\.card-complete\s*\{[^}]*width:\s*44px;/,
+    );
+  });
 });
 
 describe("dark theme, mobile typography, and motion regressions", () => {

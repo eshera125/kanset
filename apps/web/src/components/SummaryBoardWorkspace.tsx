@@ -22,6 +22,14 @@ import {
   type ComposerFocusTarget,
   resolveRestorableComposerDraft,
 } from "../lib/composer";
+import {
+  emptyColumnPreferences,
+  parseColumnPreferences,
+  serializeColumnPreferences,
+  setColumnColorPreference,
+  summaryColumnPreferencesStorageKey,
+  type ColumnPreferences,
+} from "../lib/column-preferences";
 import { activeFilterCount, isCustomSort, resetTaskFilters } from "../lib/filters";
 import { canManageWorkspaceFields } from "../lib/fields";
 import { displayWorkspaceName, TASK_SORT_LABELS } from "../lib/format";
@@ -299,6 +307,8 @@ export function SummaryBoardWorkspace({
   const { selection, catalog, activeProjectIdsByWorkspace, localRefresh, setLocalRefresh } = scope;
   const [rawBoard, setBoard] = useState<WorkspaceSummaryBoardDto | null>(null);
   const [columnPrefs, setColumnPrefs] = useState<SummaryColumnPrefs>(emptySummaryColumnPrefs);
+  const [columnPreferences, setColumnPreferences] =
+    useState<ColumnPreferences>(emptyColumnPreferences);
   const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -345,6 +355,7 @@ export function SummaryBoardWorkspace({
     [],
   );
   const columnStorageKeyRef = useRef<string | null>(null);
+  const columnPreferencesKeyRef = useRef<string | null>(null);
 
   const selectedWorkspaceIds = useMemo(() => {
     if (!selection) {
@@ -453,6 +464,32 @@ export function SummaryBoardWorkspace({
     setColumnPrefs(next);
     if (columnStorageKey) {
       writeLocal(columnStorageKey, serializeSummaryColumnPrefs(next));
+    }
+  };
+
+  // Summary columns merge projects, so sort and color overrides are view-level per column.
+  const columnPreferencesKey = useMemo(
+    () => (selection ? summaryColumnPreferencesStorageKey(userId, selection.workspaceIds) : null),
+    [userId, selection],
+  );
+
+  useEffect(() => {
+    if (!columnPreferencesKey) {
+      columnPreferencesKeyRef.current = null;
+      setColumnPreferences(emptyColumnPreferences());
+      return;
+    }
+    if (columnPreferencesKeyRef.current === columnPreferencesKey) {
+      return;
+    }
+    columnPreferencesKeyRef.current = columnPreferencesKey;
+    setColumnPreferences(parseColumnPreferences(readLocal(columnPreferencesKey)));
+  }, [columnPreferencesKey]);
+
+  const updateColumnPreferences = (next: ColumnPreferences) => {
+    setColumnPreferences(next);
+    if (columnPreferencesKey) {
+      writeLocal(columnPreferencesKey, serializeColumnPreferences(next));
     }
   };
 
@@ -841,6 +878,69 @@ export function SummaryBoardWorkspace({
       setBoard((current) => (current === optimisticBoard ? previousBoard : current));
       setActionError(errorMessage(caught));
       setLocalRefresh((value) => value + 1);
+    } finally {
+      setMovingTaskId(null);
+    }
+  };
+
+  const handleCompleteTask = async (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target: BoardGroupDto,
+  ): Promise<string | void> => {
+    if (!board || source.key === target.key) {
+      return;
+    }
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для выполнения этой задачи.";
+    }
+    if (movingTaskId !== null) {
+      return "Дождитесь завершения предыдущего действия.";
+    }
+    const request = resolveSummaryMoveRequest(board.projects, task, target.key);
+    if (!request || !request.columnId) {
+      const projectName = summaryBoardProjectName(board.projects, task.projectId);
+      return `Нельзя выполнить задачу: в проекте «${projectName}» нет колонки «${target.title}».`;
+    }
+    const doneColumnId = request.columnId;
+    const optimisticTask: TaskDto = {
+      ...task,
+      completedAt: new Date().toISOString(),
+      columnId: doneColumnId,
+      status: doneColumnId,
+    };
+    setActionError(null);
+    setMovingTaskId(task.id);
+    const previousBoard = board;
+    const optimisticBoard = {
+      ...board,
+      columns: board.columns.map((column) => {
+        if (column.key === source.key) {
+          return {
+            ...column,
+            tasks: column.tasks.filter((item) => item.id !== task.id),
+          };
+        }
+        if (column.key === target.key) {
+          return {
+            ...column,
+            tasks: [...column.tasks.filter((item) => item.id !== task.id), optimisticTask],
+          };
+        }
+        return column;
+      }),
+    };
+    setBoard(optimisticBoard);
+    try {
+      const completed = await api.completeTask(task.id);
+      if (completed.columnId !== doneColumnId) {
+        await api.moveBoardTask(task.projectId, request);
+      }
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      setBoard((current) => (current === optimisticBoard ? previousBoard : current));
+      setLocalRefresh((value) => value + 1);
+      return `Не удалось выполнить задачу: ${errorMessage(caught)}`;
     } finally {
       setMovingTaskId(null);
     }
@@ -1272,6 +1372,15 @@ export function SummaryBoardWorkspace({
               canCreateTasks={canCreateTasks}
               projectOptions={projectOptions}
               cardProjects={cardProjects}
+              sortProjects={cardProjects}
+              columnPreferences={columnPreferences}
+              onColumnPreferencesChange={updateColumnPreferences}
+              onSetGroupColor={(group, color) =>
+                updateColumnPreferences(
+                  setColumnColorPreference(columnPreferences, group.key, color),
+                )
+              }
+              onCompleteTask={handleCompleteTask}
               resolveMoveRequest={handleResolveMove}
               onMoveBlocked={handleMoveBlocked}
               onCreateTask={handleInlineCreateTask}
