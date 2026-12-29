@@ -6,6 +6,7 @@ import {
   type RefObject,
   useRef,
   useState,
+  type DragEvent as ReactDragEvent,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
@@ -69,6 +70,12 @@ export interface BoardViewProjectOption {
   readonly id: string;
   readonly name: string;
   readonly color?: string | null;
+}
+
+export interface BoardHiddenGroupOption {
+  readonly key: string;
+  readonly title: string;
+  readonly color: string | null;
 }
 
 const positions = new Map<string, { left: number; top: number }>();
@@ -135,7 +142,11 @@ interface BoardViewProps {
   onReorderColumns?: (columnIds: string[]) => Promise<void>;
   onSetGroupCollapsed?: (group: BoardGroupDto, collapsed: boolean) => void;
   onHideGroup?: (group: BoardGroupDto) => void;
+  hiddenGroups?: readonly BoardHiddenGroupOption[];
+  onShowHiddenGroup?: (groupKey: string) => void;
   onShowAllColumns?: () => void;
+  onMoveGroup?: (group: BoardGroupDto, direction: ColumnDirection) => void;
+  onReorderGroups?: (sourceGroupKey: string, targetGroupKey: string) => void;
   hasActiveFilters?: boolean;
   onResetFilters?: () => void;
   onCreateTask?: (group: BoardGroupDto, title: string, projectId?: string) => Promise<void>;
@@ -223,7 +234,11 @@ export function BoardView({
   onReorderColumns,
   onSetGroupCollapsed,
   onHideGroup,
+  hiddenGroups,
+  onShowHiddenGroup,
   onShowAllColumns,
+  onMoveGroup,
+  onReorderGroups,
   hasActiveFilters = false,
   onResetFilters,
   onCreateTask,
@@ -238,10 +253,11 @@ export function BoardView({
 }: BoardViewProps) {
   const [drag, setDrag] = useState<DragState | null>(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
-  const [dragColumnId, setDragColumnId] = useState<string | null>(null);
-  const [columnDropTargetId, setColumnDropTargetId] = useState<string | null>(null);
+  const [dragColumnKey, setDragColumnKey] = useState<string | null>(null);
+  const [columnDropTargetKey, setColumnDropTargetKey] = useState<string | null>(null);
   const [openMenuColumnId, setOpenMenuColumnId] = useState<string | null>(null);
   const [colorPickerColumnId, setColorPickerColumnId] = useState<string | null>(null);
+  const [hiddenPickerColumnKey, setHiddenPickerColumnKey] = useState<string | null>(null);
   const [openSummaryMenuKey, setOpenSummaryMenuKey] = useState<string | null>(null);
   const [addingColumn, setAddingColumn] = useState(false);
   const [newColumnName, setNewColumnName] = useState("");
@@ -357,6 +373,7 @@ export function BoardView({
   const openMenuRef = useRef<HTMLDivElement | null>(null);
   const columnMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const colorPickerTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const hiddenPickerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const summaryMenuRef = useRef<HTMLDivElement | null>(null);
   const summaryMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const quickMoveMenuRef = useRef<HTMLDivElement | null>(null);
@@ -462,6 +479,11 @@ export function BoardView({
   const fieldGrouping = isCustomFieldGroupField(groupBy);
 
   const orderedColumns = useMemo(() => sortColumnsByPosition(columns), [columns]);
+  const hiddenManagedColumns = useMemo(
+    () => orderedColumns.filter((column) => column.hidden),
+    [orderedColumns],
+  );
+  const columnGroups = useMemo(() => groups.filter((item) => item.kind === "column"), [groups]);
   const columnById = useMemo(
     () => new Map(orderedColumns.map((column) => [column.id, column])),
     [orderedColumns],
@@ -474,12 +496,14 @@ export function BoardView({
     if (!manageColumnsEnabled || !columnById.has(openMenuColumnId)) {
       setOpenMenuColumnId(null);
       setColorPickerColumnId(null);
+      setHiddenPickerColumnKey(null);
       return;
     }
     const handlePointerDown = (event: MouseEvent) => {
       if (openMenuRef.current && !openMenuRef.current.contains(event.target as Node | null)) {
         setOpenMenuColumnId(null);
         setColorPickerColumnId(null);
+        setHiddenPickerColumnKey(null);
       }
     };
     const unregisterEscape = registerBackLayer(() => {
@@ -488,8 +512,14 @@ export function BoardView({
         colorPickerTriggerRef.current?.focus();
         return;
       }
+      if (hiddenPickerColumnKey) {
+        setHiddenPickerColumnKey(null);
+        hiddenPickerTriggerRef.current?.focus();
+        return;
+      }
       setOpenMenuColumnId(null);
       setColorPickerColumnId(null);
+      setHiddenPickerColumnKey(null);
       columnMenuTriggerRef.current?.focus();
     }, ESCAPE_LAYER_PRIORITY.modal + 5);
     document.addEventListener("mousedown", handlePointerDown);
@@ -497,21 +527,48 @@ export function BoardView({
       document.removeEventListener("mousedown", handlePointerDown);
       unregisterEscape();
     };
-  }, [openMenuColumnId, colorPickerColumnId, manageColumnsEnabled, columnById]);
+  }, [
+    openMenuColumnId,
+    colorPickerColumnId,
+    hiddenPickerColumnKey,
+    manageColumnsEnabled,
+    columnById,
+  ]);
 
   useEffect(() => {
     if (!openSummaryMenuKey) {
+      return;
+    }
+    if (
+      groupBy !== "status" ||
+      !groups.some((item) => item.kind === "column" && item.key === openSummaryMenuKey)
+    ) {
+      setOpenSummaryMenuKey(null);
+      setColorPickerColumnId(null);
+      setHiddenPickerColumnKey(null);
       return;
     }
     const handlePointerDown = (event: MouseEvent) => {
       if (summaryMenuRef.current && !summaryMenuRef.current.contains(event.target as Node | null)) {
         setOpenSummaryMenuKey(null);
         setColorPickerColumnId(null);
+        setHiddenPickerColumnKey(null);
       }
     };
     const unregisterEscape = registerBackLayer(() => {
+      if (colorPickerColumnId) {
+        setColorPickerColumnId(null);
+        colorPickerTriggerRef.current?.focus();
+        return;
+      }
+      if (hiddenPickerColumnKey) {
+        setHiddenPickerColumnKey(null);
+        hiddenPickerTriggerRef.current?.focus();
+        return;
+      }
       setOpenSummaryMenuKey(null);
       setColorPickerColumnId(null);
+      setHiddenPickerColumnKey(null);
       summaryMenuTriggerRef.current?.focus();
     }, ESCAPE_LAYER_PRIORITY.modal + 5);
     document.addEventListener("mousedown", handlePointerDown);
@@ -519,7 +576,7 @@ export function BoardView({
       document.removeEventListener("mousedown", handlePointerDown);
       unregisterEscape();
     };
-  }, [openSummaryMenuKey]);
+  }, [openSummaryMenuKey, colorPickerColumnId, hiddenPickerColumnKey, groupBy, groups]);
 
   const closeQuickMove = (restoreFocus = false) => {
     setQuickMove(null);
@@ -572,6 +629,7 @@ export function BoardView({
   useEffect(() => {
     if (addingColumn) {
       newColumnInputRef.current?.focus();
+      newColumnInputRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
   }, [addingColumn]);
 
@@ -733,6 +791,119 @@ export function BoardView({
   const closeMenu = () => {
     setOpenMenuColumnId(null);
     setColorPickerColumnId(null);
+    setHiddenPickerColumnKey(null);
+  };
+
+  const showAllManagedColumns = async () => {
+    if (!onUpdateColumn || columnBusy || hiddenManagedColumns.length === 0) {
+      return;
+    }
+    closeMenu();
+    for (const column of hiddenManagedColumns) {
+      try {
+        await onUpdateColumn(column.id, { hidden: false });
+      } catch {
+        // error is reported by the parent workspace banner
+        break;
+      }
+    }
+  };
+
+  const startColumnDrag = (
+    event: ReactDragEvent<HTMLElement>,
+    columnKey: string,
+    fromHeader: boolean,
+  ) => {
+    if (fromHeader) {
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest("button:not(.column-drag-handle), input, select, a")
+      ) {
+        event.preventDefault();
+        return;
+      }
+    }
+    event.stopPropagation();
+    if (columnBusy) {
+      event.preventDefault();
+      return;
+    }
+    closeMenu();
+    setOpenSummaryMenuKey(null);
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData(COLUMN_DRAG_MIME, columnKey);
+    setDragColumnKey(columnKey);
+  };
+
+  const renderHiddenColumnsSection = (
+    menuKey: string,
+    items: readonly BoardHiddenGroupOption[],
+    onShowOne: (key: string) => void,
+    onShowAll: (() => void) | undefined,
+    disabled: boolean,
+  ) => {
+    if (items.length === 0) {
+      return null;
+    }
+    const open = hiddenPickerColumnKey === menuKey;
+    return (
+      <>
+        <button
+          type="button"
+          role="menuitem"
+          className="column-menu-item"
+          data-column-action="hidden"
+          disabled={disabled}
+          aria-expanded={open}
+          ref={hiddenPickerTriggerRef}
+          onClick={() => {
+            setColorPickerColumnId(null);
+            setHiddenPickerColumnKey((current) => (current === menuKey ? null : menuKey));
+          }}
+        >
+          Показать скрытые ({items.length})
+        </button>
+        {open ? (
+          <div className="column-hidden-list" role="group" aria-label="Скрытые колонки">
+            {items.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                className="column-menu-item column-hidden-item"
+                disabled={disabled}
+                onClick={() => {
+                  closeMenu();
+                  setOpenSummaryMenuKey(null);
+                  onShowOne(item.key);
+                }}
+              >
+                <span
+                  className="column-color"
+                  style={{ background: item.color ?? undefined }}
+                  aria-hidden="true"
+                />
+                <span className="column-hidden-item-name">{item.title}</span>
+              </button>
+            ))}
+            {onShowAll ? (
+              <button
+                type="button"
+                className="column-menu-item column-hidden-show-all"
+                disabled={disabled}
+                onClick={() => {
+                  closeMenu();
+                  setOpenSummaryMenuKey(null);
+                  onShowAll();
+                }}
+              >
+                Показать все
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </>
+    );
   };
 
   const updateManagedColumnColor = (columnId: string, color: string | null) => {
@@ -858,9 +1029,10 @@ export function BoardView({
           className="column-menu-item"
           aria-expanded={open}
           ref={colorPickerTriggerRef}
-          onClick={() =>
-            setColorPickerColumnId((current) => (current === group.key ? null : group.key))
-          }
+          onClick={() => {
+            setHiddenPickerColumnKey(null);
+            setColorPickerColumnId((current) => (current === group.key ? null : group.key));
+          }}
         >
           Цвет
         </button>
@@ -1138,6 +1310,18 @@ export function BoardView({
               manageColumnsEnabled && group.kind === "column"
                 ? columnById.get(group.id)
                 : undefined;
+            const summaryReorderEnabled =
+              managedColumn === undefined &&
+              groupBy === "status" &&
+              group.kind === "column" &&
+              (onMoveGroup !== undefined || onReorderGroups !== undefined);
+            const summaryCanDragReorder =
+              managedColumn === undefined &&
+              groupBy === "status" &&
+              group.kind === "column" &&
+              onReorderGroups !== undefined;
+            const canDragColumn = managedColumn !== undefined || summaryCanDragReorder;
+            const currentColumnDragKey = managedColumn ? managedColumn.id : group.key;
             const dragSourceGroup = drag
               ? groups.find((item) => item.key === drag.sourceKey)
               : undefined;
@@ -1147,12 +1331,13 @@ export function BoardView({
                 ? resolveMove(drag.task, dragSourceGroup, group) !== null
                 : false;
             const canDropColumn =
-              dragColumnId !== null &&
-              managedColumn !== undefined &&
+              dragColumnKey !== null &&
+              canDragColumn &&
               !columnBusy &&
-              dragColumnId !== managedColumn.id;
+              dragColumnKey !== currentColumnDragKey;
             const isDropTarget = dropTargetKey === group.key && canDropTask;
-            const isColumnDropTarget = columnDropTargetId === group.id && canDropColumn;
+            const isColumnDropTarget =
+              columnDropTargetKey === currentColumnDragKey && canDropColumn;
             const columnClass = [
               "board-column",
               isDropTarget ? "drop-target" : "",
@@ -1176,13 +1361,16 @@ export function BoardView({
             const menuOpen = managedColumn !== undefined && openMenuColumnId === managedColumn.id;
             const colorPickerOpen =
               managedColumn !== undefined && colorPickerColumnId === managedColumn.id;
+            const summaryHiddenItems = hiddenGroups ?? [];
             const summaryMenuAvailable =
               managedColumn === undefined &&
               group.kind === "column" &&
               (onColumnPreferencesChange !== undefined ||
                 onSetGroupColor !== undefined ||
                 onSetGroupCollapsed !== undefined ||
-                onHideGroup !== undefined);
+                onHideGroup !== undefined ||
+                onMoveGroup !== undefined ||
+                (summaryHiddenItems.length > 0 && onShowHiddenGroup !== undefined));
             const summaryMenuOpen = summaryMenuAvailable && openSummaryMenuKey === group.key;
             const canMoveLeft = managedColumn
               ? canMoveColumn(orderedColumns, managedColumn.id, "left")
@@ -1190,6 +1378,12 @@ export function BoardView({
             const canMoveRight = managedColumn
               ? canMoveColumn(orderedColumns, managedColumn.id, "right")
               : false;
+            const summaryGroupIndex = summaryReorderEnabled
+              ? columnGroups.findIndex((item) => item.key === group.key)
+              : -1;
+            const canMoveSummaryLeft = summaryGroupIndex > 0;
+            const canMoveSummaryRight =
+              summaryGroupIndex >= 0 && summaryGroupIndex < columnGroups.length - 1;
             const setGroupCollapsed = (collapsed: boolean) => {
               if (managedColumn && onUpdateColumn) {
                 void onUpdateColumn(managedColumn.id, { hidden: collapsed }).catch(() => {
@@ -1199,6 +1393,55 @@ export function BoardView({
               }
               onSetGroupCollapsed?.(group, collapsed);
             };
+            const handleColumnDragOver = (event: ReactDragEvent<HTMLElement>) => {
+              if (canDropColumn) {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+                setColumnDropTargetKey(currentColumnDragKey);
+                return true;
+              }
+              return false;
+            };
+            const handleColumnDragLeave = (event: ReactDragEvent<HTMLElement>) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                if (dropTargetKey === group.key) {
+                  setDropTargetKey(null);
+                }
+                if (columnDropTargetKey === currentColumnDragKey) {
+                  setColumnDropTargetKey(null);
+                }
+              }
+            };
+            const handleColumnDrop = (event: ReactDragEvent<HTMLElement>) => {
+              const droppedColumnKey =
+                dragColumnKey ?? event.dataTransfer.getData(COLUMN_DRAG_MIME);
+              if (!droppedColumnKey) {
+                return false;
+              }
+              event.preventDefault();
+              setDropTargetKey(null);
+              setColumnDropTargetKey(null);
+              setDragColumnKey(null);
+              if (managedColumn && onReorderColumns && !columnBusy) {
+                const nextIds = reorderColumnIdsByTarget(
+                  orderedColumns,
+                  droppedColumnKey,
+                  managedColumn.id,
+                );
+                if (nextIds) {
+                  void onReorderColumns(nextIds).catch(() => {
+                    // error is reported by the parent workspace banner
+                  });
+                }
+              } else if (
+                summaryCanDragReorder &&
+                onReorderGroups &&
+                droppedColumnKey !== group.key
+              ) {
+                onReorderGroups(droppedColumnKey, group.key);
+              }
+              return true;
+            };
             if (isCollapsed) {
               return (
                 <section
@@ -1206,6 +1449,13 @@ export function BoardView({
                   className={columnClass}
                   aria-label={`Свёрнутая колонка ${groupTitle}`}
                   data-group-key={group.key}
+                  onDragOver={(event) => {
+                    handleColumnDragOver(event);
+                  }}
+                  onDragLeave={handleColumnDragLeave}
+                  onDrop={(event) => {
+                    handleColumnDrop(event);
+                  }}
                 >
                   <button
                     type="button"
@@ -1231,10 +1481,7 @@ export function BoardView({
                 key={group.key}
                 className={columnClass}
                 onDragOver={(event) => {
-                  if (canDropColumn) {
-                    event.preventDefault();
-                    event.dataTransfer.dropEffect = "move";
-                    setColumnDropTargetId(group.id);
+                  if (handleColumnDragOver(event)) {
                     return;
                   }
                   if (drag && canEditTask(drag.task)) {
@@ -1245,38 +1492,14 @@ export function BoardView({
                     }
                   }
                 }}
-                onDragLeave={(event) => {
-                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                    if (dropTargetKey === group.key) {
-                      setDropTargetKey(null);
-                    }
-                    if (columnDropTargetId === group.id) {
-                      setColumnDropTargetId(null);
-                    }
-                  }
-                }}
+                onDragLeave={handleColumnDragLeave}
                 onDrop={(event) => {
-                  event.preventDefault();
-                  setDropTargetKey(null);
-                  setColumnDropTargetId(null);
-                  const droppedColumnId =
-                    dragColumnId ?? event.dataTransfer.getData(COLUMN_DRAG_MIME);
-                  if (droppedColumnId) {
-                    setDragColumnId(null);
-                    if (managedColumn && onReorderColumns && !columnBusy) {
-                      const nextIds = reorderColumnIdsByTarget(
-                        orderedColumns,
-                        droppedColumnId,
-                        managedColumn.id,
-                      );
-                      if (nextIds) {
-                        void onReorderColumns(nextIds).catch(() => {
-                          // error is reported by the parent workspace banner
-                        });
-                      }
-                    }
+                  if (handleColumnDrop(event)) {
                     return;
                   }
+                  event.preventDefault();
+                  setDropTargetKey(null);
+                  setColumnDropTargetKey(null);
                   if (drag) {
                     const source = groups.find((item) => item.key === drag.sourceKey);
                     if (canEditTask(drag.task) && source) {
@@ -1291,28 +1514,34 @@ export function BoardView({
                   setDrag(null);
                 }}
               >
-                <header className="column-header">
-                  {managedColumn ? (
+                <header
+                  className="column-header"
+                  draggable={canDragColumn && !columnBusy && !mobile}
+                  onDragStart={
+                    canDragColumn
+                      ? (event) => startColumnDrag(event, currentColumnDragKey, true)
+                      : undefined
+                  }
+                  onDragEnd={
+                    canDragColumn
+                      ? () => {
+                          setDragColumnKey(null);
+                          setColumnDropTargetKey(null);
+                        }
+                      : undefined
+                  }
+                >
+                  {canDragColumn ? (
                     <button
                       type="button"
                       className="column-drag-handle"
                       draggable={!columnBusy}
-                      aria-label={`Перетащить колонку ${managedColumn.name}`}
+                      aria-label={`Перетащить колонку ${groupTitle}`}
                       title="Перетащить колонку"
-                      onDragStart={(event) => {
-                        event.stopPropagation();
-                        if (columnBusy) {
-                          event.preventDefault();
-                          return;
-                        }
-                        closeMenu();
-                        event.dataTransfer.effectAllowed = "move";
-                        event.dataTransfer.setData(COLUMN_DRAG_MIME, managedColumn.id);
-                        setDragColumnId(managedColumn.id);
-                      }}
+                      onDragStart={(event) => startColumnDrag(event, currentColumnDragKey, false)}
                       onDragEnd={() => {
-                        setDragColumnId(null);
-                        setColumnDropTargetId(null);
+                        setDragColumnKey(null);
+                        setColumnDropTargetKey(null);
                       }}
                     >
                       <NavIcon name="grip" size={16} />
@@ -1336,7 +1565,6 @@ export function BoardView({
                       <NavIcon name="plus" size={16} />
                     </button>
                   ) : null}
-                  {group.isDone ? <span className="chip done">готовая</span> : null}
                   {group.hidden ? <span className="chip muted-chip">скрыта</span> : null}
                   {managedColumn ? (
                     <div className="column-menu-wrap" ref={menuOpen ? openMenuRef : undefined}>
@@ -1354,8 +1582,10 @@ export function BoardView({
                           if (menuOpen) {
                             closeMenu();
                           } else {
+                            setOpenSummaryMenuKey(null);
                             setOpenMenuColumnId(managedColumn.id);
                             setColorPickerColumnId(null);
+                            setHiddenPickerColumnKey(null);
                           }
                         }}
                       >
@@ -1390,11 +1620,12 @@ export function BoardView({
                                 disabled={columnBusy}
                                 aria-expanded={colorPickerOpen}
                                 ref={colorPickerTriggerRef}
-                                onClick={() =>
+                                onClick={() => {
+                                  setHiddenPickerColumnKey(null);
                                   setColorPickerColumnId((current) =>
                                     current === managedColumn.id ? null : managedColumn.id,
-                                  )
-                                }
+                                  );
+                                }}
                               >
                                 Цвет
                               </button>
@@ -1450,6 +1681,23 @@ export function BoardView({
                           >
                             {managedColumn.hidden ? "Показать" : "Скрыть"}
                           </button>
+                          {renderHiddenColumnsSection(
+                            managedColumn.id,
+                            hiddenManagedColumns.map((column) => ({
+                              key: column.id,
+                              title: column.name,
+                              color: resolveColumnColor(columnPreferences, column.id, column.color),
+                            })),
+                            (columnId) => {
+                              void onUpdateColumn?.(columnId, { hidden: false }).catch(() => {
+                                // error is reported by the parent workspace banner
+                              });
+                            },
+                            () => {
+                              void showAllManagedColumns();
+                            },
+                            columnBusy,
+                          )}
                           <button
                             type="button"
                             role="menuitem"
@@ -1484,6 +1732,19 @@ export function BoardView({
                             onClick={() => handleMoveColumnStep(managedColumn.id, "right")}
                           >
                             Переместить вправо
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="column-menu-item"
+                            disabled={columnBusy}
+                            onClick={() => {
+                              closeMenu();
+                              setNewColumnError(null);
+                              setAddingColumn(true);
+                            }}
+                          >
+                            Добавить колонку
                           </button>
                           <div className="column-menu-divider" role="separator" />
                           <button
@@ -1521,6 +1782,7 @@ export function BoardView({
                           closeMenu();
                           summaryMenuTriggerRef.current = event.currentTarget;
                           setColorPickerColumnId(null);
+                          setHiddenPickerColumnKey(null);
                           setOpenSummaryMenuKey((current) =>
                             current === group.key ? null : group.key,
                           );
@@ -1539,6 +1801,8 @@ export function BoardView({
                               className="column-menu-item"
                               onClick={() => {
                                 setOpenSummaryMenuKey(null);
+                                setColorPickerColumnId(null);
+                                setHiddenPickerColumnKey(null);
                                 setGroupCollapsed(true);
                               }}
                             >
@@ -1552,11 +1816,55 @@ export function BoardView({
                               className="column-menu-item"
                               onClick={() => {
                                 setOpenSummaryMenuKey(null);
+                                setColorPickerColumnId(null);
+                                setHiddenPickerColumnKey(null);
                                 onHideGroup(group);
                               }}
                             >
                               Скрыть
                             </button>
+                          ) : null}
+                          {onShowHiddenGroup
+                            ? renderHiddenColumnsSection(
+                                group.key,
+                                summaryHiddenItems,
+                                onShowHiddenGroup,
+                                onShowAllColumns,
+                                false,
+                              )
+                            : null}
+                          {summaryReorderEnabled && onMoveGroup ? (
+                            <>
+                              <div className="column-menu-divider" role="separator" />
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="column-menu-item"
+                                disabled={!canMoveSummaryLeft}
+                                onClick={() => {
+                                  setOpenSummaryMenuKey(null);
+                                  setColorPickerColumnId(null);
+                                  setHiddenPickerColumnKey(null);
+                                  onMoveGroup(group, "left");
+                                }}
+                              >
+                                Переместить влево
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="column-menu-item"
+                                disabled={!canMoveSummaryRight}
+                                onClick={() => {
+                                  setOpenSummaryMenuKey(null);
+                                  setColorPickerColumnId(null);
+                                  setHiddenPickerColumnKey(null);
+                                  onMoveGroup(group, "right");
+                                }}
+                              >
+                                Переместить вправо
+                              </button>
+                            </>
                           ) : null}
                         </div>
                       ) : null}

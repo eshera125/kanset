@@ -361,11 +361,13 @@ export const selectAllSummaryProjects = (selection: SummarySelection): SummarySe
 export interface SummaryColumnPrefs {
   readonly collapsed: readonly string[];
   readonly hidden: readonly string[];
+  readonly order: readonly string[];
 }
 
 export const emptySummaryColumnPrefs = (): SummaryColumnPrefs => ({
   collapsed: [],
   hidden: [],
+  order: [],
 });
 
 export const summaryColumnsStorageKey = (userId: string, workspaceIds: readonly string[]): string =>
@@ -387,14 +389,21 @@ export const parseSummaryColumnPrefs = (raw: string | null): SummaryColumnPrefs 
     const hidden = Array.isArray(record.hidden)
       ? [...new Set(record.hidden.filter((id): id is string => typeof id === "string"))]
       : [];
-    return { collapsed, hidden };
+    const order = Array.isArray(record.order)
+      ? [...new Set(record.order.filter((id): id is string => typeof id === "string"))]
+      : [];
+    return { collapsed, hidden, order };
   } catch {
     return emptySummaryColumnPrefs();
   }
 };
 
 export const serializeSummaryColumnPrefs = (prefs: SummaryColumnPrefs): string =>
-  JSON.stringify({ collapsed: [...prefs.collapsed], hidden: [...prefs.hidden] });
+  JSON.stringify({
+    collapsed: [...prefs.collapsed],
+    hidden: [...prefs.hidden],
+    order: [...prefs.order],
+  });
 
 export const setSummaryColumnCollapsed = (
   prefs: SummaryColumnPrefs,
@@ -411,6 +420,7 @@ export const setSummaryColumnCollapsed = (
   return {
     collapsed: [...nextCollapsed],
     hidden: nextHidden,
+    order: [...prefs.order],
   };
 };
 
@@ -432,7 +442,138 @@ export const setSummaryColumnHidden = (
     // Keep the column expanded when it becomes visible again.
     nextCollapsed = nextCollapsed.filter((id) => id !== columnKey);
   }
-  return { collapsed: nextCollapsed, hidden: [...nextHidden] };
+  return { collapsed: nextCollapsed, hidden: [...nextHidden], order: [...prefs.order] };
+};
+
+export const showAllSummaryColumns = (prefs: SummaryColumnPrefs): SummaryColumnPrefs => ({
+  collapsed: [...prefs.collapsed],
+  hidden: [],
+  order: [...prefs.order],
+});
+
+export const orderSummaryBoardColumns = <T extends { readonly key: string }>(
+  columns: readonly T[],
+  order: readonly string[],
+): T[] => {
+  if (order.length === 0) {
+    return [...columns];
+  }
+  const rank = new Map<string, number>();
+  order.forEach((key, index) => {
+    if (!rank.has(key)) {
+      rank.set(key, index);
+    }
+  });
+  return columns
+    .map((column, index) => ({ column, index }))
+    .sort((left, right) => {
+      const leftRank = rank.get(left.column.key) ?? Number.MAX_SAFE_INTEGER;
+      const rightRank = rank.get(right.column.key) ?? Number.MAX_SAFE_INTEGER;
+      if (leftRank !== rightRank) {
+        return leftRank - rightRank;
+      }
+      return left.index - right.index;
+    })
+    .map((entry) => entry.column);
+};
+
+export const resolveVisibleSummaryColumnKeys = (
+  columns: readonly { readonly key: string }[],
+  prefs: SummaryColumnPrefs,
+): string[] => {
+  const hiddenSet = new Set(prefs.hidden);
+  return orderSummaryBoardColumns(columns, prefs.order)
+    .map((column) => column.key)
+    .filter((key) => !hiddenSet.has(key));
+};
+
+export const canMoveSummaryColumn = (
+  columns: readonly { readonly key: string }[],
+  prefs: SummaryColumnPrefs,
+  columnKey: string,
+  direction: "left" | "right",
+): boolean => {
+  const visibleKeys = resolveVisibleSummaryColumnKeys(columns, prefs);
+  const index = visibleKeys.indexOf(columnKey);
+  if (index === -1) {
+    return false;
+  }
+  return direction === "left" ? index > 0 : index < visibleKeys.length - 1;
+};
+
+const mergeVisibleSummaryOrder = (
+  columns: readonly { readonly key: string }[],
+  prefs: SummaryColumnPrefs,
+  nextVisibleKeys: readonly string[],
+): SummaryColumnPrefs => {
+  const orderedKeys = orderSummaryBoardColumns(columns, prefs.order).map((column) => column.key);
+  const boardKeySet = new Set(orderedKeys);
+  const hiddenSet = new Set(prefs.hidden);
+  let visibleCursor = 0;
+  const mergedActive = orderedKeys.map((key) => {
+    if (hiddenSet.has(key)) {
+      return key;
+    }
+    const replacement = nextVisibleKeys[visibleCursor];
+    visibleCursor += 1;
+    return replacement ?? key;
+  });
+  const extraKeys = prefs.order.filter((key) => !boardKeySet.has(key));
+  return {
+    collapsed: [...prefs.collapsed],
+    hidden: [...prefs.hidden],
+    order: [...mergedActive, ...extraKeys],
+  };
+};
+
+export const moveSummaryColumn = (
+  columns: readonly { readonly key: string }[],
+  prefs: SummaryColumnPrefs,
+  columnKey: string,
+  direction: "left" | "right",
+): SummaryColumnPrefs | null => {
+  const visibleKeys = resolveVisibleSummaryColumnKeys(columns, prefs);
+  const index = visibleKeys.indexOf(columnKey);
+  if (index === -1) {
+    return null;
+  }
+  const targetIndex = direction === "left" ? index - 1 : index + 1;
+  if (targetIndex < 0 || targetIndex >= visibleKeys.length) {
+    return null;
+  }
+  const nextVisibleKeys = [...visibleKeys];
+  const current = nextVisibleKeys[index];
+  const target = nextVisibleKeys[targetIndex];
+  if (current === undefined || target === undefined) {
+    return null;
+  }
+  nextVisibleKeys[index] = target;
+  nextVisibleKeys[targetIndex] = current;
+  return mergeVisibleSummaryOrder(columns, prefs, nextVisibleKeys);
+};
+
+export const reorderSummaryColumnByTarget = (
+  columns: readonly { readonly key: string }[],
+  prefs: SummaryColumnPrefs,
+  sourceKey: string,
+  targetKey: string,
+): SummaryColumnPrefs | null => {
+  if (sourceKey === targetKey) {
+    return null;
+  }
+  const visibleKeys = resolveVisibleSummaryColumnKeys(columns, prefs);
+  const sourceIndex = visibleKeys.indexOf(sourceKey);
+  const targetIndex = visibleKeys.indexOf(targetKey);
+  if (sourceIndex === -1 || targetIndex === -1) {
+    return null;
+  }
+  const nextVisibleKeys = [...visibleKeys];
+  const [moved] = nextVisibleKeys.splice(sourceIndex, 1);
+  if (moved === undefined) {
+    return null;
+  }
+  nextVisibleKeys.splice(targetIndex, 0, moved);
+  return mergeVisibleSummaryOrder(columns, prefs, nextVisibleKeys);
 };
 
 export const mergeSummaryBoards = (

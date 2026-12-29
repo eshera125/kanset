@@ -6,6 +6,7 @@ import {
   type ProjectDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
+  type SummaryBoardProjectDto,
   type TaskDto,
   type WorkspaceDto,
   type WorkspaceSummaryBoardDto,
@@ -14,7 +15,6 @@ import { createRoot } from "react-dom/client";
 import { useRef, useState } from "react";
 import { App } from "./App";
 import { BoardView } from "./components/BoardView";
-import { ColumnsManagerMenu } from "./components/ColumnsManagerMenu";
 import { makeGroup, task } from "./components/board-fixtures";
 import { PopoverMenu } from "./components/PopoverMenu";
 import { NewTaskModal } from "./components/NewTaskModal";
@@ -1155,6 +1155,18 @@ async function run() {
       assert(getComputedStyle(boardScroll).overflowX === "auto", "board scroll broken");
       assert(!document.querySelector(`${selector} .column-add-task-trigger`), "add trigger kept");
       assert(
+        !document.querySelector('[aria-label="Колонки"]'),
+        "obsolete project Columns menu still rendered",
+      );
+      assert(
+        !document.querySelector('[aria-label="Колонки сводной"]'),
+        "obsolete summary Columns menu still rendered",
+      );
+      assert(
+        !document.querySelector(`${selector} .board-column .column-header .chip.done`),
+        "done chip rendered in column header",
+      );
+      assert(
         !document.querySelector(`${selector} [aria-label^="Добавить задачу в колонку"]`),
         "duplicate add button kept",
       );
@@ -1236,8 +1248,8 @@ async function run() {
               "missing summary settings action",
             );
             assert(
-              find(".bottom-sheet").textContent?.includes("Колонки сводной") === true,
-              "missing summary columns action",
+              find(".bottom-sheet").textContent?.includes("Колонки сводной") !== true,
+              "obsolete summary columns action kept",
             );
             await goBack();
             assert(!document.querySelector(".bottom-sheet"), "summary actions Back");
@@ -2909,160 +2921,452 @@ async function run() {
     await settle();
     window.fetch = originalFetch;
   }
-  const columnsSheetSelector = mobile ? ".bottom-sheet" : ".columns-manager-panel";
   const confirmState = { calls: 0 };
-  const columnActionState = { updated: 0, deleted: 0 };
+  const initialManagedCols: ColumnDto[] = [
+    {
+      id: "mc-1",
+      workspaceId: "ws",
+      projectId: project.id,
+      name: "К выполнению",
+      color: null,
+      position: 0,
+      isDoneColumn: false,
+      hidden: false,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    },
+    {
+      id: "mc-2",
+      workspaceId: "ws",
+      projectId: project.id,
+      name: "В работе",
+      color: "#30a46c",
+      position: 1,
+      isDoneColumn: false,
+      hidden: true,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    },
+    {
+      id: "mc-3",
+      workspaceId: "ws",
+      projectId: project.id,
+      name: "Готово",
+      color: null,
+      position: 2,
+      isDoneColumn: true,
+      hidden: false,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    },
+  ];
+  const ManagedColumnsFixture = () => {
+    const [cols, setCols] = useState<ColumnDto[]>(initialManagedCols);
+    const groups = [...cols]
+      .sort((a, b) => a.position - b.position)
+      .map((col) =>
+        makeGroup({
+          id: col.id,
+          key: col.id,
+          title: col.name,
+          color: col.color,
+          position: col.position,
+          isDone: col.isDoneColumn,
+          hidden: col.hidden,
+          tasks: col.id === "mc-1" ? [{ ...task, columnId: col.id, status: col.id }] : [],
+        }),
+      );
+    return (
+      <BoardView
+        groups={groups}
+        groupBy="status"
+        members={[]}
+        permissionsByProject={{ [task.projectId]: permissions }}
+        columnsByProject={{ [task.projectId]: cols.map((col) => ({ id: col.id })) }}
+        columns={cols}
+        canManageColumns
+        userId="u"
+        movingTaskId={null}
+        onOpenTask={() => {}}
+        onMove={() => {}}
+        onCreateColumn={async ({ name }) => {
+          setCols((current) => [
+            ...current,
+            {
+              ...initialManagedCols[0]!,
+              id: `mc-${current.length + 1}`,
+              name,
+              position: current.length,
+              hidden: false,
+              isDoneColumn: false,
+            },
+          ]);
+        }}
+        onUpdateColumn={async (columnId, input) => {
+          setCols((current) =>
+            current.map((col) => {
+              if (col.id !== columnId) {
+                return input.isDoneColumn ? { ...col, isDoneColumn: false } : col;
+              }
+              return {
+                ...col,
+                ...(input.name !== undefined ? { name: input.name } : {}),
+                ...(input.hidden !== undefined ? { hidden: input.hidden } : {}),
+                ...(input.isDoneColumn !== undefined ? { isDoneColumn: input.isDoneColumn } : {}),
+                ...(input.color !== undefined ? { color: input.color } : {}),
+              };
+            }),
+          );
+        }}
+        onDeleteColumn={async (columnId) => {
+          setCols((current) => current.filter((col) => col.id !== columnId));
+        }}
+        onReorderColumns={async (columnIds) => {
+          const rank = new Map(columnIds.map((id, index) => [id, index]));
+          setCols((current) =>
+            current.map((col) => ({
+              ...col,
+              position: rank.get(col.id) ?? col.position,
+            })),
+          );
+        }}
+      />
+    );
+  };
   try {
-    let navigated = false;
-    root.render(
-      <>
-        <ColumnsManagerMenu
-          columns={columns}
-          busy={false}
-          onCreate={async () => {}}
-          onUpdate={async () => {
-            columnActionState.updated += 1;
-          }}
-          onDelete={async () => {
-            columnActionState.deleted += 1;
-          }}
-          onReorder={async () => {}}
-        />
-        <button type="button" id="outside-navigation" onClick={() => (navigated = true)}>
-          Navigate
-        </button>
-      </>,
-    );
+    root.render(<ManagedColumnsFixture />);
     await settle();
-    find('[aria-label="Колонки"]').click();
+    assert(!document.querySelector('[aria-label="Колонки"]'), "standalone Columns button kept");
+    assert(!document.querySelector(".column-header .chip.done"), "done chip kept in header");
+    const menuItems = () =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>(".column-menu .column-menu-item"));
+    const findMenuItem = (prefix: string) =>
+      menuItems().find((button) => button.textContent?.trim().startsWith(prefix));
+    find(".column-menu-trigger").click();
     await settle();
-    assert(Boolean(document.querySelector(columnsSheetSelector)), "columns manager did not open");
-    if (!mobile) {
-      const firstColumn = columns[0];
-      if (!firstColumn) throw new Error("column fixture missing");
-      const renameButton = find(
-        `[aria-label="Переименовать колонку «${firstColumn.name}»"]`,
-      ) as HTMLButtonElement;
-      renameButton.click();
-      await settle();
-      assert(Boolean(document.querySelector(".column-dialog")), "rename dialog did not open");
-      setInput(find(".column-dialog input"), "Renamed column");
-      await settle();
-      find(".column-dialog button[type='submit']").click();
-      await settle();
-      assert(columnActionState.updated === 1, "rename dialog submit was blocked by popover");
-      assert(!document.querySelector(".column-dialog"), "rename dialog did not close after submit");
-
-      find(`[aria-label="Удалить колонку «${firstColumn.name}»"]`).click();
-      await settle();
-      assert(Boolean(document.querySelector(".column-dialog")), "delete dialog did not open");
-      find(".column-dialog button.ghost").click();
-      await settle();
-      assert(
-        !document.querySelector(".column-dialog"),
-        "delete dialog cancel was blocked by popover",
-      );
-      assert(columnActionState.deleted === 0, "delete dialog cancel invoked delete");
-    }
-    find('[aria-label="Добавить колонку"]').click();
+    assert(findMenuItem("Переместить влево")?.disabled === true, "first column move left enabled");
+    assert(findMenuItem("Переместить вправо")?.disabled === false, "first move right disabled");
+    const showHiddenBtn = findMenuItem("Показать скрытые (1)");
+    assert(Boolean(showHiddenBtn), "missing show hidden columns item");
+    showHiddenBtn!.click();
     await settle();
-    const addInput = find('[aria-label="Название новой колонки"]') as HTMLInputElement;
-    setInput(addInput, "Draft column");
+    find(".column-hidden-item").click();
     await settle();
-    if (!mobile) {
-      window.confirm = () => false;
-      const navigation = find("#outside-navigation");
-      navigation.dispatchEvent(
-        new PointerEvent("pointerdown", { bubbles: true, cancelable: true }),
-      );
-      navigation.click();
-      await settle();
-      assert(!navigated && addInput.value === "Draft column", "outside click lost column draft");
-
-      confirmState.calls = 0;
-      window.confirm = () => {
-        confirmState.calls += 1;
-        return false;
-      };
-      navigation.click();
-      await settle();
-      assert(
-        !navigated && addInput.value === "Draft column",
-        "keyboard click bypassed column draft guard",
-      );
-      assert(confirmState.calls === 1, "keyboard click guard confirm call count");
-    }
-    confirmState.calls = 0;
-    window.confirm = () => {
-      confirmState.calls += 1;
-      return false;
-    };
-    await goBack();
-    assert(confirmState.calls === 1, "Back confirm call count");
     assert(
-      find('[aria-label="Название новой колонки"]') === addInput &&
-        addInput.value === "Draft column",
-      "Back cancelled discard lost column draft",
+      document.querySelectorAll(".board-column:not(.column-collapsed)").length === 3,
+      "hidden column not restored from column menu",
     );
-    assert(
-      Boolean(document.querySelector(columnsSheetSelector)),
-      "Back cancelled discard closed columns manager",
-    );
-    confirmState.calls = 0;
-    window.confirm = () => {
-      confirmState.calls += 1;
-      return true;
-    };
-    await goBack();
-    assert(confirmState.calls === 1, "confirmed Back confirm call count");
-    assert(!document.querySelector(".columns-manager-add-form"), "Back did not close add form");
-    assert(
-      Boolean(document.querySelector(columnsSheetSelector)),
-      "confirmed Back closed columns manager",
-    );
-    find('[aria-label="Добавить колонку"]').click();
+    const triggers = document.querySelectorAll<HTMLButtonElement>(".column-menu-trigger");
+    triggers[triggers.length - 1]!.click();
     await settle();
-    const escInput = find('[aria-label="Название новой колонки"]') as HTMLInputElement;
-    setInput(escInput, "Esc column");
+    assert(findMenuItem("Переместить вправо")?.disabled === true, "last column move right enabled");
+    assert(findMenuItem("Снять «готовая»") !== undefined, "missing done toggle in column menu");
+    findMenuItem("Снять «готовая»")!.click();
+    await settle();
+    assert(!document.querySelector(".column-header .chip.done"), "done chip appeared after toggle");
+    find(".column-menu-trigger").click();
+    await settle();
+    findMenuItem("Переместить вправо")!.click();
+    await settle();
+    const afterStepTitles = Array.from(
+      document.querySelectorAll(".board-column .column-header h3"),
+    ).map((el) => el.textContent?.trim());
+    assert(
+      afterStepTitles[0] === "В работе" && afterStepTitles[1] === "К выполнению",
+      "column move right failed",
+    );
+    const dragHandles = document.querySelectorAll<HTMLButtonElement>(".column-drag-handle");
+    const colDt = new DataTransfer();
+    dragHandles[0]!.dispatchEvent(
+      new DragEvent("dragstart", { bubbles: true, dataTransfer: colDt }),
+    );
+    await settle();
+    const dropTarget = document.querySelectorAll<HTMLElement>(".board-column")[2]!;
+    dropTarget.dispatchEvent(
+      new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: colDt }),
+    );
+    await settle();
+    const afterDragTitles = Array.from(
+      document.querySelectorAll(".board-column .column-header h3"),
+    ).map((el) => el.textContent?.trim());
+    assert(
+      afterDragTitles[0] === "К выполнению" && afterDragTitles[2] === "В работе",
+      "project column drag-and-drop failed",
+    );
+    find(".column-menu-trigger").click();
+    await settle();
+    findMenuItem("Добавить колонку")!.click();
+    await settle();
+    const inlineAddInput = find(".board-add-column-form input") as HTMLInputElement;
+    setInput(inlineAddInput, "Проверка");
     await settle();
     confirmState.calls = 0;
     window.confirm = () => {
       confirmState.calls += 1;
       return false;
     };
-    escInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    inlineAddInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await settle();
-    assert(confirmState.calls === 1, "Esc confirm call count");
-    assert(
-      find('[aria-label="Название новой колонки"]') === escInput && escInput.value === "Esc column",
-      "Esc cancelled discard lost column draft",
-    );
-    assert(
-      Boolean(document.querySelector(columnsSheetSelector)),
-      "Esc cancelled discard closed columns manager",
-    );
-    confirmState.calls = 0;
-    window.confirm = () => {
-      confirmState.calls += 1;
-      return true;
-    };
-    escInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert(confirmState.calls === 1, "inline add Esc confirm count");
+    assert(find(".board-add-column-form input") === inlineAddInput, "Esc discarded column draft");
+    find(".board-add-column-form button[type='submit']").click();
     await settle();
-    assert(confirmState.calls === 1, "confirmed Esc confirm call count");
-    assert(!document.querySelector(".columns-manager-add-form"), "Esc did not close add form");
     assert(
-      Boolean(document.querySelector(columnsSheetSelector)),
-      "confirmed Esc closed columns manager",
-    );
-    await goBack();
-    assert(
-      !document.querySelector(columnsSheetSelector),
-      "second Back did not close columns manager",
+      Array.from(document.querySelectorAll(".board-column .column-header h3")).some(
+        (el) => el.textContent?.trim() === "Проверка",
+      ),
+      "column not created from column menu",
     );
   } finally {
     window.confirm = confirm;
     root.render(null);
     await settle();
+  }
+
+  let summaryColumnMutations = 0;
+  const summaryStorageKey = "kanset.summaryColumns.u.ws";
+  localStorage.removeItem("kanset.summarySelection.u");
+  localStorage.removeItem(summaryStorageKey);
+  const summaryProjectsFixture: SummaryBoardProjectDto[] = [
+    {
+      id: "sp-1",
+      name: "Alpha",
+      prefix: "AL",
+      color: "#3e63dd",
+      icon: null,
+      archivedAt: null,
+      permissions: { ...permissions, projectId: "sp-1" },
+      columns: [
+        {
+          id: "sp1-todo",
+          name: "To Do",
+          color: null,
+          position: 0,
+          isDoneColumn: false,
+          hidden: false,
+        },
+        {
+          id: "sp1-review",
+          name: "Review",
+          color: null,
+          position: 1,
+          isDoneColumn: false,
+          hidden: false,
+        },
+        {
+          id: "sp1-done",
+          name: "Done",
+          color: null,
+          position: 2,
+          isDoneColumn: true,
+          hidden: false,
+        },
+      ],
+    },
+    {
+      id: "sp-2",
+      name: "Beta",
+      prefix: "BT",
+      color: "#30a46c",
+      icon: null,
+      archivedAt: null,
+      permissions: { ...permissions, projectId: "sp-2" },
+      columns: [
+        {
+          id: "sp2-todo",
+          name: "To Do",
+          color: null,
+          position: 0,
+          isDoneColumn: false,
+          hidden: false,
+        },
+        {
+          id: "sp2-done",
+          name: "Done",
+          color: null,
+          position: 1,
+          isDoneColumn: true,
+          hidden: false,
+        },
+      ],
+    },
+  ];
+  const summaryBoardPayload: WorkspaceSummaryBoardDto = {
+    workspaceId: "ws",
+    columns: [
+      {
+        id: "name:to do",
+        key: "name:to do",
+        title: "To Do",
+        color: null,
+        position: 0,
+        isDone: false,
+        hidden: false,
+        tasks: [{ ...task, id: "st-1", projectId: "sp-1", columnId: "sp1-todo" }],
+      },
+      {
+        id: "name:review",
+        key: "name:review",
+        title: "Review",
+        color: null,
+        position: 1,
+        isDone: false,
+        hidden: false,
+        tasks: [],
+      },
+      {
+        id: "name:done",
+        key: "name:done",
+        title: "Done",
+        color: null,
+        position: 2,
+        isDone: true,
+        hidden: false,
+        tasks: [{ ...task, id: "st-2", projectId: "sp-2", columnId: "sp2-done" }],
+      },
+    ],
+    projects: summaryProjectsFixture,
+    tags: [],
+    fieldSettingsByProject: {},
+    fieldValuesByTask: {},
+  };
+  const summaryColSlot = document.createElement("div");
+  document.body.append(summaryColSlot);
+  const summaryScopeProjects: ProjectDto[] = summaryProjectsFixture.map((item) => ({
+    id: item.id,
+    name: item.name,
+    prefix: item.prefix,
+    workspaceId: "ws",
+    archivedAt: null,
+    background: null,
+    color: item.color,
+    icon: null,
+    description: null,
+    boardSettings: { defaultGroupField: "status", doneColumnId: null },
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+  }));
+  window.fetch = async (input, init) => {
+    const path = String(input ?? "").split("?")[0] ?? "";
+    const method = init?.method ?? "GET";
+    if (path.includes("/columns") && method !== "GET") {
+      summaryColumnMutations += 1;
+    }
+    if (path === "/api/workspaces/ws/projects") {
+      return Response.json({ projects: summaryScopeProjects });
+    }
+    if (path === "/api/workspaces/ws/summary-board") {
+      return Response.json({ board: summaryBoardPayload });
+    }
+    if (path === "/api/workspaces/ws/members") {
+      return Response.json({ members: [] });
+    }
+    return new Response(null, { status: 503 });
+  };
+  const SummaryColumnOrderFixture = () => {
+    const scope = useSummaryScope("u", "ws", [workspaces[0]!], 0, true, true, () => true);
+    return (
+      <SummaryBoardWorkspace
+        scope={scope}
+        onSettings={() => {}}
+        columnsSlot={summaryColSlot}
+        workspace={workspaces[0]!}
+        workspaces={[workspaces[0]!]}
+        userId="u"
+        refreshToken={0}
+        onOpenTask={() => {}}
+        onCreateProject={async () => {}}
+      />
+    );
+  };
+  try {
+    root.render(<SummaryColumnOrderFixture />);
+    for (
+      let i = 0;
+      i < 60 && document.querySelectorAll(".summary-board-workspace .board-column").length < 3;
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(
+      !document.querySelector('[aria-label="Колонки сводной"]'),
+      "standalone summary Columns button kept",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .column-header .chip.done"),
+      "done chip kept in summary header",
+    );
+    const summaryTitles = () =>
+      Array.from(
+        document.querySelectorAll(".summary-board-workspace .board-column .column-header h3"),
+      ).map((el) => el.textContent?.trim());
+    assert(
+      summaryTitles().join(",") === "To Do,Review,Done",
+      "unexpected initial summary column order",
+    );
+    find(".summary-board-workspace .column-menu-trigger").click();
+    await settle();
+    const summaryMenuItems = () =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>(".column-menu .column-menu-item"));
+    const findSummaryItem = (prefix: string) =>
+      summaryMenuItems().find((button) => button.textContent?.trim().startsWith(prefix));
+    assert(findSummaryItem("Переместить влево")?.disabled === true, "summary move left enabled");
+    findSummaryItem("Переместить вправо")!.click();
+    await settle();
+    assert(summaryTitles().join(",") === "Review,To Do,Done", "summary move right failed");
+    root.render(null);
+    await settle();
+    root.render(<SummaryColumnOrderFixture />);
+    for (
+      let i = 0;
+      i < 60 && document.querySelectorAll(".summary-board-workspace .board-column").length < 3;
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(
+      summaryTitles().join(",") === "Review,To Do,Done",
+      "summary column order did not persist across reload",
+    );
+    find(".summary-board-workspace .column-menu-trigger").click();
+    await settle();
+    findSummaryItem("Скрыть")!.click();
+    await settle();
+    assert(summaryTitles().join(",") === "To Do,Done", "summary hide column failed");
+    find(".summary-board-workspace .column-menu-trigger").click();
+    await settle();
+    findSummaryItem("Показать скрытые (1)")!.click();
+    await settle();
+    find(".column-hidden-item").click();
+    await settle();
+    assert(summaryTitles().join(",") === "Review,To Do,Done", "summary show hidden failed");
+    const summaryHandles = document.querySelectorAll<HTMLButtonElement>(
+      ".summary-board-workspace .column-drag-handle",
+    );
+    const sumDt = new DataTransfer();
+    summaryHandles[2]!.dispatchEvent(
+      new DragEvent("dragstart", { bubbles: true, dataTransfer: sumDt }),
+    );
+    await settle();
+    const summaryTarget = document.querySelectorAll<HTMLElement>(
+      ".summary-board-workspace .board-column",
+    )[0]!;
+    summaryTarget.dispatchEvent(
+      new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: sumDt }),
+    );
+    await settle();
+    assert(summaryTitles().join(",") === "Done,Review,To Do", "summary DnD reorder failed");
+    assert(summaryColumnMutations === 0, "summary column reorder mutated source projects");
+  } finally {
+    root.render(null);
+    await settle();
+    summaryColSlot.remove();
+    localStorage.removeItem("kanset.summarySelection.u");
+    localStorage.removeItem(summaryStorageKey);
+    window.fetch = originalFetch;
+    window.confirm = confirm;
   }
   window.fetch = originalFetch;
 

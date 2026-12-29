@@ -18,6 +18,7 @@ import {
   BoardView,
   canSwitchComposer,
   isBoardComposerDirty,
+  type BoardHiddenGroupOption,
   type BoardViewProjectOption,
 } from "./BoardView";
 import { NewTaskModal } from "./NewTaskModal";
@@ -69,11 +70,16 @@ const renderBoard = (
       Record<string, readonly ProjectFieldSettingDto[] | undefined>
     >;
     readonly fieldValuesByTask?: Readonly<Record<string, Record<string, unknown> | undefined>>;
+    readonly columns?: readonly ColumnDto[];
     readonly canManageColumns?: boolean;
     readonly onCreateColumn?: (input: { readonly name: string }) => Promise<void>;
     readonly onUpdateColumn?: () => Promise<void>;
     readonly onDeleteColumn?: () => Promise<void>;
     readonly onReorderColumns?: () => Promise<void>;
+    readonly hiddenGroups?: readonly BoardHiddenGroupOption[];
+    readonly onShowHiddenGroup?: (groupKey: string) => void;
+    readonly onMoveGroup?: (group: BoardGroupDto, direction: "left" | "right") => void;
+    readonly onReorderGroups?: (sourceGroupKey: string, targetGroupKey: string) => void;
     readonly permissionsByProject?: Readonly<Record<string, ProjectPermissionsDto | undefined>>;
     readonly columnsByProject?: Readonly<
       Record<string, readonly Pick<ColumnDto, "id">[] | undefined>
@@ -433,6 +439,62 @@ describe("BoardView hidden columns", () => {
     });
     expect(html).toContain('aria-label="Действия с колонкой Готово"');
     expect(html).not.toContain('aria-label="Добавить колонку"');
+    expect(html).not.toContain("column-drag-handle");
+  });
+
+  it("omits done chip from column headers and enables summary column drag", () => {
+    const doneGroup = makeGroup({
+      id: "done",
+      key: "name:done",
+      title: "Выполнено",
+      isDone: true,
+      tasks: [task],
+    });
+    const html = renderBoard([doneGroup], {
+      onMoveGroup: () => {},
+      onReorderGroups: () => {},
+    });
+    expect(html).not.toContain('class="chip done"');
+    expect(html).not.toContain(">готовая<");
+    expect(html).toContain('aria-label="Перетащить колонку Выполнено"');
+    expect(html).toContain('draggable="true"');
+
+    const managedDoneHtml = renderBoard(
+      [
+        makeGroup({
+          id: "col-done",
+          key: "col-done",
+          title: "Готово",
+          isDone: true,
+          tasks: [task],
+        }),
+      ],
+      {
+        canManageColumns: true,
+        columns: [
+          {
+            id: "col-done",
+            workspaceId: "ws-1",
+            projectId: task.projectId,
+            name: "Готово",
+            color: null,
+            position: 0,
+            isDoneColumn: true,
+            hidden: false,
+            createdAt: task.createdAt,
+            updatedAt: task.updatedAt,
+          },
+        ],
+        onCreateColumn: async () => {},
+        onUpdateColumn: async () => {},
+        onDeleteColumn: async () => {},
+        onReorderColumns: async () => {},
+      },
+    );
+    expect(managedDoneHtml).not.toContain('class="chip done"');
+    expect(managedDoneHtml).not.toContain(">готовая<");
+    expect(managedDoneHtml).toContain('aria-label="Перетащить колонку Готово"');
+    expect(managedDoneHtml).toContain('draggable="true"');
   });
 
   it("offers creation only in the column header without a duplicate bottom trigger", () => {

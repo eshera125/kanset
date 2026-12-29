@@ -8,10 +8,15 @@ import type {
 } from "@kanset/shared";
 import { buildSummaryBoardColumns } from "@kanset/shared";
 import {
+  canMoveSummaryColumn,
+  emptySummaryColumnPrefs,
   mergeSummaryBoards,
+  moveSummaryColumn,
   normalizeSummarySelection,
+  orderSummaryBoardColumns,
   parseSummaryColumnPrefs,
   parseSummarySelection,
+  reorderSummaryColumnByTarget,
   resolveSummaryCreateTask,
   resolveSummaryMoveRequest,
   resolveSummaryProjectIds,
@@ -21,6 +26,7 @@ import {
   serializeSummarySelection,
   setSummaryColumnCollapsed,
   setSummaryColumnHidden,
+  showAllSummaryColumns,
   summaryBoardCanCreateTasks,
   summaryBoardCardProjects,
   summaryBoardFieldSettings,
@@ -531,18 +537,56 @@ describe("summary selection helpers", () => {
     expect(filtered.columns.map((column) => column.title)).toEqual(["To Do"]);
   });
 
-  it("persists summary column collapse and hide state", () => {
+  it("persists summary column collapse, hide, and order state", () => {
     expect(summaryColumnsStorageKey("u1", ["w2", "w1"])).toBe("kanset.summaryColumns.u1.w1,w2");
-    const collapsed = setSummaryColumnCollapsed({ collapsed: [], hidden: [] }, "name:todo", true);
+    const collapsed = setSummaryColumnCollapsed(emptySummaryColumnPrefs(), "name:todo", true);
     expect(collapsed.collapsed).toEqual(["name:todo"]);
     const hidden = setSummaryColumnHidden(collapsed, "name:todo", true);
-    expect(hidden).toEqual({ collapsed: [], hidden: ["name:todo"] });
+    expect(hidden).toEqual({ collapsed: [], hidden: ["name:todo"], order: [] });
     expect(setSummaryColumnCollapsed(hidden, "name:done", true)).toEqual({
       collapsed: ["name:done"],
       hidden: ["name:todo"],
+      order: [],
+    });
+    expect(showAllSummaryColumns(hidden)).toEqual({
+      collapsed: [],
+      hidden: [],
+      order: [],
     });
     expect(parseSummaryColumnPrefs(serializeSummaryColumnPrefs(hidden))).toEqual(hidden);
-    expect(parseSummaryColumnPrefs("bad")).toEqual({ collapsed: [], hidden: [] });
+    expect(parseSummaryColumnPrefs('{"collapsed":["a"],"hidden":["b"]}')).toEqual({
+      collapsed: ["a"],
+      hidden: ["b"],
+      order: [],
+    });
+    expect(parseSummaryColumnPrefs("bad")).toEqual({ collapsed: [], hidden: [], order: [] });
+  });
+
+  it("orders, steps, and drag-reorders summary columns without mutating source projects", () => {
+    const columns = [
+      { key: "name:todo", title: "To Do" },
+      { key: "name:review", title: "Review" },
+      { key: "name:progress", title: "In Progress" },
+      { key: "name:done", title: "Done" },
+    ];
+    const withHidden = setSummaryColumnHidden(emptySummaryColumnPrefs(), "name:review", true);
+
+    expect(canMoveSummaryColumn(columns, withHidden, "name:todo", "left")).toBe(false);
+    expect(canMoveSummaryColumn(columns, withHidden, "name:todo", "right")).toBe(true);
+    expect(canMoveSummaryColumn(columns, withHidden, "name:done", "right")).toBe(false);
+    expect(canMoveSummaryColumn(columns, withHidden, "name:review", "left")).toBe(false);
+
+    const moved = moveSummaryColumn(columns, withHidden, "name:todo", "right");
+    expect(moved).not.toBeNull();
+    expect(moved?.order).toEqual(["name:progress", "name:review", "name:todo", "name:done"]);
+    const orderedKeys = orderSummaryBoardColumns(columns, moved!.order).map((col) => col.key);
+    expect(orderedKeys).toEqual(["name:progress", "name:review", "name:todo", "name:done"]);
+
+    const dragged = reorderSummaryColumnByTarget(columns, moved!, "name:done", "name:progress");
+    expect(dragged?.order).toEqual(["name:done", "name:review", "name:progress", "name:todo"]);
+    expect(reorderSummaryColumnByTarget(columns, dragged!, "name:done", "name:done")).toBeNull();
+    const roundTripped = parseSummaryColumnPrefs(serializeSummaryColumnPrefs(dragged!));
+    expect(roundTripped.order).toEqual(["name:done", "name:review", "name:progress", "name:todo"]);
   });
 
   it("resolves target summary project with fallback to first editable project", () => {

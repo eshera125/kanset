@@ -40,15 +40,22 @@ describe("board layout css regressions", () => {
     );
   });
 
-  it("hides board, summary, and sidebar scrollbars while keeping scrolling containers", () => {
+  it("hides board and sidebar scrollbars while keeping scrolling containers", () => {
     expect(styles).toMatch(
-      /\.board-scroll,\s*\.sidebar,\s*\.summary-scope-list,\s*\.summary-columns-list,\s*\.columns-manager-list\s*\{[^}]*scrollbar-width:\s*none;[^}]*\}/s,
+      /\.board-scroll,\s*\.sidebar,\s*\.summary-scope-list\s*\{[^}]*scrollbar-width:\s*none;[^}]*\}/s,
     );
     expect(styles).toMatch(
-      /\.board-scroll::-webkit-scrollbar,\s*\.sidebar::-webkit-scrollbar,\s*\.summary-scope-list::-webkit-scrollbar,\s*\.summary-columns-list::-webkit-scrollbar,\s*\.columns-manager-list::-webkit-scrollbar\s*\{[^}]*display:\s*none;[^}]*\}/s,
+      /\.board-scroll::-webkit-scrollbar,\s*\.sidebar::-webkit-scrollbar,\s*\.summary-scope-list::-webkit-scrollbar\s*\{[^}]*display:\s*none;[^}]*\}/s,
     );
     expect(styles).toMatch(/\.board-scroll\s*\{[^}]*overflow-x:\s*auto;/s);
     expect(styles).toMatch(/\.sidebar\s*\{[^}]*overflow-y:\s*auto;/s);
+  });
+
+  it("removes obsolete standalone column manager styles", () => {
+    expect(styles).not.toContain(".columns-manager");
+    expect(styles).not.toContain(".summary-columns");
+    expect(styles).not.toContain(".board-columns-trigger");
+    expect(styles).toContain(".column-hidden-list");
   });
 
   it("does not style the removed duplicate add-task trigger below cards", () => {

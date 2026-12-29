@@ -77,7 +77,6 @@ import { useMobileLayout } from "./BottomSheet";
 import { PopoverMenu } from "./PopoverMenu";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
-import { ColumnsManagerMenu } from "./ColumnsManagerMenu";
 import { DetailsMenu } from "./DetailsMenu";
 import { FieldSettingsPanel } from "./FieldSettingsPanel";
 import { NavIcon } from "./NavIcons";
@@ -1063,19 +1062,6 @@ export function ProjectWorkspace({
     boardError,
     restorableComposerDraft,
   ]);
-  const columnTaskCounts = useMemo<Record<string, number>>(() => {
-    if (!board) {
-      return {};
-    }
-    const counts: Record<string, number> = {};
-    for (const group of board.columns) {
-      if (group.kind === "column") {
-        counts[group.id] = group.tasks.length;
-      }
-    }
-    return counts;
-  }, [board]);
-
   const boardGroupTriggerClass =
     `icon-button toolbar-icon-btn ${boardGroupActive ? "has-active" : ""}`.trim();
   const boardSortTriggerClass =
@@ -1099,18 +1085,6 @@ export function ProjectWorkspace({
       onGroupByChange={handleGroupByChange}
     />
   );
-  const columnsMenu =
-    canManageProjectBoard && boardGroupBy === "status" ? (
-      <ColumnsManagerMenu
-        columns={columns}
-        taskCountByColumn={columnTaskCounts}
-        busy={columnBusy}
-        onCreate={handleCreateColumn}
-        onUpdate={handleUpdateColumn}
-        onDelete={handleDeleteColumn}
-        onReorder={handleReorderColumns}
-      />
-    ) : null;
   const mobileActions = (
     <>
       {tab === "board" && boardFilter}
@@ -1121,7 +1095,6 @@ export function ProjectWorkspace({
       >
         {(close) => (
           <div className="project-mobile-actions">
-            {tab === "board" && columnsMenu}
             {canCreateTasks && (
               <button
                 type="button"
@@ -1158,7 +1131,6 @@ export function ProjectWorkspace({
     <>
       <div className="toolbar board-toolbar">
         {!mobile && boardFilter}
-        {!mobile && columnsMenu}
         <DetailsMenu className="toolbar-menu board-sort-menu">
           <summary
             className={boardSortTriggerClass}

@@ -25,6 +25,7 @@ import {
 import {
   emptyColumnPreferences,
   parseColumnPreferences,
+  resolveColumnColor,
   serializeColumnPreferences,
   setColumnColorPreference,
   summaryColumnPreferencesStorageKey,
@@ -37,9 +38,12 @@ import { buildSummaryBoardParams } from "../lib/query";
 import {
   emptySummaryColumnPrefs,
   mergeSummaryBoards,
+  moveSummaryColumn,
   normalizeSummarySelection,
+  orderSummaryBoardColumns,
   parseSummaryColumnPrefs,
   parseSummarySelection,
+  reorderSummaryColumnByTarget,
   resolveSummaryCreateTask,
   resolveSummaryMoveRequest,
   resolveSummaryProjectIds,
@@ -49,6 +53,7 @@ import {
   serializeSummarySelection,
   setSummaryColumnCollapsed,
   setSummaryColumnHidden,
+  showAllSummaryColumns,
   summaryBoardCanCreateTasks,
   summaryBoardCardProjects,
   summaryBoardFieldSettings,
@@ -657,6 +662,21 @@ export function SummaryBoardWorkspace({
   }, [expandedDraft, expandedProject]);
   const collapsedKeys = useMemo(() => new Set(columnPrefs.collapsed), [columnPrefs.collapsed]);
   const hiddenKeys = useMemo(() => new Set(columnPrefs.hidden), [columnPrefs.hidden]);
+  const orderedSummaryColumns = useMemo(
+    () => (board ? orderSummaryBoardColumns(board.columns, columnPrefs.order) : []),
+    [board, columnPrefs.order],
+  );
+  const hiddenSummaryColumns = useMemo(
+    () =>
+      orderedSummaryColumns
+        .filter((column) => hiddenKeys.has(column.key))
+        .map((column) => ({
+          key: column.key,
+          title: column.title,
+          color: resolveColumnColor(columnPreferences, column.key, column.color),
+        })),
+    [orderedSummaryColumns, hiddenKeys, columnPreferences],
+  );
   const pseudoBoard = useMemo<BoardDto | null>(() => {
     if (!board) {
       return null;
@@ -665,7 +685,7 @@ export function SummaryBoardWorkspace({
       projectId: `summary:${selectedWorkspaceIdsKey || workspace.id}`,
       groupBy: "status",
       boardSettings: { defaultGroupField: "status", doneColumnId: null },
-      columns: board.columns.map((column) => ({
+      columns: orderedSummaryColumns.map((column) => ({
         id: column.id,
         key: column.key,
         kind: "column",
@@ -677,7 +697,7 @@ export function SummaryBoardWorkspace({
         tasks: column.tasks,
       })),
     };
-  }, [board, collapsedKeys, selectedWorkspaceIdsKey, workspace.id]);
+  }, [board, orderedSummaryColumns, collapsedKeys, selectedWorkspaceIdsKey, workspace.id]);
   const displayedGroups = useMemo(() => {
     if (!pseudoBoard) {
       return [];
@@ -991,21 +1011,27 @@ export function SummaryBoardWorkspace({
     setSort([next]);
   };
 
-  const setColumnCollapsed = (key: string, collapsed: boolean) =>
-    updateColumnPrefs(setSummaryColumnCollapsed(columnPrefs, key, collapsed));
   const setColumnHidden = (key: string, hidden: boolean) =>
     updateColumnPrefs(setSummaryColumnHidden(columnPrefs, key, hidden));
-  const showAllColumns = () => updateColumnPrefs({ ...columnPrefs, hidden: [] });
-  const columnsMenu =
-    board && board.columns.length > 0 ? (
-      <SummaryColumnsMenu
-        columns={board.columns}
-        prefs={columnPrefs}
-        onSetCollapsed={setColumnCollapsed}
-        onSetHidden={setColumnHidden}
-        onShowAll={showAllColumns}
-      />
-    ) : null;
+  const showAllColumns = () => updateColumnPrefs(showAllSummaryColumns(columnPrefs));
+  const handleMoveSummaryColumn = (group: BoardGroupDto, direction: "left" | "right") => {
+    if (!board) {
+      return;
+    }
+    const next = moveSummaryColumn(board.columns, columnPrefs, group.key, direction);
+    if (next) {
+      updateColumnPrefs(next);
+    }
+  };
+  const handleReorderSummaryColumns = (sourceKey: string, targetKey: string) => {
+    if (!board) {
+      return;
+    }
+    const next = reorderSummaryColumnByTarget(board.columns, columnPrefs, sourceKey, targetKey);
+    if (next) {
+      updateColumnPrefs(next);
+    }
+  };
   const customSortActive = isCustomSort(sort[0] ?? DEFAULT_SORT);
   const filterLabel =
     filterCount > 0 && customSortActive
@@ -1069,15 +1095,6 @@ export function SummaryBoardWorkspace({
                   >
                     Настройки сводной
                   </button>
-                  {board && board.columns.length > 0 ? (
-                    <SummaryColumnsPanel
-                      columns={board.columns}
-                      prefs={columnPrefs}
-                      onSetCollapsed={setColumnCollapsed}
-                      onSetHidden={setColumnHidden}
-                      onShowAll={showAllColumns}
-                    />
-                  ) : null}
                 </div>
               )}
             </PopoverMenu>
@@ -1170,7 +1187,6 @@ export function SummaryBoardWorkspace({
           <header className="summary-compact-header">
             <h1 className="summary-compact-title">Сводная</h1>
             <div className="summary-compact-actions">
-              {columnsMenu}
               <button
                 ref={filterTriggerRef}
                 type="button"
@@ -1398,10 +1414,12 @@ export function SummaryBoardWorkspace({
               onSetGroupCollapsed={(group, collapsed) =>
                 updateColumnPrefs(setSummaryColumnCollapsed(columnPrefs, group.key, collapsed))
               }
-              onHideGroup={(group) =>
-                updateColumnPrefs(setSummaryColumnHidden(columnPrefs, group.key, true))
-              }
+              onHideGroup={(group) => setColumnHidden(group.key, true)}
+              hiddenGroups={hiddenSummaryColumns}
+              onShowHiddenGroup={(columnKey) => setColumnHidden(columnKey, false)}
               onShowAllColumns={columnPrefs.hidden.length > 0 ? showAllColumns : undefined}
+              onMoveGroup={handleMoveSummaryColumn}
+              onReorderGroups={handleReorderSummaryColumns}
               hasActiveFilters={filterCount > 0}
               onResetFilters={() => setFilters(resetTaskFilters())}
               onMove={handleMoveTask}
@@ -1561,126 +1579,6 @@ function SummaryScopePicker({
           );
         })}
       </div>
-    </div>
-  );
-}
-
-interface SummaryColumnsMenuProps {
-  readonly columns: WorkspaceSummaryBoardDto["columns"];
-  readonly prefs: SummaryColumnPrefs;
-  readonly onSetCollapsed: (columnKey: string, collapsed: boolean) => void;
-  readonly onSetHidden: (columnKey: string, hidden: boolean) => void;
-  readonly onShowAll: () => void;
-}
-
-function SummaryColumnsMenu({
-  columns,
-  prefs,
-  onSetCollapsed,
-  onSetHidden,
-  onShowAll,
-}: SummaryColumnsMenuProps) {
-  return (
-    <PopoverMenu
-      label="Колонки сводной"
-      title="Колонки сводной"
-      triggerClassName="ghost small summary-columns-trigger"
-      triggerContent={
-        <>
-          <NavIcon name="columns" size={16} />
-          <span className="summary-columns-trigger-label">Колонки</span>
-          {prefs.hidden.length > 0 ? (
-            <span className="badge" aria-hidden="true">
-              {prefs.hidden.length}
-            </span>
-          ) : null}
-        </>
-      }
-      panelClassName="compact-popover-panel summary-columns-panel"
-      panelLabel="Настройка колонок сводной"
-    >
-      {() => (
-        <SummaryColumnsPanel
-          columns={columns}
-          prefs={prefs}
-          onSetCollapsed={onSetCollapsed}
-          onSetHidden={onSetHidden}
-          onShowAll={onShowAll}
-        />
-      )}
-    </PopoverMenu>
-  );
-}
-
-function SummaryColumnsPanel({
-  columns,
-  prefs,
-  onSetCollapsed,
-  onSetHidden,
-  onShowAll,
-}: SummaryColumnsMenuProps) {
-  const visibleCount = columns.filter((column) => !prefs.hidden.includes(column.key)).length;
-  return (
-    <div className="summary-columns">
-      <div className="summary-scope-head">
-        <strong>Колонки сводной</strong>
-        <span className="muted small">
-          {visibleCount} из {columns.length}
-        </span>
-      </div>
-      {prefs.hidden.length > 0 ? (
-        <button type="button" className="ghost small" onClick={onShowAll}>
-          Показать все колонки
-        </button>
-      ) : null}
-      {columns.length === 0 ? (
-        <p className="muted small">Колонок пока нет.</p>
-      ) : (
-        <div className="summary-columns-list">
-          {columns.map((column) => {
-            const hidden = prefs.hidden.includes(column.key);
-            const collapsed = prefs.collapsed.includes(column.key);
-            return (
-              <div className="summary-columns-row" key={column.key}>
-                <span
-                  className="column-color"
-                  style={{ background: column.color ?? undefined }}
-                  aria-hidden="true"
-                />
-                <span className="summary-columns-name" title={column.title}>
-                  {column.title}
-                </span>
-                <span className="count">{column.tasks.length}</span>
-                <button
-                  type="button"
-                  className="ghost small"
-                  disabled={hidden}
-                  aria-label={
-                    collapsed
-                      ? `Развернуть колонку «${column.title}»`
-                      : `Свернуть колонку «${column.title}»`
-                  }
-                  onClick={() => onSetCollapsed(column.key, !collapsed)}
-                >
-                  {collapsed ? "Развернуть" : "Свернуть"}
-                </button>
-                <button
-                  type="button"
-                  className="ghost small"
-                  aria-label={
-                    hidden
-                      ? `Показать колонку «${column.title}»`
-                      : `Скрыть колонку «${column.title}»`
-                  }
-                  onClick={() => onSetHidden(column.key, !hidden)}
-                >
-                  {hidden ? "Показать" : "Скрыть"}
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      )}
     </div>
   );
 }
