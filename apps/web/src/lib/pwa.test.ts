@@ -1080,7 +1080,7 @@ describe("startup view and manifest shortcuts", () => {
       isManifestShortcut({
         name: "",
         url: "/?view=notes",
-        icons: [{ src: "/icons/icon-192.png", sizes: "192x192", type: "image/png" }],
+        icons: [{ src: "/icons/cat-white-192.png", sizes: "192x192", type: "image/png" }],
       }),
     ).toBe(false);
   });
@@ -1122,6 +1122,24 @@ describe("startup view and manifest shortcuts", () => {
         expect(existsSync(join(publicDir, icon.src.replace(/^\/+/, "")))).toBe(true);
       }
     }
+  });
+
+  it("ships cat brand icons with expected PNG dimensions and embedded favicon", () => {
+    const publicDir = fileURLToPath(new URL("../../public", import.meta.url));
+    const expected: Array<[string, number]> = [
+      ["cat-white-192.png", 192],
+      ["cat-white-512.png", 512],
+      ["cat-white-maskable-512.png", 512],
+    ];
+    for (const [name, size] of expected) {
+      const buffer = readFileSync(join(publicDir, "icons", name));
+      expect(buffer.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+      expect(buffer.readUInt32BE(16)).toBe(size);
+      expect(buffer.readUInt32BE(20)).toBe(size);
+    }
+    const favicon = readFileSync(join(publicDir, "favicon-white.svg"), "utf8");
+    expect(favicon).toContain("<image");
+    expect(favicon).toContain("data:image/png;base64,");
   });
 });
 

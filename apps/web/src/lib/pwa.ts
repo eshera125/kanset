@@ -78,7 +78,7 @@ export interface ManifestShortcut {
 }
 
 const SHORTCUT_ICON: ManifestShortcutIcon = {
-  src: "/icons/icon-192.png",
+  src: "/icons/cat-white-192.png",
   sizes: "192x192",
   type: "image/png",
 };
