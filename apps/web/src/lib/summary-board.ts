@@ -15,15 +15,21 @@ export interface SummaryProjectOption {
   readonly color: string | null;
 }
 
+const activeSummaryProjects = (
+  projects: readonly SummaryBoardProjectDto[],
+): SummaryBoardProjectDto[] => projects.filter((project) => project.archivedAt === null);
+
 export const summaryBoardPermissionsByProject = (
   projects: readonly SummaryBoardProjectDto[],
 ): Record<string, ProjectPermissionsDto> =>
-  Object.fromEntries(projects.map((project) => [project.id, project.permissions]));
+  Object.fromEntries(
+    activeSummaryProjects(projects).map((project) => [project.id, project.permissions]),
+  );
 
 export const summaryBoardProjectOptions = (
   projects: readonly SummaryBoardProjectDto[],
 ): SummaryProjectOption[] =>
-  [...projects]
+  [...activeSummaryProjects(projects)]
     .sort(
       (left, right) =>
         Number(right.permissions.projectFlags.edit_tasks) -
@@ -36,7 +42,11 @@ export const summaryBoardProjectOptions = (
 export const summaryBoardCardProjects = (
   projects: readonly SummaryBoardProjectDto[],
 ): SummaryProjectOption[] =>
-  projects.map((project) => ({ id: project.id, name: project.name, color: project.color }));
+  activeSummaryProjects(projects).map((project) => ({
+    id: project.id,
+    name: project.name,
+    color: project.color,
+  }));
 
 export const summaryBoardFieldSettings = (
   settingsByProject: Readonly<Record<string, readonly ProjectFieldSettingDto[] | undefined>>,
@@ -69,7 +79,7 @@ export const summaryBoardFieldSettings = (
 };
 
 export const summaryBoardCanCreateTasks = (projects: readonly SummaryBoardProjectDto[]): boolean =>
-  projects.some((project) => project.permissions.projectFlags.edit_tasks);
+  activeSummaryProjects(projects).some((project) => project.permissions.projectFlags.edit_tasks);
 
 export const resolveSummaryCreateTask = (input: {
   readonly projects: readonly SummaryBoardProjectDto[];
@@ -77,7 +87,7 @@ export const resolveSummaryCreateTask = (input: {
   readonly columnKey: string;
   readonly title: string;
 }): { readonly projectId: string; readonly payload: CreateTaskRequest } | null => {
-  const project = input.projects.find((item) => item.id === input.projectId);
+  const project = activeSummaryProjects(input.projects).find((item) => item.id === input.projectId);
   if (!project) {
     return null;
   }
@@ -96,7 +106,7 @@ export const resolveSummaryMoveRequest = (
   task: TaskDto,
   targetColumnKey: string,
 ): BoardMoveRequest | null => {
-  const project = projects.find((item) => item.id === task.projectId);
+  const project = activeSummaryProjects(projects).find((item) => item.id === task.projectId);
   if (!project) {
     return null;
   }

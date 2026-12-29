@@ -17,6 +17,7 @@ export function WorkspaceMobileTabs({
   onSelectSummary,
   onSelectProject,
 }: WorkspaceMobileTabsProps) {
+  const visibleProjects = projects.filter((project) => project.archivedAt === null);
   return (
     <nav className="mobile-workspace-tabs" aria-label="Вкладки пространства">
       <button
@@ -27,7 +28,7 @@ export function WorkspaceMobileTabs({
       >
         Сводная
       </button>
-      {projects.map((project) => {
+      {visibleProjects.map((project) => {
         const active = projectActive && project.id === selectedProjectId;
         return (
           <button

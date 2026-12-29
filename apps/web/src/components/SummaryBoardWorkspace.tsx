@@ -15,6 +15,7 @@ import {
 } from "@kanset/shared";
 import { api } from "../api";
 import { errorMessage } from "../lib/errors";
+import { activeFilterCount } from "../lib/filters";
 import { TASK_SORT_LABELS } from "../lib/format";
 import { buildSummaryBoardParams } from "../lib/query";
 import {
@@ -36,6 +37,9 @@ interface SummaryBoardWorkspaceProps {
   readonly refreshToken: number;
   readonly onOpenTask: (taskId: string) => void;
   readonly onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
+  readonly filtersOpen: boolean;
+  readonly onFiltersOpenChange: (open: boolean) => void;
+  readonly onActiveFilterCountChange?: (count: number) => void;
 }
 
 const DEFAULT_SORT: ViewSortDto = { field: "position", direction: "asc" };
@@ -49,6 +53,9 @@ export function SummaryBoardWorkspace({
   refreshToken,
   onOpenTask,
   onCreateProject,
+  filtersOpen,
+  onFiltersOpenChange,
+  onActiveFilterCountChange,
 }: SummaryBoardWorkspaceProps) {
   const [board, setBoard] = useState<WorkspaceSummaryBoardDto | null>(null);
   const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
@@ -59,16 +66,28 @@ export function SummaryBoardWorkspace({
   const [sort, setSort] = useState<ViewSortDto[]>([DEFAULT_SORT]);
   const [localRefresh, setLocalRefresh] = useState(0);
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
-  const [composerRequest, setComposerRequest] = useState<{
-    readonly groupKey: string;
-    readonly nonce: number;
-  } | null>(null);
-  const composerNonceRef = useRef(0);
+  const filterTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [projectFormOpen, setProjectFormOpen] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [projectPrefix, setProjectPrefix] = useState("");
   const [projectSubmitting, setProjectSubmitting] = useState(false);
   const [projectFormError, setProjectFormError] = useState<string | null>(null);
+
+  const filterCount = activeFilterCount(filters);
+  useEffect(() => {
+    onActiveFilterCountChange?.(filterCount);
+  }, [filterCount, onActiveFilterCountChange]);
+  useEffect(() => {
+    return () => {
+      onActiveFilterCountChange?.(0);
+    };
+  }, [onActiveFilterCountChange]);
+
+  useEffect(() => {
+    if (board && board.projects.length === 0 && filtersOpen) {
+      onFiltersOpenChange(false);
+    }
+  }, [board, filtersOpen, onFiltersOpenChange]);
 
   useEffect(() => {
     let cancelled = false;
@@ -134,10 +153,6 @@ export function SummaryBoardWorkspace({
   );
   const projectOptions = useMemo(() => summaryBoardProjectOptions(projects), [projects]);
   const cardProjects = useMemo(() => summaryBoardCardProjects(projects), [projects]);
-  const filterProjects = useMemo(
-    () => projects.map((project) => ({ id: project.id, name: project.name, color: project.color })),
-    [projects],
-  );
   const tags = useMemo(() => board?.tags ?? [], [board?.tags]);
   const fieldSettingsByProject = useMemo(
     () => board?.fieldSettingsByProject ?? {},
@@ -176,7 +191,6 @@ export function SummaryBoardWorkspace({
   const displayedGroups = pseudoBoard
     ? applyViewToBoard(pseudoBoard, null, true, { filters, sort, fieldValuesByTask })
     : [];
-  const hasTasks = displayedGroups.some((group) => group.tasks.length > 0);
 
   const handleInlineCreateTask = async (
     group: BoardGroupDto,
@@ -291,15 +305,6 @@ export function SummaryBoardWorkspace({
     return resolveSummaryMoveRequest(board?.projects ?? [], task, target.key);
   };
 
-  const openFirstTaskComposer = () => {
-    const first = board?.columns[0];
-    if (!first) {
-      return;
-    }
-    composerNonceRef.current += 1;
-    setComposerRequest({ groupKey: first.key, nonce: composerNonceRef.current });
-  };
-
   const handleCreateProjectSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const name = projectName.trim();
@@ -325,16 +330,11 @@ export function SummaryBoardWorkspace({
     setSort([next]);
   };
 
-  const selectedProjectOption = filters.projectIds?.[0];
+  const filterLabel =
+    filterCount > 0 ? `Фильтры и сортировка (${filterCount})` : "Фильтры и сортировка";
 
   return (
     <section className="project-workspace summary-board-workspace">
-      <header className="topbar">
-        <div>
-          <p className="breadcrumb">{workspace.name}</p>
-          <h1 className="project-title">Сводная</h1>
-        </div>
-      </header>
       {error ? (
         <div className="banner error">
           <span>{error}</span>
@@ -441,42 +441,51 @@ export function SummaryBoardWorkspace({
       ) : null}
       {board && board.projects.length > 0 ? (
         <>
-          <div className="toolbar board-toolbar">
-            <TaskFilterBar
-              filters={filters}
-              columns={[]}
-              members={members}
-              tags={tags}
-              fieldSettings={filterFieldSettings}
-              projects={filterProjects}
-              showStatusFilter={false}
-              onChange={(next) => {
-                setFilters(next);
-              }}
-              sort={sort[0] ?? DEFAULT_SORT}
-              sortOptions={SORT_OPTIONS}
-              onSortChange={updateSort}
-            />
-          </div>
-          <p className="board-hint muted small" role="note">
-            Колонки проектов объединяются по названию без учёта регистра и пробелов по краям;
-            готовые колонки идут в конце. Задачи без колонки попадают в «Без статуса».
-          </p>
-          {loading ? <p className="muted small">Обновление сводной доски…</p> : null}
-          {!hasTasks ? (
-            <div className="state-card summary-board-empty">
-              <p>
-                {selectedProjectOption
-                  ? "В выбранных проектах пока нет задач."
-                  : "Задач пока нет. Добавьте первую задачу в колонке ниже."}
-              </p>
-              {canCreateTasks && board.columns.length > 0 ? (
-                <button type="button" className="primary small" onClick={openFirstTaskComposer}>
-                  Добавить задачу
-                </button>
+          <header className="summary-compact-header">
+            <h1 className="summary-compact-title">Сводная</h1>
+            <button
+              ref={filterTriggerRef}
+              type="button"
+              className={`icon-button toolbar-icon-btn filter-trigger-btn ${
+                filterCount > 0 ? "has-active" : ""
+              }`.trim()}
+              aria-label={filterLabel}
+              aria-expanded={filtersOpen}
+              aria-haspopup="dialog"
+              title="Фильтры и сортировка"
+              data-tooltip="Фильтры и сортировка"
+              onClick={() => onFiltersOpenChange(!filtersOpen)}
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+                <path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z" fill="currentColor" />
+              </svg>
+              {filterCount > 0 ? (
+                <span className="filter-badge" aria-hidden="true">
+                  {filterCount}
+                </span>
               ) : null}
-            </div>
-          ) : null}
+            </button>
+          </header>
+          <TaskFilterBar
+            filters={filters}
+            columns={[]}
+            members={members}
+            tags={tags}
+            fieldSettings={filterFieldSettings}
+            projects={cardProjects}
+            showStatusFilter={false}
+            onChange={(next) => {
+              setFilters(next);
+            }}
+            sort={sort[0] ?? DEFAULT_SORT}
+            sortOptions={SORT_OPTIONS}
+            onSortChange={updateSort}
+            open={filtersOpen}
+            onOpenChange={onFiltersOpenChange}
+            hideTrigger
+            anchorRef={filterTriggerRef}
+          />
+          {loading ? <p className="muted small">Обновление сводной доски…</p> : null}
           {board.columns.length === 0 ? (
             <div className="state-wrap">
               <div className="state-card">В доступных проектах нет колонок.</div>
@@ -500,7 +509,6 @@ export function SummaryBoardWorkspace({
               cardProjects={cardProjects}
               resolveMoveRequest={handleResolveMove}
               onMoveBlocked={handleMoveBlocked}
-              openComposerRequest={composerRequest}
               onCreateTask={handleInlineCreateTask}
               onOpenTask={onOpenTask}
               onMove={(task, source, target) => {

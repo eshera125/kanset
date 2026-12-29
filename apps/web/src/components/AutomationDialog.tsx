@@ -371,7 +371,7 @@ export function AutomationDialog({
         setSettingsDraft(buildBoardSettingsDraft(settingsValue));
         setTransferRules(transferRulesValue);
         setOnDropRules(onDropRulesValue);
-        setProjects(projectsValue);
+        setProjects(projectsValue.filter((item) => item.archivedAt === null));
         setLoadError(null);
       })
       .catch((caught) => {

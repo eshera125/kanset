@@ -33,12 +33,14 @@ interface SidebarProps {
   onOpenWorkspaceSettings?: () => void;
   onOpenWorkspaceDelete?: () => void;
   projects: ProjectDto[];
+  archivedProjects: ProjectDto[];
   projectsLoading: boolean;
   projectsError: string | null;
   selectedProjectId: string | null;
   onSelectProject: (projectId: string) => void;
   onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
   onProjectAction: (projectId: string, action: ProjectMenuAction) => void;
+  onRestoreProject: (projectId: string) => Promise<void>;
   navMode: "summary" | "project" | "my-tasks" | "notes" | "places" | "calendar" | "members";
   onSelectSummary: () => void;
   onSelectMyTasks: () => void;
@@ -76,12 +78,14 @@ export function Sidebar({
   onOpenWorkspaceSettings,
   onOpenWorkspaceDelete,
   projects,
+  archivedProjects,
   projectsLoading,
   projectsError,
   selectedProjectId,
   onSelectProject,
   onCreateProject,
   onProjectAction,
+  onRestoreProject,
   navMode,
   onSelectSummary,
   onSelectMyTasks,
@@ -115,6 +119,19 @@ export function Sidebar({
   const [projectPrefix, setProjectPrefix] = useState("");
   const [projectSubmitting, setProjectSubmitting] = useState(false);
   const [projectFormError, setProjectFormError] = useState<string | null>(null);
+  const [restoringProjectId, setRestoringProjectId] = useState<string | null>(null);
+
+  const handleRestoreProject = async (projectId: string) => {
+    if (restoringProjectId !== null) {
+      return;
+    }
+    setRestoringProjectId(projectId);
+    try {
+      await onRestoreProject(projectId);
+    } finally {
+      setRestoringProjectId(null);
+    }
+  };
 
   const selectedWorkspace = workspaces.find((item) => item.id === selectedWorkspaceId) ?? null;
 
@@ -402,7 +419,6 @@ export function Sidebar({
                     style={{ background: project.color ?? undefined }}
                   />
                   <span className="item-title">{project.name}</span>
-                  {project.archivedAt ? <span className="badge">архив</span> : null}
                   <span className="item-prefix">{project.prefix}</span>
                 </button>
                 <SidebarProjectMenu
@@ -415,6 +431,49 @@ export function Sidebar({
             );
           })}
         </div>
+        {archivedProjects.length > 0 ? (
+          <details className="sidebar-archive-section">
+            <summary>Архив проектов ({archivedProjects.length})</summary>
+            <div className="item-list sidebar-archive-list">
+              {archivedProjects.map((project) => {
+                const isSelected = project.id === selectedProjectId && navMode === "project";
+                return (
+                  <div className="sidebar-item-row sidebar-archive-row" key={project.id}>
+                    <button
+                      type="button"
+                      className={`sidebar-item ${isSelected ? "active" : ""}`.trim()}
+                      aria-label={project.name}
+                      title={project.name}
+                      onClick={() => onSelectProject(project.id)}
+                    >
+                      <span
+                        className="project-dot"
+                        style={{ background: project.color ?? undefined }}
+                      />
+                      <span className="item-title">{project.name}</span>
+                      <span className="badge">архив</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost small sidebar-archive-restore"
+                      disabled={restoringProjectId !== null}
+                      aria-label={`Восстановить проект ${project.name}`}
+                      onClick={() => void handleRestoreProject(project.id)}
+                    >
+                      {restoringProjectId === project.id ? "…" : "Восстановить"}
+                    </button>
+                    <SidebarProjectMenu
+                      projectId={project.id}
+                      projectName={project.name}
+                      canManageWorkspaceFields={canManageWorkspaceFields(selectedWorkspace?.role)}
+                      onAction={onProjectAction}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </details>
+        ) : null}
       </section>
 
       <section className="sidebar-section sidebar-workspaces">

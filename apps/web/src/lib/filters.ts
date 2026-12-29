@@ -16,3 +16,9 @@ export const activeFilterKeys = (filters: ViewFiltersDto): (keyof ViewFiltersDto
     if (typeof value === "string") return value.trim().length > 0;
     return Array.isArray(value) ? value.length > 0 : Boolean(value);
   });
+
+export const activeFilterCount = (filters: ViewFiltersDto): number => {
+  const keys = activeFilterKeys(filters).filter((key) => key !== "fieldFilters");
+  const fieldCount = Object.keys(filters.fieldFilters ?? {}).length;
+  return keys.length + fieldCount;
+};

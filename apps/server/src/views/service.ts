@@ -1584,7 +1584,7 @@ export class ViewsService {
     const projectRows = this.db
       .prepare(
         "SELECT id, name, color, icon, prefix, archived_at FROM projects " +
-          "WHERE workspace_id = ? ORDER BY created_at ASC, rowid ASC",
+          "WHERE workspace_id = ? AND archived_at IS NULL ORDER BY created_at ASC, rowid ASC",
       )
       .all(workspaceId) as unknown as SummaryProjectRow[];
     const projects: SummaryBoardProjectDto[] = [];

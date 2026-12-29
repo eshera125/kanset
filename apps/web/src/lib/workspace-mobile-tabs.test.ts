@@ -42,6 +42,26 @@ describe("WorkspaceMobileTabs", () => {
     expect(html).not.toContain('aria-current="page" title="Alpha"');
   });
 
+  it("does not render archived projects in active workspace tabs", () => {
+    const archived: ProjectDto = {
+      ...project("p3", "Archive", null),
+      archivedAt: "2026-12-02T00:00:00.000Z",
+    };
+    const html = renderToStaticMarkup(
+      createElement(WorkspaceMobileTabs, {
+        projects: [...projects, archived],
+        summaryActive: true,
+        projectActive: false,
+        selectedProjectId: null,
+        onSelectSummary: () => {},
+        onSelectProject: () => {},
+      }),
+    );
+    expect(html).toContain("Alpha");
+    expect(html).toContain("Beta");
+    expect(html).not.toContain("Archive");
+  });
+
   it("keeps summary active on the summary board", () => {
     const html = renderToStaticMarkup(
       createElement(WorkspaceMobileTabs, {

@@ -44,6 +44,7 @@ interface ProjectSettingsDialogProps {
   permissions?: ProjectPermissionsDto | null;
   onClose: () => void;
   onProjectUpdated: (project: ProjectDto) => void;
+  onRequestDeleteProject?: (project: ProjectDto) => void;
 }
 
 const enabledFlagLabels = (flags: ProjectPermissionFlags): string => {
@@ -59,6 +60,7 @@ export function ProjectSettingsDialog({
   permissions: initialPermissions = null,
   onClose,
   onProjectUpdated,
+  onRequestDeleteProject,
 }: ProjectSettingsDialogProps) {
   const [tab, setTab] = useState<ProjectSettingsTab>("general");
   const [permissions, setPermissions] = useState<ProjectPermissionsDto | null>(initialPermissions);
@@ -104,6 +106,7 @@ export function ProjectSettingsDialog({
 
   const canManageBoard = permissions?.projectFlags.manage_board ?? false;
   const canManageMembers = permissions?.projectFlags.manage_members ?? false;
+  const canDeleteProject = canManageMembers;
 
   const requestClose = useCallback(() => {
     if (busy) {
@@ -551,7 +554,7 @@ export function ProjectSettingsDialog({
                 <p className="muted small">
                   {project.archivedAt
                     ? "Проект сейчас в архиве. Верните его из архива для обычной работы."
-                    : "Архивный проект помечается бейджем «В архиве». Его можно вернуть позже."}
+                    : "Архивный проект скрывается из активного списка и сводной. Его можно вернуть позже."}
                 </p>
                 <div className="button-row">
                   <button
@@ -567,6 +570,27 @@ export function ProjectSettingsDialog({
                         : "Архивировать проект"}
                   </button>
                 </div>
+              </section>
+
+              <section className="settings-section-block settings-danger-zone">
+                <h3>Удаление проекта</h3>
+                <p className="muted small">
+                  Проект, его задачи, заметки, обои, участники и роли будут удалены безвозвратно.
+                  Это действие нельзя отменить.
+                </p>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="danger"
+                    disabled={!canDeleteProject || busy || !onRequestDeleteProject}
+                    onClick={() => onRequestDeleteProject?.(project)}
+                  >
+                    Удалить проект
+                  </button>
+                </div>
+                {!permissionsLoading && !canDeleteProject ? (
+                  <p className="muted small">Недостаточно прав для удаления проекта.</p>
+                ) : null}
               </section>
             </>
           ) : (

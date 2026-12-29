@@ -44,7 +44,7 @@ export function SidebarProjectMenu({
       if (!rect) return;
       setStyle({
         left: Math.max(12, Math.min(rect.left, window.innerWidth - 222)),
-        top: Math.max(12, Math.min(rect.bottom + 4, window.innerHeight - 230)),
+        top: Math.max(12, Math.min(rect.bottom + 4, window.innerHeight - 280)),
       });
     };
     const outside = (event: PointerEvent) => {
@@ -85,6 +85,7 @@ export function SidebarProjectMenu({
     { action: "fields", label: "Поля" },
     { action: "automations", label: "Автоматизации" },
     { action: "wallpaper", label: "Обои" },
+    { action: "delete", label: "Удалить проект" },
   ];
 
   return (
@@ -116,7 +117,7 @@ export function SidebarProjectMenu({
                 <button
                   key={action}
                   type="button"
-                  className="ghost"
+                  className={action === "delete" ? "danger" : "ghost"}
                   disabled={!canOpenProjectAction(action, permissions, canManageWorkspaceFields)}
                   onClick={() => {
                     setOpen(false);
