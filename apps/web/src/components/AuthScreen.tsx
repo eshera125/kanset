@@ -82,7 +82,7 @@ export function AuthScreen({
       <main className="auth-shell">
         <section className="auth-card">
           <div className="auth-brand">
-            <img className="brand-mark" src="/icons/cat-192.png" alt="" aria-hidden="true" />
+            <img className="brand-mark" src="/icons/cat-white-192.png" alt="" aria-hidden="true" />
             <p className="eyebrow">KanSet</p>
           </div>
           <h1 className="auth-title">Приглашение недоступно</h1>
@@ -112,7 +112,7 @@ export function AuthScreen({
     <main className="auth-shell">
       <section className="auth-card">
         <div className="auth-brand">
-          <img className="brand-mark" src="/icons/cat-192.png" alt="" aria-hidden="true" />
+          <img className="brand-mark" src="/icons/cat-white-192.png" alt="" aria-hidden="true" />
           <p className="eyebrow">KanSet</p>
         </div>
         <h1 className="auth-title">{mode === "login" ? "Вход" : "Регистрация"}</h1>

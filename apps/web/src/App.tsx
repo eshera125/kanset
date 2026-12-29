@@ -1588,7 +1588,7 @@ export function App() {
       <div className="screen-center">
         <section className="state-card offline-shell" aria-label="Офлайн-режим">
           <div className="brand">
-            <img className="brand-mark" src="/icons/cat-192.png" alt="" aria-hidden="true" />
+            <img className="brand-mark" src="/icons/cat-white-192.png" alt="" aria-hidden="true" />
             <div className="brand-text">
               <strong>KanSet</strong>
               <span className="brand-note">офлайн-оболочка</span>
