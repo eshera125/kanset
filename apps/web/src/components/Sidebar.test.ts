@@ -1,0 +1,182 @@
+import type { ProjectDto, UserDto, WorkspaceDto } from "@kanset/shared";
+import { createElement, type ComponentProps } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { Sidebar } from "./Sidebar";
+
+type SidebarProps = ComponentProps<typeof Sidebar>;
+
+const user: UserDto = {
+  id: "u1",
+  email: "u@example.test",
+  displayName: "User",
+  createdAt: "2026-01-01T00:00:00.000Z",
+};
+
+const teamWorkspace: WorkspaceDto = {
+  id: "ws",
+  name: "Команда",
+  kind: "team",
+  role: "owner",
+  ownerId: "u1",
+  createdAt: "2026-01-01T00:00:00.000Z",
+  color: null,
+  icon: null,
+  background: null,
+};
+
+const personalWorkspace: WorkspaceDto = {
+  ...teamWorkspace,
+  id: "personal",
+  name: "Personal",
+  kind: "personal",
+};
+
+const project: ProjectDto = {
+  id: "p1",
+  workspaceId: "ws",
+  name: "Alpha",
+  color: null,
+  icon: null,
+  prefix: "ALP",
+  description: null,
+  background: null,
+  archivedAt: null,
+  boardSettings: { defaultGroupField: "status", doneColumnId: null },
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+};
+
+const TOOL_LABELS = [
+  "Сводная",
+  "Мои задачи",
+  "Заметки",
+  "Места",
+  "Календарь",
+  "Участники и приглашения",
+] as const;
+
+const createProps = (overrides: Partial<SidebarProps> = {}): SidebarProps => ({
+  user,
+  syncStatus: "connected",
+  workspaces: [teamWorkspace, personalWorkspace],
+  workspacesLoading: false,
+  workspaceError: null,
+  selectedWorkspaceId: "ws",
+  onSelectWorkspace: () => {},
+  onCreateWorkspace: async () => {},
+  onManageMembers: () => {},
+  onOpenWorkspaceSettings: () => {},
+  projects: [project],
+  archivedProjects: [],
+  projectsLoading: false,
+  projectsError: null,
+  selectedProjectId: project.id,
+  onSelectProject: () => {},
+  onCreateProject: async () => {},
+  onProjectAction: () => {},
+  onRestoreProject: async () => {},
+  navMode: "summary",
+  onSummarySettings: () => {},
+  onSelectSummary: () => {},
+  onSelectMyTasks: () => {},
+  onSelectNotes: () => {},
+  onSelectPlaces: () => {},
+  onSelectCalendar: () => {},
+  notificationUnreadCount: 0,
+  notificationsOpen: false,
+  onToggleNotifications: () => {},
+  onLogout: () => {},
+  themePreference: "system",
+  onThemeChange: () => {},
+  installAffordance: null,
+  onInstall: () => {},
+  ...overrides,
+});
+
+const expectOrdered = (html: string, markers: readonly string[]) => {
+  let previous = -1;
+  for (const marker of markers) {
+    const index = html.indexOf(marker);
+    expect(index).toBeGreaterThan(previous);
+    previous = index;
+  }
+};
+
+describe("Sidebar navigation", () => {
+  it("orders permanent tools before workspaces and projects", () => {
+    const html = renderToStaticMarkup(createElement(Sidebar, createProps()));
+    expectOrdered(html, [
+      'aria-label="Сводная"',
+      'aria-label="Мои задачи"',
+      'aria-label="Заметки"',
+      'aria-label="Места"',
+      'aria-label="Календарь"',
+      'aria-label="Участники и приглашения"',
+      "<h2>Пространства</h2>",
+      "<h2>Проекты</h2>",
+      'aria-label="Alpha"',
+    ]);
+    expect(html.split('aria-label="Сводная"').length - 1).toBe(1);
+    expect(html).toContain('aria-label="Настройки сводной"');
+    const projectsSection = html.slice(
+      html.indexOf('<section class="sidebar-section sidebar-projects"'),
+    );
+    expect(projectsSection).not.toContain('aria-label="Сводная"');
+  });
+
+  it("keeps all permanent tools visible for a personal workspace", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        Sidebar,
+        createProps({
+          selectedWorkspaceId: "personal",
+          projects: [],
+          selectedProjectId: null,
+        }),
+      ),
+    );
+    for (const label of TOOL_LABELS) {
+      expect(html).toContain(`aria-label="${label}"`);
+    }
+    expect(html).toContain('aria-label="Личное"');
+    expect(html).toContain('title="Личное"');
+    expect(html).not.toContain("Личное пространство не поддерживает");
+  });
+
+  it("keeps permanent tools visible when only a personal workspace exists", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        Sidebar,
+        createProps({
+          workspaces: [personalWorkspace],
+          selectedWorkspaceId: "personal",
+          projects: [],
+          selectedProjectId: null,
+        }),
+      ),
+    );
+    for (const label of TOOL_LABELS) {
+      expect(html).toContain(`aria-label="${label}"`);
+    }
+    expect(html).toContain('aria-label="Настройки сводной"');
+  });
+
+  it("keeps accessible labels and titles in the collapsed sidebar", () => {
+    const html = renderToStaticMarkup(
+      createElement(Sidebar, createProps({ collapsed: true, navMode: "notes" })),
+    );
+    expect(html).toMatch(/class="sidebar\s+collapsed"/);
+    expect(html).toContain('aria-label="Сводная"');
+    expect(html).toContain('title="Сводная доска"');
+    expect(html).toContain('aria-label="Мои задачи"');
+    expect(html).toContain('aria-label="Заметки"');
+    expect(html).toContain('aria-label="Места"');
+    expect(html).toContain('aria-label="Календарь"');
+    expect(html).toContain('aria-label="Участники и приглашения"');
+    expect(html).toContain('aria-label="Действия проекта Alpha"');
+    expect(html).toContain('aria-label="Действия с пространством Команда"');
+    expect(html).toContain('title="Настройки сводной"');
+    expect(html).toContain("sidebar-more-btn sidebar-summary-settings");
+  });
+});

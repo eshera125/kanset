@@ -44,6 +44,56 @@ const find = (selector: string) => {
   return element;
 };
 
+const SIDEBAR_TOOL_LABELS = [
+  "Сводная",
+  "Мои задачи",
+  "Заметки",
+  "Места",
+  "Календарь",
+  "Участники и приглашения",
+] as const;
+
+const assertSidebarOrder = () => {
+  const sidebar = find(".sidebar");
+  const toolLabels = Array.from(
+    sidebar.querySelectorAll<HTMLButtonElement>('nav[aria-label="Навигация"] .sidebar-item'),
+  ).map((button) => button.getAttribute("aria-label"));
+  assert(
+    JSON.stringify(toolLabels) === JSON.stringify(SIDEBAR_TOOL_LABELS),
+    `sidebar tool order: ${toolLabels.join(", ")}`,
+  );
+  const nav = find(".sidebar-tools");
+  const workspacesSection = find(".sidebar-workspaces");
+  const projectsSection = find(".sidebar-projects");
+  assert(
+    Boolean(nav.compareDocumentPosition(workspacesSection) & Node.DOCUMENT_POSITION_FOLLOWING),
+    "workspaces section not after tools",
+  );
+  assert(
+    Boolean(
+      workspacesSection.compareDocumentPosition(projectsSection) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ),
+    "projects section not after workspaces",
+  );
+  const headings = Array.from(
+    sidebar.querySelectorAll<HTMLElement>(".sidebar-section > .section-head h2"),
+  ).map((heading) => heading.textContent?.trim());
+  assert(
+    headings[0] === "Пространства" && headings[1] === "Проекты",
+    `sidebar section order: ${headings.join(", ")}`,
+  );
+  assert(!projectsSection.querySelector('[aria-label="Сводная"]'), "summary left in projects");
+  assert(
+    !sidebar.textContent?.includes("Личное пространство не поддерживает"),
+    "personal workspace explanation kept",
+  );
+  for (const label of SIDEBAR_TOOL_LABELS) {
+    const item = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
+    assert(Boolean(item), `missing sidebar item ${label}`);
+  }
+  return sidebar;
+};
+
 const goBack = async () => {
   await new Promise<void>((resolve, reject) => {
     const timer = window.setTimeout(() => reject(new Error("Back timeout")), 2000);
@@ -416,6 +466,80 @@ async function run() {
         await frame();
       }
       await settle();
+      if (isSummary) {
+        const sidebar = assertSidebarOrder();
+        if (mobile) {
+          find('[aria-label="Открыть боковую панель"]').click();
+          await settle();
+          assert(sidebar.classList.contains("open"), "mobile sidebar drawer did not open");
+          assert(getComputedStyle(sidebar).visibility === "visible", "mobile sidebar hidden");
+          for (const label of SIDEBAR_TOOL_LABELS) {
+            const item = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
+            assert(
+              Boolean(item && item.offsetWidth > 0 && item.offsetHeight > 0),
+              `mobile sidebar item hidden: ${label}`,
+            );
+          }
+          const summarySettings = sidebar.querySelector<HTMLElement>(
+            '[aria-label="Настройки сводной"]',
+          );
+          assert(Boolean(summarySettings?.offsetWidth), "mobile summary settings hidden");
+          find(".sidebar-close").click();
+          await settle();
+          assert(!sidebar.classList.contains("open"), "mobile sidebar drawer did not close");
+        } else {
+          const summarySettings = sidebar.querySelector<HTMLElement>(
+            '[aria-label="Настройки сводной"]',
+          );
+          assert(Boolean(summarySettings?.offsetWidth), "expanded summary settings hidden");
+          assert(
+            Boolean(
+              sidebar.querySelector<HTMLElement>(
+                '.sidebar-projects [aria-label^="Действия проекта"]',
+              )?.offsetWidth,
+            ),
+            "expanded project menu hidden",
+          );
+          find(".sidebar-collapse").click();
+          await settle();
+          assert(sidebar.classList.contains("collapsed"), "sidebar did not collapse");
+          const visibleMore = Array.from(
+            sidebar.querySelectorAll<HTMLElement>(".sidebar-more-btn, .sidebar-more-menu"),
+          ).filter((element) => element.offsetWidth > 0 || element.offsetHeight > 0);
+          assert(visibleMore.length === 0, "collapsed sidebar shows secondary menus");
+          for (const label of SIDEBAR_TOOL_LABELS) {
+            const item = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
+            assert(
+              Boolean(item && item.getAttribute("title") && item.offsetWidth === 40),
+              `collapsed sidebar item broken: ${label}`,
+            );
+          }
+          const collapsedProject = sidebar.querySelector<HTMLElement>(
+            ".sidebar-projects .sidebar-item-row > .sidebar-item",
+          );
+          assert(
+            Boolean(collapsedProject && collapsedProject.offsetWidth === 40),
+            "collapsed project item width",
+          );
+          find(".sidebar-collapse").click();
+          await settle();
+          assert(!sidebar.classList.contains("collapsed"), "sidebar did not expand");
+          assert(
+            Boolean(
+              sidebar.querySelector<HTMLElement>('[aria-label="Настройки сводной"]')?.offsetWidth,
+            ),
+            "summary settings not restored after expand",
+          );
+          assert(
+            Boolean(
+              sidebar.querySelector<HTMLElement>(
+                '.sidebar-projects [aria-label^="Действия проекта"]',
+              )?.offsetWidth,
+            ),
+            "project menu not restored after expand",
+          );
+        }
+      }
       assert(
         getComputedStyle(find(".sidebar")).scrollbarWidth === "none",
         "sidebar scrollbar visible",
@@ -688,6 +812,120 @@ async function run() {
     SyncClient.prototype.openDocument = openDocument;
     window.fetch = originalFetch;
     window.confirm = confirm;
+  }
+  for (const key of [
+    "kanset.selectedWorkspace",
+    "kanset.selectedProject",
+    "kanset.selectedProject.ws",
+    "kanset.navState.u",
+    "kanset.startPage.u",
+    "kanset.summarySelection.u",
+    "kanset.sidebarCollapsed",
+  ]) {
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
+  }
+  const personalWorkspace: WorkspaceDto = {
+    id: "personal",
+    name: "Personal",
+    kind: "personal",
+    role: "owner",
+    ownerId: "u",
+    createdAt: task.createdAt,
+    color: null,
+    icon: null,
+    background: null,
+  };
+  window.fetch = async (url) => {
+    const path = String(url).split("?")[0];
+    if (path === "/api/auth/me") {
+      return Response.json({
+        user: {
+          id: "u",
+          email: "u@example.test",
+          displayName: "User",
+          createdAt: task.createdAt,
+        },
+      });
+    }
+    if (path === "/api/workspaces") return Response.json({ workspaces: [personalWorkspace] });
+    if (path === "/api/workspaces/personal/projects") return Response.json({ projects: [] });
+    if (path === "/api/workspaces/personal/summary-board") {
+      return Response.json({
+        board: {
+          workspaceId: "personal",
+          columns: [],
+          projects: [],
+          tags: [],
+          fieldSettingsByProject: {},
+          fieldValuesByTask: {},
+        },
+      });
+    }
+    if (path === "/api/workspaces/personal/access-matrix") {
+      return Response.json({
+        workspaceId: "personal",
+        canManage: false,
+        projects: [],
+        members: [],
+      });
+    }
+    return new Response(null, { status: 503 });
+  };
+  const clickPersonalTool = async (label: string) => {
+    if (mobile) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    find(`.sidebar [aria-label="${label}"]`).click();
+    await settle();
+    await settle();
+    if (mobile) {
+      assert(!find(".sidebar").classList.contains("open"), `mobile drawer stayed open: ${label}`);
+    }
+  };
+  try {
+    root.render(<App />);
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector('.sidebar-workspaces [aria-label="Личное"]');
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assertSidebarOrder();
+    for (const heading of ["Заметки", "Места", "Календарь", "Мои задачи"]) {
+      await clickPersonalTool(heading);
+      const title = find(".state-card h1").textContent?.trim();
+      assert(title === heading, `personal ${heading} empty state: ${title ?? "none"}`);
+    }
+    await clickPersonalTool("Участники и приглашения");
+    assert(
+      find(".members-workspace-page .project-title").textContent?.trim() ===
+        "Участники и приглашения",
+      "personal members did not open",
+    );
+    for (
+      let i = 0;
+      i < 30 &&
+      !document.body.textContent?.includes("В личном пространстве приглашения недоступны.");
+      i++
+    ) {
+      await frame();
+    }
+    assert(
+      Boolean(document.body.textContent?.includes("В личном пространстве приглашения недоступны.")),
+      "personal members empty state missing",
+    );
+    await clickPersonalTool("Сводная");
+    assert(
+      document.querySelector(".summary-board-workspace") !== null,
+      "personal summary did not open",
+    );
+  } finally {
+    root.render(null);
+    await settle();
   }
   localStorage.setItem(
     "kanset.summarySelection.u",

@@ -6238,6 +6238,7 @@ summary:focus-visible,
   .sidebar.collapsed .sidebar-workspaces,
   .sidebar.collapsed .sidebar-archive-section,
   .sidebar.collapsed .sidebar-more-menu,
+  .sidebar.collapsed .sidebar-more-btn,
   .sidebar.collapsed .sidebar-section:not(.sidebar-projects):not(nav),
   .sidebar.collapsed .item-title,
   .sidebar.collapsed .item-prefix,
@@ -6265,13 +6266,11 @@ summary:focus-visible,
   }
 
   .sidebar.collapsed .sidebar-item-row {
-    flex-direction: column;
+    justify-content: center;
   }
 
-  .sidebar.collapsed .sidebar-more-btn {
-    width: 40px;
-    height: 20px;
-    min-height: 20px;
+  .sidebar.collapsed .sidebar-item-row > .sidebar-item {
+    flex: none;
   }
 
   .sidebar.collapsed .sidebar-section,
@@ -7069,6 +7068,9 @@ summary:focus-visible,
   .sidebar.collapsed .sidebar-summary-list {
     grid-template-columns: 1fr;
     justify-items: center;
+  }
+  .sidebar.collapsed .sidebar-summary-settings {
+    display: none;
   }
 }
 @media (max-width: 900px) {

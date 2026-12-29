@@ -26,6 +26,18 @@ describe("board layout css regressions", () => {
     expect(styles).toMatch(
       /\.sidebar\.collapsed\s+\.sidebar-collapse,\s*\.sidebar\.collapsed\s+\.sidebar-search-trigger,\s*\.sidebar\.collapsed\s+\.sidebar-item\s*\{[^}]*width:\s*40px;[^}]*height:\s*40px;[^}]*justify-content:\s*center;/s,
     );
+    expect(styles).toMatch(
+      /\.sidebar\.collapsed\s+\.sidebar-more-menu,\s*\.sidebar\.collapsed\s+\.sidebar-more-btn[\s\S]*?\{[^}]*display:\s*none;/s,
+    );
+    expect(styles).not.toMatch(
+      /\.sidebar\.collapsed\s+\.sidebar-item-row\s*\{[^}]*flex-direction:\s*column;/s,
+    );
+    expect(styles).toMatch(
+      /\.sidebar\.collapsed\s+\.sidebar-item-row\s*\{[^}]*justify-content:\s*center;/s,
+    );
+    expect(styles).toMatch(
+      /\.sidebar\.collapsed\s+\.sidebar-summary-settings\s*\{[^}]*display:\s*none;/s,
+    );
   });
 
   it("hides board, summary, and sidebar scrollbars while keeping scrolling containers", () => {
