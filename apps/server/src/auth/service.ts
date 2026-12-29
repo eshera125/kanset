@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   PASSWORD_MAX_LENGTH,
+  validateChangePasswordInput,
   validateDisplayName,
   validateEmail,
   validateInviteProjectBinding,
   validateInviteRole,
   validateInviteTtlHours,
   validatePassword,
+  validateProfileUpdate,
   type AcceptInviteResponse,
   type CreateInviteResponse,
   type InvitePreviewResponse,
@@ -33,6 +35,7 @@ export type AuthErrorCode =
   | "invalid_input"
   | "email_taken"
   | "invalid_credentials"
+  | "invalid_current_password"
   | "unauthorized"
   | "account_disabled"
   | "workspace_not_found"
@@ -292,6 +295,117 @@ export class AuthService {
 
     const token = this.createSession(row.id);
     return { user: toUserDto(row), token };
+  }
+
+  updateProfile(input: { userId: string; displayName?: unknown; email?: unknown }): UserDto {
+    const validated = validateProfileUpdate({
+      displayName: input.displayName,
+      email: input.email,
+    });
+    if (!validated.ok) {
+      throw new AuthError("invalid_input", 400);
+    }
+    const { displayName, email } = validated.value;
+    if (email !== undefined) {
+      const existing = this.db
+        .prepare("SELECT id FROM users WHERE email = ? AND id <> ?")
+        .get(email, input.userId) as IdRow | undefined;
+      if (existing) {
+        throw new AuthError("email_taken", 409);
+      }
+    }
+    try {
+      if (displayName !== undefined && email !== undefined) {
+        this.db
+          .prepare("UPDATE users SET display_name = ?, email = ? WHERE id = ?")
+          .run(displayName, email, input.userId);
+      } else if (displayName !== undefined) {
+        this.db
+          .prepare("UPDATE users SET display_name = ? WHERE id = ?")
+          .run(displayName, input.userId);
+      } else if (email !== undefined) {
+        this.db.prepare("UPDATE users SET email = ? WHERE id = ?").run(email, input.userId);
+      }
+    } catch (error) {
+      if (isUniqueConstraintError(error)) {
+        throw new AuthError("email_taken", 409);
+      }
+      throw error;
+    }
+    const row = this.db
+      .prepare(
+        "SELECT id, email, display_name, password_hash, state, created_at FROM users WHERE id = ?",
+      )
+      .get(input.userId) as UserRow | undefined;
+    if (!row) {
+      throw new AuthError("unauthorized", 401);
+    }
+    return toUserDto(row);
+  }
+
+  async changePassword(input: {
+    userId: string;
+    currentSessionToken: string | null;
+    currentPassword: unknown;
+    newPassword: unknown;
+  }): Promise<void> {
+    const validated = validateChangePasswordInput({
+      currentPassword: input.currentPassword,
+      newPassword: input.newPassword,
+    });
+    if (!validated.ok) {
+      if (
+        validated.error === "current_password_required" ||
+        validated.error === "current_password_too_long"
+      ) {
+        throw new AuthError("invalid_current_password", 400);
+      }
+      throw new AuthError("invalid_input", 400);
+    }
+    const row = this.db
+      .prepare(
+        "SELECT id, email, display_name, password_hash, state, created_at FROM users WHERE id = ?",
+      )
+      .get(input.userId) as UserRow | undefined;
+    if (!row) {
+      throw new AuthError("unauthorized", 401);
+    }
+    const valid = await verifyPassword(validated.value.currentPassword, row.password_hash);
+    if (!valid) {
+      throw new AuthError("invalid_current_password", 400);
+    }
+    const passwordHash = await hashPassword(validated.value.newPassword);
+    const currentTokenHash =
+      input.currentSessionToken === null ? null : hashToken(input.currentSessionToken);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    let otherSessions: IdRow[] = [];
+    try {
+      const sessionRows =
+        currentTokenHash === null
+          ? this.db.prepare("SELECT id FROM sessions WHERE user_id = ?").all(input.userId)
+          : this.db
+              .prepare("SELECT id FROM sessions WHERE user_id = ? AND token_hash <> ?")
+              .all(input.userId, currentTokenHash);
+      otherSessions = sessionRows as unknown as IdRow[];
+      this.db
+        .prepare("UPDATE users SET password_hash = ? WHERE id = ?")
+        .run(passwordHash, input.userId);
+      if (currentTokenHash === null) {
+        this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(input.userId);
+      } else {
+        this.db
+          .prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?")
+          .run(input.userId, currentTokenHash);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    for (const session of otherSessions) {
+      this.revoker?.revokeSession(session.id);
+    }
   }
 
   private createSession(userId: string): string {

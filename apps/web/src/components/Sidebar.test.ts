@@ -86,9 +86,6 @@ const createProps = (overrides: Partial<SidebarProps> = {}): SidebarProps => ({
   notificationUnreadCount: 0,
   notificationsOpen: false,
   onToggleNotifications: () => {},
-  onLogout: () => {},
-  themePreference: "system",
-  onThemeChange: () => {},
   installAffordance: null,
   onInstall: () => {},
   ...overrides,
@@ -178,5 +175,17 @@ describe("Sidebar navigation", () => {
     expect(html).toContain('aria-label="Действия с пространством Команда"');
     expect(html).toContain('title="Настройки сводной"');
     expect(html).toContain("sidebar-more-btn sidebar-summary-settings");
+  });
+
+  it("routes the sidebar footer to settings without duplicate theme or logout controls", () => {
+    const html = renderToStaticMarkup(
+      createElement(Sidebar, createProps({ onOpenAccountSettings: () => {} })),
+    );
+    expect(html).toContain('aria-label="Открыть профиль и настройки"');
+    expect(html).toContain("sidebar-profile-trigger");
+    expect(html).toContain(">U<");
+    expect(html).not.toContain("theme-switcher");
+    expect(html).not.toContain("Тема оформления");
+    expect(html).not.toContain(">Выйти<");
   });
 });

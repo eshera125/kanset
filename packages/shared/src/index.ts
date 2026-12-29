@@ -117,6 +117,7 @@ export type {
   AcceptInviteResponse,
   ApiErrorResponse,
   AuthResponse,
+  ChangePasswordRequest,
   CreateInviteRequest,
   CreateInviteResponse,
   InvitePreviewRequest,
@@ -126,7 +127,10 @@ export type {
   LoginRequest,
   MeResponse,
   RegisterRequest,
+  UpdateProfileRequest,
+  UpdateProfileResponse,
   UserDto,
+  ValidatedProfileUpdate,
   ValidationResult,
 } from "./auth";
 export {
@@ -140,12 +144,15 @@ export {
   normalizeEmail,
   PASSWORD_MAX_LENGTH,
   PASSWORD_MIN_LENGTH,
+  validateChangePasswordInput,
+  validateCurrentPassword,
   validateDisplayName,
   validateEmail,
   validateInviteProjectBinding,
   validateInviteRole,
   validateInviteTtlHours,
   validatePassword,
+  validateProfileUpdate,
 } from "./auth";
 
 export type {

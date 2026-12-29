@@ -42,7 +42,6 @@ import {
   type PendingNotificationUpdate,
 } from "../lib/notifications";
 import { NavIcon } from "./NavIcons";
-import { NotificationSettingsDialog } from "./NotificationSettingsDialog";
 
 export interface NotificationBellProps {
   readonly unreadCount: number;
@@ -96,6 +95,7 @@ interface NotificationCenterProps {
   readonly open?: boolean;
   readonly onOpenChange?: (open: boolean) => void;
   readonly onUnreadCountChange?: (unreadCount: number) => void;
+  readonly onOpenSettings?: () => void;
   readonly showBell?: boolean;
 }
 
@@ -105,10 +105,10 @@ export function NotificationCenter({
   open,
   onOpenChange,
   onUnreadCountChange,
+  onOpenSettings,
   showBell = true,
 }: NotificationCenterProps) {
   const [internalOpen, setInternalOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [listState, setListState] = useState<NotificationListState>(() =>
     createNotificationListState(),
   );
@@ -533,13 +533,18 @@ export function NotificationCenter({
                     </p>
                   </div>
                   <div className="notification-panel-header-actions">
-                    <button
-                      type="button"
-                      className="ghost small"
-                      onClick={() => setSettingsOpen(true)}
-                    >
-                      Настройки
-                    </button>
+                    {onOpenSettings ? (
+                      <button
+                        type="button"
+                        className="ghost small"
+                        onClick={() => {
+                          setPanelOpen(false);
+                          onOpenSettings();
+                        }}
+                      >
+                        Настройки
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="icon-button notification-panel-close"
@@ -707,7 +712,6 @@ export function NotificationCenter({
             document.body,
           )
         : null}
-      {settingsOpen ? <NotificationSettingsDialog onClose={() => setSettingsOpen(false)} /> : null}
     </>
   );
 }

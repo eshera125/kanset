@@ -38,6 +38,12 @@ const jsonRequest = (body: unknown, headers: Record<string, string> = {}): Reque
   body: JSON.stringify(body),
 });
 
+const authRequest = (method: string, body: unknown, token: string): RequestInit => ({
+  method,
+  headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+  body: JSON.stringify(body),
+});
+
 const register = async (
   app: ReturnType<typeof createApp>,
   email = "owner@example.com",
@@ -183,6 +189,151 @@ describe("auth endpoints", () => {
       headers: { authorization: `Bearer ${loginBody.token}` },
     });
     expect(afterLogout.status).toBe(401);
+  });
+
+  it("updates display name and email while preserving the current session", async () => {
+    const { app } = setup();
+    const { body } = await register(app, "owner@example.com", "correct-horse-battery", "Owner");
+    const cookie = `kanset_session=${body.token}`;
+
+    const renamed = await app.request(
+      "/api/auth/profile",
+      authRequest("PATCH", { displayName: "  Новое Имя  " }, body.token),
+    );
+    expect(renamed.status).toBe(200);
+    expect(await renamed.json()).toMatchObject({
+      user: { id: body.user.id, displayName: "Новое Имя", email: "owner@example.com" },
+    });
+
+    const emailChanged = await app.request(
+      "/api/auth/profile",
+      authRequest("PATCH", { email: "  New@Example.COM " }, body.token),
+    );
+    expect(emailChanged.status).toBe(200);
+    expect(await emailChanged.json()).toMatchObject({
+      user: { id: body.user.id, displayName: "Новое Имя", email: "new@example.com" },
+    });
+
+    const combined = await app.request(
+      "/api/auth/profile",
+      authRequest(
+        "PATCH",
+        { displayName: "  Имя Фамилия  ", email: " Combined@Example.COM " },
+        body.token,
+      ),
+    );
+    expect(combined.status).toBe(200);
+    expect(await combined.json()).toMatchObject({
+      user: { id: body.user.id, displayName: "Имя Фамилия", email: "combined@example.com" },
+    });
+
+    const tooLongName = await app.request(
+      "/api/auth/profile",
+      authRequest("PATCH", { displayName: "a".repeat(101) }, body.token),
+    );
+    expect(tooLongName.status).toBe(400);
+
+    const me = await app.request("/api/auth/me", { headers: { cookie } });
+    expect(me.status).toBe(200);
+    expect(await me.json()).toMatchObject({
+      user: { id: body.user.id, displayName: "Имя Фамилия", email: "combined@example.com" },
+    });
+
+    await register(app, "taken@example.com");
+    const duplicate = await app.request(
+      "/api/auth/profile",
+      authRequest("PATCH", { email: "TAKEN@example.com" }, body.token),
+    );
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toEqual({ error: "email_taken" });
+
+    const invalidEmail = await app.request(
+      "/api/auth/profile",
+      authRequest("PATCH", { email: "not-an-email" }, body.token),
+    );
+    expect(invalidEmail.status).toBe(400);
+
+    const emptyUpdate = await app.request(
+      "/api/auth/profile",
+      authRequest("PATCH", {}, body.token),
+    );
+    expect(emptyUpdate.status).toBe(400);
+
+    const unauthenticated = await app.request("/api/auth/profile", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ displayName: "No Auth" }),
+    });
+    expect(unauthenticated.status).toBe(401);
+  });
+
+  it("changes password and keeps only the current session", async () => {
+    const { app, db } = setup();
+    const oldPassword = "correct-horse-battery";
+    const newPassword = "brand-new-password-77";
+    const { body } = await register(app, "owner@example.com", oldPassword, "Owner");
+
+    const secondLogin = await app.request(
+      "/api/auth/login",
+      jsonRequest({ email: "owner@example.com", password: oldPassword }),
+    );
+    expect(secondLogin.status).toBe(200);
+    const secondToken = ((await secondLogin.json()) as { token: string }).token;
+
+    const wrongCurrent = await app.request(
+      "/api/auth/password",
+      authRequest("PATCH", { currentPassword: "wrong-password-1", newPassword }, body.token),
+    );
+    expect(wrongCurrent.status).toBe(400);
+    expect(await wrongCurrent.json()).toEqual({ error: "invalid_current_password" });
+    const afterFailedChange = await app.request("/api/auth/me", {
+      headers: { authorization: `Bearer ${secondToken}` },
+    });
+    expect(afterFailedChange.status).toBe(200);
+
+    const shortNew = await app.request(
+      "/api/auth/password",
+      authRequest("PATCH", { currentPassword: oldPassword, newPassword: "short" }, body.token),
+    );
+    expect(shortNew.status).toBe(400);
+
+    const noAuth = await app.request("/api/auth/password", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ currentPassword: oldPassword, newPassword }),
+    });
+    expect(noAuth.status).toBe(401);
+
+    const changed = await app.request(
+      "/api/auth/password",
+      authRequest("PATCH", { currentPassword: oldPassword, newPassword }, body.token),
+    );
+    expect(changed.status).toBe(200);
+    expect(await changed.json()).toEqual({ ok: true });
+
+    const currentSession = await app.request("/api/auth/me", {
+      headers: { authorization: `Bearer ${body.token}` },
+    });
+    expect(currentSession.status).toBe(200);
+    const otherSession = await app.request("/api/auth/me", {
+      headers: { authorization: `Bearer ${secondToken}` },
+    });
+    expect(otherSession.status).toBe(401);
+
+    const oldLogin = await app.request(
+      "/api/auth/login",
+      jsonRequest({ email: "owner@example.com", password: oldPassword }),
+    );
+    expect(oldLogin.status).toBe(401);
+    const newLogin = await app.request(
+      "/api/auth/login",
+      jsonRequest({ email: "owner@example.com", password: newPassword }),
+    );
+    expect(newLogin.status).toBe(200);
+
+    const dump = JSON.stringify(db.prepare("SELECT * FROM users").all());
+    expect(dump).not.toContain(newPassword);
+    expect(dump).not.toContain(oldPassword);
   });
 
   it("never stores plaintext passwords or tokens in the database", async () => {

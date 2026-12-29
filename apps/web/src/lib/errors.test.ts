@@ -5,6 +5,8 @@ describe("api error helpers", () => {
   it("maps known server error codes to Russian messages", () => {
     expect(describeApiError(400, "workspace_not_team")).toContain("Личное пространство");
     expect(describeApiError(401, "invalid_credentials")).toBe("Неверный email или пароль.");
+    expect(describeApiError(400, "invalid_current_password")).toBe("Неверный текущий пароль.");
+    expect(describeApiError(400, "current_password_required")).toBe("Укажите текущий пароль.");
     expect(describeApiError(403, "forbidden")).toBe("Недостаточно прав для этого действия.");
     expect(describeApiError(404, "task_not_found")).toBe("Задача не найдена или недоступна.");
     expect(describeApiError(400, "automation_delay_invalid")).toContain("3650");

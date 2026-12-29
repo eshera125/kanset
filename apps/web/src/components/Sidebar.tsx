@@ -4,14 +4,13 @@ import { errorMessage } from "../lib/errors";
 import { displayWorkspaceName } from "../lib/format";
 import type { InstallAffordance } from "../lib/pwa";
 import { canManageWorkspaceFields } from "../lib/fields";
+import { profileInitials } from "../lib/profile";
 import type { ProjectMenuAction } from "../lib/project-menu";
 import { canDeleteWorkspace } from "../lib/settings";
-import type { ThemePreference } from "../lib/theme";
 import type { SyncStatus } from "../sync/client";
 import { DetailsMenu } from "./DetailsMenu";
 import { NavIcon } from "./NavIcons";
 import { NotificationBell } from "./NotificationCenter";
-import { ThemeSwitcher } from "./ThemeSwitcher";
 import { SidebarProjectMenu } from "./SidebarProjectMenu";
 
 const SYNC_STATUS_LABELS: Record<SyncStatus, string> = {
@@ -55,14 +54,11 @@ interface SidebarProps {
   searchOpen?: boolean;
   onOpenSearch?: () => void;
   onOpenAccountSettings?: () => void;
-  onLogout: () => void;
   open?: boolean;
   onClose?: () => void;
   drawerRef?: RefObject<HTMLElement | null>;
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
-  themePreference: ThemePreference;
-  onThemeChange: (preference: ThemePreference) => void;
   installAffordance: InstallAffordance;
   onInstall: () => void;
 }
@@ -101,14 +97,11 @@ export function Sidebar({
   searchOpen = false,
   onOpenSearch,
   onOpenAccountSettings,
-  onLogout,
   open = false,
   onClose,
   drawerRef,
   collapsed = false,
   onToggleCollapsed,
-  themePreference,
-  onThemeChange,
   installAffordance,
   onInstall,
 }: SidebarProps) {
@@ -602,7 +595,6 @@ export function Sidebar({
       ) : null}
 
       <footer className="sidebar-footer">
-        <ThemeSwitcher value={themePreference} onChange={onThemeChange} />
         {onOpenAccountSettings ? (
           <button
             type="button"
@@ -611,18 +603,25 @@ export function Sidebar({
             title="Профиль и настройки"
             onClick={onOpenAccountSettings}
           >
-            <strong>{user.displayName}</strong>
-            <span className="muted small">{user.email}</span>
+            <span className="user-avatar" aria-hidden="true">
+              {profileInitials(user.displayName)}
+            </span>
+            <span className="user-meta">
+              <strong>{user.displayName}</strong>
+              <span className="muted small">{user.email}</span>
+            </span>
           </button>
         ) : (
           <div className="user-block">
-            <strong>{user.displayName}</strong>
-            <span className="muted small">{user.email}</span>
+            <span className="user-avatar" aria-hidden="true">
+              {profileInitials(user.displayName)}
+            </span>
+            <span className="user-meta">
+              <strong>{user.displayName}</strong>
+              <span className="muted small">{user.email}</span>
+            </span>
           </div>
         )}
-        <button type="button" className="ghost small" onClick={onLogout}>
-          Выйти
-        </button>
       </footer>
     </aside>
   );

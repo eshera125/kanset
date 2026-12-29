@@ -16,6 +16,7 @@ import type {
   BoardMoveRequest,
   CalendarEventsResponse,
   CalendarFeedTokenDto,
+  ChangePasswordRequest,
   CalendarFeedTokenListResponse,
   CalendarSubscriptionDto,
   CalendarSubscriptionListResponse,
@@ -126,6 +127,7 @@ import type {
   UpdateNoteRequest,
   UpdateNotificationPreferencesRequest,
   UpdatePlaceRequest,
+  UpdateProfileRequest,
   UpdateProjectMemberRequest,
   UpdateProjectRequest,
   UpdateProjectRoleRequest,
@@ -241,6 +243,10 @@ export const api = {
   login: (input: LoginRequest): Promise<AuthResponse> => ok<AuthResponse>("/api/auth/login", input),
   logout: (): Promise<void> =>
     request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }).then(() => undefined),
+  updateProfile: (input: UpdateProfileRequest): Promise<UserDto> =>
+    patch<MeResponse>("/api/auth/profile", input).then((res) => res.user),
+  changePassword: (input: ChangePasswordRequest): Promise<void> =>
+    patch<{ ok: boolean }>("/api/auth/password", input).then(() => undefined),
 
   listWorkspaces: (): Promise<WorkspaceDto[]> =>
     request<WorkspaceListResponse>("/api/workspaces").then((res) => res.workspaces),

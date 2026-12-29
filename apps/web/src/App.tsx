@@ -3,7 +3,7 @@ import type { InvitePreviewResponse, ProjectDto, UserDto, WorkspaceDto } from "@
 import { api } from "./api";
 import { confirmDiscardComposer } from "./lib/composer";
 import { AuthScreen } from "./components/AuthScreen";
-import { AccountSettingsDialog } from "./components/AccountSettingsDialog";
+import { SettingsDialog, type SettingsSection } from "./components/SettingsDialog";
 import { GlobalSearchDialog } from "./components/GlobalSearchDialog";
 import { InviteAcceptScreen } from "./components/InviteAcceptScreen";
 import { WorkspaceSettingsDialog } from "./components/WorkspaceSettingsDialog";
@@ -175,6 +175,7 @@ export function App() {
   const [workspaceSettingsFocusDelete, setWorkspaceSettingsFocusDelete] = useState(false);
   const [projectAction, setProjectAction] = useState<PendingProjectAction | null>(null);
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("profile");
   const [searchOpen, setSearchOpen] = useState(false);
   const [booting, setBooting] = useState(true);
   const [bootAttempt, setBootAttempt] = useState(0);
@@ -2085,10 +2086,8 @@ export function App() {
         }}
         onOpenAccountSettings={() => {
           setSidebarOpen(false);
+          setSettingsSection("profile");
           setAccountSettingsOpen(true);
-        }}
-        onLogout={() => {
-          void handleLogout();
         }}
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
@@ -2103,8 +2102,6 @@ export function App() {
             // The sidebar still works when storage is unavailable.
           }
         }}
-        themePreference={themePreference}
-        onThemeChange={handleThemeChange}
         installAffordance={pwa.installAffordance}
         onInstall={handleInstallApp}
       />
@@ -2132,8 +2129,10 @@ export function App() {
         />
       ) : null}
       {accountSettingsOpen ? (
-        <AccountSettingsDialog
+        <SettingsDialog
           user={user}
+          initialSection={settingsSection}
+          onUserUpdated={setUser}
           themePreference={themePreference}
           onThemeChange={handleThemeChange}
           installAffordance={pwa.installAffordance}
@@ -2220,6 +2219,10 @@ export function App() {
         onUnreadCountChange={setNotificationUnreadCount}
         onOpenNavigation={handleOpenNotificationNavigation}
         onPanelOpen={() => setSidebarOpen(false)}
+        onOpenSettings={() => {
+          setSettingsSection("notifications");
+          setAccountSettingsOpen(true);
+        }}
       />
       {selectedTaskId ? (
         <TaskPanel

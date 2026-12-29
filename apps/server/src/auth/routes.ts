@@ -74,6 +74,37 @@ export const registerAuthRoutes = (app: Hono, options: AuthRoutesOptions): void 
     }
   });
 
+  app.patch("/api/auth/profile", async (c) => {
+    try {
+      const { auth, user } = requireUser(c, service);
+      const body = await parseJsonBody(c);
+      const updated = auth.updateProfile({
+        userId: user.id,
+        displayName: body.displayName,
+        email: body.email,
+      });
+      return c.json({ user: updated }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.patch("/api/auth/password", async (c) => {
+    try {
+      const { auth, user, token } = requireUser(c, service);
+      const body = await parseJsonBody(c);
+      await auth.changePassword({
+        userId: user.id,
+        currentSessionToken: token,
+        currentPassword: body.currentPassword,
+        newPassword: body.newPassword,
+      });
+      return c.json({ ok: true }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
   app.post("/api/invites/preview", async (c) => {
     try {
       const auth = requireService();

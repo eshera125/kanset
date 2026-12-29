@@ -90,6 +90,20 @@ export interface LoginRequest {
   password: string;
 }
 
+export interface UpdateProfileRequest {
+  displayName?: string;
+  email?: string;
+}
+
+export interface ChangePasswordRequest {
+  currentPassword: string;
+  newPassword: string;
+}
+
+export interface UpdateProfileResponse {
+  user: UserDto;
+}
+
 export interface ApiErrorResponse {
   error: string;
 }
@@ -144,6 +158,66 @@ export function validateDisplayName(displayName: unknown): ValidationResult<stri
     return { ok: false, error: "display_name_too_long" };
   }
   return { ok: true, value };
+}
+
+export function validateCurrentPassword(password: unknown): ValidationResult<string> {
+  if (typeof password !== "string" || password.length === 0) {
+    return { ok: false, error: "current_password_required" };
+  }
+  if (password.length > PASSWORD_MAX_LENGTH) {
+    return { ok: false, error: "current_password_too_long" };
+  }
+  return { ok: true, value: password };
+}
+
+export interface ValidatedProfileUpdate {
+  displayName?: string;
+  email?: string;
+}
+
+export function validateProfileUpdate(input: {
+  displayName?: unknown;
+  email?: unknown;
+}): ValidationResult<ValidatedProfileUpdate> {
+  const hasDisplayName = input.displayName !== undefined;
+  const hasEmail = input.email !== undefined;
+  if (!hasDisplayName && !hasEmail) {
+    return { ok: false, error: "invalid_input" };
+  }
+  const result: ValidatedProfileUpdate = {};
+  if (hasDisplayName) {
+    const displayName = validateDisplayName(input.displayName);
+    if (!displayName.ok) {
+      return displayName;
+    }
+    result.displayName = displayName.value;
+  }
+  if (hasEmail) {
+    const email = validateEmail(input.email);
+    if (!email.ok) {
+      return email;
+    }
+    result.email = email.value;
+  }
+  return { ok: true, value: result };
+}
+
+export function validateChangePasswordInput(input: {
+  currentPassword?: unknown;
+  newPassword?: unknown;
+}): ValidationResult<ChangePasswordRequest> {
+  const currentPassword = validateCurrentPassword(input.currentPassword);
+  if (!currentPassword.ok) {
+    return currentPassword;
+  }
+  const newPassword = validatePassword(input.newPassword);
+  if (!newPassword.ok) {
+    return newPassword;
+  }
+  return {
+    ok: true,
+    value: { currentPassword: currentPassword.value, newPassword: newPassword.value },
+  };
 }
 
 export function validateInviteRole(role: unknown): ValidationResult<InviteRole> {
