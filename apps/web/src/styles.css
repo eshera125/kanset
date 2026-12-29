@@ -452,12 +452,6 @@ ul {
   height: 34px;
   flex: 0 0 auto;
   border-radius: 11px;
-<<<<<<< HEAD
-  background: linear-gradient(135deg, #2563eb, #1d4ed8);
-  color: #f8fafc;
-  font-weight: 800;
-  font-size: 17px;
-=======
   object-fit: contain;
   box-shadow: 0 0 0 1px rgba(148, 163, 184, 0.3);
 }
@@ -477,7 +471,6 @@ ul {
 
 .auth-brand .eyebrow {
   margin: 0;
->>>>>>> origin/main
 }
 
 .brand-note {
