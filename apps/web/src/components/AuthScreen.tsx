@@ -81,7 +81,10 @@ export function AuthScreen({
     return (
       <main className="auth-shell">
         <section className="auth-card">
-          <p className="eyebrow">KanSet</p>
+          <div className="auth-brand">
+            <img className="brand-mark" src="/icons/icon-192.png" alt="" aria-hidden="true" />
+            <p className="eyebrow">KanSet</p>
+          </div>
           <h1 className="auth-title">Приглашение недоступно</h1>
           <p className="banner error" role="alert">
             {invitePreviewError}
@@ -108,7 +111,10 @@ export function AuthScreen({
   return (
     <main className="auth-shell">
       <section className="auth-card">
-        <p className="eyebrow">KanSet</p>
+        <div className="auth-brand">
+          <img className="brand-mark" src="/icons/icon-192.png" alt="" aria-hidden="true" />
+          <p className="eyebrow">KanSet</p>
+        </div>
         <h1 className="auth-title">{mode === "login" ? "Вход" : "Регистрация"}</h1>
         <p className="auth-subtitle">
           {invitePending

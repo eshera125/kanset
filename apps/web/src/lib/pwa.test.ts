@@ -1120,6 +1120,24 @@ describe("startup view and manifest shortcuts", () => {
       }
     }
   });
+
+  it("ships cat brand icons with expected PNG dimensions and embedded favicon", () => {
+    const publicDir = fileURLToPath(new URL("../../public", import.meta.url));
+    const expected: Array<[string, number]> = [
+      ["icon-192.png", 192],
+      ["icon-512.png", 512],
+      ["maskable-512.png", 512],
+    ];
+    for (const [name, size] of expected) {
+      const buffer = readFileSync(join(publicDir, "icons", name));
+      expect(buffer.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+      expect(buffer.readUInt32BE(16)).toBe(size);
+      expect(buffer.readUInt32BE(20)).toBe(size);
+    }
+    const favicon = readFileSync(join(publicDir, "favicon.svg"), "utf8");
+    expect(favicon).toContain("<image");
+    expect(favicon).toContain("data:image/png;base64,");
+  });
 });
 
 describe("offline banner wording", () => {

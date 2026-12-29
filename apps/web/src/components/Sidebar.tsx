@@ -185,7 +185,7 @@ export function Sidebar({
       aria-label="Боковая панель"
     >
       <div className="brand">
-        <span className="brand-mark">K</span>
+        <img className="brand-mark" src="/icons/icon-192.png" alt="" aria-hidden="true" />
         <div className="brand-text">
           <strong>KanSet</strong>
           <span className="brand-note">задачи команды</span>

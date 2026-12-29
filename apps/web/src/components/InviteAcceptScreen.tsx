@@ -32,7 +32,10 @@ export function InviteAcceptScreen({
   return (
     <main className="auth-shell">
       <section className="auth-card">
-        <p className="eyebrow">KanSet</p>
+        <div className="auth-brand">
+          <img className="brand-mark" src="/icons/icon-192.png" alt="" aria-hidden="true" />
+          <p className="eyebrow">KanSet</p>
+        </div>
         <h1 className="auth-title">
           {previewError ? "Приглашение недоступно" : "Приглашение в пространство"}
         </h1>
