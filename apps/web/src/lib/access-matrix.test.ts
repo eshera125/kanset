@@ -213,12 +213,20 @@ describe("access matrix helpers", () => {
 
     expect(canChangeWorkspaceRole("owner", "owner", "admin", 1)).toBe(false);
     expect(canChangeWorkspaceRole("owner", "owner", "admin", 2)).toBe(true);
+    expect(canChangeWorkspaceRole("owner", "member", "guest", 2)).toBe(true);
     expect(canChangeWorkspaceRole("admin", "member", "admin", 2)).toBe(false);
+    expect(canChangeWorkspaceRole("admin", "member", "guest", 2)).toBe(true);
+    expect(canChangeWorkspaceRole("admin", "guest", "member", 2)).toBe(true);
+    expect(canChangeWorkspaceRole("admin", "admin", "guest", 2)).toBe(false);
+    expect(canChangeWorkspaceRole("guest", "guest", "admin", 2)).toBe(false);
+    expect(canChangeWorkspaceRole("guest", "member", "guest", 2)).toBe(false);
     expect(canRemoveWorkspaceMember("owner", "owner", 1)).toBe(false);
     expect(canRemoveWorkspaceMember("owner", "admin", 1)).toBe(true);
     expect(canRemoveWorkspaceMember("admin", "member", 1)).toBe(true);
+    expect(canRemoveWorkspaceMember("admin", "guest", 1)).toBe(true);
     expect(canRemoveWorkspaceMember("admin", "admin", 1)).toBe(false);
     expect(canRemoveWorkspaceMember("member", "member", 1)).toBe(false);
+    expect(canRemoveWorkspaceMember("guest", "guest", 1)).toBe(false);
 
     expect(canManageProjectAccessCell(true, members[0]!, entry())).toBe(true);
     expect(
@@ -230,5 +238,8 @@ describe("access matrix helpers", () => {
     ).toBe(false);
     expect(canManageProjectAccessCell(true, members[2]!, null)).toBe(false);
     expect(canManageProjectAccessCell(false, members[0]!, null)).toBe(false);
+    const guestMember = member("u4", "Гость", "guest@example.com", [], "guest");
+    expect(canManageProjectAccessCell(true, guestMember, null)).toBe(true);
+    expect(canManageProjectAccessCell(true, guestMember, entry())).toBe(true);
   });
 });

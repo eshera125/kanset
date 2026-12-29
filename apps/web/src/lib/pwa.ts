@@ -46,7 +46,7 @@ export const resolveWorkspaceSelectNav = ({
   targetWorkspaceKind,
 }: WorkspaceSelectNavInput): WorkspaceSelectNavResult => {
   if (pendingStartupView !== null && pendingStartupView !== "project") {
-    if (targetWorkspaceKind === "team") {
+    if (targetWorkspaceKind !== null) {
       return {
         nextNavMode: pendingStartupView,
         nextPendingStartupView: null,

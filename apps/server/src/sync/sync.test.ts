@@ -876,20 +876,37 @@ describe("sync gateway authentication and ACL", () => {
     ).rejects.toThrow("auth_failed:unauthorized");
   });
 
-  it("rejects plaintext sync for personal/E2EE workspaces", async () => {
+  it("allows plaintext sync for personal workspace owner and rejects outsiders with document_not_found", async () => {
     const context = await setup();
     const owner = await register(context.app, "owner@example.com", "Owner");
+    const outsider = await register(context.app, "outsider@example.com", "Outsider");
     const personal = await getPersonalWorkspace(context.app, owner.token);
     const project = await createProject(context.app, owner.token, personal.id, {
       name: "Private",
       prefix: "PRIV",
     });
 
-    await expect(connect(context, owner.token, `workspace:${personal.id}`)).rejects.toThrow(
-      "auth_failed:workspace_not_team",
+    const wsClient = await connect(context, owner.token, `workspace:${personal.id}`);
+    await waitFor(() => wsClient.doc.getMap("meta").get("name") === personal.name);
+    wsClient.provider.destroy();
+    wsClient.socket.destroy();
+
+    const projClient = await connect(context, owner.token, `project:${project.id}`);
+    await waitFor(() => projClient.doc.getMap("meta").get("name") === "Private");
+    projClient.doc.getMap("meta").set("name", "Private updated");
+    await waitFor(() => {
+      const row = context.db.prepare("SELECT name FROM projects WHERE id = ?").get(project.id) as
+        { name: string } | undefined;
+      return row?.name === "Private updated";
+    });
+    projClient.provider.destroy();
+    projClient.socket.destroy();
+
+    await expect(connect(context, outsider.token, `workspace:${personal.id}`)).rejects.toThrow(
+      "auth_failed:document_not_found",
     );
-    await expect(connect(context, owner.token, `project:${project.id}`)).rejects.toThrow(
-      "auth_failed:workspace_not_team",
+    await expect(connect(context, outsider.token, `project:${project.id}`)).rejects.toThrow(
+      "auth_failed:document_not_found",
     );
   });
 
@@ -3903,8 +3920,15 @@ describe("sync notes ACL, materialization and backlinks", () => {
           "created_at, updated_at) VALUES ('personal-note', ?, NULL, 'Personal', '', 0, ?, ?, ?)",
       )
       .run(personal?.id ?? "", owner.id, now, now);
-    await expect(connect(context, owner.token, "note:personal-note")).rejects.toThrow(
-      "auth_failed:workspace_not_team",
+    const personalNoteClient = await connect(context, owner.token, "note:personal-note");
+    await waitFor(() => personalNoteClient.doc.getMap("meta").get("title") === "Personal");
+    personalNoteClient.doc.getMap("meta").set("title", "Personal edited");
+    await waitFor(() => noteRow(context.db, "personal-note")?.title === "Personal edited");
+    personalNoteClient.provider.destroy();
+    personalNoteClient.socket.destroy();
+
+    await expect(connect(context, outsider.token, "note:personal-note")).rejects.toThrow(
+      "auth_failed:document_not_found",
     );
 
     const ownerClose = waitForDisconnect(ownerClient.provider);

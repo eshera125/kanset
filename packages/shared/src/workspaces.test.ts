@@ -59,7 +59,8 @@ describe("workspace validators", () => {
     expect(validateWorkspaceRole("owner")).toEqual({ ok: true, value: "owner" });
     expect(validateWorkspaceRole("admin")).toEqual({ ok: true, value: "admin" });
     expect(validateWorkspaceRole("member")).toEqual({ ok: true, value: "member" });
-    expect(validateWorkspaceRole("guest")).toEqual({
+    expect(validateWorkspaceRole("guest")).toEqual({ ok: true, value: "guest" });
+    expect(validateWorkspaceRole("viewer")).toEqual({
       ok: false,
       error: "workspace_role_invalid",
     });
@@ -68,6 +69,7 @@ describe("workspace validators", () => {
       error: "workspace_role_invalid",
     });
     expect(validateRequiredWorkspaceRole("admin")).toEqual({ ok: true, value: "admin" });
+    expect(validateRequiredWorkspaceRole("guest")).toEqual({ ok: true, value: "guest" });
   });
 
   it("recognizes workspace member statuses for the access matrix", () => {
@@ -131,11 +133,16 @@ describe("workspace validators", () => {
       ok: false,
       error: "invite_project_invalid",
     });
+    expect(validateInviteProjectBinding("p1", null, "guest")).toEqual({
+      ok: true,
+      value: { projectId: "p1", projectRoleId: null },
+    });
     expect(validateInviteProjectBinding(null, null, "admin")).toEqual({
       ok: true,
       value: { projectId: null, projectRoleId: null },
     });
     expect(inviteRoleAllowsProjectBinding("member")).toBe(true);
+    expect(inviteRoleAllowsProjectBinding("guest")).toBe(true);
     expect(inviteRoleAllowsProjectBinding("admin")).toBe(false);
   });
 

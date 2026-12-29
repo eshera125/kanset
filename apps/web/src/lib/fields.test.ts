@@ -442,6 +442,7 @@ describe("field definition and project settings helpers", () => {
     expect(canManageWorkspaceFields("owner")).toBe(true);
     expect(canManageWorkspaceFields("admin")).toBe(true);
     expect(canManageWorkspaceFields("member")).toBe(false);
+    expect(canManageWorkspaceFields("guest")).toBe(false);
     expect(canManageWorkspaceFields(null)).toBe(false);
   });
 });

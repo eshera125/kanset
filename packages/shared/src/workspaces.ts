@@ -22,7 +22,7 @@ export const WORKSPACE_WALLPAPER_MIME_TYPES = PROJECT_WALLPAPER_MIME_TYPES;
 export const WORKSPACE_WALLPAPER_MAX_SIZE_BYTES = 5 * 1024 * 1024;
 export type WorkspaceWallpaperMimeType = ProjectWallpaperMimeType;
 
-export const WORKSPACE_ROLES = ["owner", "admin", "member"] as const;
+export const WORKSPACE_ROLES = ["owner", "admin", "member", "guest"] as const;
 export const WORKSPACE_MEMBER_STATUSES = ["active", "disabled"] as const;
 export type WorkspaceMemberStatus = (typeof WORKSPACE_MEMBER_STATUSES)[number];
 
@@ -344,14 +344,14 @@ export function validateWorkspaceRole(role: unknown): ValidationResult<Workspace
   if (role === undefined) {
     return { ok: true, value: "member" };
   }
-  if (role === "owner" || role === "admin" || role === "member") {
+  if (role === "owner" || role === "admin" || role === "member" || role === "guest") {
     return { ok: true, value: role };
   }
   return { ok: false, error: "workspace_role_invalid" };
 }
 
 export function validateRequiredWorkspaceRole(role: unknown): ValidationResult<WorkspaceRole> {
-  if (role === "owner" || role === "admin" || role === "member") {
+  if (role === "owner" || role === "admin" || role === "member" || role === "guest") {
     return { ok: true, value: role };
   }
   return { ok: false, error: "workspace_role_invalid" };

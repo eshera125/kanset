@@ -140,9 +140,6 @@ export class PlacesService {
   ): { workspaceId: string; role: string } {
     const membership = this.findWorkspaceMembership(userId, workspaceId);
     if (membership) {
-      if (membership.kind !== "team") {
-        throw new PlaceError("workspace_not_team", 400);
-      }
       return { workspaceId, role: membership.role };
     }
     const workspace = this.db
@@ -171,9 +168,6 @@ export class PlacesService {
     if (!membership) {
       throw new PlaceError("place_not_found", 404);
     }
-    if (membership.kind !== "team") {
-      throw new PlaceError("workspace_not_team", 400);
-    }
     return { row, workspaceRole: membership.role };
   }
 
@@ -182,6 +176,9 @@ export class PlacesService {
     placeId: string,
   ): { row: PlaceRow; workspaceRole: string } {
     const access = this.requirePlaceRead(userId, placeId);
+    if (access.workspaceRole === "guest") {
+      throw new PlaceError("forbidden", 403);
+    }
     if (
       access.row.created_by !== userId &&
       access.workspaceRole !== "owner" &&
@@ -239,6 +236,9 @@ export class PlacesService {
 
   createPlace(userId: string, workspaceId: string, input: CreatePlaceInput): PlaceDto {
     const membership = this.requireWorkspaceMembership(userId, workspaceId);
+    if (membership.role === "guest") {
+      throw new PlaceError("forbidden", 403);
+    }
     const name = unwrap(validatePlaceName(input.name));
     const address = unwrap(validatePlaceAddress(input.address));
     const coordinates = unwrap(validatePlaceCoordinates(input.lat, input.lon));

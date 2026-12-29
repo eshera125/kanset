@@ -505,6 +505,7 @@ describe("note permissions and backlinks", () => {
     expect(canEditNote(workspaceNote, "user-2", "member")).toBe(false);
     expect(canEditNote(workspaceNote, "user-2", "admin")).toBe(true);
     expect(canEditNote(workspaceNote, "user-2", "owner")).toBe(true);
+    expect(canEditNote(workspaceNote, "user-1", "guest")).toBe(false);
 
     const projectNote = makeNote({
       id: "p",
@@ -528,6 +529,13 @@ describe("note permissions and backlinks", () => {
     expect(canEditNote(projectNote, "user-1", "member", editable)).toBe(true);
     expect(canEditNote(projectNote, "user-1", "member", viewerOnly)).toBe(false);
     expect(canEditNote(projectNote, "user-1", "admin", ownOnly)).toBe(false);
+    expect(canEditNote(projectNote, "user-1", "guest", editable)).toBe(false);
+    expect(
+      projectNotesWritable({
+        ...editable,
+        workspaceRole: "guest",
+      }),
+    ).toBe(false);
     expect(projectNotesWritable(null)).toBe(false);
     expect(projectNotesWritable(editable)).toBe(true);
     expect(projectNotesWritable(ownOnly)).toBe(false);
@@ -1126,10 +1134,10 @@ describe("regression fixes for mutations, resolved links and pagination", () => 
       ).toBe("activate");
     }
 
-    // Personal workspace ignores note navigation; clean team navigation omits discardConfirmed.
+    // Missing workspace ignores note navigation; personal and team navigation omit discardConfirmed when clean.
     expect(
       resolveOpenNoteFromTaskTransition({
-        workspaceKind: "personal",
+        workspaceKind: null,
         navMode: "project",
         noteId: "note-1",
         lastNonce: 0,
@@ -1138,6 +1146,19 @@ describe("regression fixes for mutations, resolved links and pagination", () => 
         confirmDiscard: () => true,
       }),
     ).toEqual({ kind: "ignore" });
+    expect(
+      resolveOpenNoteFromTaskTransition({
+        workspaceKind: "personal",
+        navMode: "project",
+        noteId: "note-1",
+        lastNonce: 0,
+        isDirty: false,
+        activeNoteId: "note-0",
+        confirmDiscard: () => {
+          throw new Error("should not prompt when clean");
+        },
+      }),
+    ).toEqual({ kind: "navigate", focus: { id: "note-1", nonce: 1 } });
     expect(
       resolveOpenNoteFromTaskTransition({
         workspaceKind: "team",

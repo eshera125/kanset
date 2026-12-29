@@ -345,8 +345,8 @@ const processJsonRpcMessage = (
           version: APP_VERSION,
         },
         instructions: token.effectiveWriteEnabled
-          ? "KanSet MCP server (team workspaces only; read and opt-in task write tools enabled)."
-          : "KanSet MCP server (team workspaces only; read-only mode).",
+          ? "KanSet MCP server (read and opt-in task write tools enabled)."
+          : "KanSet MCP server (read-only mode).",
       }),
       httpStatus: 200,
     };

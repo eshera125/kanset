@@ -20,7 +20,7 @@ export const USER_WALLPAPER_MIME_TYPES = PROJECT_WALLPAPER_MIME_TYPES;
 export const USER_WALLPAPER_MAX_SIZE_BYTES = PROJECT_WALLPAPER_MAX_SIZE_BYTES;
 export type UserWallpaperMimeType = ProjectWallpaperMimeType;
 
-export const INVITE_ROLES = ["admin", "member"] as const;
+export const INVITE_ROLES = ["admin", "member", "guest"] as const;
 export type InviteRole = (typeof INVITE_ROLES)[number];
 
 export const INVITE_DEFAULT_TTL_HOURS = 168;
@@ -329,7 +329,7 @@ export function validateInviteRole(role: unknown): ValidationResult<InviteRole> 
   if (role === undefined) {
     return { ok: true, value: "member" };
   }
-  if (role === "admin" || role === "member") {
+  if (role === "admin" || role === "member" || role === "guest") {
     return { ok: true, value: role };
   }
   return { ok: false, error: "invite_role_invalid" };
@@ -356,7 +356,7 @@ export interface InviteProjectBinding {
 }
 
 export function inviteRoleAllowsProjectBinding(role: InviteRole): boolean {
-  return role === "member";
+  return role === "member" || role === "guest";
 }
 
 export function validateInviteProjectBinding(

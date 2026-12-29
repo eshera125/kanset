@@ -1082,7 +1082,6 @@ describe("resolveProjectSelectionAfterLoad", () => {
   it("selects matching pending project without fallback when available", () => {
     expect(
       resolveProjectSelectionAfterLoad({
-        isTeam: true,
         projects,
         pendingProjectId: "p-first",
         storedProjectId: "p-stored",
@@ -1093,7 +1092,6 @@ describe("resolveProjectSelectionAfterLoad", () => {
   it("refuses fallback to stored or first project when pending project is missing", () => {
     expect(
       resolveProjectSelectionAfterLoad({
-        isTeam: true,
         projects,
         pendingProjectId: "p-missing",
         storedProjectId: "p-stored",
@@ -1102,7 +1100,6 @@ describe("resolveProjectSelectionAfterLoad", () => {
 
     expect(
       resolveProjectSelectionAfterLoad({
-        isTeam: false,
         projects: [],
         pendingProjectId: "p-missing",
         storedProjectId: null,
@@ -1113,7 +1110,6 @@ describe("resolveProjectSelectionAfterLoad", () => {
   it("falls back to stored or first project during normal workspace load", () => {
     expect(
       resolveProjectSelectionAfterLoad({
-        isTeam: true,
         projects,
         pendingProjectId: null,
         storedProjectId: "p-stored",
@@ -1122,7 +1118,6 @@ describe("resolveProjectSelectionAfterLoad", () => {
 
     expect(
       resolveProjectSelectionAfterLoad({
-        isTeam: true,
         projects,
         pendingProjectId: null,
         storedProjectId: "p-deleted",
@@ -1131,12 +1126,11 @@ describe("resolveProjectSelectionAfterLoad", () => {
 
     expect(
       resolveProjectSelectionAfterLoad({
-        isTeam: false,
         projects,
         pendingProjectId: null,
         storedProjectId: "p-stored",
       }),
-    ).toEqual({ projectId: null, unavailableMessage: null });
+    ).toEqual({ projectId: "p-stored", unavailableMessage: null });
   });
 });
 

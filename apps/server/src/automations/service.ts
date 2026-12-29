@@ -192,9 +192,6 @@ export class AutomationsService {
     if (!permissions || !permissions.canView()) {
       throw new AutomationError("project_not_found", 404);
     }
-    if (project.workspace_kind !== "team") {
-      throw new AutomationError("workspace_not_team", 400);
-    }
     return { project, permissions };
   }
 

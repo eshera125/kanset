@@ -35,18 +35,34 @@ const appliedVersions = (db: DatabaseSync): Set<number> => {
 };
 
 const applyMigration = (db: DatabaseSync, migration: Migration): void => {
-  db.exec("BEGIN IMMEDIATE");
+  const foreignKeysOff = migration.foreignKeysOff === true;
+  if (foreignKeysOff) {
+    db.exec("PRAGMA foreign_keys = OFF;");
+  }
   try {
-    db.exec(migration.sql);
-    db.prepare(INSERT_MIGRATION_SQL).run(
-      migration.version,
-      migration.name,
-      new Date().toISOString(),
-    );
-    db.exec("COMMIT");
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(migration.sql);
+      if (foreignKeysOff) {
+        const violations = db.prepare("PRAGMA foreign_key_check").all();
+        if (violations.length > 0) {
+          throw new Error(`migration ${migration.version} violated foreign keys`);
+        }
+      }
+      db.prepare(INSERT_MIGRATION_SQL).run(
+        migration.version,
+        migration.name,
+        new Date().toISOString(),
+      );
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  } finally {
+    if (foreignKeysOff) {
+      db.exec("PRAGMA foreign_keys = ON;");
+    }
   }
 };
 

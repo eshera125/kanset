@@ -111,6 +111,7 @@ const buildPermissions = (input: {
 }): ProjectPermissions => {
   const { project, userId, workspaceRole, roles } = input;
   const workspaceAdmin = workspaceRole === "owner" || workspaceRole === "admin";
+  const readOnlyGuest = workspaceRole === "guest";
 
   const canViewTask = (isAssigned: boolean): boolean =>
     roles.some((role) => role.flags.view_project && (!role.ownOnly || isAssigned));
@@ -121,10 +122,17 @@ const buildPermissions = (input: {
     if (flag === "view_project") {
       return true;
     }
+    if (readOnlyGuest) {
+      return false;
+    }
     return roles.some((role) => role.flags[flag] && (!role.ownOnly || isAssigned));
   };
-  const canProject = (flag: ProjectPermissionFlag): boolean =>
-    roles.some((role) => role.flags[flag]);
+  const canProject = (flag: ProjectPermissionFlag): boolean => {
+    if (readOnlyGuest && flag !== "view_project") {
+      return false;
+    }
+    return roles.some((role) => role.flags[flag]);
+  };
   const flagsFor = (isAssigned: boolean): ProjectPermissionFlags =>
     makeProjectPermissionFlags(PROJECT_PERMISSION_FLAGS.filter((flag) => can(flag, isAssigned)));
 
@@ -160,7 +168,20 @@ const buildPermissions = (input: {
         assigned: { ...assigned },
         unassigned: { ...unassigned },
       },
-      roles: roles.map((role) => ({ ...role, flags: { ...role.flags } })),
+      roles: roles.map((role) => ({
+        ...role,
+        flags: readOnlyGuest
+          ? {
+              ...role.flags,
+              edit_tasks: false,
+              manage_board: false,
+              manage_fields: false,
+              manage_automations: false,
+              manage_members: false,
+              comment: false,
+            }
+          : { ...role.flags },
+      })),
     }),
   };
 

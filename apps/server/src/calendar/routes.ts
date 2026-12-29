@@ -61,7 +61,10 @@ export const registerCalendarRoutes = (app: Hono, options: CalendarRoutesOptions
     try {
       const { user } = requireUser(c, authService);
       const body = await parseJsonBody(c);
-      const result = requireService().createFeedToken(user.id, { label: body.label });
+      const result = requireService().createFeedToken(user.id, {
+        label: body.label,
+        workspaceId: c.req.query("workspaceId"),
+      });
       return c.json(result, 201);
     } catch (error) {
       return handleApiError(c, error);
@@ -71,7 +74,11 @@ export const registerCalendarRoutes = (app: Hono, options: CalendarRoutesOptions
   app.delete("/api/calendar/feed-tokens/:id", (c) => {
     try {
       const { user } = requireUser(c, authService);
-      const result = requireService().revokeFeedToken(user.id, c.req.param("id"));
+      const result = requireService().revokeFeedToken(
+        user.id,
+        c.req.param("id"),
+        c.req.query("workspaceId"),
+      );
       return c.json(result, 200);
     } catch (error) {
       return handleApiError(c, error);
@@ -96,6 +103,7 @@ export const registerCalendarRoutes = (app: Hono, options: CalendarRoutesOptions
         url: body.url,
         color: body.color,
         enabled: body.enabled,
+        workspaceId: c.req.query("workspaceId"),
       });
       return c.json({ subscription }, 201);
     } catch (error) {
@@ -112,6 +120,7 @@ export const registerCalendarRoutes = (app: Hono, options: CalendarRoutesOptions
         url: body.url,
         color: body.color,
         enabled: body.enabled,
+        workspaceId: c.req.query("workspaceId"),
       });
       return c.json({ subscription }, 200);
     } catch (error) {
@@ -122,7 +131,7 @@ export const registerCalendarRoutes = (app: Hono, options: CalendarRoutesOptions
   app.delete("/api/calendar/subscriptions/:id", (c) => {
     try {
       const { user } = requireUser(c, authService);
-      requireService().deleteSubscription(user.id, c.req.param("id"));
+      requireService().deleteSubscription(user.id, c.req.param("id"), c.req.query("workspaceId"));
       return c.json({ ok: true }, 200);
     } catch (error) {
       return handleApiError(c, error);
@@ -132,7 +141,11 @@ export const registerCalendarRoutes = (app: Hono, options: CalendarRoutesOptions
   app.post("/api/calendar/subscriptions/:id/refresh", async (c) => {
     try {
       const { user } = requireUser(c, authService);
-      const result = await requireService().refreshSubscription(user.id, c.req.param("id"));
+      const result = await requireService().refreshSubscription(
+        user.id,
+        c.req.param("id"),
+        c.req.query("workspaceId"),
+      );
       return c.json(result, 200);
     } catch (error) {
       return handleApiError(c, error);

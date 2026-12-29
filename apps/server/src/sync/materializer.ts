@@ -1521,36 +1521,35 @@ export class SyncMaterializer {
   private readModelEntityExists(kind: SyncDocumentKind, id: string): boolean {
     switch (kind) {
       case "workspace": {
-        const workspace = this.getWorkspace(id);
-        return workspace !== undefined && workspace.kind === "team";
+        return this.getWorkspace(id) !== undefined;
       }
       case "project": {
         const project = this.getProject(id);
         if (!project) {
           return false;
         }
-        return this.getWorkspace(project.workspace_id)?.kind === "team";
+        return this.getWorkspace(project.workspace_id) !== undefined;
       }
       case "task": {
         const task = this.getTask(id);
         if (!task) {
           return false;
         }
-        return this.getWorkspace(task.workspace_id)?.kind === "team";
+        return this.getWorkspace(task.workspace_id) !== undefined;
       }
       case "note": {
         const note = this.getNote(id);
         if (!note) {
           return false;
         }
-        return this.getWorkspace(note.workspace_id)?.kind === "team";
+        return this.getWorkspace(note.workspace_id) !== undefined;
       }
       case "view": {
         const view = this.getSavedView(id);
         if (!view) {
           return false;
         }
-        return this.getWorkspace(view.workspace_id)?.kind === "team";
+        return this.getWorkspace(view.workspace_id) !== undefined;
       }
     }
   }
@@ -1712,7 +1711,7 @@ export class SyncMaterializer {
       return { changed: false };
     }
     const workspace = this.getWorkspace(task.workspace_id);
-    if (!workspace || workspace.kind !== "team") {
+    if (!workspace) {
       return { changed: false };
     }
     const fields = sharedMap(doc, "fields");
@@ -1742,7 +1741,7 @@ export class SyncMaterializer {
       return { changed: false };
     }
     const workspace = this.getWorkspace(task.workspace_id);
-    if (!workspace || workspace.kind !== "team") {
+    if (!workspace) {
       return { changed: false };
     }
     const fields = sharedMap(doc, "fields");
@@ -1844,7 +1843,7 @@ export class SyncMaterializer {
       return { changed: false };
     }
     const workspace = this.getWorkspace(project.workspace_id);
-    if (!workspace || workspace.kind !== "team") {
+    if (!workspace) {
       return { changed: false };
     }
     const array = sharedArray(doc, "fieldSettings");
@@ -1986,7 +1985,7 @@ export class SyncMaterializer {
       return { changed: false };
     }
     const workspace = this.getWorkspace(task.workspace_id);
-    if (!workspace || workspace.kind !== "team") {
+    if (!workspace) {
       return { changed: false };
     }
     const map = sharedMap(doc, "fieldValues");
@@ -2165,7 +2164,7 @@ export class SyncMaterializer {
 
   private readWorkspaceMeta(workspaceId: string): Record<string, unknown> | null {
     const row = this.getWorkspaceMeta(workspaceId);
-    if (!row || row.kind !== "team") {
+    if (!row) {
       return null;
     }
     return { name: row.name, color: row.color, icon: row.icon };
@@ -2414,7 +2413,7 @@ export class SyncMaterializer {
       return false;
     }
     const workspace = this.getWorkspace(project.workspace_id);
-    if (!workspace || workspace.kind !== "team") {
+    if (!workspace) {
       return false;
     }
     const columns = this.readProjectColumnsPlain(projectId);
@@ -2681,7 +2680,7 @@ export class SyncMaterializer {
       return false;
     }
     const workspace = this.getWorkspace(row.workspace_id);
-    if (!workspace || workspace.kind !== "team") {
+    if (!workspace) {
       return false;
     }
     const parseJson = <T>(raw: string, fallback: T): T => {
@@ -2742,7 +2741,7 @@ export class SyncMaterializer {
       return false;
     }
     const workspace = this.getWorkspace(row.workspace_id);
-    if (!workspace || workspace.kind !== "team") {
+    if (!workspace) {
       return false;
     }
     doc.transact(() => {
@@ -2804,7 +2803,7 @@ export class SyncMaterializer {
       return false;
     }
     const workspace = this.getWorkspace(task.workspace_id);
-    if (!workspace || workspace.kind !== "team") {
+    if (!workspace) {
       return false;
     }
     const children = this.readTaskChildren(taskId);
@@ -2993,7 +2992,7 @@ export class SyncMaterializer {
       return false;
     }
     const workspace = this.getWorkspace(task.workspace_id);
-    if (!workspace || workspace.kind !== "team") {
+    if (!workspace) {
       return false;
     }
     const children = this.readTaskChildren(taskId);
@@ -3046,7 +3045,7 @@ export class SyncMaterializer {
       return false;
     }
     const workspace = this.getWorkspace(task.workspace_id);
-    if (!workspace || workspace.kind !== "team") {
+    if (!workspace) {
       return false;
     }
     const currSnap = readTaskCommentsSnapshot(currentDoc);
@@ -3306,7 +3305,7 @@ export class SyncMaterializer {
         return { restApplied: false };
       }
       const workspace = this.getWorkspace(project.workspace_id);
-      if (!workspace || workspace.kind !== "team") {
+      if (!workspace) {
         return { restApplied: false };
       }
       const baseMeta = sharedMap(baselineDoc, "meta")
@@ -3533,7 +3532,7 @@ export class SyncMaterializer {
         return { restApplied: false };
       }
       const workspace = this.getWorkspace(task.workspace_id);
-      if (!workspace || workspace.kind !== "team") {
+      if (!workspace) {
         return { restApplied: false };
       }
       const baseFields = sharedMap(baselineDoc, "fields")
@@ -3676,7 +3675,7 @@ export class SyncMaterializer {
         return { restApplied: false };
       }
       const workspace = this.getWorkspace(note.workspace_id);
-      if (!workspace || workspace.kind !== "team") {
+      if (!workspace) {
         return { restApplied: false };
       }
       const baseMeta = sharedMap(baselineDoc, "meta")
@@ -4022,9 +4021,6 @@ export class SyncMaterializer {
     if (!row) {
       return "missing_entity";
     }
-    if (row.kind !== "team") {
-      return "not_team";
-    }
     const metaType = sharedMap(doc, "meta");
     if (!metaType) {
       return null;
@@ -4103,9 +4099,6 @@ export class SyncMaterializer {
       if (!workspace) {
         return "missing_entity";
       }
-      if (workspace.kind !== "team") {
-        return "not_team";
-      }
       const name = nonEmptyString(meta.name);
       const prefix = nonEmptyString(meta.prefix);
       if (!name || !prefix) {
@@ -4176,9 +4169,6 @@ export class SyncMaterializer {
       const workspace = this.getWorkspace(project.workspace_id);
       if (!workspace) {
         return "missing_entity";
-      }
-      if (workspace.kind !== "team") {
-        return "not_team";
       }
     }
 
@@ -4756,9 +4746,6 @@ export class SyncMaterializer {
       if (!workspace) {
         return "missing_entity";
       }
-      if (workspace.kind !== "team") {
-        return "not_team";
-      }
       const humanIdField = readConsistentImmutableString(fields, "humanId", "human_id");
       const createdByField = readConsistentImmutableString(fields, "createdBy", "created_by");
       if (!humanIdField.ok || !createdByField.ok) {
@@ -4930,9 +4917,6 @@ export class SyncMaterializer {
       const workspace = this.getWorkspace(task.workspace_id);
       if (!workspace) {
         return "missing_entity";
-      }
-      if (workspace.kind !== "team") {
-        return "not_team";
       }
     }
 
@@ -5900,9 +5884,6 @@ export class SyncMaterializer {
     if (!workspace) {
       return "missing_entity";
     }
-    if (workspace.kind !== "team") {
-      return "not_team";
-    }
 
     if (!existing) {
       const name = nonEmptyString(meta.name);
@@ -5961,7 +5942,11 @@ export class SyncMaterializer {
       (has(meta, "workspaceId") || has(meta, "workspace_id"))
     ) {
       const nextWorkspaceId = nonEmptyString(pick(meta, "workspaceId", "workspace_id"));
-      if (nextWorkspaceId && this.getWorkspace(nextWorkspaceId)?.kind === "team") {
+      if (
+        workspace.kind === "team" &&
+        nextWorkspaceId &&
+        this.getWorkspace(nextWorkspaceId)?.kind === "team"
+      ) {
         sets.push("workspace_id = ?");
         values.push(nextWorkspaceId);
       }
@@ -6071,9 +6056,6 @@ export class SyncMaterializer {
       if (!workspace) {
         return "missing_entity";
       }
-      if (workspace.kind !== "team") {
-        return "not_team";
-      }
       const titleResult = validateNoteTitle(meta.title);
       if (!titleResult.ok) {
         return titleResult.error === "note_title_too_long" ? "invalid_data" : "missing_entity";
@@ -6166,9 +6148,6 @@ export class SyncMaterializer {
       const workspace = this.getWorkspace(note.workspace_id);
       if (!workspace) {
         return "missing_entity";
-      }
-      if (workspace.kind !== "team") {
-        return "not_team";
       }
       const sets: string[] = [];
       const values: SqlValue[] = [];

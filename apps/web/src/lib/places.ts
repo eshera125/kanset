@@ -1111,7 +1111,8 @@ export const canEditPlace = (
   place: Pick<PlaceDto, "createdBy">,
   userId: string,
   role: WorkspaceRole | null | undefined,
-): boolean => place.createdBy === userId || role === "owner" || role === "admin";
+): boolean =>
+  role !== "guest" && (place.createdBy === userId || role === "owner" || role === "admin");
 
 export const placeSummary = (place: Pick<PlaceDto, "address" | "lat" | "lon">): string => {
   const address = place.address?.trim() ?? "";

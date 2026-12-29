@@ -344,9 +344,6 @@ export class ViewsService {
   private requireWorkspaceMembership(userId: string, workspaceId: string): WorkspaceCaller {
     const membership = this.findWorkspaceMembership(userId, workspaceId);
     if (membership) {
-      if (membership.kind !== "team") {
-        throw new ViewError("workspace_not_team", 400);
-      }
       return {
         workspaceId,
         role: membership.role,
@@ -374,9 +371,6 @@ export class ViewsService {
     if (!permissions || !permissions.canView()) {
       throw new ViewError("project_not_found", 404);
     }
-    if (project.workspace_kind !== "team") {
-      throw new ViewError("workspace_not_team", 400);
-    }
     return { project, permissions };
   }
 
@@ -401,7 +395,7 @@ export class ViewsService {
             "SELECT p.id FROM projects p " +
               "JOIN workspaces w ON w.id = p.workspace_id " +
               "JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = ? " +
-              "WHERE w.kind = 'team' AND p.workspace_id = ? " +
+              "WHERE p.workspace_id = ? " +
               "ORDER BY p.created_at ASC, p.id ASC",
           )
           .all(userId, workspaceId) as unknown as { id: string }[])
@@ -410,7 +404,6 @@ export class ViewsService {
             "SELECT p.id FROM projects p " +
               "JOIN workspaces w ON w.id = p.workspace_id " +
               "JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.user_id = ? " +
-              "WHERE w.kind = 'team' " +
               "ORDER BY p.created_at ASC, p.id ASC",
           )
           .all(userId) as unknown as { id: string }[]);
@@ -663,9 +656,6 @@ export class ViewsService {
     if (!membership) {
       throw new ViewError("view_not_found", 404);
     }
-    if (membership.kind !== "team") {
-      throw new ViewError("workspace_not_team", 400);
-    }
     const accessibleProjectIds = this.accessibleProjectSet(userId, row.workspace_id);
     if (!this.viewIsVisible(row, accessibleProjectIds)) {
       throw new ViewError("view_not_found", 404);
@@ -679,6 +669,9 @@ export class ViewsService {
     role: WorkspaceRole,
     accessible: Set<string>,
   ): boolean {
+    if (role === "guest") {
+      return false;
+    }
     if (role === "owner" || role === "admin") {
       return true;
     }
@@ -800,7 +793,10 @@ export class ViewsService {
   }
 
   createProjectView(userId: string, projectId: string, input: CreateSavedViewInput): SavedViewDto {
-    const { project } = this.requireProjectAccess(userId, projectId);
+    const { project, permissions } = this.requireProjectAccess(userId, projectId);
+    if (permissions.workspaceRole === "guest") {
+      throw new ViewError("forbidden", 403);
+    }
     return this.createViewInWorkspace(userId, project.workspace_id, input, projectId);
   }
 
@@ -809,7 +805,10 @@ export class ViewsService {
     workspaceId: string,
     input: CreateSavedViewInput,
   ): SavedViewDto {
-    this.requireWorkspaceMembership(userId, workspaceId);
+    const membership = this.requireWorkspaceMembership(userId, workspaceId);
+    if (membership.role === "guest") {
+      throw new ViewError("forbidden", 403);
+    }
     return this.createViewInWorkspace(userId, workspaceId, input);
   }
 

@@ -25,7 +25,20 @@ describe("MembersWorkspace", () => {
         onMembershipChange: () => {},
       }),
     );
-    expect(html).toContain('aria-label="Участники и приглашения"');
+    expect(html).toContain('aria-label="Участники"');
+    expect(html).not.toContain("Участники и приглашения");
     expect(html).toContain("Загрузка участников…");
+  });
+
+  it("renders personal workspace members shell without invite controls", () => {
+    const html = renderToStaticMarkup(
+      createElement(MembersWorkspace, {
+        workspace: { ...workspace, id: "ws-personal", name: "Личное", kind: "personal" },
+        currentUserId: "u-1",
+        onMembershipChange: () => {},
+      }),
+    );
+    expect(html).toContain('aria-label="Участники"');
+    expect(html).not.toContain("Создать ссылку");
   });
 });

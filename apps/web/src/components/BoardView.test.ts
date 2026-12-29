@@ -18,6 +18,7 @@ import {
   BoardView,
   canSwitchComposer,
   isBoardComposerDirty,
+  type BoardHiddenGroupOption,
   type BoardViewProjectOption,
 } from "./BoardView";
 import { NewTaskModal } from "./NewTaskModal";
@@ -69,16 +70,23 @@ const renderBoard = (
       Record<string, readonly ProjectFieldSettingDto[] | undefined>
     >;
     readonly fieldValuesByTask?: Readonly<Record<string, Record<string, unknown> | undefined>>;
+    readonly columns?: readonly ColumnDto[];
     readonly canManageColumns?: boolean;
     readonly onCreateColumn?: (input: { readonly name: string }) => Promise<void>;
     readonly onUpdateColumn?: () => Promise<void>;
     readonly onDeleteColumn?: () => Promise<void>;
     readonly onReorderColumns?: () => Promise<void>;
+    readonly hiddenGroups?: readonly BoardHiddenGroupOption[];
+    readonly onShowHiddenGroup?: (groupKey: string) => void;
+    readonly onMoveGroup?: (group: BoardGroupDto, direction: "left" | "right") => void;
+    readonly onReorderGroups?: (sourceGroupKey: string, targetGroupKey: string) => void;
     readonly permissionsByProject?: Readonly<Record<string, ProjectPermissionsDto | undefined>>;
     readonly columnsByProject?: Readonly<
       Record<string, readonly Pick<ColumnDto, "id">[] | undefined>
     >;
     readonly cardProjects?: readonly BoardViewProjectOption[];
+    readonly cardCodeVisible?: boolean;
+    readonly cardProjectVisible?: boolean;
     readonly sortProjects?: readonly BoardViewProjectOption[];
     readonly columnPreferences?: ColumnPreferences;
     readonly onColumnPreferencesChange?: (preferences: ColumnPreferences) => void;
@@ -248,6 +256,77 @@ describe("BoardView hidden columns", () => {
     expect(html.indexOf('class="human-id"')).toBeLessThan(html.indexOf("Проект"));
   });
 
+  it("conditionally renders card code, project chip, and card-top container", () => {
+    const cardProjects: readonly BoardViewProjectOption[] = [
+      { id: task.projectId, name: "Проект", color: "#3b82f6" },
+    ];
+    const plainTask: TaskDto = {
+      ...task,
+      dueDate: "2026-12-30",
+      tags: [
+        {
+          id: "tag-0",
+          workspaceId: "ws-1",
+          name: "Важное",
+          color: null,
+          createdAt: task.createdAt,
+          updatedAt: task.updatedAt,
+        },
+      ],
+    };
+    const defaultHtml = renderBoard([makeGroup({ tasks: [plainTask] })], { cardProjects });
+    expect(defaultHtml).toContain('class="card-top"');
+    expect(defaultHtml).toContain(`<span class="human-id">${task.humanId}</span>`);
+    expect(defaultHtml).toContain("project-chip");
+
+    const codeOnlyHtml = renderBoard([makeGroup({ tasks: [plainTask] })], {
+      cardProjects,
+      cardProjectVisible: false,
+    });
+    expect(codeOnlyHtml).toContain('class="card-top"');
+    expect(codeOnlyHtml).toContain(`<span class="human-id">${task.humanId}</span>`);
+    expect(codeOnlyHtml).not.toContain("project-chip");
+
+    const projectOnlyHtml = renderBoard([makeGroup({ tasks: [plainTask] })], {
+      cardProjects,
+      cardCodeVisible: false,
+    });
+    expect(projectOnlyHtml).toContain('class="card-top"');
+    expect(projectOnlyHtml).not.toContain('class="human-id"');
+    expect(projectOnlyHtml).toContain("project-chip");
+
+    const hiddenPlainHtml = renderBoard([makeGroup({ tasks: [plainTask] })], {
+      cardProjects,
+      cardCodeVisible: false,
+      cardProjectVisible: false,
+    });
+    expect(hiddenPlainHtml).not.toContain('class="card-top"');
+    expect(hiddenPlainHtml).not.toContain('class="human-id"');
+    expect(hiddenPlainHtml).not.toContain("project-chip");
+    expect(hiddenPlainHtml).toContain(plainTask.title);
+    expect(hiddenPlainHtml).toContain('class="card-meta"');
+    expect(hiddenPlainHtml).toContain("Важное");
+    expect(hiddenPlainHtml).toContain("Срок:");
+
+    const metaTask: TaskDto = {
+      ...plainTask,
+      priority: "high",
+      completedAt: "2026-12-02T10:00:00.000Z",
+      archivedAt: "2026-12-03T10:00:00.000Z",
+    };
+    const hiddenWithMetaHtml = renderBoard([makeGroup({ tasks: [metaTask] })], {
+      cardProjects,
+      cardCodeVisible: false,
+      cardProjectVisible: false,
+    });
+    expect(hiddenWithMetaHtml).toContain('class="card-top"');
+    expect(hiddenWithMetaHtml).not.toContain('class="human-id"');
+    expect(hiddenWithMetaHtml).not.toContain("project-chip");
+    expect(hiddenWithMetaHtml).toContain("priority-chip priority-high");
+    expect(hiddenWithMetaHtml).toContain("status-chip done");
+    expect(hiddenWithMetaHtml).toContain("status-chip archived");
+  });
+
   it("renders empty states with Show all and Reset filters actions", () => {
     const hiddenHtml = renderToStaticMarkup(
       createElement(BoardView, {
@@ -360,6 +439,62 @@ describe("BoardView hidden columns", () => {
     });
     expect(html).toContain('aria-label="Действия с колонкой Готово"');
     expect(html).not.toContain('aria-label="Добавить колонку"');
+    expect(html).not.toContain("column-drag-handle");
+  });
+
+  it("omits done chip from column headers and enables summary column drag", () => {
+    const doneGroup = makeGroup({
+      id: "done",
+      key: "name:done",
+      title: "Выполнено",
+      isDone: true,
+      tasks: [task],
+    });
+    const html = renderBoard([doneGroup], {
+      onMoveGroup: () => {},
+      onReorderGroups: () => {},
+    });
+    expect(html).not.toContain('class="chip done"');
+    expect(html).not.toContain(">готовая<");
+    expect(html).toContain('aria-label="Перетащить колонку Выполнено"');
+    expect(html).toContain('draggable="true"');
+
+    const managedDoneHtml = renderBoard(
+      [
+        makeGroup({
+          id: "col-done",
+          key: "col-done",
+          title: "Готово",
+          isDone: true,
+          tasks: [task],
+        }),
+      ],
+      {
+        canManageColumns: true,
+        columns: [
+          {
+            id: "col-done",
+            workspaceId: "ws-1",
+            projectId: task.projectId,
+            name: "Готово",
+            color: null,
+            position: 0,
+            isDoneColumn: true,
+            hidden: false,
+            createdAt: task.createdAt,
+            updatedAt: task.updatedAt,
+          },
+        ],
+        onCreateColumn: async () => {},
+        onUpdateColumn: async () => {},
+        onDeleteColumn: async () => {},
+        onReorderColumns: async () => {},
+      },
+    );
+    expect(managedDoneHtml).not.toContain('class="chip done"');
+    expect(managedDoneHtml).not.toContain(">готовая<");
+    expect(managedDoneHtml).toContain('aria-label="Перетащить колонку Готово"');
+    expect(managedDoneHtml).toContain('draggable="true"');
   });
 
   it("offers creation only in the column header without a duplicate bottom trigger", () => {
@@ -408,6 +543,10 @@ describe("BoardView hidden columns", () => {
       onCompleteTask: async () => {},
     });
     expect(html).toContain('aria-label="Выполнить задачу P-10"');
+    expect(html.indexOf('aria-label="Выполнить задачу P-10"')).toBeLessThan(
+      html.indexOf('class="card-title"'),
+    );
+    expect(html.indexOf('class="card-title"')).toBeLessThan(html.indexOf("quick-move-trigger"));
     expect(html).not.toContain('aria-label="Выполнить задачу P-11"');
 
     const readerHtml = renderBoard([makeGroup({ tasks: [activeTask] }), doneGroup], {

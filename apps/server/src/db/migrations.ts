@@ -2,6 +2,7 @@ export interface Migration {
   readonly version: number;
   readonly name: string;
   readonly sql: string;
+  readonly foreignKeysOff?: boolean;
 }
 
 const NOW = "(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))";
@@ -2453,6 +2454,131 @@ export const migrations: readonly Migration[] = [
         created_at TEXT NOT NULL DEFAULT ${NOW},
         updated_at TEXT NOT NULL DEFAULT ${NOW}
       );
+    `,
+  },
+  {
+    version: 32,
+    name: "guest_workspace_role",
+    foreignKeysOff: true,
+    sql: `
+      CREATE TABLE workspace_members_new (
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'guest')),
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        PRIMARY KEY (workspace_id, user_id)
+      );
+
+      INSERT INTO workspace_members_new (workspace_id, user_id, role, created_at)
+      SELECT workspace_id, user_id, role, created_at FROM workspace_members;
+
+      DROP TABLE workspace_members;
+      ALTER TABLE workspace_members_new RENAME TO workspace_members;
+
+      CREATE INDEX idx_workspace_members_user_id ON workspace_members (user_id);
+
+      CREATE TRIGGER trg_workspace_members_cleanup_automations
+      BEFORE DELETE ON workspace_members
+      BEGIN
+        UPDATE board_automation_settings
+        SET on_create_assignee_mode = 'none',
+            on_create_assignee_user_id = NULL
+        WHERE workspace_id = OLD.workspace_id
+          AND on_create_assignee_user_id = OLD.user_id;
+
+        DELETE FROM transfer_rule_field_values
+        WHERE workspace_id = OLD.workspace_id
+          AND value = json_quote(OLD.user_id)
+          AND field_id IN (
+            SELECT id FROM sticker_definitions
+            WHERE workspace_id = OLD.workspace_id
+              AND type = 'person'
+          );
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND assignee_user_id = OLD.user_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv
+            WHERE fv.rule_id = on_drop_rules.id
+          );
+
+        DELETE FROM on_drop_rules
+        WHERE workspace_id = OLD.workspace_id
+          AND set_column_id IS NULL
+          AND due_date IS NULL
+          AND due_time IS NULL
+          AND (assignee_user_id IS NULL OR assignee_user_id = OLD.user_id)
+          AND id IN (
+            SELECT fv.rule_id FROM on_drop_rule_field_values fv
+            JOIN sticker_definitions f
+              ON f.id = fv.field_id
+              AND f.workspace_id = fv.workspace_id
+            WHERE fv.workspace_id = OLD.workspace_id
+              AND f.type = 'person'
+              AND fv.value = json_quote(OLD.user_id)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM on_drop_rule_field_values fv2
+            WHERE fv2.rule_id = on_drop_rules.id
+              AND NOT (
+                fv2.value = json_quote(OLD.user_id)
+                AND fv2.field_id IN (
+                  SELECT f2.id FROM sticker_definitions f2
+                  WHERE f2.workspace_id = OLD.workspace_id
+                    AND f2.type = 'person'
+                )
+              )
+          );
+
+        DELETE FROM on_drop_rule_field_values
+        WHERE workspace_id = OLD.workspace_id
+          AND value = json_quote(OLD.user_id)
+          AND field_id IN (
+            SELECT id FROM sticker_definitions
+            WHERE workspace_id = OLD.workspace_id
+              AND type = 'person'
+          );
+
+        UPDATE on_drop_rules
+        SET assignee_user_id = NULL
+        WHERE workspace_id = OLD.workspace_id
+          AND assignee_user_id = OLD.user_id;
+      END;
+
+      CREATE TABLE invites_new (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        role TEXT NOT NULL DEFAULT 'member'
+          CHECK (role IN ('owner', 'admin', 'member', 'guest')),
+        expires_at TEXT NOT NULL,
+        created_by TEXT NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        used_at TEXT,
+        used_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+        revoked_at TEXT,
+        project_id TEXT REFERENCES projects (id) ON DELETE SET NULL,
+        project_role_id TEXT REFERENCES project_roles (id) ON DELETE SET NULL
+      );
+
+      INSERT INTO invites_new (
+        id, workspace_id, token_hash, role, expires_at, created_by, created_at,
+        used_at, used_by, revoked_at, project_id, project_role_id
+      )
+      SELECT
+        id, workspace_id, token_hash, role, expires_at, created_by, created_at,
+        used_at, used_by, revoked_at, project_id, project_role_id
+      FROM invites;
+
+      DROP TABLE invites;
+      ALTER TABLE invites_new RENAME TO invites;
+
+      CREATE INDEX idx_invites_workspace_id ON invites (workspace_id);
+      CREATE INDEX idx_invites_project_id ON invites (project_id);
     `,
   },
 ];

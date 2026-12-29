@@ -320,14 +320,14 @@ describe("field definitions", () => {
     const personalList = await app.request(`/api/workspaces/${personal!.id}/fields`, {
       headers: authHeaders(owner.token),
     });
-    expect(personalList.status).toBe(400);
-    expect(await personalList.json()).toEqual({ error: "workspace_not_team" });
+    expect(personalList.status).toBe(200);
     const personalCreate = await app.request(
       `/api/workspaces/${personal!.id}/fields`,
       jsonRequest({ name: "Private", type: "text" }, owner.token),
     );
-    expect(personalCreate.status).toBe(400);
-    expect(await personalCreate.json()).toEqual({ error: "workspace_not_team" });
+    expect(personalCreate.status).toBe(201);
+    const personalFieldBody = (await personalCreate.json()) as { field: { id: string } };
+    const personalCreatedField = personalFieldBody.field;
 
     const outsiderPersonalList = await app.request(`/api/workspaces/${personal!.id}/fields`, {
       headers: authHeaders(outsider.token),
@@ -351,15 +351,19 @@ describe("field definitions", () => {
         "VALUES (?, ?, ?, 'PRS-1', 'Personal task', ?)",
     ).run(personalTaskId, personal!.id, personalProject.id, owner.id);
     for (const method of ["GET", "PUT", "PATCH"] as const) {
-      const body = method === "GET" ? undefined : { fields: [] };
+      const body =
+        method === "GET"
+          ? undefined
+          : method === "PUT"
+            ? { fields: [{ fieldId: personalCreatedField.id, showOnCard: false }] }
+            : { fields: [{ fieldId: personalCreatedField.id, showOnCard: true }] };
       const projectRes = await app.request(
         `/api/projects/${personalProject.id}/fields`,
         method === "GET"
           ? { headers: authHeaders(owner.token) }
           : methodRequest(method, owner.token, body),
       );
-      expect(projectRes.status).toBe(400);
-      expect(await projectRes.json()).toEqual({ error: "workspace_not_team" });
+      expect(projectRes.status).toBe(200);
       const outsiderProjectRes = await app.request(
         `/api/projects/${personalProject.id}/fields`,
         method === "GET"
@@ -375,8 +379,7 @@ describe("field definitions", () => {
           ? { headers: authHeaders(owner.token) }
           : methodRequest(method, owner.token, taskBody),
       );
-      expect(taskRes.status).toBe(400);
-      expect(await taskRes.json()).toEqual({ error: "workspace_not_team" });
+      expect(taskRes.status).toBe(200);
       const outsiderTaskRes = await app.request(
         `/api/tasks/${personalTaskId}/fields`,
         method === "GET"
@@ -1500,36 +1503,29 @@ describe("field Yjs materialization", () => {
     ).run(`task:${personalTaskId}`, tState, syncStateChecksum(tState), clock.current.toISOString());
 
     expect(materializer.materializeDocument(`project:${personalProject.id}`, pDoc)).toMatchObject({
-      applied: false,
-      reason: "not_team",
+      applied: true,
     });
     expect(materializer.materializeDocument(`task:${personalTaskId}`, tDoc)).toMatchObject({
-      applied: false,
-      reason: "not_team",
+      applied: true,
     });
     const rebuilt = materializer.rebuildAll();
-    expect(rebuilt.skipped).toEqual(
+    expect(rebuilt.applied).toBeGreaterThanOrEqual(2);
+    expect(rebuilt.skipped).not.toEqual(
       expect.arrayContaining([
-        expect.objectContaining({
-          documentName: `project:${personalProject.id}`,
-          reason: "not_team",
-        }),
-        expect.objectContaining({
-          documentName: `task:${personalTaskId}`,
-          reason: "not_team",
-        }),
+        expect.objectContaining({ documentName: `project:${personalProject.id}` }),
+        expect.objectContaining({ documentName: `task:${personalTaskId}` }),
       ]),
     );
     expect(
       db
         .prepare("SELECT 1 AS ok FROM project_field_settings WHERE project_id = ?")
         .get(personalProject.id),
-    ).toBeUndefined();
+    ).toBeDefined();
     expect(
       db.prepare("SELECT 1 AS ok FROM task_field_values WHERE task_id = ?").get(personalTaskId),
-    ).toBeUndefined();
-    expect(materializer.hydrateDocument(`project:${personalProject.id}`, new Y.Doc())).toBe(false);
-    expect(materializer.hydrateDocument(`task:${personalTaskId}`, new Y.Doc())).toBe(false);
+    ).toBeDefined();
+    expect(materializer.hydrateDocument(`project:${personalProject.id}`, new Y.Doc())).toBe(true);
+    expect(materializer.hydrateDocument(`task:${personalTaskId}`, new Y.Doc())).toBe(true);
     pDoc.destroy();
     tDoc.destroy();
   });

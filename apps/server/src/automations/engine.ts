@@ -1824,7 +1824,7 @@ export class AutomationEngine {
           "JOIN projects p ON p.id = t.project_id " +
           "JOIN workspaces w ON w.id = p.workspace_id " +
           "WHERE s.auto_archive_completed = 1 AND t.completed_at IS NOT NULL " +
-          "AND t.archived_at IS NULL AND w.kind = 'team' " +
+          "AND t.archived_at IS NULL " +
           "ORDER BY t.completed_at ASC, t.id ASC",
       )
       .all() as unknown as {

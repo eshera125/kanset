@@ -294,8 +294,10 @@ export class WorkspaceService {
     if (row) {
       return row;
     }
-    const exists = this.db.prepare("SELECT id FROM workspaces WHERE id = ?").get(workspaceId);
-    if (!exists) {
+    const exists = this.db
+      .prepare("SELECT id, kind FROM workspaces WHERE id = ?")
+      .get(workspaceId) as { id: string; kind: string } | undefined;
+    if (!exists || exists.kind !== "team") {
       throw new WorkspaceError("workspace_not_found", 404);
     }
     throw new WorkspaceError("forbidden", 403);
@@ -511,6 +513,22 @@ export class WorkspaceService {
 
     const members: AccessMatrixMemberDto[] = memberRows.map((row) => {
       const isWorkspaceAdmin = row.role === "owner" || row.role === "admin";
+      const isGuest = row.role === "guest";
+      const grantedAccess = sortEntries([...(grantsByUser.get(row.user_id) ?? [])]);
+      const effectiveAccess = isGuest
+        ? grantedAccess.map((entry) => ({
+            ...entry,
+            flags: {
+              view_project: entry.flags.view_project,
+              edit_tasks: false,
+              manage_board: false,
+              manage_fields: false,
+              manage_automations: false,
+              manage_members: false,
+              comment: false,
+            },
+          }))
+        : grantedAccess;
       const access: AccessMatrixEntryDto[] = isWorkspaceAdmin
         ? visibleProjects.map((project) => ({
             projectId: project.id,
@@ -532,7 +550,7 @@ export class WorkspaceService {
             groupId: null,
             groupName: null,
           }))
-        : sortEntries([...(grantsByUser.get(row.user_id) ?? [])]);
+        : effectiveAccess;
       const status = isWorkspaceMemberStatus(row.state) ? row.state : "active";
       return {
         userId: row.user_id,
@@ -698,9 +716,6 @@ export class WorkspaceService {
     } else {
       this.requireManagerRole(row);
     }
-    if (input.background !== undefined) {
-      this.requireTeamKind(row);
-    }
     let nextName = row.name;
     let nextColor = row.color;
     let nextIcon = row.icon;
@@ -810,9 +825,7 @@ export class WorkspaceService {
   }
 
   private requireWallpaperTeamAccess(userId: string, workspaceId: string): WorkspaceRow {
-    const row = this.requireWorkspaceAccess(userId, workspaceId);
-    this.requireTeamKind(row);
-    return row;
+    return this.requireWorkspaceAccess(userId, workspaceId);
   }
 
   private requireWallpaperManageAccess(userId: string, workspaceId: string): WorkspaceRow {
@@ -990,7 +1003,7 @@ export class WorkspaceService {
       const workspace = this.requireWorkspaceAccess(userId, workspaceId);
       this.requireManagerRole(workspace);
       this.requireTeamKind(workspace);
-      if (workspace.role === "admin" && role !== "member") {
+      if (workspace.role === "admin" && role !== "member" && role !== "guest") {
         throw new WorkspaceError("forbidden", 403);
       }
       const target = this.db
@@ -1045,7 +1058,12 @@ export class WorkspaceService {
       if (!target) {
         throw new WorkspaceError("member_not_found", 404);
       }
-      if (workspace.role === "admin" && (target.role !== "member" || nextRole !== "member")) {
+      const adminManageableRole = (role: WorkspaceRole): boolean =>
+        role === "member" || role === "guest";
+      if (
+        workspace.role === "admin" &&
+        (!adminManageableRole(target.role) || !adminManageableRole(nextRole))
+      ) {
         throw new WorkspaceError("forbidden", 403);
       }
       if (target.role === nextRole) {
@@ -1084,7 +1102,7 @@ export class WorkspaceService {
       if (!target) {
         throw new WorkspaceError("member_not_found", 404);
       }
-      if (workspace.role === "admin" && target.role !== "member") {
+      if (workspace.role === "admin" && target.role !== "member" && target.role !== "guest") {
         throw new WorkspaceError("forbidden", 403);
       }
       if (target.role === "owner" && this.countOwners(workspaceId) <= 1) {

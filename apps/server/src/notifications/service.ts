@@ -124,10 +124,6 @@ interface DueTaskRow {
   project_name: string;
 }
 
-interface WorkspaceKindRow {
-  kind: string;
-}
-
 interface UserContactRow {
   id: string;
   email: string;
@@ -553,13 +549,6 @@ export class NotificationService {
     return Boolean(row);
   }
 
-  private loadWorkspaceKind(workspaceId: string): string | undefined {
-    const row = this.db
-      .prepare("SELECT kind FROM workspaces WHERE id = ?")
-      .get(workspaceId) as unknown as WorkspaceKindRow | undefined;
-    return row?.kind;
-  }
-
   private loadActiveUser(userId: string): UserContactRow | undefined {
     return this.db
       .prepare("SELECT id, email, display_name, state FROM users WHERE id = ?")
@@ -568,9 +557,6 @@ export class NotificationService {
 
   private createNotification(input: CreateNotificationInput): boolean {
     if (!input.inApp && !input.email) {
-      return false;
-    }
-    if (this.loadWorkspaceKind(input.workspaceId) !== "team") {
       return false;
     }
     if (!this.isWorkspaceMember(input.workspaceId, input.userId)) {
@@ -695,9 +681,6 @@ export class NotificationService {
       .prepare("SELECT workspace_id, project_id FROM tasks WHERE id = ?")
       .get(row.task_id) as unknown as { workspace_id: string; project_id: string } | undefined;
     if (!currentTask) {
-      return false;
-    }
-    if (this.loadWorkspaceKind(currentTask.workspace_id) !== "team") {
       return false;
     }
     if (!this.isWorkspaceMember(currentTask.workspace_id, row.user_id)) {
@@ -949,7 +932,7 @@ export class NotificationService {
             "FROM tasks t " +
             "JOIN projects p ON p.id = t.project_id " +
             "JOIN workspaces w ON w.id = p.workspace_id " +
-            "WHERE w.kind = 'team' AND p.archived_at IS NULL AND t.archived_at IS NULL " +
+            "WHERE p.archived_at IS NULL AND t.archived_at IS NULL " +
             "AND t.completed_at IS NULL AND t.due_date IS NOT NULL",
         )
         .all() as unknown as DueTaskRow[];

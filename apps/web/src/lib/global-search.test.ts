@@ -80,20 +80,23 @@ const workspaces: GlobalSearchWorkspaceTarget[] = [
 ];
 
 describe("global search target and query helpers", () => {
-  it("always skips personal workspaces", () => {
-    expect(resolveSearchTargetWorkspaces(workspaces, "ws-personal", "current")).toEqual([]);
+  it("resolves target workspaces including personal", () => {
+    expect(
+      resolveSearchTargetWorkspaces(workspaces, "ws-personal", "current").map((ws) => ws.id),
+    ).toEqual(["ws-personal"]);
     expect(
       resolveSearchTargetWorkspaces(workspaces, "ws-personal", "all").map((ws) => ws.id),
-    ).toEqual(["ws-team-1", "ws-team-2"]);
+    ).toEqual(["ws-personal", "ws-team-1", "ws-team-2"]);
     expect(
       resolveSearchTargetWorkspaces(workspaces, "ws-team-1", "current").map((ws) => ws.id),
     ).toEqual(["ws-team-1"]);
   });
 
-  it("defaults scope to all when current workspace is personal and teams exist", () => {
-    expect(defaultGlobalSearchScope({ kind: "personal" }, 1)).toBe("all");
-    expect(defaultGlobalSearchScope({ kind: "personal" }, 0)).toBe("current");
+  it("defaults scope to current when a workspace is selected and all when none is selected", () => {
+    expect(defaultGlobalSearchScope({ kind: "personal" }, 2)).toBe("current");
+    expect(defaultGlobalSearchScope({ kind: "personal" }, 1)).toBe("current");
     expect(defaultGlobalSearchScope({ kind: "team" }, 2)).toBe("current");
+    expect(defaultGlobalSearchScope(null, 2)).toBe("all");
   });
 
   it("builds task and note queries with clamped limits", () => {
@@ -152,7 +155,7 @@ describe("global search target and query helpers", () => {
 });
 
 describe("executeGlobalSearch", () => {
-  it("returns empty response for blank query or personal-only scope", async () => {
+  it("returns empty response for blank query or missing selected workspace", async () => {
     const client: GlobalSearchApi = {
       listProjects: vi.fn(),
       listWorkspaceTasks: vi.fn(),
@@ -171,7 +174,7 @@ describe("executeGlobalSearch", () => {
       executeGlobalSearch({
         client,
         workspaces,
-        selectedWorkspaceId: "ws-personal",
+        selectedWorkspaceId: null,
         scope: "current",
         query: "поиск",
       }),
@@ -199,29 +202,70 @@ describe("executeGlobalSearch", () => {
     expect(client.listWorkspaceTasks).not.toHaveBeenCalled();
   });
 
-  it("aggregates team workspaces and skips personal", async () => {
+  it("aggregates all accessible workspaces including personal", async () => {
     const controller = new AbortController();
     const client: GlobalSearchApi = {
       listProjects: vi.fn(async (wsId: string) =>
-        wsId === "ws-team-1"
-          ? [makeProject({ id: "proj-1", name: "Поиск UI", prefix: "UI" })]
-          : [makeProject({ id: "proj-2", workspaceId: "ws-team-2", name: "Сайт", prefix: "WEB" })],
+        wsId === "ws-personal"
+          ? [
+              makeProject({
+                id: "proj-personal",
+                workspaceId: "ws-personal",
+                name: "Личный проект",
+                prefix: "PRS",
+              }),
+            ]
+          : wsId === "ws-team-1"
+            ? [makeProject({ id: "proj-1", name: "Поиск UI", prefix: "UI" })]
+            : [
+                makeProject({
+                  id: "proj-2",
+                  workspaceId: "ws-team-2",
+                  name: "Сайт",
+                  prefix: "WEB",
+                }),
+              ],
       ),
       listWorkspaceTasks: vi.fn(async (wsId: string) => ({
         tasks:
-          wsId === "ws-team-1"
-            ? [makeTask({ id: "t-1", projectId: "proj-1", humanId: "UI-1" })]
-            : [makeTask({ id: "t-2", projectId: "proj-2", humanId: "WEB-7", title: "Поиск SEO" })],
+          wsId === "ws-personal"
+            ? [
+                makeTask({
+                  id: "t-personal",
+                  projectId: "proj-personal",
+                  humanId: "PRS-1",
+                  title: "Поиск личный",
+                }),
+              ]
+            : wsId === "ws-team-1"
+              ? [makeTask({ id: "t-1", projectId: "proj-1", humanId: "UI-1" })]
+              : [
+                  makeTask({
+                    id: "t-2",
+                    projectId: "proj-2",
+                    humanId: "WEB-7",
+                    title: "Поиск SEO",
+                  }),
+                ],
         total: 1,
         limit: 20,
         offset: 0,
       })),
       listWorkspaceNotes: vi.fn(async (wsId: string) => ({
         notes:
-          wsId === "ws-team-1"
-            ? [makeNote({ id: "n-1", projectId: "proj-1" })]
-            : [makeNote({ id: "n-2", workspaceId: "ws-team-2", projectId: null, title: "Поиск" })],
-        total: 1,
+          wsId === "ws-personal"
+            ? []
+            : wsId === "ws-team-1"
+              ? [makeNote({ id: "n-1", projectId: "proj-1" })]
+              : [
+                  makeNote({
+                    id: "n-2",
+                    workspaceId: "ws-team-2",
+                    projectId: null,
+                    title: "Поиск",
+                  }),
+                ],
+        total: wsId === "ws-personal" ? 0 : 1,
         limit: 20,
         offset: 0,
       })),
@@ -236,12 +280,12 @@ describe("executeGlobalSearch", () => {
       signal: controller.signal,
     });
 
+    expect(client.listProjects).toHaveBeenCalledWith("ws-personal", { signal: controller.signal });
     expect(client.listProjects).toHaveBeenCalledWith("ws-team-1", { signal: controller.signal });
     expect(client.listProjects).toHaveBeenCalledWith("ws-team-2", { signal: controller.signal });
-    expect(client.listProjects).not.toHaveBeenCalledWith("ws-personal", expect.anything());
     expect(result.projects.map((item) => item.id)).toEqual(["proj-1"]);
-    expect(result.tasks.map((item) => item.id)).toEqual(["t-1", "t-2"]);
-    expect(result.tasks[0]?.subtitle).toBe("Продукт · Поиск UI");
+    expect(result.tasks.map((item) => item.id)).toEqual(["t-personal", "t-1", "t-2"]);
+    expect(result.tasks[1]?.subtitle).toBe("Продукт · Поиск UI");
     expect(result.notes.map((item) => item.id)).toEqual(["n-1", "n-2"]);
     expect(result.notes[1]?.subtitle).toBe("Маркетинг");
     expect(result.partialError).toBeNull();

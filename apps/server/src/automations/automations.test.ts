@@ -636,15 +636,8 @@ describe("board automation settings", () => {
       name: "Personal",
       prefix: "PRN",
     });
-    await expectError(
-      app,
-      "GET",
-      `/api/projects/${personalProject.id}/automations/settings`,
-      owner.token,
-      undefined,
-      400,
-      "workspace_not_team",
-    );
+    const personalSettings = await getSettings(app, owner.token, personalProject.id);
+    expect(typeof personalSettings.autoMoveOnComplete).toBe("boolean");
     await expectError(
       app,
       "GET",
@@ -949,14 +942,16 @@ describe("transfer automation rules", () => {
       name: "Personal",
       prefix: "PRN",
     });
+    const personalTransferRules = await listTransferRules(app, owner.token, personalProject.id);
+    expect(personalTransferRules).toEqual([]);
     await expectError(
       app,
       "GET",
       `/api/projects/${personalProject.id}/automations/transfer-rules`,
-      owner.token,
+      member.token,
       undefined,
-      400,
-      "workspace_not_team",
+      404,
+      "project_not_found",
     );
 
     await deleteColumn(app, owner.token, project.id, c2.id);
@@ -1372,14 +1367,16 @@ describe("on-drop automation rules", () => {
       name: "Personal",
       prefix: "PRN",
     });
+    const personalOnDropRules = await listOnDropRules(app, owner.token, personalProject.id);
+    expect(personalOnDropRules).toEqual([]);
     await expectError(
       app,
       "GET",
       `/api/projects/${personalProject.id}/automations/on-drop-rules`,
-      owner.token,
+      member.token,
       undefined,
-      400,
-      "workspace_not_team",
+      404,
+      "project_not_found",
     );
 
     await deleteField(app, owner.token, fSelect.id);

@@ -32,14 +32,20 @@ describe("invites", () => {
       owner: "Владелец",
       admin: "Администратор",
       member: "Участник",
+      guest: "Гость",
     });
   });
   it("restricts management by role", () => {
     expect(canManageInvites("member")).toBe(false);
+    expect(canManageInvites("guest")).toBe(false);
     expect(canManageInvites("admin")).toBe(true);
+    expect(canManageInvites("owner")).toBe(true);
     expect(canRemoveMember("admin", "owner")).toBe(false);
     expect(canRemoveMember("admin", "member")).toBe(true);
+    expect(canRemoveMember("admin", "guest")).toBe(true);
+    expect(canRemoveMember("guest", "member")).toBe(false);
     expect(canRemoveMember("owner", "admin")).toBe(true);
+    expect(canRemoveMember("owner", "guest")).toBe(true);
   });
   it("formats invite preview project labels", () => {
     expect(

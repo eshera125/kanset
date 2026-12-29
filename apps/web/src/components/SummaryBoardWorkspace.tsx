@@ -25,6 +25,7 @@ import {
 import {
   emptyColumnPreferences,
   parseColumnPreferences,
+  resolveColumnColor,
   serializeColumnPreferences,
   setColumnColorPreference,
   summaryColumnPreferencesStorageKey,
@@ -37,9 +38,12 @@ import { buildSummaryBoardParams } from "../lib/query";
 import {
   emptySummaryColumnPrefs,
   mergeSummaryBoards,
+  moveSummaryColumn,
   normalizeSummarySelection,
+  orderSummaryBoardColumns,
   parseSummaryColumnPrefs,
   parseSummarySelection,
+  reorderSummaryColumnByTarget,
   resolveSummaryCreateTask,
   resolveSummaryMoveRequest,
   resolveSummaryProjectIds,
@@ -49,6 +53,7 @@ import {
   serializeSummarySelection,
   setSummaryColumnCollapsed,
   setSummaryColumnHidden,
+  showAllSummaryColumns,
   summaryBoardCanCreateTasks,
   summaryBoardCardProjects,
   summaryBoardFieldSettings,
@@ -84,6 +89,8 @@ interface SummaryBoardWorkspaceProps {
   readonly filtersOpen?: boolean;
   readonly onFiltersOpenChange?: (open: boolean) => void;
   readonly onActiveFilterCountChange?: (count: number) => void;
+  readonly cardCodeVisible?: boolean;
+  readonly cardProjectVisible?: boolean;
 }
 
 const DEFAULT_SORT: ViewSortDto = { field: "position", direction: "asc" };
@@ -303,6 +310,8 @@ export function SummaryBoardWorkspace({
   filtersOpen,
   onFiltersOpenChange,
   onActiveFilterCountChange,
+  cardCodeVisible = true,
+  cardProjectVisible = true,
 }: SummaryBoardWorkspaceProps) {
   const { selection, catalog, activeProjectIdsByWorkspace, localRefresh, setLocalRefresh } = scope;
   const [rawBoard, setBoard] = useState<WorkspaceSummaryBoardDto | null>(null);
@@ -365,13 +374,6 @@ export function SummaryBoardWorkspace({
     return selection.workspaceIds.filter((id) => allowed.has(id));
   }, [selection, workspaces]);
   const selectedWorkspaceIdsKey = selectedWorkspaceIds.join(",");
-  const selectedTeamWorkspaceIds = useMemo(() => {
-    const teamIds = new Set(
-      workspaces.filter((item) => item.kind === "team").map((item) => item.id),
-    );
-    return selectedWorkspaceIds.filter((id) => teamIds.has(id));
-  }, [selectedWorkspaceIds, workspaces]);
-  const selectedTeamWorkspaceIdsKey = selectedTeamWorkspaceIds.join(",");
   const selectedProjectIds = useMemo(
     () => (selection ? resolveSummaryProjectIds(selection, activeProjectIdsByWorkspace) : []),
     [selection, activeProjectIdsByWorkspace],
@@ -514,7 +516,7 @@ export function SummaryBoardWorkspace({
       return;
     }
     const explicitEmpty = selection.projectSelection !== "all" && selectedProjectIds.length === 0;
-    if (selectedTeamWorkspaceIds.length === 0 || explicitEmpty) {
+    if (selectedWorkspaceIds.length === 0 || explicitEmpty) {
       setBoard(mergeSummaryBoards([]));
       setError(null);
       setLoading(false);
@@ -524,9 +526,7 @@ export function SummaryBoardWorkspace({
     setLoading(true);
     setError(null);
     const params = buildSummaryBoardParams(filters.archived);
-    Promise.all(
-      selectedTeamWorkspaceIds.map((workspaceId) => api.getSummaryBoard(workspaceId, params)),
-    )
+    Promise.all(selectedWorkspaceIds.map((workspaceId) => api.getSummaryBoard(workspaceId, params)))
       .then((boards) => {
         if (cancelled) {
           return;
@@ -558,7 +558,7 @@ export function SummaryBoardWorkspace({
   }, [
     selectionKey,
     scope.catalogLoaded,
-    selectedTeamWorkspaceIdsKey,
+    selectedWorkspaceIdsKey,
     selectedProjectIdsKey,
     filters.archived,
     refreshToken,
@@ -566,13 +566,13 @@ export function SummaryBoardWorkspace({
   ]);
 
   useEffect(() => {
-    if (selectedTeamWorkspaceIds.length === 0) {
+    if (selectedWorkspaceIds.length === 0) {
       setMembers([]);
       return;
     }
     let cancelled = false;
     Promise.all(
-      selectedTeamWorkspaceIds.map((workspaceId) =>
+      selectedWorkspaceIds.map((workspaceId) =>
         api.listWorkspaceMembers(workspaceId).catch(() => [] as WorkspaceMemberDto[]),
       ),
     ).then((lists) => {
@@ -592,7 +592,7 @@ export function SummaryBoardWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [selectedTeamWorkspaceIdsKey, refreshToken, localRefresh]);
+  }, [selectedWorkspaceIdsKey, refreshToken, localRefresh]);
 
   const projects = board?.projects ?? [];
   const currentUserId = userId || projects[0]?.permissions.userId || "";
@@ -653,6 +653,21 @@ export function SummaryBoardWorkspace({
   }, [expandedDraft, expandedProject]);
   const collapsedKeys = useMemo(() => new Set(columnPrefs.collapsed), [columnPrefs.collapsed]);
   const hiddenKeys = useMemo(() => new Set(columnPrefs.hidden), [columnPrefs.hidden]);
+  const orderedSummaryColumns = useMemo(
+    () => (board ? orderSummaryBoardColumns(board.columns, columnPrefs.order) : []),
+    [board, columnPrefs.order],
+  );
+  const hiddenSummaryColumns = useMemo(
+    () =>
+      orderedSummaryColumns
+        .filter((column) => hiddenKeys.has(column.key))
+        .map((column) => ({
+          key: column.key,
+          title: column.title,
+          color: resolveColumnColor(columnPreferences, column.key, column.color),
+        })),
+    [orderedSummaryColumns, hiddenKeys, columnPreferences],
+  );
   const pseudoBoard = useMemo<BoardDto | null>(() => {
     if (!board) {
       return null;
@@ -661,7 +676,7 @@ export function SummaryBoardWorkspace({
       projectId: `summary:${selectedWorkspaceIdsKey || workspace.id}`,
       groupBy: "status",
       boardSettings: { defaultGroupField: "status", doneColumnId: null },
-      columns: board.columns.map((column) => ({
+      columns: orderedSummaryColumns.map((column) => ({
         id: column.id,
         key: column.key,
         kind: "column",
@@ -673,7 +688,7 @@ export function SummaryBoardWorkspace({
         tasks: column.tasks,
       })),
     };
-  }, [board, collapsedKeys, selectedWorkspaceIdsKey, workspace.id]);
+  }, [board, orderedSummaryColumns, collapsedKeys, selectedWorkspaceIdsKey, workspace.id]);
   const displayedGroups = useMemo(() => {
     if (!pseudoBoard) {
       return [];
@@ -961,8 +976,14 @@ export function SummaryBoardWorkspace({
     return resolveSummaryMoveRequest(board?.projects ?? [], task, target.key);
   };
 
+  const canCreateProject = workspace.role !== "guest";
+
   const handleCreateProjectSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (!canCreateProject) {
+      setProjectFormError("Гость не может создавать проекты.");
+      return;
+    }
     const name = projectName.trim();
     if (!name) {
       setProjectFormError("Укажите название проекта.");
@@ -987,21 +1008,27 @@ export function SummaryBoardWorkspace({
     setSort([next]);
   };
 
-  const setColumnCollapsed = (key: string, collapsed: boolean) =>
-    updateColumnPrefs(setSummaryColumnCollapsed(columnPrefs, key, collapsed));
   const setColumnHidden = (key: string, hidden: boolean) =>
     updateColumnPrefs(setSummaryColumnHidden(columnPrefs, key, hidden));
-  const showAllColumns = () => updateColumnPrefs({ ...columnPrefs, hidden: [] });
-  const columnsMenu =
-    board && board.columns.length > 0 ? (
-      <SummaryColumnsMenu
-        columns={board.columns}
-        prefs={columnPrefs}
-        onSetCollapsed={setColumnCollapsed}
-        onSetHidden={setColumnHidden}
-        onShowAll={showAllColumns}
-      />
-    ) : null;
+  const showAllColumns = () => updateColumnPrefs(showAllSummaryColumns(columnPrefs));
+  const handleMoveSummaryColumn = (group: BoardGroupDto, direction: "left" | "right") => {
+    if (!board) {
+      return;
+    }
+    const next = moveSummaryColumn(board.columns, columnPrefs, group.key, direction);
+    if (next) {
+      updateColumnPrefs(next);
+    }
+  };
+  const handleReorderSummaryColumns = (sourceKey: string, targetKey: string) => {
+    if (!board) {
+      return;
+    }
+    const next = reorderSummaryColumnByTarget(board.columns, columnPrefs, sourceKey, targetKey);
+    if (next) {
+      updateColumnPrefs(next);
+    }
+  };
   const customSortActive = isCustomSort(sort[0] ?? DEFAULT_SORT);
   const filterLabel =
     filterCount > 0 && customSortActive
@@ -1065,15 +1092,6 @@ export function SummaryBoardWorkspace({
                   >
                     Настройки сводной
                   </button>
-                  {board && board.columns.length > 0 ? (
-                    <SummaryColumnsPanel
-                      columns={board.columns}
-                      prefs={columnPrefs}
-                      onSetCollapsed={setColumnCollapsed}
-                      onSetHidden={setColumnHidden}
-                      onShowAll={showAllColumns}
-                    />
-                  ) : null}
                 </div>
               )}
             </PopoverMenu>
@@ -1166,7 +1184,6 @@ export function SummaryBoardWorkspace({
           <header className="summary-compact-header">
             <h1 className="summary-compact-title">Сводная</h1>
             <div className="summary-compact-actions">
-              {columnsMenu}
               <button
                 ref={filterTriggerRef}
                 type="button"
@@ -1228,20 +1245,20 @@ export function SummaryBoardWorkspace({
               </div>
             </div>
           ) : null}
-          {!hasActiveProjectSelection &&
-          !selectedProjectsEmpty &&
-          board &&
-          allWorkspacesEmpty &&
-          workspace.kind === "team" ? (
+          {!hasActiveProjectSelection && !selectedProjectsEmpty && board && allWorkspacesEmpty ? (
             <div className="state-wrap">
               <div className="state-card onboarding-card">
-                <p className="eyebrow">{workspace.name}</p>
+                <p className="eyebrow">{displayWorkspaceName(workspace)}</p>
                 <h1>Сводная доска пуста</h1>
                 <p>
                   Пока нет доступных проектов. Создайте проект, чтобы видеть задачи всех проектов
                   пространства на одной доске.
                 </p>
-                {projectFormOpen ? (
+                {!canCreateProject ? (
+                  <p className="muted small" role="status">
+                    Только просмотр: гостевой роли недоступно создание проектов.
+                  </p>
+                ) : projectFormOpen ? (
                   <form
                     className="form-stack onboarding-form"
                     onSubmit={(event) => void handleCreateProjectSubmit(event)}
@@ -1258,6 +1275,7 @@ export function SummaryBoardWorkspace({
                       <input
                         type="text"
                         autoFocus
+                        aria-label="Название проекта"
                         value={projectName}
                         disabled={projectSubmitting}
                         onChange={(event) => setProjectName(event.target.value)}
@@ -1267,6 +1285,7 @@ export function SummaryBoardWorkspace({
                       <span>Префикс (необязательно)</span>
                       <input
                         type="text"
+                        aria-label="Префикс проекта"
                         value={projectPrefix}
                         disabled={projectSubmitting}
                         onChange={(event) => setProjectPrefix(event.target.value)}
@@ -1308,25 +1327,6 @@ export function SummaryBoardWorkspace({
                     </button>
                   </div>
                 )}
-              </div>
-            </div>
-          ) : null}
-          {!hasActiveProjectSelection &&
-          !selectedProjectsEmpty &&
-          board &&
-          allWorkspacesEmpty &&
-          workspace.kind !== "team" ? (
-            <div className="state-wrap">
-              <div className="state-card">
-                <p className="muted small">
-                  Пока нет доступных проектов. Создайте проект в командном пространстве или выберите
-                  пространство в настройках сводной.
-                </p>
-                <div className="button-row">
-                  <button type="button" className="primary" onClick={onSettings}>
-                    Выбрать пространство
-                  </button>
-                </div>
               </div>
             </div>
           ) : null}
@@ -1372,6 +1372,8 @@ export function SummaryBoardWorkspace({
               canCreateTasks={canCreateTasks}
               projectOptions={projectOptions}
               cardProjects={cardProjects}
+              cardCodeVisible={cardCodeVisible}
+              cardProjectVisible={cardProjectVisible}
               sortProjects={cardProjects}
               columnPreferences={columnPreferences}
               onColumnPreferencesChange={updateColumnPreferences}
@@ -1392,10 +1394,12 @@ export function SummaryBoardWorkspace({
               onSetGroupCollapsed={(group, collapsed) =>
                 updateColumnPrefs(setSummaryColumnCollapsed(columnPrefs, group.key, collapsed))
               }
-              onHideGroup={(group) =>
-                updateColumnPrefs(setSummaryColumnHidden(columnPrefs, group.key, true))
-              }
+              onHideGroup={(group) => setColumnHidden(group.key, true)}
+              hiddenGroups={hiddenSummaryColumns}
+              onShowHiddenGroup={(columnKey) => setColumnHidden(columnKey, false)}
               onShowAllColumns={columnPrefs.hidden.length > 0 ? showAllColumns : undefined}
+              onMoveGroup={handleMoveSummaryColumn}
+              onReorderGroups={handleReorderSummaryColumns}
               hasActiveFilters={filterCount > 0}
               onResetFilters={() => setFilters(resetTaskFilters())}
               onMove={handleMoveTask}
@@ -1502,14 +1506,13 @@ function SummaryScopePicker({
           );
           const workspaceSelected = selection.workspaceIds.includes(item.id);
           const workspaceLocked = workspaceSelected && selection.workspaceIds.length <= 1;
-          const workspaceUnavailable = !workspaceSelected && item.kind === "personal";
           return (
             <div className="summary-scope-workspace" key={item.id}>
               <label className="checkbox summary-scope-workspace-toggle">
                 <input
                   type="checkbox"
                   checked={workspaceSelected}
-                  disabled={workspaceLocked || workspaceUnavailable}
+                  disabled={workspaceLocked}
                   onChange={() => onToggleWorkspace(item.id)}
                 />
                 <span className="summary-scope-workspace-name">{displayWorkspaceName(item)}</span>
@@ -1518,11 +1521,6 @@ function SummaryScopePicker({
                 </span>
                 <span className="item-prefix">{projects.length}</span>
               </label>
-              {workspaceUnavailable ? (
-                <p className="muted small summary-scope-empty">
-                  Личное пространство недоступно для сводной доски.
-                </p>
-              ) : null}
               {workspaceSelected && projects.length > 0 ? (
                 <div className="summary-scope-projects">
                   {projects.map((project) => {
@@ -1555,126 +1553,6 @@ function SummaryScopePicker({
           );
         })}
       </div>
-    </div>
-  );
-}
-
-interface SummaryColumnsMenuProps {
-  readonly columns: WorkspaceSummaryBoardDto["columns"];
-  readonly prefs: SummaryColumnPrefs;
-  readonly onSetCollapsed: (columnKey: string, collapsed: boolean) => void;
-  readonly onSetHidden: (columnKey: string, hidden: boolean) => void;
-  readonly onShowAll: () => void;
-}
-
-function SummaryColumnsMenu({
-  columns,
-  prefs,
-  onSetCollapsed,
-  onSetHidden,
-  onShowAll,
-}: SummaryColumnsMenuProps) {
-  return (
-    <PopoverMenu
-      label="Колонки сводной"
-      title="Колонки сводной"
-      triggerClassName="ghost small summary-columns-trigger"
-      triggerContent={
-        <>
-          <NavIcon name="columns" size={16} />
-          <span className="summary-columns-trigger-label">Колонки</span>
-          {prefs.hidden.length > 0 ? (
-            <span className="badge" aria-hidden="true">
-              {prefs.hidden.length}
-            </span>
-          ) : null}
-        </>
-      }
-      panelClassName="compact-popover-panel summary-columns-panel"
-      panelLabel="Настройка колонок сводной"
-    >
-      {() => (
-        <SummaryColumnsPanel
-          columns={columns}
-          prefs={prefs}
-          onSetCollapsed={onSetCollapsed}
-          onSetHidden={onSetHidden}
-          onShowAll={onShowAll}
-        />
-      )}
-    </PopoverMenu>
-  );
-}
-
-function SummaryColumnsPanel({
-  columns,
-  prefs,
-  onSetCollapsed,
-  onSetHidden,
-  onShowAll,
-}: SummaryColumnsMenuProps) {
-  const visibleCount = columns.filter((column) => !prefs.hidden.includes(column.key)).length;
-  return (
-    <div className="summary-columns">
-      <div className="summary-scope-head">
-        <strong>Колонки сводной</strong>
-        <span className="muted small">
-          {visibleCount} из {columns.length}
-        </span>
-      </div>
-      {prefs.hidden.length > 0 ? (
-        <button type="button" className="ghost small" onClick={onShowAll}>
-          Показать все колонки
-        </button>
-      ) : null}
-      {columns.length === 0 ? (
-        <p className="muted small">Колонок пока нет.</p>
-      ) : (
-        <div className="summary-columns-list">
-          {columns.map((column) => {
-            const hidden = prefs.hidden.includes(column.key);
-            const collapsed = prefs.collapsed.includes(column.key);
-            return (
-              <div className="summary-columns-row" key={column.key}>
-                <span
-                  className="column-color"
-                  style={{ background: column.color ?? undefined }}
-                  aria-hidden="true"
-                />
-                <span className="summary-columns-name" title={column.title}>
-                  {column.title}
-                </span>
-                <span className="count">{column.tasks.length}</span>
-                <button
-                  type="button"
-                  className="ghost small"
-                  disabled={hidden}
-                  aria-label={
-                    collapsed
-                      ? `Развернуть колонку «${column.title}»`
-                      : `Свернуть колонку «${column.title}»`
-                  }
-                  onClick={() => onSetCollapsed(column.key, !collapsed)}
-                >
-                  {collapsed ? "Развернуть" : "Свернуть"}
-                </button>
-                <button
-                  type="button"
-                  className="ghost small"
-                  aria-label={
-                    hidden
-                      ? `Показать колонку «${column.title}»`
-                      : `Скрыть колонку «${column.title}»`
-                  }
-                  onClick={() => onSetHidden(column.key, !hidden)}
-                >
-                  {hidden ? "Показать" : "Скрыть"}
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      )}
     </div>
   );
 }

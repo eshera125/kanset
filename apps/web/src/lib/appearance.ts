@@ -8,10 +8,35 @@ export const PANEL_APPEARANCES: readonly PanelAppearance[] = [
 export const DEFAULT_PANEL_APPEARANCE: PanelAppearance = "translucent";
 export const PANEL_APPEARANCE_STORAGE_KEY = "kanset.panelAppearance";
 export const COLUMN_COLORS_STORAGE_KEY = "kanset.columnColors";
+export const CARD_CODE_STORAGE_KEY = "kanset.cardCode";
+export const CARD_PROJECT_STORAGE_KEY = "kanset.cardProject";
+
+export const readCardVisibility = (key: string, storage?: AppearanceStorage | null): boolean => {
+  try {
+    const value = (storage ?? getBrowserStorage())?.getItem(key);
+    return value !== "false" && value !== "0";
+  } catch {
+    return true;
+  }
+};
+
+export const writeCardVisibility = (
+  key: string,
+  enabled: boolean,
+  storage?: AppearanceStorage | null,
+): void => {
+  try {
+    (storage ?? getBrowserStorage())?.setItem(key, String(enabled));
+  } catch {
+    // storage may be unavailable
+  }
+};
 
 export interface AppearanceState {
   readonly panelAppearance: PanelAppearance;
   readonly columnColorsEnabled: boolean;
+  readonly cardCodeVisible: boolean;
+  readonly cardProjectVisible: boolean;
 }
 
 export interface AppearanceStorage {
@@ -131,12 +156,18 @@ export const applyAppearance = (
 ): void => {
   applyPanelAppearance(state.panelAppearance, doc);
   applyColumnColorsEnabled(state.columnColorsEnabled, doc);
+  if (doc) {
+    doc.documentElement.dataset.cardCode = state.cardCodeVisible ? "on" : "off";
+    doc.documentElement.dataset.cardProject = state.cardProjectVisible ? "on" : "off";
+  }
 };
 
 export const initAppearance = (): AppearanceState => {
   const state: AppearanceState = {
     panelAppearance: readPanelAppearance(),
     columnColorsEnabled: readColumnColorsEnabled(),
+    cardCodeVisible: readCardVisibility(CARD_CODE_STORAGE_KEY),
+    cardProjectVisible: readCardVisibility(CARD_PROJECT_STORAGE_KEY),
   };
   applyAppearance(state);
   return state;

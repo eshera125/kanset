@@ -255,10 +255,18 @@ describe("notes REST API", () => {
     expect(personal).toBeTruthy();
     const personalCreate = await app.request(
       `/api/workspaces/${personal?.id ?? ""}/notes`,
-      jsonRequest({ title: "Nope" }, owner.token),
+      jsonRequest({ title: "Personal note" }, owner.token),
     );
-    expect(personalCreate.status).toBe(400);
-    expect(await personalCreate.json()).toEqual({ error: "workspace_not_team" });
+    expect(personalCreate.status).toBe(201);
+    const personalNote = ((await personalCreate.json()) as { note: { id: string } }).note;
+    const outsiderPersonalList = await app.request(`/api/workspaces/${personal?.id ?? ""}/notes`, {
+      headers: authHeaders(bob.token),
+    });
+    expect(outsiderPersonalList.status).toBe(404);
+    const outsiderPersonalNote = await app.request(`/api/notes/${personalNote.id}`, {
+      headers: authHeaders(bob.token),
+    });
+    expect(outsiderPersonalNote.status).toBe(404);
 
     const outsiderList = await app.request(`/api/workspaces/${team.id}/notes`, {
       headers: authHeaders(bob.token),
@@ -935,7 +943,7 @@ describe("notes REST API", () => {
     const ownerRes = await app.request("/api/tasks/personal-task-1/backlinks", {
       headers: authHeaders(owner.token),
     });
-    expect(ownerRes.status).toBe(400);
-    expect(await ownerRes.json()).toEqual({ error: "workspace_not_team" });
+    expect(ownerRes.status).toBe(200);
+    expect(await ownerRes.json()).toEqual({ links: [] });
   });
 });

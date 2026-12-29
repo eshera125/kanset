@@ -133,7 +133,7 @@ describe("SettingsDialog sections", () => {
     expect(html).not.toContain("Звук");
   });
 
-  it("renders calendar subscription shortcut only for team workspaces in integrations", () => {
+  it("renders calendar subscription shortcut for both team and personal workspaces in integrations", () => {
     const teamHtml = renderDialog("integrations", {
       selectedWorkspace: teamWorkspace,
       onOpenCalendar: () => {},
@@ -149,8 +149,9 @@ describe("SettingsDialog sections", () => {
       onOpenCalendar: () => {},
     });
     expect(personalHtml).toContain("MCP для AI-агентов");
-    expect(personalHtml).not.toContain("Календарные подписки");
-    expect(personalHtml).not.toContain("Открыть календарь");
+    expect(personalHtml).toContain("Календарные подписки");
+    expect(personalHtml).toContain("Личное");
+    expect(personalHtml).toContain("Открыть календарь");
 
     const noWorkspaceHtml = renderDialog("integrations", {
       selectedWorkspace: null,
@@ -274,6 +275,8 @@ describe("SettingsDialog sections", () => {
       /<button[^>]*class="appearance-mode-option active"[^>]*aria-pressed="true"[^>]*>Прозрачная<\/button>/,
     );
     expect(appearance).toContain("Включить цвет у колонок");
+    expect(appearance).toContain("Показывать код задачи");
+    expect(appearance).toContain("Показывать проект");
     expect(appearance).toContain('id="global-wallpaper-panel"');
     expect(appearance).toContain("Загрузить обои");
     expect(appearance).not.toContain("wallpaper-scope");

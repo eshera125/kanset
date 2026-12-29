@@ -246,11 +246,11 @@ export function WorkspaceSettingsDialog({
           ) : null}
 
           <section className="settings-section-block">
-            <h3>Участники и приглашения</h3>
+            <h3>Участники</h3>
             <p className="muted small">Управление участниками, ролями и ссылками-приглашениями.</p>
             <div className="button-row">
               <button type="button" className="ghost" disabled={busy} onClick={handleOpenMembers}>
-                Открыть «Участники и приглашения»
+                Открыть «Участники»
               </button>
             </div>
           </section>

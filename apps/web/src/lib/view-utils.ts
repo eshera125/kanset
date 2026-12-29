@@ -932,9 +932,13 @@ export const resolveTaskFlags = (
   if (!permissions || permissions.projectId !== task.projectId) {
     return makeProjectPermissionFlags(["view_project"]);
   }
-  return isTaskAssignedTo(task, userId)
+  const flags = isTaskAssignedTo(task, userId)
     ? permissions.taskFlags.assigned
     : permissions.taskFlags.unassigned;
+  if (permissions.workspaceRole === "guest") {
+    return makeProjectPermissionFlags(flags.view_project ? ["view_project"] : []);
+  }
+  return flags;
 };
 
 export const resolveTaskFlagsByProject = (
@@ -1072,6 +1076,9 @@ export const canManageSavedView = (
   workspaceRole: WorkspaceRole,
   canManageProjectBoard: boolean,
 ): boolean => {
+  if (workspaceRole === "guest") {
+    return false;
+  }
   if (workspaceRole === "owner" || workspaceRole === "admin") {
     return true;
   }

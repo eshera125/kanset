@@ -1,10 +1,13 @@
 import {
   makeProjectPermissionFlags,
   type BoardDto,
+  type BoardGroupDto,
   type ColumnDto,
+  type MapsConfigDto,
   type ProjectDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
+  type SummaryBoardProjectDto,
   type TaskDto,
   type WorkspaceDto,
   type WorkspaceSummaryBoardDto,
@@ -13,10 +16,10 @@ import { createRoot } from "react-dom/client";
 import { useRef, useState } from "react";
 import { App } from "./App";
 import { BoardView } from "./components/BoardView";
-import { ColumnsManagerMenu } from "./components/ColumnsManagerMenu";
 import { makeGroup, task } from "./components/board-fixtures";
 import { PopoverMenu } from "./components/PopoverMenu";
 import { NewTaskModal } from "./components/NewTaskModal";
+import { PlacesMap } from "./components/PlacesMap";
 import {
   SummaryBoardWorkspace,
   SummarySettings,
@@ -25,6 +28,7 @@ import {
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { TaskPanel } from "./components/TaskPanel";
 import type { ColumnPreferences } from "./lib/column-preferences";
+import { DEFAULT_MAP_ZOOM } from "./lib/places";
 import { summaryBoardProjectOptions } from "./lib/summary-board";
 import { SyncClient } from "./sync/client";
 import "./styles.css";
@@ -50,7 +54,16 @@ const SIDEBAR_TOOL_LABELS = [
   "Заметки",
   "Места",
   "Календарь",
-  "Участники и приглашения",
+  "Участники",
+] as const;
+
+const SIDEBAR_TOOL_MENU_LABELS = [
+  "Действия раздела Сводная",
+  "Действия раздела Мои задачи",
+  "Действия раздела Заметки",
+  "Действия раздела Места",
+  "Действия раздела Календарь",
+  "Действия раздела Участники",
 ] as const;
 
 const assertSidebarOrder = () => {
@@ -87,9 +100,19 @@ const assertSidebarOrder = () => {
     !sidebar.textContent?.includes("Личное пространство не поддерживает"),
     "personal workspace explanation kept",
   );
+  assert(
+    !sidebar.textContent?.includes("Участники и приглашения"),
+    "old members label kept in sidebar",
+  );
   for (const label of SIDEBAR_TOOL_LABELS) {
     const item = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
     assert(Boolean(item), `missing sidebar item ${label}`);
+  }
+  for (const menuLabel of SIDEBAR_TOOL_MENU_LABELS) {
+    const trigger = nav.querySelector<HTMLElement>(
+      `.sidebar-item-row .sidebar-more-btn[aria-label="${menuLabel}"]`,
+    );
+    assert(Boolean(trigger), `missing tool menu trigger ${menuLabel}`);
   }
   return sidebar;
 };
@@ -633,6 +656,56 @@ async function run() {
     colorToggle.click();
     await settle();
     assert(document.documentElement.dataset.columnColors === "off", "column colors not disabled");
+    const cardToggles = Array.from(document.querySelectorAll<HTMLLabelElement>(".checkbox"));
+    const projectToggle = cardToggles
+      .find((item) => item.textContent?.includes("Показывать проект"))
+      ?.querySelector("input");
+    assert(Boolean(projectToggle?.checked), "card project default");
+    projectToggle!.click();
+    await settle();
+    assert(document.documentElement.dataset.cardProject === "off", "card project not disabled");
+    assert(document.documentElement.dataset.cardCode === "on", "card code changed");
+    assert(
+      Boolean(document.querySelector(".summary-board-workspace .human-id")),
+      "summary code hidden with project disabled",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .project-chip"),
+      "summary project rendered with project disabled",
+    );
+    assert(
+      Boolean(document.querySelector(".summary-board-workspace .card-top")),
+      "summary card-top missing with code enabled",
+    );
+    projectToggle!.click();
+    await settle();
+    for (const label of ["Показывать код задачи", "Показывать проект"]) {
+      const toggle = cardToggles
+        .find((item) => item.textContent?.includes(label))
+        ?.querySelector("input");
+      assert(Boolean(toggle?.checked), `${label} default`);
+      toggle!.click();
+      await settle();
+      if (label === "Показывать код задачи") {
+        assert(document.documentElement.dataset.cardCode === "off", "card code not disabled");
+        assert(document.documentElement.dataset.cardProject === "on", "card project changed");
+        assert(
+          !document.querySelector(".summary-board-workspace .human-id"),
+          "summary code rendered with code disabled",
+        );
+        assert(
+          Boolean(document.querySelector(".summary-board-workspace .project-chip")),
+          "summary project hidden with code disabled",
+        );
+        assert(
+          Boolean(document.querySelector(".summary-board-workspace .card-top")),
+          "summary card-top missing with project enabled",
+        );
+      }
+    }
+    await settle();
+    assert(document.documentElement.dataset.cardCode === "off", "card code not disabled");
+    assert(document.documentElement.dataset.cardProject === "off", "card project not disabled");
     const oldPreset = Array.from(
       document.querySelectorAll<HTMLButtonElement>(".wallpaper-swatch"),
     ).find((button) => button.textContent?.includes("Закат"));
@@ -696,11 +769,46 @@ async function run() {
     await settle();
     const summaryWallpaper = find(".app-shell").style.backgroundImage;
     assert(Boolean(summaryWallpaper), "summary wallpaper missing");
+    assert(!document.querySelector(".summary-board-workspace .human-id"), "summary code rendered");
+    assert(
+      !document.querySelector(".summary-board-workspace .project-chip"),
+      "summary project rendered",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .card-top"),
+      "empty summary card-top rendered",
+    );
+    assert(
+      Boolean(document.querySelector(".summary-board-workspace .card-title")),
+      "summary card title missing",
+    );
+    assert(
+      Boolean(document.querySelector(".summary-board-workspace .card-meta")),
+      "summary card metadata missing",
+    );
     find(projectTab).click();
-    for (let i = 0; i < 60 && !document.querySelector("#workspace-tabpanel .task-card"); i++) {
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector("#workspace-tabpanel .task-card .card-meta");
+      i++
+    ) {
       await frame();
     }
     assert(Boolean(document.querySelector("#workspace-tabpanel .task-card")), "board did not open");
+    assert(!document.querySelector("#workspace-tabpanel .human-id"), "board code rendered");
+    assert(!document.querySelector("#workspace-tabpanel .project-chip"), "board project rendered");
+    assert(
+      !document.querySelector("#workspace-tabpanel .card-top"),
+      "empty board card-top rendered",
+    );
+    assert(
+      Boolean(document.querySelector("#workspace-tabpanel .card-title")),
+      "board card title missing",
+    );
+    assert(
+      Boolean(document.querySelector("#workspace-tabpanel .card-meta")),
+      "board card metadata missing",
+    );
     assert(
       find(".app-shell").style.backgroundImage === summaryWallpaper,
       "board wallpaper differs",
@@ -708,7 +816,13 @@ async function run() {
     root.render(null);
     await settle();
     root.render(<App />);
-    for (let i = 0; i < 60 && !document.querySelector(".app-shell.has-wallpaper"); i++) {
+    for (
+      let i = 0;
+      i < 60 &&
+      (!document.querySelector(".app-shell.has-wallpaper") ||
+        !document.querySelector(".summary-board-workspace .task-card"));
+      i++
+    ) {
       await frame();
     }
     await settle();
@@ -720,6 +834,23 @@ async function run() {
     assert(
       document.documentElement.dataset.columnColors === "off",
       "column colors lost after remount",
+    );
+    assert(document.documentElement.dataset.cardCode === "off", "card code lost after remount");
+    assert(
+      document.documentElement.dataset.cardProject === "off",
+      "card project lost after remount",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .human-id"),
+      "summary code rendered after remount",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .project-chip"),
+      "summary project rendered after remount",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .card-top"),
+      "empty summary card-top rendered after remount",
     );
     assert(
       find(".app-shell").style.backgroundImage === summaryWallpaper,
@@ -918,7 +1049,13 @@ async function run() {
     await settle();
     root.render(null);
     await settle();
-    for (const key of ["kanset.theme", "kanset.panelAppearance", "kanset.columnColors"]) {
+    for (const key of [
+      "kanset.theme",
+      "kanset.panelAppearance",
+      "kanset.columnColors",
+      "kanset.cardCode",
+      "kanset.cardProject",
+    ]) {
       localStorage.removeItem(key);
     }
     userBackground = null;
@@ -929,13 +1066,26 @@ async function run() {
         await frame();
       }
       await settle();
+      assert(document.documentElement.dataset.cardCode === "on", "card code default lost");
+      assert(document.documentElement.dataset.cardProject === "on", "card project default lost");
       if (isSummary) {
         const sidebar = assertSidebarOrder();
+        const assertCreateButtons = () => {
+          for (const label of ["Создать командное пространство", "Создать проект"]) {
+            const button = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
+            assert(Boolean(button), `${label} missing`);
+            const rect = button!.getBoundingClientRect();
+            const icon = button!.querySelector("svg")?.getBoundingClientRect();
+            assert(rect.width >= 44 && rect.height >= 44, `${label} hit area too small`);
+            assert(icon?.width === 16 && icon.height === 16, `${label} icon size wrong`);
+          }
+        };
         if (mobile) {
           find('[aria-label="Открыть боковую панель"]').click();
           await settle();
           assert(sidebar.classList.contains("open"), "mobile sidebar drawer did not open");
           assert(getComputedStyle(sidebar).visibility === "visible", "mobile sidebar hidden");
+          assertCreateButtons();
           for (const label of SIDEBAR_TOOL_LABELS) {
             const item = sidebar.querySelector<HTMLElement>(`[aria-label="${label}"]`);
             assert(
@@ -943,18 +1093,33 @@ async function run() {
               `mobile sidebar item hidden: ${label}`,
             );
           }
-          const summarySettings = sidebar.querySelector<HTMLElement>(
-            '[aria-label="Настройки сводной"]',
-          );
-          assert(Boolean(summarySettings?.offsetWidth), "mobile summary settings hidden");
+          for (const menuLabel of SIDEBAR_TOOL_MENU_LABELS) {
+            const trigger = sidebar.querySelector<HTMLElement>(`[aria-label="${menuLabel}"]`);
+            assert(Boolean(trigger?.offsetWidth), `mobile tool menu hidden: ${menuLabel}`);
+          }
           find(".sidebar-close").click();
           await settle();
           assert(!sidebar.classList.contains("open"), "mobile sidebar drawer did not close");
         } else {
-          const summarySettings = sidebar.querySelector<HTMLElement>(
-            '[aria-label="Настройки сводной"]',
-          );
-          assert(Boolean(summarySettings?.offsetWidth), "expanded summary settings hidden");
+          assertCreateButtons();
+          for (const menuLabel of SIDEBAR_TOOL_MENU_LABELS) {
+            const trigger = sidebar.querySelector<HTMLElement>(`[aria-label="${menuLabel}"]`);
+            assert(Boolean(trigger?.offsetWidth), `expanded tool menu hidden: ${menuLabel}`);
+          }
+          const summaryMenuBtn = sidebar.querySelector<HTMLButtonElement>(
+            '[aria-label="Действия раздела Сводная"]',
+          )!;
+          if (window.matchMedia("(hover: hover) and (pointer: fine)").matches) {
+            assert(
+              getComputedStyle(summaryMenuBtn).opacity === "0",
+              "expanded tool more button visible without hover/focus",
+            );
+            summaryMenuBtn.focus();
+            assert(
+              getComputedStyle(summaryMenuBtn).opacity === "1",
+              "focused tool more button stayed invisible",
+            );
+          }
           assert(
             Boolean(
               sidebar.querySelector<HTMLElement>(
@@ -963,9 +1128,21 @@ async function run() {
             ),
             "expanded project menu hidden",
           );
+          for (const selector of [".sidebar-search-trigger", ".sidebar-item.active"]) {
+            const item = sidebar.querySelector<HTMLElement>(selector);
+            assert(Boolean(item), `sidebar icon missing: ${selector}`);
+            item!.style.transition = "none";
+          }
           find(".sidebar-collapse").click();
           await settle();
           assert(sidebar.classList.contains("collapsed"), "sidebar did not collapse");
+          for (const selector of [".sidebar-search-trigger", ".sidebar-item.active"]) {
+            const item = sidebar.querySelector<HTMLElement>(selector);
+            assert(Boolean(item), `collapsed sidebar icon missing: ${selector}`);
+            const style = getComputedStyle(item!);
+            assert(style.backgroundColor === "rgba(0, 0, 0, 0)", `${selector} has background`);
+            assert(style.borderTopColor === "rgba(0, 0, 0, 0)", `${selector} has border`);
+          }
           const visibleMore = Array.from(
             sidebar.querySelectorAll<HTMLElement>(".sidebar-more-btn, .sidebar-more-menu"),
           ).filter((element) => element.offsetWidth > 0 || element.offsetHeight > 0);
@@ -987,12 +1164,14 @@ async function run() {
           find(".sidebar-collapse").click();
           await settle();
           assert(!sidebar.classList.contains("collapsed"), "sidebar did not expand");
-          assert(
-            Boolean(
-              sidebar.querySelector<HTMLElement>('[aria-label="Настройки сводной"]')?.offsetWidth,
-            ),
-            "summary settings not restored after expand",
-          );
+          for (const menuLabel of SIDEBAR_TOOL_MENU_LABELS) {
+            assert(
+              Boolean(
+                sidebar.querySelector<HTMLElement>(`[aria-label="${menuLabel}"]`)?.offsetWidth,
+              ),
+              `tool menu not restored after expand: ${menuLabel}`,
+            );
+          }
           assert(
             Boolean(
               sidebar.querySelector<HTMLElement>(
@@ -1011,6 +1190,18 @@ async function run() {
       assert(getComputedStyle(boardScroll).scrollbarWidth === "none", "board scrollbar visible");
       assert(getComputedStyle(boardScroll).overflowX === "auto", "board scroll broken");
       assert(!document.querySelector(`${selector} .column-add-task-trigger`), "add trigger kept");
+      assert(
+        !document.querySelector('[aria-label="Колонки"]'),
+        "obsolete project Columns menu still rendered",
+      );
+      assert(
+        !document.querySelector('[aria-label="Колонки сводной"]'),
+        "obsolete summary Columns menu still rendered",
+      );
+      assert(
+        !document.querySelector(`${selector} .board-column .column-header .chip.done`),
+        "done chip rendered in column header",
+      );
       assert(
         !document.querySelector(`${selector} [aria-label^="Добавить задачу в колонку"]`),
         "duplicate add button kept",
@@ -1093,12 +1284,33 @@ async function run() {
               "missing summary settings action",
             );
             assert(
-              find(".bottom-sheet").textContent?.includes("Колонки сводной") === true,
-              "missing summary columns action",
+              find(".bottom-sheet").textContent?.includes("Колонки сводной") !== true,
+              "obsolete summary columns action kept",
             );
             await goBack();
             assert(!document.querySelector(".bottom-sheet"), "summary actions Back");
           });
+          const filterTrigger = find(".mobile-topbar .filter-trigger-btn");
+          filterTrigger.click();
+          await settle();
+          setInput(find('.filter-dialog input[type="search"]'), "filter regression");
+          await settle();
+          find(".filter-dialog .filter-actions .primary").click();
+          await settle();
+          assert(filterTrigger.classList.contains("has-active"), "summary filter not active");
+          filterTrigger.blur();
+          filterTrigger.style.transition = "none";
+          assert(!filterTrigger.matches(":hover"), "filter trigger unexpectedly hovered");
+          assert(
+            getComputedStyle(filterTrigger).backgroundColor === "rgba(0, 0, 0, 0)",
+            "active mobile filter has background",
+          );
+          filterTrigger.click();
+          await settle();
+          setInput(find('.filter-dialog input[type="search"]'), "");
+          await settle();
+          find(".filter-dialog .filter-actions .primary").click();
+          await settle();
         }
       }
       if (!isSummary && mobile) {
@@ -1310,8 +1522,78 @@ async function run() {
     icon: null,
     background: null,
   };
-  window.fetch = async (url) => {
+  let personalProjects: ProjectDto[] = [];
+  const personalColumns: ColumnDto[] = [
+    {
+      id: "pers-col-1",
+      name: "К выполнению",
+      workspaceId: "personal",
+      projectId: "pers-p1",
+      position: 0,
+      color: null,
+      isDoneColumn: false,
+      hidden: false,
+      createdAt: task.createdAt,
+      updatedAt: task.createdAt,
+    },
+    {
+      id: "pers-col-done",
+      name: "Готово",
+      workspaceId: "personal",
+      projectId: "pers-p1",
+      position: 1,
+      color: null,
+      isDoneColumn: true,
+      hidden: false,
+      createdAt: task.createdAt,
+      updatedAt: task.createdAt,
+    },
+  ];
+  const personalTasks: TaskDto[] = [];
+  const personalColumnGroups = (): BoardGroupDto[] =>
+    personalColumns.map((column) =>
+      makeGroup({
+        id: column.id,
+        key: column.id,
+        title: column.name,
+        position: column.position,
+        isDone: column.isDoneColumn,
+        tasks: column.id === "pers-col-1" ? [...personalTasks] : [],
+      }),
+    );
+  const personalNotes: Array<{
+    id: string;
+    workspaceId: string;
+    projectId: string | null;
+    title: string;
+    body: string;
+    pinned: boolean;
+    createdBy: string;
+    createdAt: string;
+    updatedAt: string;
+    archivedAt: string | null;
+  }> = [];
+  const personalPlaces: Array<{
+    id: string;
+    workspaceId: string;
+    name: string;
+    address: string | null;
+    lat: number | null;
+    lon: number | null;
+    createdBy: string;
+    createdAt: string;
+    updatedAt: string;
+  }> = [];
+  const personalPermissions: ProjectPermissionsDto = {
+    ...permissions,
+    workspaceId: "personal",
+    projectId: "pers-p1",
+    workspaceRole: "owner",
+    workspaceAdmin: true,
+  };
+  window.fetch = async (url, init) => {
     const path = String(url).split("?")[0];
+    const method = (init?.method ?? "GET").toUpperCase();
     if (path === "/api/auth/me") {
       return Response.json({
         user: {
@@ -1324,13 +1606,222 @@ async function run() {
       });
     }
     if (path === "/api/workspaces") return Response.json({ workspaces: [personalWorkspace] });
-    if (path === "/api/workspaces/personal/projects") return Response.json({ projects: [] });
+    if (path === "/api/workspaces/personal/projects" && method === "GET") {
+      return Response.json({ projects: personalProjects });
+    }
+    if (path === "/api/workspaces/personal/projects" && method === "POST") {
+      const input = JSON.parse(String(init?.body ?? "{}")) as { name?: string; prefix?: string };
+      const created: ProjectDto = {
+        id: "pers-p1",
+        workspaceId: "personal",
+        name: input.name ?? "Личный проект",
+        prefix: input.prefix ?? "PRS",
+        color: null,
+        icon: null,
+        description: null,
+        background: null,
+        archivedAt: null,
+        boardSettings: { defaultGroupField: "status", doneColumnId: null },
+        createdAt: task.createdAt,
+        updatedAt: task.createdAt,
+      };
+      personalProjects = [created];
+      return Response.json({ project: created }, { status: 201 });
+    }
+    if (path === "/api/projects/pers-p1/permissions") {
+      return Response.json({ permissions: personalPermissions });
+    }
+    if (path === "/api/projects/pers-p1/columns") {
+      return Response.json({ columns: personalColumns });
+    }
+    if (path === "/api/projects/pers-p1/fields") {
+      return Response.json({ fields: [] });
+    }
+    if (path === "/api/projects/pers-p1/views") {
+      return Response.json({ views: [] });
+    }
+    if (path === "/api/task-fields/batch") {
+      return Response.json({ fieldValuesByTask: {} });
+    }
+    if (path === "/api/projects/pers-p1/board") {
+      return Response.json({
+        board: {
+          projectId: "pers-p1",
+          boardSettings: { defaultGroupField: "status", doneColumnId: null },
+          groupBy: "status",
+          columns: personalColumnGroups(),
+          members: [
+            {
+              workspaceId: "personal",
+              userId: "u",
+              email: "u@example.test",
+              displayName: "User",
+              role: "owner",
+              createdAt: task.createdAt,
+            },
+          ],
+          tags: [],
+          fieldSettings: [],
+          fieldValuesByTask: {},
+        },
+      });
+    }
+    if (path === "/api/projects/pers-p1/tasks" && method === "POST") {
+      const input = JSON.parse(String(init?.body ?? "{}")) as { title?: string; columnId?: string };
+      const createdTask: TaskDto = {
+        ...task,
+        id: `pers-t-${personalTasks.length + 1}`,
+        projectId: "pers-p1",
+        humanId: `PRS-${personalTasks.length + 1}`,
+        title: input.title ?? "Личная задача",
+        status: input.columnId ?? "pers-col-1",
+        columnId: input.columnId ?? "pers-col-1",
+        dueDate: new Date().toISOString().slice(0, 10),
+        createdBy: "u",
+      };
+      personalTasks.push(createdTask);
+      return Response.json({ task: createdTask }, { status: 201 });
+    }
+    if (path === "/api/workspaces/personal/members") {
+      return Response.json({
+        members: [
+          {
+            workspaceId: "personal",
+            userId: "u",
+            email: "u@example.test",
+            displayName: "User",
+            role: "owner",
+            createdAt: task.createdAt,
+          },
+        ],
+      });
+    }
+    if (path === "/api/workspaces/personal/tags") {
+      return Response.json({ tags: [] });
+    }
+    if (path === "/api/workspaces/personal/fields") {
+      return Response.json({ fields: [] });
+    }
+    if (path === "/api/workspaces/personal/views") {
+      return Response.json({ views: [] });
+    }
+    if (path === "/api/workspaces/personal/tasks") {
+      return Response.json({
+        tasks: [...personalTasks],
+        total: personalTasks.length,
+        limit: 500,
+        offset: 0,
+      });
+    }
+    if (path === "/api/me/tasks") {
+      return Response.json({
+        tasks: [...personalTasks],
+        total: personalTasks.length,
+        limit: 25,
+        offset: 0,
+      });
+    }
+    if (path === "/api/workspaces/personal/notes" && method === "GET") {
+      return Response.json({
+        notes: [...personalNotes],
+        total: personalNotes.length,
+        limit: 100,
+        offset: 0,
+      });
+    }
+    if (path === "/api/workspaces/personal/notes" && method === "POST") {
+      const createdNote = {
+        id: `pers-note-${personalNotes.length + 1}`,
+        workspaceId: "personal",
+        projectId: null,
+        title: "Личная заметка",
+        body: "",
+        pinned: false,
+        createdBy: "u",
+        createdAt: task.createdAt,
+        updatedAt: task.createdAt,
+        archivedAt: null,
+      };
+      personalNotes.push(createdNote);
+      return Response.json({ note: createdNote }, { status: 201 });
+    }
+    if (
+      path?.startsWith("/api/notes/") &&
+      (path.endsWith("/links") || path.endsWith("/backlinks"))
+    ) {
+      return Response.json({ links: [] });
+    }
+    if (path === "/api/maps/config") {
+      return Response.json({ enabled: false, geocoderEnabled: false, tilesUrl: null });
+    }
+    if (path === "/api/workspaces/personal/places" && method === "GET") {
+      return Response.json({
+        places: [...personalPlaces],
+        total: personalPlaces.length,
+        limit: 20,
+        offset: 0,
+      });
+    }
+    if (path === "/api/workspaces/personal/places" && method === "POST") {
+      const input = JSON.parse(String(init?.body ?? "{}")) as {
+        name?: string;
+        address?: string | null;
+      };
+      const createdPlace = {
+        id: `pers-place-${personalPlaces.length + 1}`,
+        workspaceId: "personal",
+        name: input.name ?? "Дом",
+        address: input.address ?? null,
+        lat: null,
+        lon: null,
+        createdBy: "u",
+        createdAt: task.createdAt,
+        updatedAt: task.createdAt,
+      };
+      personalPlaces.push(createdPlace);
+      return Response.json({ place: createdPlace }, { status: 201 });
+    }
+    if (path === "/api/calendar/feed-tokens") {
+      return Response.json({ tokens: [] });
+    }
+    if (path === "/api/calendar/subscriptions") {
+      return Response.json({ subscriptions: [] });
+    }
+    if (path === "/api/calendar/events") {
+      return Response.json({
+        events: personalTasks.map((item) => ({
+          id: `task:${item.id}`,
+          kind: "task",
+          title: `${item.humanId} ${item.title}`,
+          start: `${item.dueDate ?? new Date().toISOString().slice(0, 10)}T00:00:00.000Z`,
+          end: `${item.dueDate ?? new Date().toISOString().slice(0, 10)}T23:59:59.000Z`,
+          allDay: true,
+          description: null,
+          location: null,
+          taskId: item.id,
+          completedAt: null,
+          projectId: item.projectId,
+          workspaceId: "personal",
+          subscriptionId: null,
+          color: null,
+          url: null,
+        })),
+        warnings: [],
+      });
+    }
+    if (path === "/api/me/notifications") {
+      return Response.json({ notifications: [], unreadCount: 0, total: 0 });
+    }
     if (path === "/api/workspaces/personal/summary-board") {
       return Response.json({
         board: {
           workspaceId: "personal",
-          columns: [],
-          projects: [],
+          columns: personalProjects.length === 0 ? [] : personalColumnGroups(),
+          projects: personalProjects.map((proj) => ({
+            ...proj,
+            permissions: personalPermissions,
+            columns: personalColumns,
+          })),
           tags: [],
           fieldSettingsByProject: {},
           fieldValuesByTask: {},
@@ -1340,9 +1831,27 @@ async function run() {
     if (path === "/api/workspaces/personal/access-matrix") {
       return Response.json({
         workspaceId: "personal",
-        canManage: false,
-        projects: [],
-        members: [],
+        canManage: true,
+        projects: personalProjects.map((proj) => ({
+          id: proj.id,
+          name: proj.name,
+          color: proj.color,
+          icon: proj.icon,
+          prefix: proj.prefix,
+          archivedAt: proj.archivedAt,
+          roles: [],
+        })),
+        members: [
+          {
+            userId: "u",
+            email: "u@example.test",
+            displayName: "User",
+            role: "owner",
+            status: "active",
+            createdAt: task.createdAt,
+            access: [],
+          },
+        ],
       });
     }
     return new Response(null, { status: 503 });
@@ -1370,16 +1879,115 @@ async function run() {
     }
     await settle();
     assertSidebarOrder();
-    for (const heading of ["Заметки", "Места", "Календарь", "Мои задачи"]) {
-      await clickPersonalTool(heading);
-      const title = find(".state-card h1").textContent?.trim();
-      assert(title === heading, `personal ${heading} empty state: ${title ?? "none"}`);
+
+    // Create a project in Personal and create a task on its board
+    const createPersProjectBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".onboarding-card button"),
+    ).find((button) => button.textContent?.trim() === "Создать проект");
+    assert(Boolean(createPersProjectBtn), "personal empty project create button missing");
+    createPersProjectBtn!.click();
+    await settle();
+    setInput(find('input[aria-label="Название проекта"]'), "Личный проект");
+    await settle();
+    find('.onboarding-form button[type="submit"]').click();
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector('[aria-label^="Добавить задачу в начало"]');
+      i++
+    ) {
+      await frame();
     }
-    await clickPersonalTool("Участники и приглашения");
+    await settle();
+    find('[aria-label^="Добавить задачу в начало"]').click();
+    await settle();
+    const personalTaskInput = find(".column-composer input");
+    setInput(personalTaskInput, "Личная задача");
+    await settle();
+    find('.column-composer button[type="submit"]').click();
+    for (let i = 0; i < 60 && !document.body.textContent?.includes("Личная задача"); i++) {
+      await frame();
+    }
     assert(
-      find(".members-workspace-page .project-title").textContent?.trim() ===
-        "Участники и приглашения",
+      Boolean(document.body.textContent?.includes("Личная задача")),
+      "personal task not created on board",
+    );
+
+    // Open My Tasks, Notes (create note), Places (create place), Calendar (see due task)
+    await clickPersonalTool("Мои задачи");
+    assert(Boolean(document.querySelector(".my-tasks-view")), "personal my-tasks did not open");
+
+    await clickPersonalTool("Заметки");
+    for (let i = 0; i < 40 && !document.querySelector(".notes-panel"); i++) {
+      await frame();
+    }
+    assert(Boolean(document.querySelector(".notes-panel")), "personal notes did not open");
+    const newNoteBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".notes-header button"),
+    ).find((button) => button.textContent?.includes("Новая заметка"));
+    assert(Boolean(newNoteBtn && !newNoteBtn.disabled), "personal new note button disabled");
+    newNoteBtn!.click();
+    for (let i = 0; i < 60 && !document.querySelector(".note-title-input"); i++) {
+      await frame();
+    }
+    assert(Boolean(document.querySelector(".note-title-input")), "personal note not created");
+
+    await clickPersonalTool("Места");
+    for (let i = 0; i < 40 && !document.querySelector(".places-panel"); i++) {
+      await frame();
+    }
+    assert(Boolean(document.querySelector(".places-panel")), "personal places did not open");
+    const newPlaceBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".places-header button"),
+    ).find((button) => button.textContent?.includes("Новое место"));
+    assert(Boolean(newPlaceBtn), "personal new place button missing");
+    newPlaceBtn!.click();
+    await settle();
+    setInput(find("#place-name-input"), "Дом");
+    await settle();
+    find('.place-editor-modal button[type="submit"]').click();
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector(".places-list")?.textContent?.includes("Дом");
+      i++
+    ) {
+      await frame();
+    }
+    assert(
+      Boolean(document.querySelector(".places-list")?.textContent?.includes("Дом")),
+      "personal place not created",
+    );
+
+    await clickPersonalTool("Календарь");
+    for (let i = 0; i < 40 && !document.querySelector(".workspace-calendar"); i++) {
+      await frame();
+    }
+    assert(
+      Boolean(document.querySelector(".workspace-calendar")),
+      "personal calendar did not open",
+    );
+    for (
+      let i = 0;
+      i < 40 &&
+      !document.querySelector(".workspace-calendar")?.textContent?.includes("Личная задача");
+      i++
+    ) {
+      await frame();
+    }
+    assert(
+      Boolean(
+        document.querySelector(".workspace-calendar")?.textContent?.includes("Личная задача"),
+      ),
+      "personal calendar task event missing",
+    );
+
+    await clickPersonalTool("Участники");
+    assert(
+      find(".members-workspace-page .project-title").textContent?.trim() === "Участники",
       "personal members did not open",
+    );
+    assert(
+      document.title.startsWith("Участники"),
+      `personal members document title mismatch: ${document.title}`,
     );
     for (
       let i = 0;
@@ -1393,10 +2001,125 @@ async function run() {
       Boolean(document.body.textContent?.includes("В личном пространстве приглашения недоступны.")),
       "personal members empty state missing",
     );
-    await clickPersonalTool("Сводная");
     assert(
-      document.querySelector(".summary-board-workspace") !== null,
-      "personal summary did not open",
+      document.querySelectorAll(".member-card").length === 1 &&
+        Boolean(document.querySelector(".member-card")?.textContent?.includes("User")),
+      "personal members should show only the owner",
+    );
+    if (mobile) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    find('[aria-label="Действия раздела Участники"]').click();
+    await settle();
+    const personalInviteBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((button) => button.textContent?.trim() === "Пригласить участника");
+    assert(
+      Boolean(personalInviteBtn?.disabled),
+      "personal workspace invite menu item should be disabled",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".sidebar-project-menu"), "personal tool menu survived Escape");
+    if (mobile && find(".sidebar").classList.contains("open")) {
+      find(".sidebar-close").click();
+      await settle();
+    }
+    await clickPersonalTool("Сводная");
+    for (
+      let i = 0;
+      i < 40 &&
+      !document.querySelector(".summary-board-workspace")?.textContent?.includes("Личная задача");
+      i++
+    ) {
+      await frame();
+    }
+    const summaryBoardEl = document.querySelector(".summary-board-workspace");
+    assert(
+      summaryBoardEl !== null && Boolean(summaryBoardEl.textContent?.includes("Личная задача")),
+      "personal summary did not open with personal task",
+    );
+
+    const personalCompleteButton = document.querySelector<HTMLButtonElement>(
+      '[aria-label="Выполнить задачу PRS-1"]',
+    );
+    assert(Boolean(personalCompleteButton), "personal summary task completion missing");
+    let secondUserPersonalProjectsRequests = 0;
+    window.fetch = async (url, init) => {
+      const path = String(url).split("?")[0];
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (path === "/api/auth/me") {
+        return Response.json({
+          user: {
+            id: "u2",
+            email: "u2@example.test",
+            displayName: "Other",
+            background: null,
+            createdAt: task.createdAt,
+          },
+        });
+      }
+      if (path === "/api/workspaces") {
+        return Response.json({ workspaces: [] });
+      }
+      if (path === "/api/workspaces/personal/projects" && method === "GET") {
+        secondUserPersonalProjectsRequests += 1;
+        return Response.json({ error: "workspace_not_found" }, { status: 404 });
+      }
+      if (
+        path?.startsWith("/api/workspaces/personal") ||
+        path?.startsWith("/api/projects/pers-p1") ||
+        path?.startsWith("/api/tasks/")
+      ) {
+        return Response.json({ error: "workspace_not_found" }, { status: 404 });
+      }
+      return new Response(null, { status: 403 });
+    };
+    personalCompleteButton!.click();
+    for (
+      let i = 0;
+      i < 60 &&
+      (secondUserPersonalProjectsRequests === 0 ||
+        !document
+          .querySelector(
+            ".summary-board-workspace .state-card.error, .summary-board-workspace .banner.error",
+          )
+          ?.textContent?.includes("Пространство не найдено."));
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(secondUserPersonalProjectsRequests > 0, "second user personal projects request missing");
+    assert(
+      Boolean(
+        document
+          .querySelector(".summary-board-workspace")
+          ?.textContent?.includes("Пространство не найдено."),
+      ),
+      "second user personal access error missing",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .task-card") &&
+        !document.body.textContent?.includes("Личная задача"),
+      "second user saw personal tasks",
+    );
+    root.render(null);
+    await settle();
+    root.render(<App />);
+    for (let i = 0; i < 60 && !document.querySelector(".sidebar-workspaces"); i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      !document.querySelector('.sidebar-workspaces [aria-label="Личное"]') &&
+        !document.querySelector(".sidebar-workspaces")?.textContent?.includes("Personal"),
+      "second user saw personal workspace",
+    );
+    assert(
+      !document.body.textContent?.includes("Личная задача"),
+      "second user saw personal tasks after boot",
     );
   } finally {
     root.render(null);
@@ -2745,160 +3468,452 @@ async function run() {
     await settle();
     window.fetch = originalFetch;
   }
-  const columnsSheetSelector = mobile ? ".bottom-sheet" : ".columns-manager-panel";
   const confirmState = { calls: 0 };
-  const columnActionState = { updated: 0, deleted: 0 };
+  const initialManagedCols: ColumnDto[] = [
+    {
+      id: "mc-1",
+      workspaceId: "ws",
+      projectId: project.id,
+      name: "К выполнению",
+      color: null,
+      position: 0,
+      isDoneColumn: false,
+      hidden: false,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    },
+    {
+      id: "mc-2",
+      workspaceId: "ws",
+      projectId: project.id,
+      name: "В работе",
+      color: "#30a46c",
+      position: 1,
+      isDoneColumn: false,
+      hidden: true,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    },
+    {
+      id: "mc-3",
+      workspaceId: "ws",
+      projectId: project.id,
+      name: "Готово",
+      color: null,
+      position: 2,
+      isDoneColumn: true,
+      hidden: false,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    },
+  ];
+  const ManagedColumnsFixture = () => {
+    const [cols, setCols] = useState<ColumnDto[]>(initialManagedCols);
+    const groups = [...cols]
+      .sort((a, b) => a.position - b.position)
+      .map((col) =>
+        makeGroup({
+          id: col.id,
+          key: col.id,
+          title: col.name,
+          color: col.color,
+          position: col.position,
+          isDone: col.isDoneColumn,
+          hidden: col.hidden,
+          tasks: col.id === "mc-1" ? [{ ...task, columnId: col.id, status: col.id }] : [],
+        }),
+      );
+    return (
+      <BoardView
+        groups={groups}
+        groupBy="status"
+        members={[]}
+        permissionsByProject={{ [task.projectId]: permissions }}
+        columnsByProject={{ [task.projectId]: cols.map((col) => ({ id: col.id })) }}
+        columns={cols}
+        canManageColumns
+        userId="u"
+        movingTaskId={null}
+        onOpenTask={() => {}}
+        onMove={() => {}}
+        onCreateColumn={async ({ name }) => {
+          setCols((current) => [
+            ...current,
+            {
+              ...initialManagedCols[0]!,
+              id: `mc-${current.length + 1}`,
+              name,
+              position: current.length,
+              hidden: false,
+              isDoneColumn: false,
+            },
+          ]);
+        }}
+        onUpdateColumn={async (columnId, input) => {
+          setCols((current) =>
+            current.map((col) => {
+              if (col.id !== columnId) {
+                return input.isDoneColumn ? { ...col, isDoneColumn: false } : col;
+              }
+              return {
+                ...col,
+                ...(input.name !== undefined ? { name: input.name } : {}),
+                ...(input.hidden !== undefined ? { hidden: input.hidden } : {}),
+                ...(input.isDoneColumn !== undefined ? { isDoneColumn: input.isDoneColumn } : {}),
+                ...(input.color !== undefined ? { color: input.color } : {}),
+              };
+            }),
+          );
+        }}
+        onDeleteColumn={async (columnId) => {
+          setCols((current) => current.filter((col) => col.id !== columnId));
+        }}
+        onReorderColumns={async (columnIds) => {
+          const rank = new Map(columnIds.map((id, index) => [id, index]));
+          setCols((current) =>
+            current.map((col) => ({
+              ...col,
+              position: rank.get(col.id) ?? col.position,
+            })),
+          );
+        }}
+      />
+    );
+  };
   try {
-    let navigated = false;
-    root.render(
-      <>
-        <ColumnsManagerMenu
-          columns={columns}
-          busy={false}
-          onCreate={async () => {}}
-          onUpdate={async () => {
-            columnActionState.updated += 1;
-          }}
-          onDelete={async () => {
-            columnActionState.deleted += 1;
-          }}
-          onReorder={async () => {}}
-        />
-        <button type="button" id="outside-navigation" onClick={() => (navigated = true)}>
-          Navigate
-        </button>
-      </>,
-    );
+    root.render(<ManagedColumnsFixture />);
     await settle();
-    find('[aria-label="Колонки"]').click();
+    assert(!document.querySelector('[aria-label="Колонки"]'), "standalone Columns button kept");
+    assert(!document.querySelector(".column-header .chip.done"), "done chip kept in header");
+    const menuItems = () =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>(".column-menu .column-menu-item"));
+    const findMenuItem = (prefix: string) =>
+      menuItems().find((button) => button.textContent?.trim().startsWith(prefix));
+    find(".column-menu-trigger").click();
     await settle();
-    assert(Boolean(document.querySelector(columnsSheetSelector)), "columns manager did not open");
-    if (!mobile) {
-      const firstColumn = columns[0];
-      if (!firstColumn) throw new Error("column fixture missing");
-      const renameButton = find(
-        `[aria-label="Переименовать колонку «${firstColumn.name}»"]`,
-      ) as HTMLButtonElement;
-      renameButton.click();
-      await settle();
-      assert(Boolean(document.querySelector(".column-dialog")), "rename dialog did not open");
-      setInput(find(".column-dialog input"), "Renamed column");
-      await settle();
-      find(".column-dialog button[type='submit']").click();
-      await settle();
-      assert(columnActionState.updated === 1, "rename dialog submit was blocked by popover");
-      assert(!document.querySelector(".column-dialog"), "rename dialog did not close after submit");
-
-      find(`[aria-label="Удалить колонку «${firstColumn.name}»"]`).click();
-      await settle();
-      assert(Boolean(document.querySelector(".column-dialog")), "delete dialog did not open");
-      find(".column-dialog button.ghost").click();
-      await settle();
-      assert(
-        !document.querySelector(".column-dialog"),
-        "delete dialog cancel was blocked by popover",
-      );
-      assert(columnActionState.deleted === 0, "delete dialog cancel invoked delete");
-    }
-    find('[aria-label="Добавить колонку"]').click();
+    assert(findMenuItem("Переместить влево")?.disabled === true, "first column move left enabled");
+    assert(findMenuItem("Переместить вправо")?.disabled === false, "first move right disabled");
+    const showHiddenBtn = findMenuItem("Показать скрытые (1)");
+    assert(Boolean(showHiddenBtn), "missing show hidden columns item");
+    showHiddenBtn!.click();
     await settle();
-    const addInput = find('[aria-label="Название новой колонки"]') as HTMLInputElement;
-    setInput(addInput, "Draft column");
+    find(".column-hidden-item").click();
     await settle();
-    if (!mobile) {
-      window.confirm = () => false;
-      const navigation = find("#outside-navigation");
-      navigation.dispatchEvent(
-        new PointerEvent("pointerdown", { bubbles: true, cancelable: true }),
-      );
-      navigation.click();
-      await settle();
-      assert(!navigated && addInput.value === "Draft column", "outside click lost column draft");
-
-      confirmState.calls = 0;
-      window.confirm = () => {
-        confirmState.calls += 1;
-        return false;
-      };
-      navigation.click();
-      await settle();
-      assert(
-        !navigated && addInput.value === "Draft column",
-        "keyboard click bypassed column draft guard",
-      );
-      assert(confirmState.calls === 1, "keyboard click guard confirm call count");
-    }
-    confirmState.calls = 0;
-    window.confirm = () => {
-      confirmState.calls += 1;
-      return false;
-    };
-    await goBack();
-    assert(confirmState.calls === 1, "Back confirm call count");
     assert(
-      find('[aria-label="Название новой колонки"]') === addInput &&
-        addInput.value === "Draft column",
-      "Back cancelled discard lost column draft",
+      document.querySelectorAll(".board-column:not(.column-collapsed)").length === 3,
+      "hidden column not restored from column menu",
     );
-    assert(
-      Boolean(document.querySelector(columnsSheetSelector)),
-      "Back cancelled discard closed columns manager",
-    );
-    confirmState.calls = 0;
-    window.confirm = () => {
-      confirmState.calls += 1;
-      return true;
-    };
-    await goBack();
-    assert(confirmState.calls === 1, "confirmed Back confirm call count");
-    assert(!document.querySelector(".columns-manager-add-form"), "Back did not close add form");
-    assert(
-      Boolean(document.querySelector(columnsSheetSelector)),
-      "confirmed Back closed columns manager",
-    );
-    find('[aria-label="Добавить колонку"]').click();
+    const triggers = document.querySelectorAll<HTMLButtonElement>(".column-menu-trigger");
+    triggers[triggers.length - 1]!.click();
     await settle();
-    const escInput = find('[aria-label="Название новой колонки"]') as HTMLInputElement;
-    setInput(escInput, "Esc column");
+    assert(findMenuItem("Переместить вправо")?.disabled === true, "last column move right enabled");
+    assert(findMenuItem("Снять «готовая»") !== undefined, "missing done toggle in column menu");
+    findMenuItem("Снять «готовая»")!.click();
+    await settle();
+    assert(!document.querySelector(".column-header .chip.done"), "done chip appeared after toggle");
+    find(".column-menu-trigger").click();
+    await settle();
+    findMenuItem("Переместить вправо")!.click();
+    await settle();
+    const afterStepTitles = Array.from(
+      document.querySelectorAll(".board-column .column-header h3"),
+    ).map((el) => el.textContent?.trim());
+    assert(
+      afterStepTitles[0] === "В работе" && afterStepTitles[1] === "К выполнению",
+      "column move right failed",
+    );
+    const dragHandles = document.querySelectorAll<HTMLButtonElement>(".column-drag-handle");
+    const colDt = new DataTransfer();
+    dragHandles[0]!.dispatchEvent(
+      new DragEvent("dragstart", { bubbles: true, dataTransfer: colDt }),
+    );
+    await settle();
+    const dropTarget = document.querySelectorAll<HTMLElement>(".board-column")[2]!;
+    dropTarget.dispatchEvent(
+      new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: colDt }),
+    );
+    await settle();
+    const afterDragTitles = Array.from(
+      document.querySelectorAll(".board-column .column-header h3"),
+    ).map((el) => el.textContent?.trim());
+    assert(
+      afterDragTitles[0] === "К выполнению" && afterDragTitles[2] === "В работе",
+      "project column drag-and-drop failed",
+    );
+    find(".column-menu-trigger").click();
+    await settle();
+    findMenuItem("Добавить колонку")!.click();
+    await settle();
+    const inlineAddInput = find(".board-add-column-form input") as HTMLInputElement;
+    setInput(inlineAddInput, "Проверка");
     await settle();
     confirmState.calls = 0;
     window.confirm = () => {
       confirmState.calls += 1;
       return false;
     };
-    escInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    inlineAddInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await settle();
-    assert(confirmState.calls === 1, "Esc confirm call count");
-    assert(
-      find('[aria-label="Название новой колонки"]') === escInput && escInput.value === "Esc column",
-      "Esc cancelled discard lost column draft",
-    );
-    assert(
-      Boolean(document.querySelector(columnsSheetSelector)),
-      "Esc cancelled discard closed columns manager",
-    );
-    confirmState.calls = 0;
-    window.confirm = () => {
-      confirmState.calls += 1;
-      return true;
-    };
-    escInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert(confirmState.calls === 1, "inline add Esc confirm count");
+    assert(find(".board-add-column-form input") === inlineAddInput, "Esc discarded column draft");
+    find(".board-add-column-form button[type='submit']").click();
     await settle();
-    assert(confirmState.calls === 1, "confirmed Esc confirm call count");
-    assert(!document.querySelector(".columns-manager-add-form"), "Esc did not close add form");
     assert(
-      Boolean(document.querySelector(columnsSheetSelector)),
-      "confirmed Esc closed columns manager",
-    );
-    await goBack();
-    assert(
-      !document.querySelector(columnsSheetSelector),
-      "second Back did not close columns manager",
+      Array.from(document.querySelectorAll(".board-column .column-header h3")).some(
+        (el) => el.textContent?.trim() === "Проверка",
+      ),
+      "column not created from column menu",
     );
   } finally {
     window.confirm = confirm;
     root.render(null);
     await settle();
+  }
+
+  let summaryColumnMutations = 0;
+  const summaryStorageKey = "kanset.summaryColumns.u.ws";
+  localStorage.removeItem("kanset.summarySelection.u");
+  localStorage.removeItem(summaryStorageKey);
+  const summaryProjectsFixture: SummaryBoardProjectDto[] = [
+    {
+      id: "sp-1",
+      name: "Alpha",
+      prefix: "AL",
+      color: "#3e63dd",
+      icon: null,
+      archivedAt: null,
+      permissions: { ...permissions, projectId: "sp-1" },
+      columns: [
+        {
+          id: "sp1-todo",
+          name: "To Do",
+          color: null,
+          position: 0,
+          isDoneColumn: false,
+          hidden: false,
+        },
+        {
+          id: "sp1-review",
+          name: "Review",
+          color: null,
+          position: 1,
+          isDoneColumn: false,
+          hidden: false,
+        },
+        {
+          id: "sp1-done",
+          name: "Done",
+          color: null,
+          position: 2,
+          isDoneColumn: true,
+          hidden: false,
+        },
+      ],
+    },
+    {
+      id: "sp-2",
+      name: "Beta",
+      prefix: "BT",
+      color: "#30a46c",
+      icon: null,
+      archivedAt: null,
+      permissions: { ...permissions, projectId: "sp-2" },
+      columns: [
+        {
+          id: "sp2-todo",
+          name: "To Do",
+          color: null,
+          position: 0,
+          isDoneColumn: false,
+          hidden: false,
+        },
+        {
+          id: "sp2-done",
+          name: "Done",
+          color: null,
+          position: 1,
+          isDoneColumn: true,
+          hidden: false,
+        },
+      ],
+    },
+  ];
+  const summaryBoardPayload: WorkspaceSummaryBoardDto = {
+    workspaceId: "ws",
+    columns: [
+      {
+        id: "name:to do",
+        key: "name:to do",
+        title: "To Do",
+        color: null,
+        position: 0,
+        isDone: false,
+        hidden: false,
+        tasks: [{ ...task, id: "st-1", projectId: "sp-1", columnId: "sp1-todo" }],
+      },
+      {
+        id: "name:review",
+        key: "name:review",
+        title: "Review",
+        color: null,
+        position: 1,
+        isDone: false,
+        hidden: false,
+        tasks: [],
+      },
+      {
+        id: "name:done",
+        key: "name:done",
+        title: "Done",
+        color: null,
+        position: 2,
+        isDone: true,
+        hidden: false,
+        tasks: [{ ...task, id: "st-2", projectId: "sp-2", columnId: "sp2-done" }],
+      },
+    ],
+    projects: summaryProjectsFixture,
+    tags: [],
+    fieldSettingsByProject: {},
+    fieldValuesByTask: {},
+  };
+  const summaryColSlot = document.createElement("div");
+  document.body.append(summaryColSlot);
+  const summaryScopeProjects: ProjectDto[] = summaryProjectsFixture.map((item) => ({
+    id: item.id,
+    name: item.name,
+    prefix: item.prefix,
+    workspaceId: "ws",
+    archivedAt: null,
+    background: null,
+    color: item.color,
+    icon: null,
+    description: null,
+    boardSettings: { defaultGroupField: "status", doneColumnId: null },
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+  }));
+  window.fetch = async (input, init) => {
+    const path = String(input ?? "").split("?")[0] ?? "";
+    const method = init?.method ?? "GET";
+    if (path.includes("/columns") && method !== "GET") {
+      summaryColumnMutations += 1;
+    }
+    if (path === "/api/workspaces/ws/projects") {
+      return Response.json({ projects: summaryScopeProjects });
+    }
+    if (path === "/api/workspaces/ws/summary-board") {
+      return Response.json({ board: summaryBoardPayload });
+    }
+    if (path === "/api/workspaces/ws/members") {
+      return Response.json({ members: [] });
+    }
+    return new Response(null, { status: 503 });
+  };
+  const SummaryColumnOrderFixture = () => {
+    const scope = useSummaryScope("u", "ws", [workspaces[0]!], 0, true, true, () => true);
+    return (
+      <SummaryBoardWorkspace
+        scope={scope}
+        onSettings={() => {}}
+        columnsSlot={summaryColSlot}
+        workspace={workspaces[0]!}
+        workspaces={[workspaces[0]!]}
+        userId="u"
+        refreshToken={0}
+        onOpenTask={() => {}}
+        onCreateProject={async () => {}}
+      />
+    );
+  };
+  try {
+    root.render(<SummaryColumnOrderFixture />);
+    for (
+      let i = 0;
+      i < 60 && document.querySelectorAll(".summary-board-workspace .board-column").length < 3;
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(
+      !document.querySelector('[aria-label="Колонки сводной"]'),
+      "standalone summary Columns button kept",
+    );
+    assert(
+      !document.querySelector(".summary-board-workspace .column-header .chip.done"),
+      "done chip kept in summary header",
+    );
+    const summaryTitles = () =>
+      Array.from(
+        document.querySelectorAll(".summary-board-workspace .board-column .column-header h3"),
+      ).map((el) => el.textContent?.trim());
+    assert(
+      summaryTitles().join(",") === "To Do,Review,Done",
+      "unexpected initial summary column order",
+    );
+    find(".summary-board-workspace .column-menu-trigger").click();
+    await settle();
+    const summaryMenuItems = () =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>(".column-menu .column-menu-item"));
+    const findSummaryItem = (prefix: string) =>
+      summaryMenuItems().find((button) => button.textContent?.trim().startsWith(prefix));
+    assert(findSummaryItem("Переместить влево")?.disabled === true, "summary move left enabled");
+    findSummaryItem("Переместить вправо")!.click();
+    await settle();
+    assert(summaryTitles().join(",") === "Review,To Do,Done", "summary move right failed");
+    root.render(null);
+    await settle();
+    root.render(<SummaryColumnOrderFixture />);
+    for (
+      let i = 0;
+      i < 60 && document.querySelectorAll(".summary-board-workspace .board-column").length < 3;
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(
+      summaryTitles().join(",") === "Review,To Do,Done",
+      "summary column order did not persist across reload",
+    );
+    find(".summary-board-workspace .column-menu-trigger").click();
+    await settle();
+    findSummaryItem("Скрыть")!.click();
+    await settle();
+    assert(summaryTitles().join(",") === "To Do,Done", "summary hide column failed");
+    find(".summary-board-workspace .column-menu-trigger").click();
+    await settle();
+    findSummaryItem("Показать скрытые (1)")!.click();
+    await settle();
+    find(".column-hidden-item").click();
+    await settle();
+    assert(summaryTitles().join(",") === "Review,To Do,Done", "summary show hidden failed");
+    const summaryHandles = document.querySelectorAll<HTMLButtonElement>(
+      ".summary-board-workspace .column-drag-handle",
+    );
+    const sumDt = new DataTransfer();
+    summaryHandles[2]!.dispatchEvent(
+      new DragEvent("dragstart", { bubbles: true, dataTransfer: sumDt }),
+    );
+    await settle();
+    const summaryTarget = document.querySelectorAll<HTMLElement>(
+      ".summary-board-workspace .board-column",
+    )[0]!;
+    summaryTarget.dispatchEvent(
+      new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: sumDt }),
+    );
+    await settle();
+    assert(summaryTitles().join(",") === "Done,Review,To Do", "summary DnD reorder failed");
+    assert(summaryColumnMutations === 0, "summary column reorder mutated source projects");
+  } finally {
+    root.render(null);
+    await settle();
+    summaryColSlot.remove();
+    localStorage.removeItem("kanset.summarySelection.u");
+    localStorage.removeItem(summaryStorageKey);
+    window.fetch = originalFetch;
+    window.confirm = confirm;
   }
   window.fetch = originalFetch;
 
@@ -2943,7 +3958,9 @@ async function run() {
       members={[]}
       movingTaskId={null}
       columnsByProject={{ [task.projectId]: [{ id: "next" }, { id: task.columnId }] }}
-      permissionsByProject={{ [task.projectId]: reader ? readOnly : permissions }}
+      permissionsByProject={{
+        [task.projectId]: reader ? { ...readOnly, workspaceRole: "guest" } : permissions,
+      }}
       columns={managed ? columns : undefined}
       canManageColumns={managed && !reader}
       onCreateColumn={managed ? async () => {} : undefined}
@@ -2984,6 +4001,127 @@ async function run() {
   assert(!document.querySelector(".column-composer"), "composer did not close after create");
   root.render(null);
   await settle();
+
+  const completionCalls: string[] = [];
+  let completionOpened = 0;
+  const CompletionFixture = () => {
+    const [tasks, setTasks] = useState([{ ...task, id: "complete-task", humanId: "P-20" }]);
+    return (
+      <BoardView
+        groups={[
+          makeGroup({ tasks }),
+          makeGroup({ id: "done", key: "done", title: "Выполнено", isDone: true, tasks: [] }),
+        ]}
+        groupBy="status"
+        members={[]}
+        permissionsByProject={{ [task.projectId]: permissions }}
+        columnsByProject={{ [task.projectId]: [{ id: "col-1" }, { id: "done" }] }}
+        userId="u"
+        movingTaskId={null}
+        onOpenTask={() => {
+          completionOpened += 1;
+        }}
+        onMove={() => {}}
+        onCompleteTask={async (clicked, _source, target) => {
+          completionCalls.push(target.key);
+          if (completionCalls.length === 1) {
+            return "Не удалось выполнить задачу: Offline";
+          }
+          setTasks((current) => current.filter((item) => item.id !== clicked.id));
+        }}
+      />
+    );
+  };
+  root.render(<CompletionFixture />);
+  await settle();
+  const completeRect = find('[aria-label="Выполнить задачу P-20"]').getBoundingClientRect();
+  if (mobile || window.matchMedia("(pointer: coarse)").matches) {
+    assert(completeRect.width >= 44 && completeRect.height >= 44, "completion hit area too small");
+  }
+  const titleRect = find(".task-card .card-title").getBoundingClientRect();
+  const moveRect = find(".task-card .quick-move-trigger").getBoundingClientRect();
+  assert(completeRect.right <= titleRect.left, "completion is not left of title");
+  assert(titleRect.right <= moveRect.left, "move is not right of title");
+  find('[aria-label="Выполнить задачу P-20"]').click();
+  await settle();
+  assert(completionCalls.length === 1 && completionCalls[0] === "done", "completion target wrong");
+  assert(
+    find(".banner.error").textContent?.includes("Не удалось выполнить задачу") === true,
+    "completion error missing",
+  );
+  assert(completionOpened === 0, "complete opened card");
+  assert(Boolean(document.querySelector('[aria-label="Выполнить задачу P-20"]')), "task lost");
+  find('[aria-label="Выполнить задачу P-20"]').click();
+  await settle();
+  assert(completionCalls.length === 2, "completion retry failed");
+  assert(!document.querySelector('[aria-label="Выполнить задачу P-20"]'), "completed button kept");
+  assert(!document.querySelector(".task-card"), "completed card not removed");
+  root.render(null);
+  await settle();
+
+  const mapsConfig: MapsConfigDto = {
+    enabled: true,
+    geocoderEnabled: false,
+    tilesUrl: "https://tiles.example.test/{z}/{x}/{y}.png",
+  };
+  try {
+    root.render(<PlacesMap config={mapsConfig} lat={55.7558} lon={37.6173} />);
+    await settle();
+    assert(
+      !document.querySelector(".places-map-placeholder"),
+      "places map rendered placeholder instead of controls",
+    );
+    const zoomOut = find('.places-map-zoom [aria-label="Уменьшить масштаб"]') as HTMLButtonElement;
+    const zoomIn = find('.places-map-zoom [aria-label="Увеличить масштаб"]') as HTMLButtonElement;
+    const zoomValue = find(".places-map-zoom span");
+    for (const [button, label] of [
+      [zoomOut, "zoom out"],
+      [zoomIn, "zoom in"],
+    ] as const) {
+      assert(button.classList.contains("icon-button"), `${label} missing icon-button class`);
+      assert(!button.classList.contains("ghost"), `${label} kept ghost class`);
+      const neutralStyle = getComputedStyle(button);
+      assert(neutralStyle.backgroundColor === "rgba(0, 0, 0, 0)", `${label} has background`);
+      assert(neutralStyle.borderTopColor === "rgba(0, 0, 0, 0)", `${label} has top border`);
+      assert(neutralStyle.borderRightColor === "rgba(0, 0, 0, 0)", `${label} has right border`);
+      assert(neutralStyle.borderBottomColor === "rgba(0, 0, 0, 0)", `${label} has bottom border`);
+      assert(neutralStyle.borderLeftColor === "rgba(0, 0, 0, 0)", `${label} has left border`);
+    }
+    for (const [button, label] of [
+      [zoomOut, "zoom out"],
+      [zoomIn, "zoom in"],
+    ] as const) {
+      button.focus();
+      await settle();
+      for (
+        let i = 0;
+        i < 30 &&
+        (getComputedStyle(button).backgroundColor === "rgba(0, 0, 0, 0)" ||
+          getComputedStyle(button).borderTopColor === "rgba(0, 0, 0, 0)");
+        i++
+      ) {
+        await frame();
+      }
+      assert(document.activeElement === button, `${label} did not receive focus`);
+      assert(button.matches(":focus-visible"), `${label} did not match :focus-visible`);
+      const focusedStyle = getComputedStyle(button);
+      assert(focusedStyle.boxShadow !== "none", `${label} missing focus ring`);
+      assert(focusedStyle.backgroundColor !== "rgba(0, 0, 0, 0)", `${label} missing focus bg`);
+      assert(focusedStyle.borderTopColor !== "rgba(0, 0, 0, 0)", `${label} missing focus border`);
+      button.blur();
+    }
+    assert(zoomValue.textContent?.trim() === `z${DEFAULT_MAP_ZOOM}`, "initial map zoom wrong");
+    zoomIn.click();
+    await settle();
+    assert(zoomValue.textContent?.trim() === `z${DEFAULT_MAP_ZOOM + 1}`, "map zoom did not grow");
+    zoomOut.click();
+    await settle();
+    assert(zoomValue.textContent?.trim() === `z${DEFAULT_MAP_ZOOM}`, "map zoom did not shrink");
+  } finally {
+    root.render(null);
+    await settle();
+  }
+
   if (!mobile) {
     root.unmount();
     return;
@@ -3130,6 +4268,11 @@ async function run() {
   await settle();
   assert(!document.querySelector(".quick-move-trigger"), "reader can move");
   assert(!document.querySelector('[aria-label^="Добавить задачу"]'), "reader can create");
+  root.render(board("status", true, null, true));
+  await settle();
+  assert(!document.querySelector(".column-menu-trigger"), "guest can manage columns");
+  assert(!document.querySelector('[aria-label^="Добавить задачу"]'), "guest can create task");
+  assert(!document.querySelector('[aria-label^="Выполнить задачу"]'), "guest can complete task");
   root.render(board("tag"));
   await settle();
   const triggers = document.querySelectorAll<HTMLButtonElement>(".quick-move-trigger");
@@ -3141,55 +4284,6 @@ async function run() {
   assert(triggers[1]!.getAttribute("aria-expanded") === "true", "missing source");
   await goBack();
   assert(document.activeElement === triggers[1], "quick move focus not restored");
-
-  const completionCalls: string[] = [];
-  let completionOpened = 0;
-  const CompletionFixture = () => {
-    const [tasks, setTasks] = useState([{ ...task, id: "complete-task", humanId: "P-20" }]);
-    return (
-      <BoardView
-        groups={[
-          makeGroup({ tasks }),
-          makeGroup({ id: "done", key: "done", title: "Выполнено", isDone: true, tasks: [] }),
-        ]}
-        groupBy="status"
-        members={[]}
-        permissionsByProject={{ [task.projectId]: permissions }}
-        columnsByProject={{ [task.projectId]: [{ id: "col-1" }, { id: "done" }] }}
-        userId="u"
-        movingTaskId={null}
-        onOpenTask={() => {
-          completionOpened += 1;
-        }}
-        onMove={() => {}}
-        onCompleteTask={async (clicked, _source, target) => {
-          completionCalls.push(target.key);
-          if (completionCalls.length === 1) {
-            return "Не удалось выполнить задачу: Offline";
-          }
-          setTasks((current) => current.filter((item) => item.id !== clicked.id));
-        }}
-      />
-    );
-  };
-  root.render(<CompletionFixture />);
-  await settle();
-  find('[aria-label="Выполнить задачу P-20"]').click();
-  await settle();
-  assert(completionCalls.length === 1 && completionCalls[0] === "done", "completion target wrong");
-  assert(
-    find(".banner.error").textContent?.includes("Не удалось выполнить задачу") === true,
-    "completion error missing",
-  );
-  assert(completionOpened === 0, "complete opened card");
-  assert(Boolean(document.querySelector('[aria-label="Выполнить задачу P-20"]')), "task lost");
-  find('[aria-label="Выполнить задачу P-20"]').click();
-  await settle();
-  assert(completionCalls.length === 2, "completion retry failed");
-  assert(!document.querySelector('[aria-label="Выполнить задачу P-20"]'), "completed button kept");
-  assert(!document.querySelector(".task-card"), "completed card not removed");
-  root.render(null);
-  await settle();
 
   const sortFixtureProjects = [
     { id: "p-1", name: "Первый" },
@@ -3459,6 +4553,390 @@ async function run() {
     window.fetch = originalFetch;
   }
 
+  for (const key of [
+    "kanset.selectedWorkspace",
+    "kanset.selectedProject",
+    "kanset.selectedProject.ws",
+    "kanset.navState.u",
+    "kanset.startPage.u",
+    "kanset.summarySelection.u",
+    "kanset.sidebarCollapsed",
+  ]) {
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
+  }
+  const myTasksQueries: string[] = [];
+  let createdNotesCount = 0;
+  let toolMenuRole: "owner" | "member" | "guest" = "owner";
+  const toolTeamWorkspace = (role: "owner" | "member" | "guest"): WorkspaceDto => ({
+    id: "ws",
+    name: "Команда",
+    kind: "team",
+    role,
+    ownerId: role === "owner" ? "u" : "owner-2",
+    createdAt: task.createdAt,
+    color: null,
+    icon: null,
+    background: null,
+  });
+  const openToolMenu = async (menuLabel: string) => {
+    if (mobile && !find(".sidebar").classList.contains("open")) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    const trigger = find(`[aria-label="${menuLabel}"]`);
+    trigger.click();
+    await settle();
+    return trigger;
+  };
+  const clickToolMenuItem = async (menuLabel: string, itemLabel: string) => {
+    await openToolMenu(menuLabel);
+    const button = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((candidate) => candidate.textContent?.trim() === itemLabel);
+    assert(Boolean(button), `missing tool menu item ${itemLabel} in ${menuLabel}`);
+    assert(!button!.disabled, `tool menu item unexpectedly disabled: ${itemLabel}`);
+    button!.click();
+    await settle();
+    await settle();
+  };
+  const setupToolMenuFetch = () => {
+    window.fetch = async (url, init) => {
+      const fullUrl = String(url);
+      const path = fullUrl.split("?")[0];
+      const method = init?.method ?? "GET";
+      if (path === "/api/auth/me") {
+        return Response.json({
+          user: {
+            id: "u",
+            email: "u@example.test",
+            displayName: "User",
+            background: null,
+            createdAt: task.createdAt,
+          },
+        });
+      }
+      if (path === "/api/workspaces") {
+        return Response.json({ workspaces: [toolTeamWorkspace(toolMenuRole)] });
+      }
+      if (path === "/api/workspaces/ws/projects") {
+        return Response.json({ projects: [project] });
+      }
+      if (path === "/api/workspaces/ws/summary-board") {
+        return Response.json({
+          board: {
+            workspaceId: "ws",
+            columns: [],
+            projects: [],
+            tags: [],
+            fieldSettingsByProject: {},
+            fieldValuesByTask: {},
+          },
+        });
+      }
+      if (path === "/api/workspaces/ws/members") {
+        return Response.json({ members: [] });
+      }
+      if (path === "/api/me/tasks") {
+        myTasksQueries.push(fullUrl);
+        return Response.json({ tasks: [], total: 0, limit: 25, offset: 0 });
+      }
+      if (path === "/api/workspaces/ws/notes" && method === "GET") {
+        return Response.json({ notes: [], total: 0, limit: 100, offset: 0 });
+      }
+      if (path === "/api/workspaces/ws/notes" && method === "POST") {
+        createdNotesCount += 1;
+        return Response.json(
+          {
+            note: {
+              id: `note-${createdNotesCount}`,
+              workspaceId: "ws",
+              projectId: null,
+              title: "Новая заметка",
+              body: "",
+              pinned: false,
+              createdBy: "u",
+              createdAt: task.createdAt,
+              updatedAt: task.createdAt,
+              archivedAt: null,
+            },
+          },
+          { status: 201 },
+        );
+      }
+      if (
+        path?.startsWith("/api/notes/") &&
+        (path.endsWith("/links") || path.endsWith("/backlinks"))
+      ) {
+        return Response.json({ links: [] });
+      }
+      if (path === "/api/maps/config") {
+        return Response.json({ enabled: false, geocoderEnabled: false, tilesUrl: null });
+      }
+      if (path === "/api/workspaces/ws/places") {
+        return Response.json({ places: [], total: 0, limit: 20, offset: 0 });
+      }
+      if (path === "/api/calendar/feed-tokens") {
+        return Response.json({ tokens: [] });
+      }
+      if (path === "/api/calendar/subscriptions") {
+        return Response.json({ subscriptions: [] });
+      }
+      if (path === "/api/calendar/events") {
+        return Response.json({ events: [], warnings: [] });
+      }
+      if (path === "/api/workspaces/ws/access-matrix") {
+        return Response.json({
+          workspaceId: "ws",
+          canManage: toolMenuRole === "owner",
+          projects: [],
+          members: [],
+        });
+      }
+      if (path === "/api/workspaces/ws/invites") {
+        return Response.json({ invites: [] });
+      }
+      if (path === "/api/me/notifications") {
+        return Response.json({ notifications: [], unreadCount: 0, total: 0 });
+      }
+      return Response.json({});
+    };
+  };
+  setupToolMenuFetch();
+  try {
+    root.render(<App />);
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector('[aria-label="Действия раздела Сводная"]');
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assertSidebarOrder();
+
+    const summaryTrigger = await openToolMenu("Действия раздела Сводная");
+    assert(Boolean(document.querySelector(".sidebar-project-menu")), "tool menu did not open");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".sidebar-project-menu"), "tool menu survived Escape");
+    assert(document.activeElement === summaryTrigger, "tool menu Escape did not restore focus");
+
+    await openToolMenu("Действия раздела Сводная");
+    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await settle();
+    assert(!document.querySelector(".sidebar-project-menu"), "tool menu survived outside click");
+
+    await clickToolMenuItem("Действия раздела Сводная", "Настройки сводной");
+    assert(
+      document.querySelector(".summary-settings")?.textContent?.includes("Настройки сводной") ===
+        true,
+      "summary settings dialog did not open from tool menu",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".summary-settings"), "summary settings did not close");
+
+    await clickToolMenuItem("Действия раздела Мои задачи", "Показать архивные");
+    for (let i = 0; i < 40 && myTasksQueries.length === 0; i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      myTasksQueries.some((query) => query.includes("archived=all")),
+      `my tasks archived toggle query missing: ${myTasksQueries.join("; ")}`,
+    );
+    await clickToolMenuItem("Действия раздела Мои задачи", "Скрыть архивные");
+    const queriesBeforeReset = myTasksQueries.length;
+    await clickToolMenuItem("Действия раздела Мои задачи", "Сбросить фильтры");
+    for (let i = 0; i < 40 && myTasksQueries.length === queriesBeforeReset; i++) {
+      await frame();
+    }
+    assert(
+      myTasksQueries.length > queriesBeforeReset &&
+        myTasksQueries[myTasksQueries.length - 1]?.includes("archived=active") === true,
+      "my tasks reset filters did not restore active filter",
+    );
+
+    await clickToolMenuItem("Действия раздела Заметки", "Создать заметку");
+    for (let i = 0; i < 60 && createdNotesCount === 0; i++) {
+      await frame();
+    }
+    await settle();
+    assert(createdNotesCount === 1, "notes tool menu did not create note");
+    assert(Boolean(document.querySelector(".note-editor")), "created note editor not shown");
+
+    await openToolMenu("Действия раздела Места");
+    const placesMenuButtons = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    );
+    assert(placesMenuButtons.length === 2, "places tool menu item count mismatch");
+    assert(document.activeElement === placesMenuButtons[0], "tool menu did not focus first item");
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+    );
+    assert(
+      document.activeElement === placesMenuButtons[1],
+      "tool menu ArrowDown did not move focus",
+    );
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+    );
+    assert(document.activeElement === placesMenuButtons[0], "tool menu ArrowUp did not move focus");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".sidebar-project-menu"), "places tool menu survived Escape");
+
+    await clickToolMenuItem("Действия раздела Места", "Найти место");
+    for (let i = 0; i < 40 && !document.querySelector('[aria-label="Поиск мест"]'); i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      document.activeElement === document.querySelector('[aria-label="Поиск мест"]'),
+      "places search action did not focus search input",
+    );
+    await clickToolMenuItem("Действия раздела Места", "Добавить место");
+    assert(
+      Boolean(document.querySelector(".place-editor-modal")),
+      "places create action did not open editor dialog",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".place-editor-modal"), "place dialog did not close");
+
+    await clickToolMenuItem("Действия раздела Календарь", "Настройки календаря");
+    assert(
+      Boolean(document.querySelector(".calendar-settings-modal")),
+      "calendar tool menu did not open settings dialog",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(
+      !document.querySelector(".calendar-settings-modal"),
+      "calendar settings dialog did not close",
+    );
+    assert(
+      Boolean(document.querySelector(".places-panel")),
+      "calendar settings broke current navigation",
+    );
+
+    await clickToolMenuItem("Действия раздела Участники", "Пригласить участника");
+    for (let i = 0; i < 60 && !document.querySelector("#members-invites-title"); i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      find(".members-workspace-page .project-title").textContent?.trim() === "Участники",
+      "members heading not renamed",
+    );
+    assert(document.title.startsWith("Участники"), "members document title not renamed");
+    assert(
+      document.activeElement === document.querySelector(".members-invite-form select"),
+      "invite member action did not focus invite role select",
+    );
+  } finally {
+    root.render(null);
+    await settle();
+  }
+
+  toolMenuRole = "member";
+  setupToolMenuFetch();
+  try {
+    root.render(<App />);
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector('[aria-label="Действия раздела Участники"]');
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    await openToolMenu("Действия раздела Участники");
+    const memberInviteBtn = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((button) => button.textContent?.trim() === "Пригласить участника");
+    assert(
+      Boolean(memberInviteBtn?.disabled),
+      "member role should have disabled invite action in tool menu",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(!document.querySelector(".sidebar-project-menu"), "member tool menu survived Escape");
+  } finally {
+    root.render(null);
+    await settle();
+  }
+
+  for (const key of [
+    "kanset.selectedWorkspace",
+    "kanset.selectedProject",
+    "kanset.selectedProject.ws",
+    "kanset.navState.u",
+    "kanset.summarySelection.u",
+  ]) {
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
+  }
+  toolMenuRole = "guest";
+  setupToolMenuFetch();
+  try {
+    root.render(<App />);
+    for (
+      let i = 0;
+      i < 60 && !document.querySelector('[aria-label="Действия раздела Заметки"]');
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    const guestProjectCreate = find('[aria-label="Создать проект"]') as HTMLButtonElement;
+    assert(guestProjectCreate.disabled, "guest project create button should be disabled");
+    assert(
+      !document.querySelector('[aria-label^="Действия проекта"]'),
+      "guest project menu should be hidden",
+    );
+    await openToolMenu("Действия раздела Заметки");
+    const guestNoteCreate = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((button) => button.textContent?.trim() === "Создать заметку");
+    assert(Boolean(guestNoteCreate?.disabled), "guest note create action should be disabled");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    await openToolMenu("Действия раздела Места");
+    const guestPlaceCreate = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((button) => button.textContent?.trim() === "Добавить место");
+    assert(Boolean(guestPlaceCreate?.disabled), "guest place create action should be disabled");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    await openToolMenu("Действия раздела Участники");
+    const guestInvite = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-project-menu button"),
+    ).find((button) => button.textContent?.trim() === "Пригласить участника");
+    assert(Boolean(guestInvite?.disabled), "guest invite action should be disabled");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    find('nav[aria-label="Навигация"] [aria-label="Участники"]').click();
+    for (
+      let i = 0;
+      i < 60 && document.body.textContent?.includes("Только просмотр") !== true;
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(
+      document.body.textContent?.includes("Только просмотр") === true,
+      "guest members view should be read-only",
+    );
+    assert(!document.querySelector(".members-invite-form"), "guest invite form should be hidden");
+  } finally {
+    root.render(null);
+    await settle();
+    window.fetch = originalFetch;
+  }
+
   root.render(
     <PopoverMenu label="outer" triggerContent="outer">
       {() => (
@@ -3479,6 +4957,54 @@ async function run() {
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
   await settle();
   assert(!document.querySelector(".bottom-sheet") && !document.body.style.overflow, "cleanup");
+  const guestPermissions: ProjectPermissionsDto = {
+    ...permissions,
+    workspaceRole: "guest",
+    projectFlags: readerFlags,
+    taskFlags: { assigned: readerFlags, unassigned: readerFlags },
+  };
+  window.fetch = async (url) => {
+    if (url === `/api/tasks/${task.id}`) return Response.json({ task });
+    if (url === `/api/projects/${task.projectId}/permissions`) {
+      return Response.json({ permissions: guestPermissions });
+    }
+    return new Response(null, { status: 503 });
+  };
+  try {
+    root.render(
+      <TaskPanel
+        taskId={task.id}
+        userId="u"
+        onClose={() => {}}
+        onChanged={() => {}}
+        onOpenTask={() => {}}
+      />,
+    );
+    await settle();
+    await settle();
+    const guestTitle = find('[data-task-field="title"]');
+    assert(guestTitle.matches(":disabled"), "guest task title should be disabled");
+    const completeButton = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".task-actions button"),
+    ).find((button) => button.textContent?.trim() === "Выполнить");
+    assert(Boolean(completeButton?.disabled), "guest complete action should be disabled");
+    assert(
+      document.body.textContent?.includes("Только просмотр: нет прав на редактирование.") === true,
+      "guest task panel read-only banner missing",
+    );
+    assert(
+      !document.querySelector('[aria-label="Новый комментарий"]'),
+      "guest comment composer should be hidden",
+    );
+    assert(
+      document.body.textContent?.includes("Нет прав на комментирование.") === true,
+      "guest comment read-only message missing",
+    );
+  } finally {
+    root.render(null);
+    await settle();
+    window.fetch = originalFetch;
+  }
   window.fetch = async (url) => {
     if (url === `/api/tasks/${task.id}`) return Response.json({ task });
     if (url === `/api/projects/${task.projectId}/permissions`) {

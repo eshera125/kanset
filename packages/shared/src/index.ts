@@ -23,7 +23,7 @@ export {
 } from "./reseed";
 
 export type WorkspaceKind = "personal" | "team";
-export type WorkspaceRole = "owner" | "admin" | "member";
+export type WorkspaceRole = "owner" | "admin" | "member" | "guest";
 export type TaskPriority = "none" | "low" | "medium" | "high" | "urgent";
 
 export interface HealthResponse {

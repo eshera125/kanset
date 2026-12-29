@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   inviteRoleAllowsProjectBinding,
   type AccessMatrixEntryDto,
@@ -40,14 +40,18 @@ import { projectRoleDisplayNameByPreset } from "../lib/settings";
 interface MembersWorkspaceProps {
   readonly workspace: WorkspaceDto;
   readonly currentUserId: string;
+  readonly focusInvitesNonce?: number;
+  readonly onInviteFocusHandled?: () => void;
   readonly onMembershipChange: () => void;
 }
 
-const WORKSPACE_ROLE_OPTIONS: readonly WorkspaceRole[] = ["owner", "admin", "member"];
+const WORKSPACE_ROLE_OPTIONS: readonly WorkspaceRole[] = ["owner", "admin", "member", "guest"];
 
 export function MembersWorkspace({
   workspace,
   currentUserId,
+  focusInvitesNonce = 0,
+  onInviteFocusHandled,
   onMembershipChange,
 }: MembersWorkspaceProps) {
   const [matrix, setMatrix] = useState<WorkspaceAccessMatrixResponse | null>(null);
@@ -68,9 +72,34 @@ export function MembersWorkspace({
   const [inviteStatusFilter, setInviteStatusFilter] = useState<InviteStatusFilter>("all");
   const [copied, setCopied] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+  const invitesSectionRef = useRef<HTMLElement | null>(null);
+  const inviteRoleSelectRef = useRef<HTMLSelectElement | null>(null);
+  const handledInviteFocusRef = useRef(0);
+  const onInviteFocusHandledRef = useRef(onInviteFocusHandled);
+  onInviteFocusHandledRef.current = onInviteFocusHandled;
 
   const isTeam = workspace.kind === "team";
   const manager = canManageInvites(workspace.role);
+
+  useEffect(() => {
+    if (
+      !focusInvitesNonce ||
+      handledInviteFocusRef.current === focusInvitesNonce ||
+      loading ||
+      !matrix ||
+      !isTeam ||
+      !manager
+    ) {
+      return;
+    }
+    handledInviteFocusRef.current = focusInvitesNonce;
+    onInviteFocusHandledRef.current?.();
+    const section = invitesSectionRef.current;
+    if (section && typeof section.scrollIntoView === "function") {
+      section.scrollIntoView({ block: "start" });
+    }
+    inviteRoleSelectRef.current?.focus();
+  }, [focusInvitesNonce, loading, matrix, isTeam, manager]);
 
   useEffect(() => {
     let active = true;
@@ -389,7 +418,7 @@ export function MembersWorkspace({
 
   if (loading) {
     return (
-      <section className="members-workspace" aria-label="Участники и приглашения">
+      <section className="members-workspace" aria-label="Участники">
         <div className="members-panel members-state" role="status">
           Загрузка участников…
         </div>
@@ -399,7 +428,7 @@ export function MembersWorkspace({
 
   if (error || !matrix) {
     return (
-      <section className="members-workspace" aria-label="Участники и приглашения">
+      <section className="members-workspace" aria-label="Участники">
         <div className="members-panel members-state">
           <p className="banner error" role="alert">
             {error ?? "Не удалось загрузить участников."}
@@ -417,7 +446,7 @@ export function MembersWorkspace({
   }
 
   return (
-    <section className="members-workspace" aria-label="Участники и приглашения">
+    <section className="members-workspace" aria-label="Участники">
       {actionError ? (
         <p className="banner error" role="alert">
           {actionError}
@@ -505,7 +534,11 @@ export function MembersWorkspace({
                       </div>
                     </div>
                     <div className="member-card-actions">
-                      {isTeam && workspace.role === "owner" ? (
+                      {isTeam &&
+                      (workspace.role === "owner" || workspace.role === "admin") &&
+                      (workspace.role === "owner" ||
+                        member.role === "member" ||
+                        member.role === "guest") ? (
                         <label className="field compact-field">
                           <span>Роль в пространстве</span>
                           <select
@@ -606,7 +639,11 @@ export function MembersWorkspace({
       </section>
 
       {isTeam && manager ? (
-        <section className="members-panel" aria-labelledby="members-invites-title">
+        <section
+          ref={invitesSectionRef}
+          className="members-panel"
+          aria-labelledby="members-invites-title"
+        >
           <div className="members-section-head">
             <div>
               <h2 id="members-invites-title">Приглашения</h2>
@@ -620,6 +657,7 @@ export function MembersWorkspace({
             <label className="field">
               <span>Роль в пространстве</span>
               <select
+                ref={inviteRoleSelectRef}
                 value={inviteRole}
                 onChange={(event) => {
                   const nextRole = event.target.value as InviteRole;
@@ -631,6 +669,7 @@ export function MembersWorkspace({
                 }}
               >
                 <option value="member">Участник</option>
+                <option value="guest">Гость</option>
                 {workspace.role === "owner" ? <option value="admin">Администратор</option> : null}
               </select>
             </label>

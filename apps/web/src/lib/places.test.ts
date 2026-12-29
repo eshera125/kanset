@@ -878,6 +878,7 @@ describe("place list helpers", () => {
     expect(canEditPlace(makePlace({ createdBy: "u-2" }), "u-1", "member")).toBe(false);
     expect(canEditPlace(makePlace({ createdBy: "u-2" }), "u-1", "admin")).toBe(true);
     expect(canEditPlace(makePlace({ createdBy: "u-2" }), "u-1", "owner")).toBe(true);
+    expect(canEditPlace(makePlace({ createdBy: "u-1" }), "u-1", "guest")).toBe(false);
     expect(canEditPlace(makePlace({ createdBy: "u-2" }), "u-1", null)).toBe(false);
   });
 

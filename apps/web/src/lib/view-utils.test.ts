@@ -316,6 +316,12 @@ describe("view utils", () => {
     expect(resolveTaskFlags(permissions, makeTask({ projectId: "p-2" }), "u-1").edit_tasks).toBe(
       false,
     );
+    const guestPermissions: ProjectPermissionsDto = { ...permissions, workspaceRole: "guest" };
+    const guestFlags = resolveTaskFlags(guestPermissions, mine, "u-1");
+    expect(guestFlags.view_project).toBe(true);
+    expect(guestFlags.edit_tasks).toBe(false);
+    expect(guestFlags.comment).toBe(false);
+    expect(guestFlags.manage_board).toBe(false);
 
     const p2Permissions: ProjectPermissionsDto = {
       ...permissions,
@@ -551,6 +557,7 @@ describe("view utils", () => {
     expect(canManageSavedView(selectedView, "u-1", "member", false)).toBe(false);
     expect(canManageSavedView(workspaceView, "u-1", "member", true)).toBe(false);
     expect(canManageSavedView(workspaceView, "u-1", "owner", false)).toBe(true);
+    expect(canManageSavedView(otherView, "u-9", "guest", true)).toBe(false);
 
     const cycle = [makeTask({ id: "c1", parentId: "c2" }), makeTask({ id: "c2", parentId: "c1" })];
     expect([...collectDescendantIds(cycle, "c1")]).toEqual(["c1", "c2"]);

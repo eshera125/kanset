@@ -2334,10 +2334,19 @@ describe("project wallpapers", () => {
       personalProject.id,
       PNG_FIXTURE,
     );
-    expect(personalUpload.status).toBe(400);
-    expect(await personalUpload.json()).toEqual({ error: "workspace_not_team" });
-    expect((await getWallpaperRequest(app, owner.token, personalProject.id)).status).toBe(400);
-    expect((await deleteWallpaperRequest(app, owner.token, personalProject.id)).status).toBe(400);
+    expect(personalUpload.status).toBe(200);
+    expect((await getWallpaperRequest(app, owner.token, personalProject.id)).status).toBe(200);
+    expect((await getWallpaperRequest(app, outsider.token, personalProject.id)).status).toBe(404);
+    expect((await deleteWallpaperRequest(app, outsider.token, personalProject.id)).status).toBe(
+      404,
+    );
+    expect((await deleteWallpaperRequest(app, owner.token, personalProject.id)).status).toBe(200);
+
+    const outsiderPersonalProjects = await app.request(`/api/workspaces/${personal!.id}/projects`, {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderPersonalProjects.status).toBe(404);
+    expect(await outsiderPersonalProjects.json()).toEqual({ error: "workspace_not_found" });
   });
 
   it("cleans uploaded wallpapers on PATCH preset, project delete and workspace delete", async () => {

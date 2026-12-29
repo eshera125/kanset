@@ -52,6 +52,7 @@ export type CalendarErrorCode =
   | "subscription_limit_reached"
   | "subscription_url_taken"
   | "workspace_not_found"
+  | "forbidden"
   | "calendar_fetch_failed"
   | "service_unavailable";
 
@@ -74,6 +75,7 @@ export interface CalendarServiceOptions extends CalendarFetchOptions {
 
 export interface CreateCalendarFeedTokenInput {
   readonly label?: unknown;
+  readonly workspaceId?: unknown;
 }
 
 export interface CalendarSubscriptionInput {
@@ -81,6 +83,7 @@ export interface CalendarSubscriptionInput {
   readonly url?: unknown;
   readonly color?: unknown;
   readonly enabled?: unknown;
+  readonly workspaceId?: unknown;
 }
 
 export interface CalendarEventsQueryInput {
@@ -160,7 +163,7 @@ const TASK_SELECT =
   "FROM tasks t " +
   "JOIN projects p ON p.id = t.project_id " +
   "JOIN workspaces w ON w.id = p.workspace_id " +
-  "WHERE w.kind = 'team' AND t.due_date IS NOT NULL ";
+  "WHERE t.due_date IS NOT NULL ";
 
 const invalidInput = (): never => {
   throw new CalendarError("invalid_input", 400);
@@ -363,6 +366,31 @@ export class CalendarService {
       .get(subscriptionId, userId) as unknown as SubscriptionRow | undefined;
   }
 
+  private assertCanWriteCalendar(userId: string, workspaceId: unknown): void {
+    const scopedWorkspaceId = unwrap(validateCalendarWorkspaceId(workspaceId));
+    if (scopedWorkspaceId !== null) {
+      const membership = this.db
+        .prepare("SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
+        .get(scopedWorkspaceId, userId) as { role: string } | undefined;
+      if (!membership) {
+        throw new CalendarError("workspace_not_found", 404);
+      }
+      if (membership.role === "guest") {
+        throw new CalendarError("forbidden", 403);
+      }
+      return;
+    }
+    // Unscoped legacy calls keep the conservative global check.
+    const guest = this.db
+      .prepare(
+        "SELECT 1 AS guest FROM workspace_members WHERE user_id = ? AND role = 'guest' LIMIT 1",
+      )
+      .get(userId);
+    if (guest) {
+      throw new CalendarError("forbidden", 403);
+    }
+  }
+
   listFeedTokens(userId: string): CalendarFeedTokenListResponse {
     const rows = this.db
       .prepare(`${FEED_TOKEN_SELECT}WHERE user_id = ? ORDER BY created_at DESC, id DESC`)
@@ -374,6 +402,7 @@ export class CalendarService {
     userId: string,
     input: CreateCalendarFeedTokenInput = {},
   ): CreateCalendarFeedTokenResponse {
+    this.assertCanWriteCalendar(userId, input.workspaceId);
     const label = unwrap(validateCalendarFeedTokenLabel(input.label));
     const activeRow = this.db
       .prepare(
@@ -402,7 +431,12 @@ export class CalendarService {
     };
   }
 
-  revokeFeedToken(userId: string, tokenId: string): RevokeCalendarFeedTokenResponse {
+  revokeFeedToken(
+    userId: string,
+    tokenId: string,
+    workspaceId?: unknown,
+  ): RevokeCalendarFeedTokenResponse {
+    this.assertCanWriteCalendar(userId, workspaceId);
     const row = this.getFeedTokenRow(userId, tokenId);
     if (!row) {
       throw new CalendarError("feed_token_not_found", 404);
@@ -531,6 +565,7 @@ export class CalendarService {
   }
 
   createSubscription(userId: string, input: CalendarSubscriptionInput): CalendarSubscriptionDto {
+    this.assertCanWriteCalendar(userId, input.workspaceId);
     const name = unwrap(validateCalendarSubscriptionName(input.name));
     const url = unwrap(validateCalendarSubscriptionUrl(input.url));
     const color = unwrap(validateCalendarSubscriptionColor(input.color));
@@ -561,6 +596,7 @@ export class CalendarService {
     subscriptionId: string,
     input: CalendarSubscriptionInput,
   ): CalendarSubscriptionDto {
+    this.assertCanWriteCalendar(userId, input.workspaceId);
     const row = this.getSubscriptionRow(userId, subscriptionId);
     if (!row) {
       throw new CalendarError("subscription_not_found", 404);
@@ -600,7 +636,8 @@ export class CalendarService {
     return this.toSubscriptionDto(this.getSubscriptionRow(userId, row.id) as SubscriptionRow);
   }
 
-  deleteSubscription(userId: string, subscriptionId: string): void {
+  deleteSubscription(userId: string, subscriptionId: string, workspaceId?: unknown): void {
+    this.assertCanWriteCalendar(userId, workspaceId);
     const row = this.getSubscriptionRow(userId, subscriptionId);
     if (!row) {
       throw new CalendarError("subscription_not_found", 404);
@@ -757,9 +794,9 @@ export class CalendarService {
 
     if (workspaceId !== null) {
       const workspace = this.db
-        .prepare("SELECT kind FROM workspaces WHERE id = ?")
-        .get(workspaceId) as { kind: string } | undefined;
-      if (!workspace || workspace.kind !== "team") {
+        .prepare("SELECT id FROM workspaces WHERE id = ?")
+        .get(workspaceId) as { id: string } | undefined;
+      if (!workspace) {
         throw new CalendarError("workspace_not_found", 404);
       }
       const membership = this.db
@@ -850,7 +887,9 @@ export class CalendarService {
   async refreshSubscription(
     userId: string,
     subscriptionId: string,
+    workspaceId?: unknown,
   ): Promise<CalendarSubscriptionRefreshResponse> {
+    this.assertCanWriteCalendar(userId, workspaceId);
     const subscription = this.getSubscriptionRow(userId, subscriptionId);
     if (!subscription) {
       throw new CalendarError("subscription_not_found", 404);

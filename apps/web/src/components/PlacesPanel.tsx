@@ -22,10 +22,17 @@ import { PlacesMap } from "./PlacesMap";
 const PLACES_PAGE_SIZE = 20;
 const PLACE_TASKS_PAGE_SIZE = 50;
 
+interface PlacesPanelAction {
+  readonly nonce: number;
+  readonly kind: "create" | "search";
+}
+
 interface PlacesPanelProps {
   workspace: WorkspaceDto;
   currentUserId: string;
   refreshToken?: number;
+  action?: PlacesPanelAction | null;
+  onActionHandled?: () => void;
   onOpenTask: (taskId: string) => void;
 }
 
@@ -41,6 +48,8 @@ export function PlacesPanel({
   workspace,
   currentUserId,
   refreshToken = 0,
+  action = null,
+  onActionHandled,
   onOpenTask,
 }: PlacesPanelProps) {
   const [places, setPlaces] = useState<PlaceDto[]>([]);
@@ -70,6 +79,31 @@ export function PlacesPanel({
   const selectedPlaceIdRef = useRef<string | null>(null);
   const lastTasksPlaceIdRef = useRef<string | null>(null);
   const tasksRequestVersionRef = useRef(0);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const handledActionNonceRef = useRef(0);
+  const onActionHandledRef = useRef(onActionHandled);
+  onActionHandledRef.current = onActionHandled;
+
+  useEffect(() => {
+    if (!action || handledActionNonceRef.current === action.nonce) {
+      return;
+    }
+    if (listError) {
+      handledActionNonceRef.current = action.nonce;
+      onActionHandledRef.current?.();
+      return;
+    }
+    handledActionNonceRef.current = action.nonce;
+    onActionHandledRef.current?.();
+    if (action.kind === "create") {
+      if (workspace.role !== "guest") {
+        setActionError(null);
+        setEditor({ mode: "create" });
+      }
+      return;
+    }
+    searchInputRef.current?.focus();
+  }, [action, listError, workspace.role]);
 
   const hasSearch = search.trim().length > 0;
   const cacheKey = `${workspace.id}:${reloadVersion}`;
@@ -87,6 +121,7 @@ export function PlacesPanel({
     hasSearch && !searchReady ? null : resolveSelectedPlace(selectedPlace, visiblePlaces);
   const activePlaceId = activePlace?.id ?? null;
   const tasksPlaceId = shouldLoadPlaceTasks(activePlaceId) ? activePlaceId : null;
+  const canCreatePlace = workspace.role !== "guest";
   const canEditSelected =
     activePlace !== null && canEditPlace(activePlace, currentUserId, workspace.role);
   selectedPlaceIdRef.current = activePlace?.id ?? null;
@@ -263,6 +298,9 @@ export function PlacesPanel({
   }, [tasksPlaceId, refreshToken]);
 
   const handleOpenCreate = () => {
+    if (!canCreatePlace) {
+      return;
+    }
     setActionError(null);
     setEditor({ mode: "create" });
   };
@@ -416,10 +454,21 @@ export function PlacesPanel({
               : `Мест: ${total}`}
           </span>
         </div>
-        <button type="button" className="primary small" onClick={handleOpenCreate}>
+        <button
+          type="button"
+          className="primary small"
+          disabled={!canCreatePlace}
+          title={!canCreatePlace ? "Гость не может добавлять места." : undefined}
+          onClick={handleOpenCreate}
+        >
           Новое место
         </button>
       </header>
+      {!canCreatePlace ? (
+        <p className="banner muted-banner" role="status">
+          Только просмотр: гостевой роли недоступно добавление и изменение мест.
+        </p>
+      ) : null}
       {actionError ? (
         <div className="banner error" role="alert">
           <span>{actionError}</span>
@@ -432,6 +481,7 @@ export function PlacesPanel({
         <aside className="places-list" aria-label="Список мест">
           <form className="place-search-form" role="search" onSubmit={handleSearchSubmit}>
             <input
+              ref={searchInputRef}
               type="search"
               value={searchDraft}
               placeholder="Поиск по названию или адресу"

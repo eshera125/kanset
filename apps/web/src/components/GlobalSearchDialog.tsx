@@ -32,11 +32,10 @@ export function GlobalSearchDialog({
   onClose,
   onSelect,
 }: GlobalSearchDialogProps) {
-  const teamWorkspaces = workspaces.filter((workspace) => workspace.kind === "team");
   const selectedWorkspace =
     workspaces.find((workspace) => workspace.id === selectedWorkspaceId) ?? null;
   const [scope, setScope] = useState<GlobalSearchScope>(() =>
-    defaultGlobalSearchScope(selectedWorkspace, teamWorkspaces.length),
+    defaultGlobalSearchScope(selectedWorkspace, workspaces.length),
   );
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
@@ -73,14 +72,13 @@ export function GlobalSearchDialog({
 
   const normalizedQuery = normalizeGlobalSearchQuery(query);
   const queryTooLong = normalizedQuery.length > GLOBAL_SEARCH_MAX_QUERY_LENGTH;
-  const hasTeamWorkspaces = teamWorkspaces.length > 0;
-  const personalCurrentScope = scope === "current" && selectedWorkspace?.kind !== "team";
+  const hasWorkspaces = workspaces.length > 0;
 
   useEffect(() => {
     requestSeqRef.current += 1;
     const requestSeq = requestSeqRef.current;
 
-    if (normalizedQuery.length === 0 || !hasTeamWorkspaces || personalCurrentScope) {
+    if (normalizedQuery.length === 0 || !hasWorkspaces) {
       setLoading(false);
       setError(null);
       setResponse(EMPTY_GLOBAL_SEARCH_RESPONSE);
@@ -144,8 +142,7 @@ export function GlobalSearchDialog({
     queryTooLong,
     scope,
     retryToken,
-    hasTeamWorkspaces,
-    personalCurrentScope,
+    hasWorkspaces,
     workspaces,
     selectedWorkspaceId,
   ]);
@@ -231,7 +228,7 @@ export function GlobalSearchDialog({
         <header className="modal-header global-search-header">
           <div className="global-search-title-wrap">
             <h2 id="global-search-title">Поиск</h2>
-            <p className="muted small">Задачи, заметки и проекты командных пространств</p>
+            <p className="muted small">Задачи, заметки и проекты пространств</p>
           </div>
           <button
             type="button"
@@ -272,13 +269,13 @@ export function GlobalSearchDialog({
             ) : null}
           </div>
 
-          {teamWorkspaces.length > 1 ? (
+          {workspaces.length > 1 ? (
             <div className="global-search-scope" role="group" aria-label="Область поиска">
               <button
                 type="button"
                 className={`global-search-scope-btn ${scope === "current" ? "active" : ""}`}
                 aria-pressed={scope === "current"}
-                disabled={selectedWorkspace?.kind !== "team"}
+                disabled={!selectedWorkspace}
                 onClick={() => setScope("current")}
               >
                 Текущее пространство
@@ -289,7 +286,7 @@ export function GlobalSearchDialog({
                 aria-pressed={scope === "all"}
                 onClick={() => setScope("all")}
               >
-                Все команды ({teamWorkspaces.length})
+                Все пространства ({workspaces.length})
               </button>
             </div>
           ) : null}
@@ -300,21 +297,9 @@ export function GlobalSearchDialog({
         </span>
 
         <div className="global-search-results" onKeyDown={handleResultsKeyDown}>
-          {!hasTeamWorkspaces ? (
+          {!hasWorkspaces ? (
             <div className="global-search-state">
-              <p className="muted small">
-                Для поиска создайте командное пространство. Личное пространство не содержит задач,
-                заметок и проектов.
-              </p>
-            </div>
-          ) : personalCurrentScope ? (
-            <div className="global-search-state">
-              <p className="muted small">
-                В личном пространстве нет задач, заметок и проектов для поиска.
-              </p>
-              <button type="button" className="primary small" onClick={() => setScope("all")}>
-                Искать во всех командных пространствах
-              </button>
+              <p className="muted small">Нет доступных пространств для поиска.</p>
             </div>
           ) : error ? (
             <div className="banner error global-search-banner" role="alert">
