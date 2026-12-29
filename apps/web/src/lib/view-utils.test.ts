@@ -282,8 +282,10 @@ describe("view utils", () => {
     });
 
     const filtered = applyViewToBoard(board, view, false);
-    expect(filtered.map((group) => group.key)).toEqual(["col-todo"]);
+    // Hidden saved-view columns stay hidden, while hidden project columns remain as a stripe.
+    expect(filtered.map((group) => group.key)).toEqual(["col-todo", "col-hidden"]);
     expect(filtered[0]?.tasks.map((task) => task.id)).toEqual(["t-2"]);
+    expect(filtered[1]?.hidden).toBe(true);
 
     const withHidden = applyViewToBoard(board, view, true);
     expect(withHidden.map((group) => group.key)).toEqual(["col-done", "col-todo", "col-hidden"]);

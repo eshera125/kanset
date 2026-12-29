@@ -361,9 +361,7 @@ export const applyViewToBoard = (
   const filters = overrides?.filters ?? view?.filters ?? {};
   const sort = overrides?.sort ?? view?.sort ?? [];
   const groups = board.columns
-    .filter(
-      (group) => showHidden || (!group.hidden && !hidden.has(group.id) && !hidden.has(group.key)),
-    )
+    .filter((group) => showHidden || (!hidden.has(group.id) && !hidden.has(group.key)))
     .map((group) => ({
       ...group,
       tasks: filterAndSortTasks(group.tasks, filters, sort, overrides?.fieldValuesByTask),

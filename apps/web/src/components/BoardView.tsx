@@ -44,6 +44,7 @@ import {
 } from "../lib/view-utils";
 import { DeleteColumnDialog, RenameColumnDialog } from "./ColumnDialog";
 import { FieldChips } from "./FieldChips";
+import { NavIcon } from "./NavIcons";
 
 export interface BoardViewProjectOption {
   readonly id: string;
@@ -79,6 +80,8 @@ interface BoardViewProps {
   onUpdateColumn?: (columnId: string, input: UpdateColumnRequest) => Promise<void>;
   onDeleteColumn?: (columnId: string, moveTo?: string) => Promise<void>;
   onReorderColumns?: (columnIds: string[]) => Promise<void>;
+  onSetGroupCollapsed?: (group: BoardGroupDto, collapsed: boolean) => void;
+  onHideGroup?: (group: BoardGroupDto) => void;
   onCreateTask?: (group: BoardGroupDto, title: string, projectId?: string) => Promise<void>;
   onOpenFullCreate?: (group: BoardGroupDto, draftTitle: string) => void;
   onOpenTask: (taskId: string) => void;
@@ -116,6 +119,8 @@ export function BoardView({
   onUpdateColumn,
   onDeleteColumn,
   onReorderColumns,
+  onSetGroupCollapsed,
+  onHideGroup,
   onCreateTask,
   onOpenFullCreate,
   onOpenTask,
@@ -127,6 +132,7 @@ export function BoardView({
   const [columnDropTargetId, setColumnDropTargetId] = useState<string | null>(null);
   const [openMenuColumnId, setOpenMenuColumnId] = useState<string | null>(null);
   const [colorPickerColumnId, setColorPickerColumnId] = useState<string | null>(null);
+  const [openSummaryMenuKey, setOpenSummaryMenuKey] = useState<string | null>(null);
   const [addingColumn, setAddingColumn] = useState(false);
   const [newColumnName, setNewColumnName] = useState("");
   const [newColumnError, setNewColumnError] = useState<string | null>(null);
@@ -143,6 +149,7 @@ export function BoardView({
     visibleTaskCount: number;
   } | null>(null);
   const openMenuRef = useRef<HTMLDivElement | null>(null);
+  const summaryMenuRef = useRef<HTMLDivElement | null>(null);
   const quickMoveMenuRef = useRef<HTMLDivElement | null>(null);
   const quickMoveTriggerRef = useRef<HTMLButtonElement | null>(null);
   const newColumnInputRef = useRef<HTMLInputElement | null>(null);
@@ -192,6 +199,25 @@ export function BoardView({
       unregisterEscape();
     };
   }, [openMenuColumnId, manageColumnsEnabled, columnById]);
+
+  useEffect(() => {
+    if (!openSummaryMenuKey) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (summaryMenuRef.current && !summaryMenuRef.current.contains(event.target as Node | null)) {
+        setOpenSummaryMenuKey(null);
+      }
+    };
+    const unregisterEscape = registerEscapeLayer(() => {
+      setOpenSummaryMenuKey(null);
+    }, ESCAPE_LAYER_PRIORITY.modal + 5);
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      unregisterEscape();
+    };
+  }, [openSummaryMenuKey]);
 
   const closeQuickMove = (restoreFocus = false) => {
     setQuickMoveTaskId(null);
@@ -500,8 +526,9 @@ export function BoardView({
             const dragSourceGroup = drag
               ? groups.find((item) => item.key === drag.sourceKey)
               : undefined;
+            const isCollapsed = group.kind === "column" && group.hidden;
             const canDropTask =
-              drag && dragSourceGroup && canEditTask(drag.task)
+              drag && dragSourceGroup && canEditTask(drag.task) && !isCollapsed
                 ? resolveMove(drag.task, dragSourceGroup, group) !== null
                 : false;
             const canDropColumn =
@@ -515,7 +542,7 @@ export function BoardView({
               "board-column",
               isDropTarget ? "drop-target" : "",
               isColumnDropTarget ? "column-drop-target" : "",
-              group.hidden ? "column-hidden" : "",
+              isCollapsed ? "column-hidden column-collapsed" : "",
             ]
               .filter(Boolean)
               .join(" ");
@@ -523,12 +550,53 @@ export function BoardView({
             const menuOpen = managedColumn !== undefined && openMenuColumnId === managedColumn.id;
             const colorPickerOpen =
               managedColumn !== undefined && colorPickerColumnId === managedColumn.id;
+            const summaryMenuAvailable =
+              managedColumn === undefined &&
+              group.kind === "column" &&
+              (onSetGroupCollapsed !== undefined || onHideGroup !== undefined);
+            const summaryMenuOpen = summaryMenuAvailable && openSummaryMenuKey === group.key;
             const canMoveLeft = managedColumn
               ? canMoveColumn(orderedColumns, managedColumn.id, "left")
               : false;
             const canMoveRight = managedColumn
               ? canMoveColumn(orderedColumns, managedColumn.id, "right")
               : false;
+            const setGroupCollapsed = (collapsed: boolean) => {
+              if (managedColumn && onUpdateColumn) {
+                void onUpdateColumn(managedColumn.id, { hidden: collapsed }).catch(() => {
+                  // error is reported by the parent workspace banner
+                });
+                return;
+              }
+              onSetGroupCollapsed?.(group, collapsed);
+            };
+            if (isCollapsed) {
+              return (
+                <section
+                  key={group.key}
+                  className={columnClass}
+                  aria-label={`Свёрнутая колонка ${groupTitle}`}
+                  data-group-key={group.key}
+                >
+                  <button
+                    type="button"
+                    className="collapsed-column-toggle"
+                    aria-label={`Развернуть колонку ${groupTitle}`}
+                    title={`Развернуть колонку «${groupTitle}»`}
+                    onClick={() => setGroupCollapsed(false)}
+                  >
+                    <span
+                      className="column-color"
+                      style={{ background: group.color ?? undefined }}
+                      aria-hidden="true"
+                    />
+                    <span className="collapsed-column-title">{groupTitle}</span>
+                    <span className="count">{group.tasks.length}</span>
+                    <NavIcon name="chevron-right" size={16} />
+                  </button>
+                </section>
+              );
+            }
             return (
               <section
                 key={group.key}
@@ -800,13 +868,68 @@ export function BoardView({
                       ) : null}
                     </div>
                   ) : null}
+                  {summaryMenuAvailable ? (
+                    <div
+                      className="column-menu-wrap"
+                      ref={summaryMenuOpen ? summaryMenuRef : undefined}
+                    >
+                      <button
+                        type="button"
+                        className="icon-button column-menu-trigger"
+                        aria-label={`Действия с колонкой ${groupTitle}`}
+                        aria-haspopup="menu"
+                        aria-expanded={summaryMenuOpen}
+                        title="Меню колонки"
+                        onClick={() => {
+                          closeMenu();
+                          setOpenSummaryMenuKey((current) =>
+                            current === group.key ? null : group.key,
+                          );
+                        }}
+                      >
+                        ⋯
+                      </button>
+                      {summaryMenuOpen ? (
+                        <div className="column-menu" role="menu">
+                          {onSetGroupCollapsed ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="column-menu-item"
+                              onClick={() => {
+                                setOpenSummaryMenuKey(null);
+                                setGroupCollapsed(true);
+                              }}
+                            >
+                              Свернуть
+                            </button>
+                          ) : null}
+                          {onHideGroup ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="column-menu-item"
+                              onClick={() => {
+                                setOpenSummaryMenuKey(null);
+                                onHideGroup(group);
+                              }}
+                            >
+                              Скрыть
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </header>
                 <div className="column-cards">
                   {group.tasks.map((task) => {
                     const canEdit = canEditTask(task);
                     const moveTargets = canEdit
                       ? buildQuickMoveTargets({
-                          groups,
+                          groups: groups.filter(
+                            (target) => !(target.kind === "column" && target.hidden),
+                          ),
                           sourceKey: group.key,
                           labelFor: (target) => localizeBoardGroupTitle(target, groupBy, members),
                           canMove: (target) => resolveMove(task, group, target) !== null,
