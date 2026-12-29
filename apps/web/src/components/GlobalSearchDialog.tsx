@@ -17,6 +17,7 @@ import {
   type GlobalSearchResult,
   type GlobalSearchScope,
 } from "../lib/global-search";
+import { NavIcon } from "./NavIcons";
 
 interface GlobalSearchDialogProps {
   workspaces: readonly WorkspaceDto[];
@@ -236,9 +237,10 @@ export function GlobalSearchDialog({
             type="button"
             className="icon-button global-search-close"
             aria-label="Закрыть поиск"
+            title="Закрыть поиск"
             onClick={onClose}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </header>
 

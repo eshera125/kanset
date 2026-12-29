@@ -111,6 +111,8 @@ describe("theme helpers", () => {
   });
 
   it("applies data-theme and meta theme-color", () => {
+    expect(THEME_COLORS.light).toBe("#eef4ff");
+    expect(THEME_COLORS.dark).toBe("#232833");
     const { doc, attributes } = makeDocument();
     applyTheme("light", doc);
     expect(doc.documentElement.dataset.theme).toBe("light");

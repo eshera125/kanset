@@ -5,7 +5,7 @@ export const THEME_STORAGE_KEY = "kanset.theme";
 export const THEME_PREFERENCES: readonly ThemePreference[] = ["light", "dark", "system"];
 export const THEME_COLORS: Record<ResolvedTheme, string> = {
   light: "#eef4ff",
-  dark: "#0f172a",
+  dark: "#232833",
 };
 
 export interface ThemeStorage {

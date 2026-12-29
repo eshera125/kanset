@@ -28,3 +28,67 @@ describe("board layout css regressions", () => {
     );
   });
 });
+
+describe("dark theme, mobile typography, and motion regressions", () => {
+  it("aligns dark body and surfaces with #232833/#353a45 while keeping light theme intact", () => {
+    expect(styles).toMatch(
+      /body\s*\{[^}]*linear-gradient\(145deg,\s*#232833,\s*#282e3b 55%,\s*#353a45\);/s,
+    );
+    expect(styles).toContain("--bg: #232833;");
+    expect(styles).toContain("--bg-card: #353a45;");
+    expect(styles).toContain("--accent: #7cb9ff;");
+    expect(styles).toContain("--muted: #a9b5c7;");
+    expect(styles).toMatch(/\.primary\s*\{[^}]*linear-gradient\(135deg,\s*#2563eb,\s*#1d4ed8\);/s);
+    expect(styles).toMatch(
+      /:root:not\(\[data-theme="light"\]\)\s+\.notification-badge\s*\{[^}]*background:\s*#dc2626;/s,
+    );
+    expect(styles).toContain(
+      ':root:not([data-theme="light"]) .app-shell.has-wallpaper .board-add-column-trigger',
+    );
+    expect(styles).toContain(
+      ':root:not([data-theme="light"]) .app-shell.has-wallpaper .summary-compact-header',
+    );
+    expect(styles).toMatch(/:root\[data-theme="light"\]\s*\{[^}]*--bg:\s*#eef4ff;/s);
+    expect(styles).toMatch(
+      /:root\[data-theme="light"\]\s+body\s*\{[^}]*linear-gradient\(145deg,\s*#eff6ff,\s*#e0ecff 55%,\s*#f8fafc\);/s,
+    );
+  });
+
+  it("enforces mobile typography scale for 360/390 viewports", () => {
+    expect(styles).toMatch(
+      /\.card-title\s*\{[^}]*font-size:\s*14px;\s*line-height:\s*19px;\s*font-weight:\s*400;/s,
+    );
+    expect(styles).toMatch(/\.filter-row\s*\{[^}]*font-size:\s*15px;\s*line-height:\s*20px;/s);
+    expect(styles).toMatch(
+      /\.mobile-topbar strong\s*\{[^}]*font-size:\s*16px;\s*line-height:\s*21px;\s*font-weight:\s*600;/s,
+    );
+    expect(styles).toMatch(
+      /\.project-title,\s*\.task-panel-header h2\s*\{[^}]*font-size:\s*16px;\s*line-height:\s*21px;\s*font-weight:\s*600;/s,
+    );
+    expect(styles).toMatch(
+      /\.mobile-workspace-tab,\s*\.mobile-workspace-tab\.active\s*\{[^}]*font-size:\s*13px;\s*line-height:\s*18px;/s,
+    );
+    expect(styles).toMatch(
+      /\.task-mobile-tabs button,\s*\.topbar \.tab\s*\{[^}]*font-size:\s*13px;\s*line-height:\s*18px;/s,
+    );
+    expect(styles).toMatch(
+      /\.human-id,\s*\.chip,\s*\.badge,\s*\.count,\s*\.filter-reset-hint,\s*\.filter-row small,\s*\.column-empty\s*\{[^}]*font-size:\s*12px;\s*line-height:\s*16px;/s,
+    );
+  });
+
+  it("uses 100-240ms transform/opacity motion and reduced motion", () => {
+    expect(styles).toContain("@keyframes kanset-sheet-up");
+    expect(styles).toContain("@keyframes kanset-panel-in");
+    expect(styles).toContain("@keyframes kanset-modal-in");
+    expect(styles).toContain("@keyframes kanset-pop-in");
+    expect(styles).toContain("animation: kanset-sheet-up 220ms");
+    expect(styles).toContain("animation: kanset-panel-in 220ms");
+    expect(styles).toContain("animation: kanset-modal-in 200ms");
+    expect(styles).toContain("animation: kanset-pop-in 140ms");
+    expect(styles).toContain("transform 200ms cubic-bezier(0.22, 1, 0.36, 1)");
+    expect(styles).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*animation:\s*none !important;\s*transition:\s*none !important;\s*scroll-behavior:\s*auto !important;/s,
+    );
+    expect(styles).toMatch(/\.board-scroll\s*\{[^}]*overscroll-behavior-x:\s*auto;/s);
+  });
+});

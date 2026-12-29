@@ -30,6 +30,7 @@ import {
   TABLE_COLUMNS,
   type HiddenColumnOption,
 } from "../lib/view-utils";
+import { NavIcon } from "./NavIcons";
 
 export type { HiddenColumnOption };
 
@@ -235,8 +236,14 @@ export function SavedViewDialog({
       >
         <header className="modal-header">
           <h2>{mode === "create" ? "Сохранить представление" : "Обновить представление"}</h2>
-          <button type="button" className="icon-button" aria-label="Закрыть" onClick={onClose}>
-            ×
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Закрыть"
+            title="Закрыть"
+            onClick={onClose}
+          >
+            <NavIcon name="close" size={18} />
           </button>
         </header>
         <form

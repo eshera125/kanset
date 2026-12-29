@@ -2,31 +2,45 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { COLUMN_NAME_MAX_LENGTH, type ColumnDto } from "@kanset/shared";
 import { resolveDeleteColumnOptions, validateColumnNameDraft } from "../lib/columns";
 import { errorMessage } from "../lib/errors";
-import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import { attachFocusTrap } from "../lib/focus-trap";
+import { attachViewportFit, lockScroll } from "./BottomSheet";
+import { NavIcon } from "./NavIcons";
 
 interface RenameColumnDialogProps {
   column: ColumnDto;
   busy: boolean;
+  restoreFocusElement?: HTMLElement | null;
   onSubmit: (name: string) => Promise<void>;
   onClose: () => void;
 }
 
-export function RenameColumnDialog({ column, busy, onSubmit, onClose }: RenameColumnDialogProps) {
+export function RenameColumnDialog({
+  column,
+  busy,
+  restoreFocusElement,
+  onSubmit,
+  onClose,
+}: RenameColumnDialogProps) {
   const [name, setName] = useState(column.name);
   const [error, setError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const busyRef = useRef(busy);
   const onCloseRef = useRef(onClose);
   busyRef.current = busy;
-  onCloseRef.current = onClose;
+  const requestClose = () => {
+    if (name === column.name || window.confirm("Отменить переименование колонки?")) onClose();
+  };
+  onCloseRef.current = requestClose;
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) {
       return;
     }
-    const unregisterEscape = registerEscapeLayer(() => {
+    const unlock = lockScroll();
+    const detachViewport = attachViewportFit(dialog);
+    const unregister = registerBackLayer(() => {
       if (!busyRef.current) {
         onCloseRef.current();
       }
@@ -35,12 +49,15 @@ export function RenameColumnDialog({ column, busy, onSubmit, onClose }: RenameCo
       container: dialog,
       priority: ESCAPE_LAYER_PRIORITY.modal + 10,
       initialFocusSelector: 'input[type="text"]',
+      restoreFocusElement,
     });
     return () => {
       detachTrap();
-      unregisterEscape();
+      unregister();
+      detachViewport();
+      unlock();
     };
-  }, []);
+  }, [restoreFocusElement]);
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -66,9 +83,10 @@ export function RenameColumnDialog({ column, busy, onSubmit, onClose }: RenameCo
     <div
       className="modal-backdrop"
       role="presentation"
+      data-popover-portal="true"
       onClick={(event) => {
         if (event.target === event.currentTarget && !busy) {
-          onClose();
+          requestClose();
         }
       }}
     >
@@ -86,10 +104,11 @@ export function RenameColumnDialog({ column, busy, onSubmit, onClose }: RenameCo
             type="button"
             className="icon-button"
             aria-label="Закрыть"
+            title="Закрыть"
             disabled={busy}
-            onClick={onClose}
+            onClick={requestClose}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </div>
         <form className="form-stack" onSubmit={(event) => void handleSubmit(event)}>
@@ -113,7 +132,7 @@ export function RenameColumnDialog({ column, busy, onSubmit, onClose }: RenameCo
             </p>
           ) : null}
           <div className="button-row end">
-            <button type="button" className="ghost" disabled={busy} onClick={onClose}>
+            <button type="button" className="ghost" disabled={busy} onClick={requestClose}>
               Отмена
             </button>
             <button type="submit" className="primary" disabled={busy}>
@@ -131,6 +150,7 @@ interface DeleteColumnDialogProps {
   allColumns: readonly ColumnDto[];
   visibleTaskCount: number;
   busy: boolean;
+  restoreFocusElement?: HTMLElement | null;
   onConfirm: (moveTo?: string) => Promise<void>;
   onClose: () => void;
 }
@@ -140,6 +160,7 @@ export function DeleteColumnDialog({
   allColumns,
   visibleTaskCount,
   busy,
+  restoreFocusElement,
   onConfirm,
   onClose,
 }: DeleteColumnDialogProps) {
@@ -158,7 +179,9 @@ export function DeleteColumnDialog({
     if (!dialog) {
       return;
     }
-    const unregisterEscape = registerEscapeLayer(() => {
+    const unlock = lockScroll();
+    const detachViewport = attachViewportFit(dialog);
+    const unregister = registerBackLayer(() => {
       if (!busyRef.current) {
         onCloseRef.current();
       }
@@ -167,12 +190,15 @@ export function DeleteColumnDialog({
       container: dialog,
       priority: ESCAPE_LAYER_PRIORITY.modal + 10,
       initialFocusSelector: "select, button.ghost",
+      restoreFocusElement,
     });
     return () => {
       detachTrap();
-      unregisterEscape();
+      unregister();
+      detachViewport();
+      unlock();
     };
-  }, []);
+  }, [restoreFocusElement]);
 
   const handleConfirm = async () => {
     if (blockedLastWithTasks) {
@@ -191,6 +217,7 @@ export function DeleteColumnDialog({
     <div
       className="modal-backdrop"
       role="presentation"
+      data-popover-portal="true"
       onClick={(event) => {
         if (event.target === event.currentTarget && !busy) {
           onClose();
@@ -211,10 +238,11 @@ export function DeleteColumnDialog({
             type="button"
             className="icon-button"
             aria-label="Закрыть"
+            title="Закрыть"
             disabled={busy}
             onClick={onClose}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </div>
         <div className="form-stack">

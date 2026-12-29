@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import type { FieldDefinitionDto } from "@kanset/shared";
 import { api } from "../api";
 import { describeApiError, errorMessage } from "../lib/errors";
-import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import { validateFieldDefinitionForm } from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { DEFAULT_STICKER_COLOR, DEFAULT_STICKER_ICON } from "../lib/stickers";
+import { attachViewportFit, lockScroll } from "./BottomSheet";
+import { NavIcon } from "./NavIcons";
 import { StickerDesignFields } from "./StickerDesignFields";
 
 interface StickerQuickModalProps {
@@ -27,14 +29,26 @@ export function StickerQuickModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLElement | null>(null);
-  const onCloseRef = useRef(onClose);
+  const requestClose = () => {
+    if (submitting) return;
+    const dirty = name.trim() || icon !== DEFAULT_STICKER_ICON || color !== DEFAULT_STICKER_COLOR;
+    if (!dirty || window.confirm("Отменить создание стикера?")) onClose();
+  };
+  const onCloseRef = useRef(requestClose);
+  onCloseRef.current = requestClose;
 
   useEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
-
-  useEffect(() => {
-    return registerEscapeLayer(() => onCloseRef.current(), ESCAPE_LAYER_PRIORITY.modal);
+    const unlock = lockScroll();
+    const detachViewport = attachViewportFit(dialogRef.current);
+    const unregister = registerBackLayer(
+      () => onCloseRef.current(),
+      ESCAPE_LAYER_PRIORITY.modal + 1,
+    );
+    return () => {
+      detachViewport();
+      unregister();
+      unlock();
+    };
   }, []);
 
   useEffect(() => {
@@ -44,7 +58,7 @@ export function StickerQuickModal({
     }
     return attachFocusTrap({
       container: dialog,
-      priority: ESCAPE_LAYER_PRIORITY.modal,
+      priority: ESCAPE_LAYER_PRIORITY.modal + 1,
       initialFocusSelector: 'input[type="text"]',
     });
   }, []);
@@ -80,7 +94,7 @@ export function StickerQuickModal({
       role="presentation"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
-          onClose();
+          requestClose();
         }
       }}
     >
@@ -94,8 +108,14 @@ export function StickerQuickModal({
       >
         <header className="modal-header">
           <h2>Новый стикер</h2>
-          <button type="button" className="icon-button" aria-label="Закрыть" onClick={onClose}>
-            ×
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Закрыть"
+            title="Закрыть"
+            onClick={requestClose}
+          >
+            <NavIcon name="close" size={18} />
           </button>
         </header>
         <form
@@ -122,8 +142,8 @@ export function StickerQuickModal({
               {error}
             </p>
           ) : null}
-          <div className="button-row end">
-            <button type="button" className="ghost" disabled={submitting} onClick={onClose}>
+          <div className="button-row end modal-actions">
+            <button type="button" className="ghost" disabled={submitting} onClick={requestClose}>
               Отмена
             </button>
             <button type="submit" className="primary" disabled={submitting}>

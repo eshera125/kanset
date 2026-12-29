@@ -13,6 +13,7 @@ import {
   type ViewSortDto,
   type WorkspaceMemberDto,
 } from "@kanset/shared";
+import { activeFilterCount, resetTaskFilters } from "../lib/filters";
 import { formatDateTime, formatDueDate, isDueDateOverdue, TASK_SORT_LABELS } from "../lib/format";
 import {
   mobileTableColumns,
@@ -22,6 +23,7 @@ import {
   type TableColumnKey,
 } from "../lib/view-utils";
 import { DetailsMenu } from "./DetailsMenu";
+import { NavIcon } from "./NavIcons";
 import { TaskFilterBar } from "./TaskFilterBar";
 
 interface TableViewProps {
@@ -174,12 +176,7 @@ export function TableView({
             title="Сортировка"
             data-tooltip="Сортировка"
           >
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-              <path
-                d="M7 4v14l-3-3-1.4 1.4L8 21.8l5.4-5.4L12 15l-3 3V4H7Zm10 16V6l3 3 1.4-1.4L16 2.2l-5.4 5.4L12 9l3-3v14h2Z"
-                fill="currentColor"
-              />
-            </svg>
+            <NavIcon name="sort" size={16} />
           </summary>
           <div className="toolbar-menu-content">
             <label className="inline-field">
@@ -277,7 +274,19 @@ export function TableView({
               {!loading && !error && (result?.tasks.length ?? 0) === 0 ? (
                 <tr>
                   <td className="table-empty" colSpan={colSpan}>
-                    Задач не найдено.
+                    <span>Задач не найдено.</span>
+                    {!multiProject && activeFilterCount(filters) > 0 ? (
+                      <>
+                        {" "}
+                        <button
+                          type="button"
+                          className="ghost small"
+                          onClick={() => onFiltersChange(resetTaskFilters())}
+                        >
+                          Сбросить фильтры
+                        </button>
+                      </>
+                    ) : null}
                   </td>
                 </tr>
               ) : null}

@@ -17,6 +17,7 @@ import {
 } from "../lib/fields";
 import { attachFocusTrap } from "../lib/focus-trap";
 import { DEFAULT_STICKER_COLOR, DEFAULT_STICKER_ICON, stickerChipStyle } from "../lib/stickers";
+import { NavIcon } from "./NavIcons";
 import { StickerDesignFields } from "./StickerDesignFields";
 
 interface FieldEditorModalProps {
@@ -168,8 +169,14 @@ export function FieldEditorModal({
       >
         <header className="modal-header">
           <h2>{mode === "create" ? "Новое поле" : "Редактирование поля"}</h2>
-          <button type="button" className="icon-button" aria-label="Закрыть" onClick={onClose}>
-            ×
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Закрыть"
+            title="Закрыть"
+            onClick={onClose}
+          >
+            <NavIcon name="close" size={18} />
           </button>
         </header>
         <form

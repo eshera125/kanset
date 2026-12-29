@@ -17,6 +17,7 @@ import {
   isActiveInvite,
   workspaceRoleLabels,
 } from "../lib/invites";
+import { NavIcon } from "./NavIcons";
 
 interface Props {
   workspace: WorkspaceDto;
@@ -111,8 +112,14 @@ export function WorkspaceMembersDialog({ workspace, userId, onClose, onMembershi
       >
         <div className="modal-header">
           <h2 id="members-title">Участники и приглашения</h2>
-          <button type="button" className="icon-button" aria-label="Закрыть" onClick={onClose}>
-            ×
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Закрыть"
+            title="Закрыть"
+            onClick={onClose}
+          >
+            <NavIcon name="close" size={18} />
           </button>
         </div>
         {error ? (

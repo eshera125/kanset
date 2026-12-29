@@ -1097,11 +1097,14 @@ describe("startup view and manifest shortcuts", () => {
     expect(manifest.name).toBe("KanSet — задачи команды");
     expect(manifest.short_name).toBe("KanSet");
     expect(String(manifest.description)).toContain("Канбан");
+    expect(manifest.theme_color).toBe("#232833");
+    expect(manifest.background_color).toBe("#232833");
     const indexHtml = readFileSync(
       fileURLToPath(new URL("../../index.html", import.meta.url)),
       "utf8",
     );
     expect(indexHtml).toContain("<title>KanSet — задачи команды</title>");
+    expect(indexHtml).toContain('<meta name="theme-color" content="#232833" />');
     expect(indexHtml).toMatch(/<meta name="description" content="[^"]*KanSet[^"]*"/);
     expect(indexHtml).toMatch(/<meta name="description" content="[^"]*[А-Яа-я][^"]*"/);
     expect(validateManifestShortcuts(manifest.shortcuts)).toBe(true);

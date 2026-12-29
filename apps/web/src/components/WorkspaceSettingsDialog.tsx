@@ -13,6 +13,7 @@ import {
   shouldSyncWorkspaceName,
   validateWorkspaceRename,
 } from "../lib/settings";
+import { NavIcon } from "./NavIcons";
 
 interface WorkspaceSettingsDialogProps {
   workspace: WorkspaceDto;
@@ -191,10 +192,11 @@ export function WorkspaceSettingsDialog({
             type="button"
             className="icon-button workspace-settings-close"
             aria-label="Закрыть настройки пространства"
+            title="Закрыть настройки пространства"
             disabled={busy}
             onClick={requestClose}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </header>
 

@@ -30,6 +30,7 @@ import {
 import { errorMessage } from "../lib/errors";
 import { formatDueDate } from "../lib/format";
 import { CalendarSettingsDialog } from "./CalendarSettingsDialog";
+import { NavIcon } from "./NavIcons";
 
 interface WorkspaceCalendarProps {
   workspace: WorkspaceDto;
@@ -313,12 +314,13 @@ export function WorkspaceCalendar({
             type="button"
             className="icon-button"
             aria-label="Предыдущий месяц"
+            title="Предыдущий месяц"
             onClick={() => {
               setSelectedDate(null);
               setMonth((current) => addMonths(current, -1));
             }}
           >
-            ‹
+            <NavIcon name="chevron-left" size={16} />
           </button>
           <h2 className="calendar-month-label" aria-live="polite">
             {formatMonthLabel(month)}
@@ -327,12 +329,13 @@ export function WorkspaceCalendar({
             type="button"
             className="icon-button"
             aria-label="Следующий месяц"
+            title="Следующий месяц"
             onClick={() => {
               setSelectedDate(null);
               setMonth((current) => addMonths(current, 1));
             }}
           >
-            ›
+            <NavIcon name="chevron-right" size={16} />
           </button>
           <button
             type="button"

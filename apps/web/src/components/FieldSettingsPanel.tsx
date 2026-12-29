@@ -13,6 +13,7 @@ import {
 import { attachFocusTrap } from "../lib/focus-trap";
 import { stickerChipStyle } from "../lib/stickers";
 import { FieldEditorModal } from "./FieldEditorModal";
+import { NavIcon } from "./NavIcons";
 
 interface FieldSettingsPanelProps {
   project: ProjectDto;
@@ -232,8 +233,14 @@ export function FieldSettingsPanel({
               {workspace.name} · {project.name}
             </p>
           </div>
-          <button type="button" className="icon-button" aria-label="Закрыть" onClick={onClose}>
-            ×
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Закрыть"
+            title="Закрыть"
+            onClick={onClose}
+          >
+            <NavIcon name="close" size={18} />
           </button>
         </header>
 

@@ -10,6 +10,7 @@ import {
   toggleMultiSelectId,
   type MultiSelectOption,
 } from "../lib/multi-select";
+import { NavIcon } from "./NavIcons";
 
 interface MultiSelectPickerProps {
   readonly label: string;
@@ -109,10 +110,11 @@ export function MultiSelectPicker({
               type="button"
               className="multi-select-chip-remove"
               aria-label={`Убрать ${item.label}`}
+              title={`Убрать ${item.label}`}
               disabled={disabled}
               onClick={() => onChange(removeMultiSelectId(selected, item.id))}
             >
-              ×
+              <NavIcon name="close" size={16} />
             </button>
           </span>
         ))}
@@ -159,9 +161,10 @@ export function MultiSelectPicker({
                     type="button"
                     className="icon-button"
                     aria-label="Закрыть"
+                    title="Закрыть"
                     onClick={closePicker}
                   >
-                    ×
+                    <NavIcon name="close" size={18} />
                   </button>
                 </header>
                 <input

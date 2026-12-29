@@ -12,7 +12,9 @@ import {
   sortColumnsByPosition,
   validateColumnNameDraft,
 } from "../lib/columns";
+import { ESCAPE_LAYER_PRIORITY } from "../lib/escape-stack";
 import { errorMessage } from "../lib/errors";
+import { createPortal } from "react-dom";
 import { DeleteColumnDialog, RenameColumnDialog } from "./ColumnDialog";
 import { NavIcon } from "./NavIcons";
 import { PopoverMenu } from "./PopoverMenu";
@@ -43,6 +45,15 @@ export function ColumnsManagerMenu({
   const [renameTarget, setRenameTarget] = useState<ColumnDto | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ColumnDto | null>(null);
   const orderedColumns = useMemo(() => sortColumnsByPosition(columns), [columns]);
+
+  const cancelAdd = () => {
+    if (busy) return false;
+    if (newColumnName.trim() && !window.confirm("Отменить создание колонки?")) return false;
+    setAdding(false);
+    setNewColumnName("");
+    setNewColumnError(null);
+    return true;
+  };
 
   const handleCreateSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -89,6 +100,21 @@ export function ColumnsManagerMenu({
   return (
     <>
       <PopoverMenu
+        priority={ESCAPE_LAYER_PRIORITY.modal + 6}
+        beforeClose={() => {
+          if (renameTarget || deleteTarget) {
+            return false;
+          }
+          if (colorColumnId) {
+            setColorColumnId(null);
+            return false;
+          }
+          if (adding) {
+            cancelAdd();
+            return false;
+          }
+          return true;
+        }}
         label="Колонки"
         title="Колонки"
         triggerClassName="ghost small board-columns-trigger"
@@ -101,7 +127,7 @@ export function ColumnsManagerMenu({
         panelClassName="compact-popover-panel columns-manager-panel"
         panelLabel="Управление колонками проекта"
       >
-        {(close) => (
+        {() => (
           <div className="columns-manager">
             <div className="columns-manager-head">
               <strong>Колонки проекта</strong>
@@ -112,7 +138,8 @@ export function ColumnsManagerMenu({
                 title="Добавить колонку"
                 disabled={busy}
                 onClick={() => {
-                  setAdding((value) => !value);
+                  if (adding) cancelAdd();
+                  else setAdding(true);
                   setNewColumnError(null);
                 }}
               >
@@ -136,14 +163,6 @@ export function ColumnsManagerMenu({
                     setNewColumnName(event.target.value);
                     setNewColumnError(null);
                   }}
-                  onKeyDown={(event) => {
-                    if (event.key === "Escape" && !busy) {
-                      event.stopPropagation();
-                      setAdding(false);
-                      setNewColumnName("");
-                      setNewColumnError(null);
-                    }
-                  }}
                 />
                 {newColumnError ? (
                   <p className="field-error column-dialog-error" role="alert">
@@ -154,16 +173,7 @@ export function ColumnsManagerMenu({
                   <button type="submit" className="primary small" disabled={busy}>
                     {busy ? "Добавление…" : "Добавить"}
                   </button>
-                  <button
-                    type="button"
-                    className="ghost small"
-                    disabled={busy}
-                    onClick={() => {
-                      setAdding(false);
-                      setNewColumnName("");
-                      setNewColumnError(null);
-                    }}
-                  >
+                  <button type="button" className="ghost small" disabled={busy} onClick={cancelAdd}>
                     Отмена
                   </button>
                 </div>
@@ -263,7 +273,6 @@ export function ColumnsManagerMenu({
                           disabled={busy}
                           onClick={() => {
                             setRenameTarget(column);
-                            close();
                           }}
                         >
                           Переименовать
@@ -275,7 +284,6 @@ export function ColumnsManagerMenu({
                           disabled={busy}
                           onClick={() => {
                             setDeleteTarget(column);
-                            close();
                           }}
                         >
                           Удалить
@@ -325,24 +333,30 @@ export function ColumnsManagerMenu({
           </div>
         )}
       </PopoverMenu>
-      {renameTarget ? (
-        <RenameColumnDialog
-          column={renameTarget}
-          busy={busy}
-          onSubmit={(name) => onUpdate(renameTarget.id, { name })}
-          onClose={() => setRenameTarget(null)}
-        />
-      ) : null}
-      {deleteTarget ? (
-        <DeleteColumnDialog
-          column={deleteTarget}
-          allColumns={orderedColumns}
-          visibleTaskCount={taskCountByColumn?.[deleteTarget.id] ?? 0}
-          busy={busy}
-          onConfirm={(moveTo) => onDelete(deleteTarget.id, moveTo)}
-          onClose={() => setDeleteTarget(null)}
-        />
-      ) : null}
+      {renameTarget
+        ? createPortal(
+            <RenameColumnDialog
+              column={renameTarget}
+              busy={busy}
+              onSubmit={(name) => onUpdate(renameTarget.id, { name })}
+              onClose={() => setRenameTarget(null)}
+            />,
+            document.body,
+          )
+        : null}
+      {deleteTarget
+        ? createPortal(
+            <DeleteColumnDialog
+              column={deleteTarget}
+              allColumns={orderedColumns}
+              visibleTaskCount={taskCountByColumn?.[deleteTarget.id] ?? 0}
+              busy={busy}
+              onConfirm={(moveTo) => onDelete(deleteTarget.id, moveTo)}
+              onClose={() => setDeleteTarget(null)}
+            />,
+            document.body,
+          )
+        : null}
     </>
   );
 }

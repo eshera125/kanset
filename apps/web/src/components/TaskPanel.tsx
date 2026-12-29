@@ -25,7 +25,8 @@ import {
 import { api } from "../api";
 import { resolveColumnForTaskDraft } from "../lib/columns";
 import { describeApiError, errorMessage } from "../lib/errors";
-import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
+import { lockScroll } from "./BottomSheet";
+import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import {
   buildFieldChips,
   buildFieldEditorDrafts,
@@ -77,6 +78,7 @@ import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/view-utils";
 import { FieldChips } from "./FieldChips";
 import { MultiSelectPicker } from "./MultiSelectPicker";
+import { NavIcon } from "./NavIcons";
 import { PlaceLocationPicker } from "./PlaceLocationPicker";
 import { StickerQuickModal } from "./StickerQuickModal";
 import { TaskChecklistsSection, TaskSubtasksSection } from "./TaskPanelSections";
@@ -217,6 +219,7 @@ export function TaskPanel({
   const [checklistTitle, setChecklistTitle] = useState("");
   const [itemDrafts, setItemDrafts] = useState<Record<string, string>>({});
   const [subtaskTitle, setSubtaskTitle] = useState("");
+  const [mobileTab, setMobileTab] = useState("properties");
   const [commentBody, setCommentBody] = useState("");
   const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
   const [editingCommentBody, setEditingCommentBody] = useState("");
@@ -275,25 +278,65 @@ export function TaskPanel({
     onCloseRef.current = onClose;
   }, [onClose]);
 
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const panel = panelRef.current;
+    if (!viewport || !panel) return;
+    const fit = () => {
+      if (window.innerWidth > 900 || viewport.scale !== 1) {
+        panel.style.removeProperty("height");
+        panel.style.removeProperty("top");
+        return;
+      }
+      panel.style.height = `${viewport.height}px`;
+      panel.style.top = `${viewport.offsetTop}px`;
+      const active = document.activeElement;
+      if (active && panel.contains(active) && active.matches("input, textarea, select")) {
+        active.scrollIntoView({ block: "nearest" });
+      }
+    };
+    fit();
+    viewport.addEventListener("resize", fit);
+    viewport.addEventListener("scroll", fit);
+    window.addEventListener("resize", fit);
+    return () => {
+      viewport.removeEventListener("resize", fit);
+      viewport.removeEventListener("scroll", fit);
+      window.removeEventListener("resize", fit);
+      panel.style.removeProperty("height");
+      panel.style.removeProperty("top");
+    };
+  }, []);
+
   const requestLeaveRef = useRef<(afterLeave: () => void, onCancel?: () => void) => void>(() => {
     onCloseRef.current();
   });
 
   useEffect(() => {
-    return registerEscapeLayer(
+    const unlock = lockScroll();
+    const unregister = registerBackLayer(
       () => requestLeaveRef.current(() => onCloseRef.current()),
       ESCAPE_LAYER_PRIORITY.modal,
     );
+    return () => {
+      unregister();
+      unlock();
+    };
   }, []);
 
   useEffect(() => {
     if (!moreMenuOpen) {
       return;
     }
-    const unregisterEscape = registerEscapeLayer(
-      () => setMoreMenuOpen(false),
-      ESCAPE_LAYER_PRIORITY.modal + 10,
-    );
+    const unregisterBack = registerBackLayer(() => {
+      setMoreMenuOpen(false);
+      if (
+        document.activeElement instanceof Node &&
+        moreMenuRef.current?.contains(document.activeElement)
+      ) {
+        moreMenuRef.current.querySelector<HTMLButtonElement>(".task-more-trigger")?.focus();
+      }
+    }, ESCAPE_LAYER_PRIORITY.modal + 10);
     const handlePointerDown = (event: MouseEvent) => {
       const target = event.target;
       if (moreMenuRef.current && target instanceof Node && !moreMenuRef.current.contains(target)) {
@@ -302,7 +345,7 @@ export function TaskPanel({
     };
     document.addEventListener("mousedown", handlePointerDown);
     return () => {
-      unregisterEscape();
+      unregisterBack();
       document.removeEventListener("mousedown", handlePointerDown);
     };
   }, [moreMenuOpen]);
@@ -320,10 +363,7 @@ export function TaskPanel({
     if (!dirtyGuardOpen || !dialog) {
       return;
     }
-    const unregisterEscape = registerEscapeLayer(
-      cancelDirtyGuard,
-      ESCAPE_LAYER_PRIORITY.drawer + 10,
-    );
+    const unregisterEscape = registerBackLayer(cancelDirtyGuard, ESCAPE_LAYER_PRIORITY.drawer + 10);
     const detachTrap = attachFocusTrap({
       container: dialog,
       priority: ESCAPE_LAYER_PRIORITY.drawer + 10,
@@ -350,6 +390,7 @@ export function TaskPanel({
   useEffect(() => {
     let cancelled = false;
     clearAutosaveTimer();
+    setMobileTab("properties");
     draftVersionRef.current = 0;
     pendingLeaveRef.current = null;
     pendingLeaveCancelRef.current = null;
@@ -1227,6 +1268,17 @@ export function TaskPanel({
 
   const requestLeave = useCallback(
     (afterLeave: () => void, onCancel?: () => void) => {
+      const unsent = [
+        commentBody,
+        editingCommentId ? editingCommentBody : "",
+        checklistTitle,
+        subtaskTitle,
+        ...Object.values(itemDrafts),
+      ];
+      if (unsent.some((text) => text.trim()) && !window.confirm("Отменить несохранённый ввод?")) {
+        onCancel?.();
+        return;
+      }
       clearAutosaveTimer();
       const dirtyTask = getDirtyTaskFields(baselineDraftRef.current, draftRef.current).length > 0;
       const dirtyFieldsNow = getDirtyCustomFields(
@@ -1286,7 +1338,17 @@ export function TaskPanel({
         setDirtyGuardOpen(true);
       })();
     },
-    [clearAutosaveTimer, handleSave, flushDirtyCustomFields],
+    [
+      clearAutosaveTimer,
+      handleSave,
+      flushDirtyCustomFields,
+      commentBody,
+      editingCommentId,
+      editingCommentBody,
+      checklistTitle,
+      subtaskTitle,
+      itemDrafts,
+    ],
   );
 
   useEffect(() => {
@@ -1726,10 +1788,11 @@ export function TaskPanel({
                   type="button"
                   className="icon-button"
                   aria-label={`Удалить пункт ${item.title}`}
+                  title="Удалить пункт"
                   disabled={busy}
                   onClick={() => void handleDeleteItem(checklist.id, item.id)}
                 >
-                  ×
+                  <NavIcon name="close" size={16} />
                 </button>
               ) : null}
             </li>
@@ -2043,6 +2106,33 @@ export function TaskPanel({
     }
     return null;
   }, [dirtyCustomFields, fieldErrors]);
+  const fieldErrorId = Object.keys(fieldErrors).find((id) => fieldErrors[id]);
+  useEffect(() => {
+    if (dirtyGuardOpen) return;
+    const invalid = validateTaskDraft(draftRef.current);
+    const field = saveStatus === "invalid" && !invalid.ok ? invalid.field : null;
+    if (!field && !fieldErrorId && !actionError) return;
+    if (field || fieldErrorId) setMobileTab("properties");
+    if (field === "location" || fieldErrorId) {
+      setOpenSections((current) => ({
+        ...current,
+        ...(field === "location" ? { location: true } : {}),
+        ...(fieldErrorId ? { fields: true } : {}),
+      }));
+    }
+    const frame = requestAnimationFrame(() => {
+      const selector = field
+        ? field === "location"
+          ? "#task-section-location .field-error"
+          : `[data-task-field="${field}"]`
+        : fieldErrorId
+          ? ".task-field-row .field-error"
+          : ".task-panel-body .banner.error";
+      panelRef.current?.querySelector(selector)?.scrollIntoView({ block: "center" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [saveStatus, saveError, fieldErrorId, actionError, dirtyGuardOpen]);
+
   const dirtyGuardBusy = saveStatus === "saving" || flushingFields;
 
   return (
@@ -2072,11 +2162,41 @@ export function TaskPanel({
             type="button"
             className="icon-button"
             aria-label="Закрыть"
+            title="Закрыть"
             onClick={() => requestLeave(onClose)}
           >
-            ×
+            <NavIcon name="close" size={18} />
           </button>
         </header>
+        {task && !loadLoading && !loadError && (
+          <nav className="task-mobile-tabs" aria-label="Разделы задачи">
+            {(
+              [
+                ["properties", "Свойства"],
+                ["description", "Описание"],
+                ["discussion", "Обсуждение"],
+                ["subtasks", "Подзадачи"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={mobileTab === id}
+                onClick={() => {
+                  setMobileTab(id);
+                  setMoreMenuOpen(false);
+                  if (id === "discussion" || id === "subtasks") {
+                    const section = id === "discussion" ? "comments" : "relations";
+                    setOpenSections((current) => ({ ...current, [section]: true }));
+                  }
+                  panelRef.current?.querySelector(".task-panel-body")?.scrollTo(0, 0);
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+        )}
         {loadLoading ? (
           <div className="task-panel-body">
             <div className="state-card">Загрузка задачи…</div>
@@ -2088,7 +2208,7 @@ export function TaskPanel({
             </div>
           </div>
         ) : task ? (
-          <div className="task-panel-body">
+          <div className="task-panel-body" data-tab={mobileTab}>
             {actionError ? (
               <p className="banner error" role="alert">
                 {actionError}
@@ -2132,7 +2252,7 @@ export function TaskPanel({
                     disabled={busy}
                     onClick={() => setMoreMenuOpen((open) => !open)}
                   >
-                    ⋯
+                    <NavIcon name="more" size={18} />
                   </button>
                   {moreMenuOpen ? (
                     <div id="task-more-menu" className="task-more-menu" role="menu">
@@ -2165,11 +2285,12 @@ export function TaskPanel({
                 <span>Название</span>
                 <input
                   type="text"
+                  data-task-field="title"
                   value={draft.title}
                   onChange={(event) => patchDraft({ title: event.target.value })}
                 />
               </label>
-              <label className="field">
+              <label className="field task-description">
                 <span>Описание</span>
                 <textarea
                   rows={4}
@@ -2216,6 +2337,7 @@ export function TaskPanel({
                   <span>Срок</span>
                   <input
                     type="date"
+                    data-task-field="dueDate"
                     value={draft.dueDate}
                     onChange={(event) => patchDraft({ dueDate: event.target.value })}
                     onBlur={() => flushComplexFieldOnBlur()}
@@ -2520,7 +2642,7 @@ export function TaskPanel({
               </section>
             ) : null}
 
-            <section className="panel-section accordion-section">
+            <section className="panel-section accordion-section" data-section="subtasks">
               <button
                 type="button"
                 className="accordion-trigger"
@@ -2562,7 +2684,7 @@ export function TaskPanel({
               ) : null}
             </section>
 
-            <section className="panel-section accordion-section">
+            <section className="panel-section accordion-section" data-section="subtasks">
               <button
                 type="button"
                 className="accordion-trigger"
@@ -2633,7 +2755,7 @@ export function TaskPanel({
               </section>
             ) : null}
 
-            <section className="panel-section accordion-section">
+            <section className="panel-section accordion-section" data-section="discussion">
               <button
                 type="button"
                 className="accordion-trigger"
@@ -2688,7 +2810,7 @@ export function TaskPanel({
               ) : null}
             </section>
 
-            <section className="panel-section accordion-section">
+            <section className="panel-section accordion-section" data-section="discussion">
               <button
                 type="button"
                 className="accordion-trigger"

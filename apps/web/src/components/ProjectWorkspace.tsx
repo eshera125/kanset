@@ -15,6 +15,7 @@ import {
   type BoardGroupingField,
   type ColumnDto,
   type CreateColumnRequest,
+  type CreateTaskRequest,
   type ProjectDto,
   type ProjectFieldSettingDto,
   type ProjectPermissionsDto,
@@ -30,8 +31,16 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { api } from "../api";
+import {
+  confirmDiscardComposer,
+  matchesExpandedComposerGroup,
+  resolveRestorableComposerDraft,
+  type ComposerDraftSnapshot,
+  type ComposerFocusTarget,
+  type ExpandedComposerTarget,
+} from "../lib/composer";
 import { removeDeletedColumnFromFilters } from "../lib/columns";
-import { describeApiError, errorMessage } from "../lib/errors";
+import { ApiError, describeApiError, errorMessage, isAccessError } from "../lib/errors";
 import { TASK_SORT_LABELS } from "../lib/format";
 import {
   buildBoardGroupingOptions,
@@ -40,6 +49,7 @@ import {
   collectBoardTaskIds,
   loadTaskFieldValuesBatch,
 } from "../lib/fields";
+import { activeFilterCount, resetTaskFilters } from "../lib/filters";
 import { decideNoteNavigationGuard } from "../lib/notes";
 import {
   buildBoardParams,
@@ -60,11 +70,15 @@ import {
   type WallpaperScope,
 } from "../lib/wallpapers";
 import { AutomationDialog } from "./AutomationDialog";
+import { createPortal } from "react-dom";
+import { useMobileLayout } from "./BottomSheet";
+import { PopoverMenu } from "./PopoverMenu";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
 import { ColumnsManagerMenu } from "./ColumnsManagerMenu";
 import { DetailsMenu } from "./DetailsMenu";
 import { FieldSettingsPanel } from "./FieldSettingsPanel";
+import { NavIcon } from "./NavIcons";
 import { NewTaskModal } from "./NewTaskModal";
 import { NotesPanel } from "./NotesPanel";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
@@ -90,45 +104,18 @@ const SORT_OPTIONS = TASK_SORT_FIELDS.map((field) => ({
 const renderTabIcon = (tab: WorkspaceTab) => {
   switch (tab) {
     case "board":
-      return (
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-          <path
-            d="M4 5a1 1 0 0 1 1-1h4v16H5a1 1 0 0 1-1-1V5Zm6-1h4v11h-4V4Zm6 0h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3V4Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon name="board" size={16} />;
     case "table":
-      return (
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-          <path
-            d="M4 5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5Zm2 4h5v4H6V9Zm7 0h5v4h-5V9Zm-7 6h5v3H6v-3Zm7 0h5v3h-5v-3Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon name="table" size={16} />;
     case "calendar":
-      return (
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-          <path
-            d="M7 2h2v2h6V2h2v2h2a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2V2Zm12 8H5v9h14v-9Zm-9 2h3v3h-3v-3Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon name="calendar" size={16} />;
     case "notes":
-      return (
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-          <path
-            d="M6 3h9l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Zm8 2v3h3l-3-3ZM8 11v2h8v-2H8Zm0 4v2h6v-2H8Z"
-            fill="currentColor"
-          />
-        </svg>
-      );
+      return <NavIcon name="notes" size={16} />;
   }
 };
 
 interface ProjectWorkspaceProps {
+  columnsSlot?: HTMLElement | null;
   project: ProjectDto;
   projects?: ProjectDto[];
   workspace: WorkspaceDto;
@@ -141,6 +128,7 @@ interface ProjectWorkspaceProps {
   onOpenTask: (taskId: string) => void;
   onOpenProject?: (projectId: string, options?: { readonly discardConfirmed?: boolean }) => void;
   onNotesDirtyChange?: (dirty: boolean, noteId?: string | null, draftVersion?: number) => void;
+  onComposerDirtyChange?: (dirty: boolean) => void;
   onColumnsChanged?: () => void;
   onProjectUpdated?: (
     project: ProjectDto,
@@ -157,6 +145,7 @@ const defaultFilters = (): ViewFiltersDto => ({ archived: "active" });
 const defaultSort = (): ViewSortDto[] => [{ field: "position", direction: "asc" }];
 
 export function ProjectWorkspace({
+  columnsSlot,
   project,
   projects,
   workspace,
@@ -169,6 +158,7 @@ export function ProjectWorkspace({
   onOpenTask,
   onOpenProject,
   onNotesDirtyChange,
+  onComposerDirtyChange,
   onColumnsChanged,
   onProjectUpdated,
   onWorkspaceUpdated,
@@ -183,6 +173,7 @@ export function ProjectWorkspace({
   const [permissions, setPermissions] = useState<ProjectPermissionsDto | null>(null);
   const [metaLoading, setMetaLoading] = useState(true);
   const [metaError, setMetaError] = useState<string | null>(null);
+  const [metaRetryToken, setMetaRetryToken] = useState(0);
   const [fieldSettings, setFieldSettings] = useState<ProjectFieldSettingDto[]>([]);
   const [fieldsLoaded, setFieldsLoaded] = useState(false);
   const [fieldValuesByTask, setFieldValuesByTask] = useState<
@@ -224,6 +215,27 @@ export function ProjectWorkspace({
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
   const [columnBusy, setColumnBusy] = useState(false);
   const [showNewTask, setShowNewTask] = useState(false);
+  const [composerDiscardNonce, setComposerDiscardNonce] = useState(0);
+  const [composerReset, setComposerReset] = useState<{
+    nonce: number;
+    key: string;
+    grouping: BoardGroupingField;
+    title: string;
+    isCurrent?: () => boolean;
+  } | null>(null);
+  const [expandedComposer, setExpandedComposer] = useState<ExpandedComposerTarget | null>(null);
+  const composerDirtyRef = useRef(false);
+  const savedComposerDraftRef = useRef<ComposerDraftSnapshot | null>(null);
+  const handleComposerDirtyChange = useCallback(
+    (dirty: boolean) => {
+      composerDirtyRef.current = dirty;
+      onComposerDirtyChange?.(dirty);
+    },
+    [onComposerDirtyChange],
+  );
+  const handleComposerDraftChange = useCallback((draft: ComposerDraftSnapshot | null) => {
+    savedComposerDraftRef.current = draft;
+  }, []);
   const [newTaskInitialTitle, setNewTaskInitialTitle] = useState("");
   const [newTaskInitialColumnId, setNewTaskInitialColumnId] = useState<string | undefined>(
     undefined,
@@ -247,6 +259,7 @@ export function ProjectWorkspace({
     setShowNewTask(false);
     setNewTaskInitialTitle("");
     setNewTaskInitialColumnId(undefined);
+    setExpandedComposer(null);
   }, [project.id]);
 
   useEffect(() => {
@@ -264,7 +277,14 @@ export function ProjectWorkspace({
         if (cancelled) {
           return;
         }
-        setPermissions(null);
+        if (isAccessError(caught)) {
+          setPermissions(null);
+          setBoard(null);
+          setShowNewTask(false);
+        }
+        if (caught instanceof ApiError && caught.status === 401) {
+          savedComposerDraftRef.current = null;
+        }
         setMetaError(errorMessage(caught));
       })
       .finally(() => {
@@ -311,7 +331,7 @@ export function ProjectWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [project.id, workspace.id, refreshToken]);
+  }, [project.id, workspace.id, refreshToken, metaRetryToken]);
 
   useEffect(() => {
     let cancelled = false;
@@ -369,7 +389,13 @@ export function ProjectWorkspace({
       })
       .catch((caught) => {
         if (!cancelled) {
-          setBoard(null);
+          if (isAccessError(caught)) {
+            setBoard(null);
+            setShowNewTask(false);
+          }
+          if (caught instanceof ApiError && caught.status === 401) {
+            savedComposerDraftRef.current = null;
+          }
           setBoardError(errorMessage(caught));
         }
       })
@@ -480,7 +506,7 @@ export function ProjectWorkspace({
   }, [project.id, tab, permissionsReady, activeCalendarScopeKey, localRefresh, refreshToken]);
 
   const switchTab = (nextTab: WorkspaceTab): boolean => {
-    if (nextTab === tab) {
+    if (nextTab === tab || !confirmDiscardComposer(composerDirtyRef.current)) {
       return false;
     }
     if (tab === "notes") {
@@ -501,6 +527,7 @@ export function ProjectWorkspace({
         }
       }
     }
+    savedComposerDraftRef.current = null;
     setTab(nextTab);
     return true;
   };
@@ -580,12 +607,19 @@ export function ProjectWorkspace({
 
   const currentUserId = permissions?.userId ?? "";
 
-  const handleMoveTask = async (task: TaskDto, source: BoardGroupDto, target: BoardGroupDto) => {
+  const handleMoveTask = async (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target: BoardGroupDto,
+    quick = false,
+  ) => {
     if (!board || source.key === target.key) {
       return;
     }
     if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
-      setActionError("Недостаточно прав для перемещения этой задачи.");
+      const message = "Недостаточно прав для перемещения этой задачи.";
+      if (quick) return message;
+      setActionError(message);
       return;
     }
     const request = buildBoardMoveRequest(
@@ -596,32 +630,38 @@ export function ProjectWorkspace({
       columnsByProject,
     );
     if (!request) {
-      setActionError("Перемещение в эту колонку недоступно.");
+      const message = "Перемещение в эту колонку недоступно.";
+      if (quick) return message;
+      setActionError(message);
       return;
     }
     setActionError(null);
     setMovingTaskId(task.id);
     const previousBoard = board;
-    setBoard({
-      ...board,
-      columns: board.columns.map((group) => {
-        if (group.key === source.key) {
-          return { ...group, tasks: group.tasks.filter((item) => item.id !== task.id) };
+    const optimisticBoard = !quick
+      ? {
+          ...board,
+          columns: board.columns.map((group) => {
+            if (group.key === source.key) {
+              return { ...group, tasks: group.tasks.filter((item) => item.id !== task.id) };
+            }
+            if (group.key === target.key) {
+              return {
+                ...group,
+                tasks: [...group.tasks.filter((item) => item.id !== task.id), task],
+              };
+            }
+            return group;
+          }),
         }
-        if (group.key === target.key) {
-          return {
-            ...group,
-            tasks: [...group.tasks.filter((item) => item.id !== task.id), task],
-          };
-        }
-        return group;
-      }),
-    });
+      : null;
+    if (optimisticBoard) setBoard(optimisticBoard);
     try {
       await api.moveBoardTask(task.projectId, request);
       setLocalRefresh((value) => value + 1);
     } catch (caught) {
-      setBoard(previousBoard);
+      if (quick) return errorMessage(caught);
+      setBoard((current) => (current === optimisticBoard ? previousBoard : current));
       setActionError(errorMessage(caught));
       setLocalRefresh((value) => value + 1);
     } finally {
@@ -715,9 +755,23 @@ export function ProjectWorkspace({
     setShowNewTask(false);
     setNewTaskInitialTitle("");
     setNewTaskInitialColumnId(undefined);
+    setExpandedComposer(null);
   };
 
-  const handleCreatedTask = (task: TaskDto) => {
+  const handleCreatedTask = (task: TaskDto, submittedPayload?: CreateTaskRequest) => {
+    if (
+      expandedComposer &&
+      (!expandedComposer.isCurrent || expandedComposer.isCurrent()) &&
+      matchesExpandedComposerGroup(task, submittedPayload, expandedComposer)
+    ) {
+      setComposerReset((current) => ({
+        key: expandedComposer.key,
+        grouping: expandedComposer.grouping,
+        title: expandedComposer.title,
+        isCurrent: expandedComposer.isCurrent,
+        nonce: (current?.nonce ?? 0) + 1,
+      }));
+    }
     closeNewTaskModal();
     setLocalRefresh((value) => value + 1);
     onOpenTask(task.id);
@@ -754,12 +808,50 @@ export function ProjectWorkspace({
     setLocalRefresh((value) => value + 1);
   };
 
-  const handleOpenFullCreate = (group?: BoardGroupDto, draftTitle = "") => {
-    setNewTaskInitialTitle(draftTitle);
-    setNewTaskInitialColumnId(
-      group && boardGroupBy === "status" && group.kind === "column" ? group.id : undefined,
+  const handleOpenFullCreate = (
+    group?: BoardGroupDto,
+    draftTitle = "",
+    projectId?: string,
+    isCurrent?: () => boolean,
+    restoreFocus?: ComposerFocusTarget,
+  ) => {
+    if (!canCreateTasks) {
+      return;
+    }
+    const targetProjectId = projectId ?? project.id;
+    const initialPayload = group
+      ? buildBoardGroupCreatePayload(draftTitle, boardGroupBy, group, fieldSettings)
+      : undefined;
+    setExpandedComposer(
+      group
+        ? {
+            projectId: targetProjectId,
+            key: group.key,
+            grouping: boardGroupBy,
+            title: draftTitle,
+            columnId: initialPayload?.columnId,
+            initialPayload,
+            isCurrent,
+            restoreFocus,
+          }
+        : null,
     );
+    setNewTaskInitialTitle(draftTitle);
+    setNewTaskInitialColumnId(initialPayload?.columnId);
     setShowNewTask(true);
+  };
+
+  const handleGroupByChange = (value: BoardGroupingField): boolean => {
+    if (value === boardGroupBy) return true;
+    if (!confirmDiscardComposer(composerDirtyRef.current)) {
+      return false;
+    }
+    savedComposerDraftRef.current = null;
+    composerDirtyRef.current = false;
+    setExpandedComposer(null);
+    setComposerDiscardNonce((nonce) => nonce + 1);
+    setBoardGroupBy(value);
+    return true;
   };
 
   const knownProjectTasks = useMemo(() => {
@@ -783,6 +875,12 @@ export function ProjectWorkspace({
   }, [board, tableResult, calendarTasks]);
 
   const canCreateTasks = permissions?.projectFlags.edit_tasks ?? false;
+  useEffect(() => {
+    if (!canCreateTasks) {
+      setShowNewTask(false);
+      setExpandedComposer(null);
+    }
+  }, [canCreateTasks]);
   const canManageProjectBoard = permissions?.projectFlags.manage_board ?? false;
   const canManageProjectFields = hasManageFieldsPermission(permissions);
   const canManageWorkspaceFieldsRole = canManageWorkspaceFields(workspace.role);
@@ -984,6 +1082,39 @@ export function ProjectWorkspace({
         fieldValuesByTask,
       })
     : [];
+  const restorableComposerDraft =
+    board && permissions
+      ? resolveRestorableComposerDraft({
+          draft: savedComposerDraftRef.current,
+          userId: permissions.userId,
+          groupBy: board.groupBy,
+          canCreateTasks,
+          availableGroupKeys: displayedGroups.map((group) => group.key),
+        })
+      : null;
+
+  useEffect(() => {
+    if (
+      board &&
+      permissions &&
+      !metaLoading &&
+      !boardLoading &&
+      !metaError &&
+      !boardError &&
+      savedComposerDraftRef.current &&
+      !restorableComposerDraft
+    ) {
+      savedComposerDraftRef.current = null;
+    }
+  }, [
+    board,
+    permissions,
+    metaLoading,
+    boardLoading,
+    metaError,
+    boardError,
+    restorableComposerDraft,
+  ]);
   const columnTaskCounts = useMemo<Record<string, number>>(() => {
     if (!board) {
       return {};
@@ -1002,35 +1133,84 @@ export function ProjectWorkspace({
   const boardSortTriggerClass =
     `icon-button toolbar-icon-btn ${boardSortActive ? "has-active" : ""}`.trim();
 
+  const mobile = useMobileLayout() && Boolean(columnsSlot);
+  const boardFilter = (
+    <TaskFilterBar
+      filters={boardFilters}
+      columns={columns}
+      members={members}
+      tags={tags}
+      fieldSettings={fieldSettings}
+      onChange={setBoardFilters}
+      sort={boardPrimarySort}
+      sortOptions={SORT_OPTIONS}
+      onSortChange={updateBoardPrimarySort}
+      groupBy={boardGroupBy}
+      groupOptions={groupOptions}
+      defaultGroupBy={defaultGroupField}
+      onGroupByChange={handleGroupByChange}
+    />
+  );
+  const columnsMenu =
+    canManageProjectBoard && boardGroupBy === "status" ? (
+      <ColumnsManagerMenu
+        columns={columns}
+        taskCountByColumn={columnTaskCounts}
+        busy={columnBusy}
+        onCreate={handleCreateColumn}
+        onUpdate={handleUpdateColumn}
+        onDelete={handleDeleteColumn}
+        onReorder={handleReorderColumns}
+      />
+    ) : null;
+  const mobileActions = (
+    <>
+      {tab === "board" && boardFilter}
+      <PopoverMenu
+        label="Действия проекта"
+        triggerClassName="icon-button"
+        triggerContent={<NavIcon name="more" size={16} />}
+      >
+        {(close) => (
+          <div className="project-mobile-actions">
+            {tab === "board" && columnsMenu}
+            {canCreateTasks && (
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => {
+                  close();
+                  handleOpenFullCreate();
+                }}
+              >
+                Новая задача
+              </button>
+            )}
+            {WORKSPACE_TABS.map((item) => (
+              <button
+                key={item.value}
+                type="button"
+                className="ghost"
+                aria-pressed={tab === item.value}
+                onClick={() => {
+                  close();
+                  switchTab(item.value);
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </PopoverMenu>
+    </>
+  );
+
   const renderBoard = () => (
     <>
       <div className="toolbar board-toolbar">
-        <TaskFilterBar
-          filters={boardFilters}
-          columns={columns}
-          members={members}
-          tags={tags}
-          fieldSettings={fieldSettings}
-          onChange={setBoardFilters}
-          sort={boardPrimarySort}
-          sortOptions={SORT_OPTIONS}
-          onSortChange={updateBoardPrimarySort}
-          groupBy={boardGroupBy}
-          groupOptions={groupOptions}
-          defaultGroupBy={defaultGroupField}
-          onGroupByChange={setBoardGroupBy}
-        />
-        {canManageProjectBoard && boardGroupBy === "status" ? (
-          <ColumnsManagerMenu
-            columns={columns}
-            taskCountByColumn={columnTaskCounts}
-            busy={columnBusy}
-            onCreate={handleCreateColumn}
-            onUpdate={handleUpdateColumn}
-            onDelete={handleDeleteColumn}
-            onReorder={handleReorderColumns}
-          />
-        ) : null}
+        {!mobile && boardFilter}
+        {!mobile && columnsMenu}
         <DetailsMenu className="toolbar-menu board-sort-menu">
           <summary
             className={boardSortTriggerClass}
@@ -1038,12 +1218,7 @@ export function ProjectWorkspace({
             title="Сортировка"
             data-tooltip="Сортировка"
           >
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-              <path
-                d="M7 4v14l-3-3-1.4 1.4L8 21.8l5.4-5.4L12 15l-3 3V4H7Zm10 16V6l3 3 1.4-1.4L16 2.2l-5.4 5.4L12 9l3-3v14h2Z"
-                fill="currentColor"
-              />
-            </svg>
+            <NavIcon name="sort" size={16} />
             {boardSortActive ? <span className="toolbar-active-dot" aria-hidden="true" /> : null}
           </summary>
           <div className="toolbar-menu-content">
@@ -1087,12 +1262,7 @@ export function ProjectWorkspace({
             title="Группировка"
             data-tooltip="Группировка"
           >
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-              <path
-                d="M4 5h6v6H4V5Zm10 0h6v6h-6V5ZM4 13h6v6H4v-6Zm10 0h6v6h-6v-6Z"
-                fill="currentColor"
-              />
-            </svg>
+            <NavIcon name="group" size={16} />
             {boardGroupActive ? <span className="toolbar-active-dot" aria-hidden="true" /> : null}
           </summary>
           <div className="toolbar-menu-content toolbar-group-options" role="menu">
@@ -1105,7 +1275,7 @@ export function ProjectWorkspace({
                   role="menuitemradio"
                   aria-checked={active}
                   className={`ghost small toolbar-menu-option ${active ? "active" : ""}`.trim()}
-                  onClick={() => setBoardGroupBy(option.value)}
+                  onClick={() => handleGroupByChange(option.value)}
                 >
                   {option.label}
                 </button>
@@ -1120,12 +1290,7 @@ export function ProjectWorkspace({
             title="Дополнительные действия"
             data-tooltip="Дополнительные действия"
           >
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-              <path
-                d="M6 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z"
-                fill="currentColor"
-              />
-            </svg>
+            <NavIcon name="more" size={16} />
           </summary>
           <div className="toolbar-menu-content">
             <button
@@ -1167,6 +1332,8 @@ export function ProjectWorkspace({
         </div>
       ) : board ? (
         <BoardView
+          positionKey={`project:${project.id}`}
+          projectName={project.name}
           groups={displayedGroups}
           groupBy={board.groupBy}
           members={members}
@@ -1186,10 +1353,15 @@ export function ProjectWorkspace({
           onReorderColumns={handleReorderColumns}
           onCreateTask={handleInlineCreateTask}
           onOpenFullCreate={handleOpenFullCreate}
+          onComposerDirtyChange={handleComposerDirtyChange}
+          initialComposerDraft={restorableComposerDraft}
+          onComposerDraftChange={handleComposerDraftChange}
+          composerDiscardNonce={composerDiscardNonce}
+          composerReset={composerReset}
+          hasActiveFilters={activeFilterCount(boardFilters) > 0}
+          onResetFilters={() => setBoardFilters(resetTaskFilters())}
           onOpenTask={onOpenTask}
-          onMove={(task, source, target) => {
-            void handleMoveTask(task, source, target);
-          }}
+          onMove={handleMoveTask}
         />
       ) : null}
     </>
@@ -1259,7 +1431,10 @@ export function ProjectWorkspace({
   );
 
   return (
-    <section className="project-workspace">
+    <section
+      className={`project-workspace ${mobile && columnsSlot ? "has-mobile-header" : ""}`.trim()}
+    >
+      {mobile && columnsSlot && permissions && createPortal(mobileActions, columnsSlot)}
       <header className="topbar">
         <div>
           <p className="breadcrumb">
@@ -1344,6 +1519,21 @@ export function ProjectWorkspace({
         </div>
       ) : (
         <>
+          {metaError ? (
+            <div className="banner error" role="alert">
+              <span>{metaError}</span>
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => {
+                  setMetaRetryToken((value) => value + 1);
+                  setLocalRefresh((value) => value + 1);
+                }}
+              >
+                Повторить
+              </button>
+            </div>
+          ) : null}
           {actionError ? (
             <div className="banner error">
               <span>{actionError}</span>
@@ -1369,15 +1559,23 @@ export function ProjectWorkspace({
         </>
       )}
 
-      {showNewTask ? (
+      {showNewTask && canCreateTasks ? (
         <NewTaskModal
-          key={`${project.id}:${newTaskInitialColumnId ?? ""}:${newTaskInitialTitle}`}
+          key={[
+            project.id,
+            expandedComposer?.grouping ?? "",
+            expandedComposer?.key ?? "",
+            newTaskInitialColumnId ?? "",
+            newTaskInitialTitle,
+          ].join(":")}
           projectId={project.id}
           workspaceId={workspace.id}
           canManageStickers={canManageWorkspaceFieldsRole}
           columns={columns}
           initialTitle={newTaskInitialTitle}
           initialColumnId={newTaskInitialColumnId}
+          initialPayload={expandedComposer?.initialPayload}
+          restoreFocus={expandedComposer?.restoreFocus}
           onClose={closeNewTaskModal}
           onCreated={handleCreatedTask}
           onFieldsChanged={handleFieldsChanged}
