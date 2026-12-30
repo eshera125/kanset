@@ -1316,6 +1316,57 @@ async function run() {
     find('[aria-label="Закрыть настройки"]').click();
     await settle();
     try {
+      await loadWallpaperTasks(false, 24);
+      const scrollbarWidth = window.innerWidth - document.documentElement.clientWidth;
+      const scrollbarProfile = new URLSearchParams(window.location.search).get("scrollbar");
+      assert(
+        scrollbarProfile === null ||
+          scrollbarProfile === "classic" ||
+          scrollbarProfile === "overlay",
+        "unknown scrollbar profile",
+      );
+      const classicScrollbar =
+        scrollbarProfile === "classic" || (scrollbarProfile === null && scrollbarWidth > 0);
+      if (classicScrollbar) {
+        assert(scrollbarWidth > 0, "classic scrollbar profile requires a classic scrollbar");
+      } else {
+        assert(scrollbarWidth === 0, "overlay scrollbar profile requires an overlay scrollbar");
+      }
+      if (mobile) {
+        const fixture = document.createElement("div");
+        fixture.style.cssText = "position: fixed; top: 0; left: 0; visibility: hidden";
+        fixture.innerHTML =
+          '<div class="app-shell"><main class="app-main"><div class="board-scroll"></div></main></div>';
+        document.body.append(fixture);
+        try {
+          const fixtureBoard = fixture.querySelector<HTMLElement>(".board-scroll")!;
+          const measure = (reserved: number) => {
+            fixture.style.width = `calc(100vw - ${reserved}px)`;
+            return fixtureBoard.getBoundingClientRect();
+          };
+          const fullWidth = measure(0).width;
+          const fixtureMain = fixture.querySelector<HTMLElement>(".app-main")!;
+          const paddingLeft = Number.parseFloat(getComputedStyle(fixtureMain).paddingLeft);
+          const safeRight = Number.parseFloat(getComputedStyle(fixtureMain).paddingRight) - 14;
+          assert(
+            Math.abs(fullWidth - (window.innerWidth - paddingLeft - 14 - safeRight)) <= 1,
+            "mobile board has an extra right reserve without a scrollbar",
+          );
+          const classicWidth = measure(17).width;
+          assert(
+            Math.abs(classicWidth - (fullWidth - 3)) <= 1,
+            "17px scrollbar exceeds available mobile board width",
+          );
+          const wideBoard = measure(30);
+          assert(
+            wideBoard.right <= window.innerWidth - 30 + 1 &&
+              Math.abs(wideBoard.width - (fullWidth - 16)) <= 1,
+            "wide scrollbar exceeds available mobile board width",
+          );
+        } finally {
+          fixture.remove();
+        }
+      }
       for (const theme of ["light", "dark"]) {
         document.documentElement.dataset.theme = theme;
         for (const isSummary of [false, true]) {
@@ -1341,8 +1392,72 @@ async function run() {
             const wallpaperRect = wallpaper.getBoundingClientRect();
             const wallpaperStyle = getComputedStyle(wallpaper);
             const wallpaperPosition = wallpaperStyle.backgroundPosition;
-            const wallpaperWidth = document.documentElement.clientWidth;
+            const wallpaperImage = wallpaperStyle.backgroundImage;
+            const viewportWidth = window.innerWidth;
+            const initialScrollbarWidth = viewportWidth - document.documentElement.clientWidth;
             const expectedScrollY = window.scrollY;
+            const boardScroll = find(`${boardSelector} .board-scroll`);
+            const columns = boardScroll.querySelectorAll<HTMLElement>(".board-column");
+            const lastColumn = columns[columns.length - 1];
+            assert(Boolean(lastColumn), "last board column missing");
+            const originalScrollLeft = boardScroll.scrollLeft;
+            boardScroll.scrollLeft +=
+              lastColumn!.getBoundingClientRect().left - boardScroll.getBoundingClientRect().left;
+            await settle();
+            const checkRightEdge = () => {
+              const boardRect = boardScroll.getBoundingClientRect();
+              const currentColumns = boardScroll.querySelectorAll<HTMLElement>(".board-column");
+              const currentLastColumn = currentColumns[currentColumns.length - 1];
+              assert(Boolean(currentLastColumn), "last board column missing");
+              const lastColumnRect = currentLastColumn!.getBoundingClientRect();
+              const visibleRight = document.documentElement.clientWidth;
+              const main = find(".app-main");
+              const mainRight = main.getBoundingClientRect().right;
+              const mainPaddingRight = Number.parseFloat(getComputedStyle(main).paddingRight);
+              assert(
+                boardRect.left >= -1 &&
+                  boardRect.right <= visibleRight + 1 &&
+                  boardRect.right <= viewportWidth + 1 &&
+                  Math.abs(boardRect.right - (mainRight - mainPaddingRight)) <= 1,
+                "board bounds exceed the viewport",
+              );
+              assert(
+                lastColumnRect.left >= boardRect.left - 1 &&
+                  lastColumnRect.right <= boardRect.right + 1,
+                "last board column is clipped at the right edge",
+              );
+              const lastCard = currentLastColumn!.querySelector<HTMLElement>(".task-card");
+              assert(Boolean(lastCard), "last board column card missing");
+              const lastCardRect = lastCard!.getBoundingClientRect();
+              assert(
+                lastCardRect.left >= boardRect.left - 1 &&
+                  lastCardRect.right <= boardRect.right + 1 &&
+                  lastCardRect.left >= 0 &&
+                  lastCardRect.right <= visibleRight + 1,
+                "last board card is clipped at the right edge",
+              );
+            };
+            checkRightEdge();
+            boardScroll.scrollLeft = originalScrollLeft;
+            await settle();
+            const geometrySelectors = [
+              ["board-scroll", `${boardSelector} .board-scroll`],
+              ["board", `${boardSelector} .board`],
+              ["column", `${boardSelector} .board-column`],
+              ["card", `${boardSelector} .task-card`],
+            ] as const;
+            const readContentGeometry = () =>
+              geometrySelectors.map(([name, selector]) => {
+                const rect = find(selector).getBoundingClientRect();
+                return { name, left: rect.left, right: rect.right, width: rect.width };
+              });
+            const baselineGeometry = readContentGeometry();
+            const desktopHeader = mobile
+              ? null
+              : find(isSummary ? ".summary-compact-header" : ".project-workspace > .topbar");
+            const desktopActions = mobile || isSummary ? null : find(".topbar-actions");
+            const baselineHeader = desktopHeader?.getBoundingClientRect();
+            const baselineActions = desktopActions?.getBoundingClientRect();
             assert(
               wallpaperStyle.backgroundSize === "cover",
               "wallpaper background-size is not cover",
@@ -1352,17 +1467,79 @@ async function run() {
               assert(active === wallpaper, `wallpaper element remounted during ${phase}`);
               const rect = wallpaper.getBoundingClientRect();
               const style = getComputedStyle(wallpaper);
+              const clientWidth = document.documentElement.clientWidth;
+              const shellRect = find(".app-shell").getBoundingClientRect();
               assert(
                 rect.left === wallpaperRect.left &&
                   rect.top === wallpaperRect.top &&
                   rect.width === wallpaperRect.width &&
                   rect.height === wallpaperRect.height &&
-                  document.documentElement.clientWidth === wallpaperWidth &&
+                  rect.top === 0 &&
+                  rect.bottom === window.innerHeight &&
+                  rect.left === 0 &&
+                  rect.right === viewportWidth &&
+                  rect.width === viewportWidth &&
+                  window.innerWidth === viewportWidth &&
+                  getComputedStyle(document.documentElement).scrollbarGutter === "auto" &&
+                  document.documentElement.scrollWidth <= clientWidth &&
+                  document.body.scrollWidth <= clientWidth &&
+                  document.documentElement.scrollWidth <= viewportWidth &&
+                  Math.abs(shellRect.left) <= 1 &&
+                  Math.abs(shellRect.width - clientWidth) <= 1 &&
                   window.scrollY === expectedScrollY &&
                   style.backgroundSize === "cover" &&
+                  style.backgroundImage === wallpaperImage &&
                   style.backgroundPosition === wallpaperPosition,
                 `wallpaper geometry or scroll changed during ${phase}`,
               );
+              const geometry = readContentGeometry();
+              const currentScrollbarWidth = viewportWidth - clientWidth;
+              const paddingBudget = mobile ? 14 : 24;
+              const widthChange =
+                Math.max(0, initialScrollbarWidth - paddingBudget) -
+                Math.max(0, currentScrollbarWidth - paddingBudget);
+              for (const baseline of baselineGeometry) {
+                const current = geometry.find((item) => item.name === baseline.name);
+                assert(Boolean(current), `content geometry missing during ${phase}`);
+                const expectedChange =
+                  baseline.name === "board-scroll" || baseline.name === "board" || mobile
+                    ? widthChange
+                    : 0;
+                assert(
+                  Math.abs(current!.left - baseline.left) <= 1 &&
+                    Math.abs(current!.right - baseline.right - expectedChange) <= 1 &&
+                    Math.abs(current!.width - baseline.width - expectedChange) <= 1,
+                  `content geometry changed during ${phase} (${baseline.name})`,
+                );
+              }
+              const boardBounds = boardScroll.getBoundingClientRect();
+              assert(
+                boardBounds.left >= -1 && boardBounds.right <= clientWidth + 1,
+                `board exceeds available width during ${phase}`,
+              );
+              if (mobile) {
+                const header = find(".mobile-topbar").getBoundingClientRect();
+                assert(
+                  Math.abs(header.left) <= 1 && Math.abs(header.right - clientWidth) <= 1,
+                  `mobile header does not fill the available width during ${phase}`,
+                );
+              } else if (desktopHeader && baselineHeader) {
+                const header = desktopHeader.getBoundingClientRect();
+                const headerChange = initialScrollbarWidth - currentScrollbarWidth;
+                assert(
+                  Math.abs(header.right - baselineHeader.right - headerChange) <= 1 &&
+                    Math.abs(header.width - baselineHeader.width - headerChange) <= 1,
+                  `desktop header geometry changed during ${phase}`,
+                );
+                if (desktopActions && baselineActions) {
+                  const actions = desktopActions.getBoundingClientRect();
+                  assert(
+                    Math.abs(actions.right - baselineActions.right - widthChange) <= 1 &&
+                      Math.abs(actions.width - baselineActions.width) <= 1,
+                    `desktop header actions moved during ${phase}`,
+                  );
+                }
+              }
             };
             const watcher: { active: boolean; phase: string; error: unknown } = {
               active: true,
@@ -1466,6 +1643,58 @@ async function run() {
                   document.documentElement.scrollHeight > document.documentElement.clientHeight,
                   `task insertion did not cross scroll threshold (${label})`,
                 );
+                if (classicScrollbar) {
+                  assert(
+                    initialScrollbarWidth === 0 &&
+                      window.innerWidth - document.documentElement.clientWidth > 0,
+                    `classic scrollbar did not appear after threshold (${label})`,
+                  );
+                } else {
+                  assert(
+                    window.innerWidth - document.documentElement.clientWidth === 0,
+                    `overlay scrollbar consumed layout width (${label})`,
+                  );
+                }
+              }
+              watcher.active = false;
+              if (watcher.error) throw watcher.error;
+              const currentColumns = boardScroll.querySelectorAll<HTMLElement>(".board-column");
+              const currentLastColumn = currentColumns[currentColumns.length - 1];
+              assert(Boolean(currentLastColumn), "last board column missing after creation");
+              boardScroll.scrollLeft +=
+                currentLastColumn!.getBoundingClientRect().left -
+                boardScroll.getBoundingClientRect().left;
+              await settle();
+              checkRightEdge();
+              boardScroll.scrollLeft = originalScrollLeft;
+              await settle();
+              if (scenario === "threshold" && classicScrollbar && !mobile) {
+                await loadWallpaperTasks(isSummary, beforeCount);
+                assert(
+                  window.innerWidth - document.documentElement.clientWidth === 0,
+                  `classic scrollbar did not disappear after resetting fixture (${label})`,
+                );
+                const header = find(
+                  isSummary ? ".summary-compact-header" : ".project-workspace > .topbar",
+                ).getBoundingClientRect();
+                const restoredWallpaper = find(".app-wallpaper").getBoundingClientRect();
+                assert(
+                  Boolean(baselineHeader) &&
+                    Math.abs(header.right - baselineHeader!.right) <= 1 &&
+                    Math.abs(header.width - baselineHeader!.width) <= 1 &&
+                    restoredWallpaper.right === wallpaperRect.right &&
+                    restoredWallpaper.width === wallpaperRect.width &&
+                    window.scrollY === expectedScrollY,
+                  `desktop header or wallpaper did not return after scrollbar removal (${label})`,
+                );
+                if (baselineActions) {
+                  const actions = find(".topbar-actions").getBoundingClientRect();
+                  assert(
+                    Math.abs(actions.right - baselineActions.right) <= 1 &&
+                      Math.abs(actions.width - baselineActions.width) <= 1,
+                    `desktop header actions did not return after scrollbar removal (${label})`,
+                  );
+                }
               }
             } finally {
               watcher.active = false;
@@ -1476,6 +1705,65 @@ async function run() {
             if (watcher.error) throw watcher.error;
           }
         }
+      }
+      if (classicScrollbar) {
+        document.documentElement.dataset.theme = "dark";
+        await loadWallpaperTasks(false, 24);
+        assert(
+          document.documentElement.scrollHeight > document.documentElement.clientHeight,
+          "classic scrollbar fixture did not overflow the document",
+        );
+        const classicScrollbarWidth = window.innerWidth - document.documentElement.clientWidth;
+        assert(
+          classicScrollbarWidth > 0,
+          "classic desktop scrollbar did not appear for the long document",
+        );
+        const docClientWidth = document.documentElement.clientWidth;
+        const wallpaper = find(".app-wallpaper").getBoundingClientRect();
+        assert(
+          wallpaper.left === 0 &&
+            wallpaper.right === window.innerWidth &&
+            wallpaper.width === window.innerWidth &&
+            Math.abs(wallpaper.top) <= 1 &&
+            Math.abs(wallpaper.bottom - window.innerHeight) <= 1,
+          "wallpaper does not cover the classic scrollbar edge",
+        );
+        const shell = find(".app-shell").getBoundingClientRect();
+        assert(
+          Math.abs(shell.left) <= 1 && Math.abs(shell.width - docClientWidth) <= 1,
+          "layout exceeds the available width with a classic scrollbar",
+        );
+        assert(
+          document.documentElement.scrollWidth <= docClientWidth &&
+            document.body.scrollWidth <= docClientWidth,
+          "classic scrollbar causes horizontal overflow",
+        );
+        const boardScroll = find("#workspace-tabpanel .board-scroll");
+        const boardBounds = boardScroll.getBoundingClientRect();
+        assert(
+          boardBounds.left >= -1 && boardBounds.right <= docClientWidth + 1,
+          "board is clipped by the classic scrollbar",
+        );
+        const boardColumns = boardScroll.querySelectorAll<HTMLElement>(".board-column");
+        const lastBoardColumn = boardColumns[boardColumns.length - 1];
+        assert(Boolean(lastBoardColumn), "classic scrollbar board column missing");
+        boardScroll.scrollLeft += lastBoardColumn!.getBoundingClientRect().left - boardBounds.left;
+        await settle();
+        const lastColumnBounds = lastBoardColumn!.getBoundingClientRect();
+        const lastColumnCard = lastBoardColumn!.querySelector<HTMLElement>(".task-card");
+        assert(Boolean(lastColumnCard), "classic scrollbar board card missing");
+        const lastCardBounds = lastColumnCard!.getBoundingClientRect();
+        assert(
+          lastColumnBounds.left >= boardBounds.left - 1 &&
+            lastColumnBounds.right <= boardBounds.right + 1 &&
+            lastCardBounds.left >= boardBounds.left - 1 &&
+            lastCardBounds.right <= boardBounds.right + 1 &&
+            lastCardBounds.right <= docClientWidth + 1,
+          "last board column or card is clipped with a classic scrollbar",
+        );
+        boardScroll.scrollLeft = 0;
+        window.scrollTo(0, 0);
+        await settle();
       }
       const headerChromeTheme = document.documentElement.dataset.theme;
       const headerChromeAppearance = document.documentElement.getAttribute("data-panel-appearance");
