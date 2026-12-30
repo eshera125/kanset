@@ -31,7 +31,12 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { api } from "../api";
-import { COLUMN_COLOR_PRESETS, resolveColumnForTaskDraft } from "../lib/columns";
+import { resolveSurfaceTone } from "../lib/appearance";
+import {
+  COLUMN_COLOR_PRESETS,
+  resolveColorPresetSwatch,
+  resolveColumnForTaskDraft,
+} from "../lib/columns";
 import { describeApiError, errorMessage } from "../lib/errors";
 import { lockScroll } from "./BottomSheet";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
@@ -2477,12 +2482,14 @@ export function TaskPanel({
                 >
                   {COLUMN_COLOR_PRESETS.map((preset) => {
                     const active = draft.color === preset.value;
+                    const surfaceTone = resolveSurfaceTone(preset.value);
                     return (
                       <button
                         key={preset.value}
                         type="button"
                         className={`column-color-swatch ${active ? "active" : ""}`.trim()}
-                        style={{ background: preset.value }}
+                        data-surface-swatch={surfaceTone ?? undefined}
+                        style={{ background: resolveColorPresetSwatch(preset) }}
                         aria-label={`Цвет задачи: ${preset.label}`}
                         aria-pressed={active}
                         title={preset.label}

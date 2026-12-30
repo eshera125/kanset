@@ -31,7 +31,7 @@ import {
   type UpdateColumnRequest,
   type WorkspaceMemberDto,
 } from "@kanset/shared";
-import { resolveTaskColor } from "../lib/appearance";
+import { resolveSurfaceAppearance, resolveSurfaceTone, resolveTaskColor } from "../lib/appearance";
 import {
   resolveBulkSelectionCapabilities,
   runBulkTaskBatch,
@@ -43,6 +43,7 @@ import {
   canMoveColumn,
   reorderColumnIds,
   reorderColumnIdsByTarget,
+  resolveColorPresetSwatch,
   sortColumnsByPosition,
   validateColumnNameDraft,
   type ColumnDirection,
@@ -1406,13 +1407,17 @@ export function BoardView({
         {open ? (
           <div className="column-hidden-list" role="group" aria-label="Скрытые колонки">
             {items.map((item) => {
-              const color = resolveTaskColor(item.color, defaultColumnColor);
+              const resolved = resolveSurfaceAppearance(item.color, defaultColumnColor);
+              const hiddenStyle = resolved.tint
+                ? ({ "--column-tint": resolved.tint } as CSSProperties)
+                : undefined;
               return (
                 <button
                   key={item.key}
                   type="button"
                   className="column-menu-item column-hidden-item"
-                  style={color ? ({ "--column-tint": color } as CSSProperties) : undefined}
+                  data-column-surface={resolved.surface ?? undefined}
+                  style={hiddenStyle}
                   disabled={disabled}
                   onClick={() => {
                     closeMenu();
@@ -1422,7 +1427,8 @@ export function BoardView({
                 >
                   <span
                     className="column-color"
-                    style={{ background: color ?? undefined }}
+                    data-surface-dot={resolved.tint ? undefined : (resolved.surface ?? undefined)}
+                    style={{ background: resolved.tint ?? undefined }}
                     aria-hidden="true"
                   />
                   <span className="column-hidden-item-name">{item.title}</span>
@@ -1588,7 +1594,8 @@ export function BoardView({
                 className={`column-color-swatch ${
                   effectiveColor === preset.value ? "active" : ""
                 }`.trim()}
-                style={{ background: preset.value }}
+                data-surface-swatch={resolveSurfaceTone(preset.value) ?? undefined}
+                style={{ background: resolveColorPresetSwatch(preset) }}
                 aria-label={preset.label}
                 title={preset.label}
                 onClick={() => {
@@ -2055,8 +2062,9 @@ export function BoardView({
       Boolean(task.completedAt) ||
       Boolean(task.archivedAt);
     const effectiveTaskColor = resolveTaskColor(task.color, defaultCardColor);
-    const taskColorStyle = effectiveTaskColor
-      ? ({ "--card-tint": effectiveTaskColor } as CSSProperties)
+    const resolvedTaskAppearance = resolveSurfaceAppearance(task.color, defaultCardColor);
+    const taskColorStyle = resolvedTaskAppearance.tint
+      ? ({ "--card-tint": resolvedTaskAppearance.tint } as CSSProperties)
       : undefined;
     const children = hierarchy.childrenByParentId.get(task.id) ?? [];
     const progress = hierarchy.progressByTaskId.get(task.id);
@@ -2215,6 +2223,7 @@ export function BoardView({
         style={taskColorStyle}
         data-task-id={task.id}
         data-task-pinned={task.pinned ? "true" : undefined}
+        data-card-surface={resolvedTaskAppearance.surface ?? undefined}
         data-task-color={
           effectiveTaskColor
             ? effectiveTaskColor === resolveTaskColor(task.color, null)
@@ -2912,7 +2921,10 @@ export function BoardView({
                                       className={`column-color-swatch ${
                                         active ? "active" : ""
                                       }`.trim()}
-                                      style={{ background: preset.value }}
+                                      data-surface-swatch={
+                                        resolveSurfaceTone(preset.value) ?? undefined
+                                      }
+                                      style={{ background: resolveColorPresetSwatch(preset) }}
                                       aria-label={`Цвет задачи: ${preset.label}`}
                                       aria-pressed={active}
                                       title={preset.label}
@@ -3287,7 +3299,8 @@ export function BoardView({
                       key={preset.value}
                       type="button"
                       className="column-color-swatch"
-                      style={{ background: preset.value }}
+                      data-surface-swatch={resolveSurfaceTone(preset.value) ?? undefined}
+                      style={{ background: resolveColorPresetSwatch(preset) }}
                       aria-label={`Цвет: ${preset.label}`}
                       title={preset.label}
                       disabled={bulkBusy}
@@ -3410,9 +3423,12 @@ export function BoardView({
                 ? projectColumn.color
                 : group.color
               : resolveColumnColor(columnPreferences, group.key, group.color);
-            const effectiveColor = resolveTaskColor(ownColumnColor, defaultColumnColor);
-            const colorStyle = effectiveColor
-              ? ({ "--column-tint": effectiveColor } as CSSProperties)
+            const resolvedColumnAppearance = resolveSurfaceAppearance(
+              ownColumnColor,
+              defaultColumnColor,
+            );
+            const colorStyle = resolvedColumnAppearance.tint
+              ? ({ "--column-tint": resolvedColumnAppearance.tint } as CSSProperties)
               : undefined;
             const sortPreference = resolveColumnSortPreference(
               columnPreferences,
@@ -3513,6 +3529,7 @@ export function BoardView({
                   key={group.key}
                   className={columnClass}
                   style={colorStyle}
+                  data-column-surface={resolvedColumnAppearance.surface ?? undefined}
                   aria-label={`Свёрнутая колонка ${groupTitle}`}
                   data-group-key={group.key}
                   onDragOver={(event) => {
@@ -3532,7 +3549,12 @@ export function BoardView({
                   >
                     <span
                       className="column-color"
-                      style={{ background: effectiveColor ?? undefined }}
+                      data-surface-dot={
+                        resolvedColumnAppearance.tint
+                          ? undefined
+                          : (resolvedColumnAppearance.surface ?? undefined)
+                      }
+                      style={{ background: resolvedColumnAppearance.tint ?? undefined }}
                       aria-hidden="true"
                     />
                     <span className="collapsed-column-title">{groupTitle}</span>
@@ -3547,6 +3569,7 @@ export function BoardView({
                 key={group.key}
                 className={columnClass}
                 style={colorStyle}
+                data-column-surface={resolvedColumnAppearance.surface ?? undefined}
                 onDragOver={(event) => {
                   if (handleColumnDragOver(event)) {
                     return;
@@ -3616,7 +3639,12 @@ export function BoardView({
                   ) : null}
                   <span
                     className="column-color"
-                    style={{ background: effectiveColor ?? undefined }}
+                    data-surface-dot={
+                      resolvedColumnAppearance.tint
+                        ? undefined
+                        : (resolvedColumnAppearance.surface ?? undefined)
+                    }
+                    style={{ background: resolvedColumnAppearance.tint ?? undefined }}
                     aria-hidden="true"
                   />
                   <h3>{groupTitle}</h3>
@@ -3709,7 +3737,10 @@ export function BoardView({
                                       className={`column-color-swatch ${
                                         managedColumn.color === preset.value ? "active" : ""
                                       }`.trim()}
-                                      style={{ background: preset.value }}
+                                      data-surface-swatch={
+                                        resolveSurfaceTone(preset.value) ?? undefined
+                                      }
+                                      style={{ background: resolveColorPresetSwatch(preset) }}
                                       aria-label={preset.label}
                                       title={preset.label}
                                       disabled={columnBusy}
@@ -3753,7 +3784,7 @@ export function BoardView({
                             hiddenManagedColumns.map((column) => ({
                               key: column.id,
                               title: column.name,
-                              color: column.color ?? defaultColumnColor ?? null,
+                              color: column.color,
                             })),
                             (columnId) => {
                               void onUpdateColumn?.(columnId, { hidden: false }).catch(() => {
@@ -3894,10 +3925,7 @@ export function BoardView({
                           {onShowHiddenGroup
                             ? renderHiddenColumnsSection(
                                 group.key,
-                                summaryHiddenItems.map((item) => ({
-                                  ...item,
-                                  color: item.color ?? defaultColumnColor ?? null,
-                                })),
+                                summaryHiddenItems,
                                 onShowHiddenGroup,
                                 onShowAllColumns,
                                 false,

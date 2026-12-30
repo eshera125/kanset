@@ -9,8 +9,12 @@ import {
   DEFAULT_CARD_COLOR_STORAGE_KEY,
   DEFAULT_COLUMN_COLOR_STORAGE_KEY,
   DEFAULT_PANEL_APPEARANCE,
+  SURFACE_DARK_TOKEN,
+  SURFACE_LIGHT_TOKEN,
+  isDefaultColorToken,
   isHexColorToken,
   isPanelAppearance,
+  isSurfaceToneToken,
   PANEL_APPEARANCE_STORAGE_KEY,
   PANEL_APPEARANCES,
   readCardVisibility,
@@ -18,6 +22,8 @@ import {
   readDefaultCardColor,
   readDefaultColumnColor,
   readPanelAppearance,
+  resolveSurfaceAppearance,
+  resolveSurfaceTone,
   resolveTaskColor,
   writeCardVisibility,
   writeColumnColorsEnabled,
@@ -197,6 +203,87 @@ describe("appearance helpers", () => {
     );
     expect(doc.documentElement.dataset.defaultCardColor).toBeUndefined();
     expect(doc.documentElement.dataset.defaultColumnColor).toBeUndefined();
+    expect(styleMap.has("--default-card-color")).toBe(false);
+    expect(styleMap.has("--default-column-color")).toBe(false);
+  });
+
+  it("handles surface tone tokens without css color leakage", () => {
+    expect(isSurfaceToneToken(SURFACE_LIGHT_TOKEN)).toBe(true);
+    expect(isSurfaceToneToken(SURFACE_DARK_TOKEN)).toBe(true);
+    expect(isSurfaceToneToken("  surface-light  ")).toBe(true);
+    expect(isSurfaceToneToken("light")).toBe(false);
+    expect(isDefaultColorToken(SURFACE_LIGHT_TOKEN)).toBe(true);
+    expect(isDefaultColorToken("#3e63dd")).toBe(true);
+    expect(isDefaultColorToken("red")).toBe(false);
+    expect(resolveSurfaceTone(SURFACE_LIGHT_TOKEN)).toBe("light");
+    expect(resolveSurfaceTone(SURFACE_DARK_TOKEN)).toBe("dark");
+    expect(resolveSurfaceTone("#3e63dd")).toBeNull();
+
+    const { storage, values } = makeStorage();
+    writeDefaultCardColor(SURFACE_LIGHT_TOKEN, storage);
+    writeDefaultColumnColor(SURFACE_DARK_TOKEN, storage);
+    expect(values.get(DEFAULT_CARD_COLOR_STORAGE_KEY)).toBe(SURFACE_LIGHT_TOKEN);
+    expect(values.get(DEFAULT_COLUMN_COLOR_STORAGE_KEY)).toBe(SURFACE_DARK_TOKEN);
+    expect(readDefaultCardColor(storage)).toBe(SURFACE_LIGHT_TOKEN);
+    expect(readDefaultColumnColor(storage)).toBe(SURFACE_DARK_TOKEN);
+
+    expect(resolveTaskColor(null, SURFACE_LIGHT_TOKEN)).toBe(SURFACE_LIGHT_TOKEN);
+    expect(resolveTaskColor("  surface-light  ", null)).toBe(SURFACE_LIGHT_TOKEN);
+    expect(resolveTaskColor("   ", "  surface-dark  ")).toBe(SURFACE_DARK_TOKEN);
+    expect(resolveTaskColor(SURFACE_DARK_TOKEN, SURFACE_LIGHT_TOKEN)).toBe(SURFACE_DARK_TOKEN);
+    expect(resolveTaskColor("#30a46c", SURFACE_LIGHT_TOKEN)).toBe("#30a46c");
+    expect(resolveTaskColor("invalid", SURFACE_DARK_TOKEN)).toBe(SURFACE_DARK_TOKEN);
+
+    expect(resolveSurfaceAppearance(null, SURFACE_LIGHT_TOKEN)).toEqual({
+      surface: "light",
+      tint: null,
+    });
+    expect(resolveSurfaceAppearance(SURFACE_DARK_TOKEN, SURFACE_LIGHT_TOKEN)).toEqual({
+      surface: "dark",
+      tint: null,
+    });
+    expect(resolveSurfaceAppearance(SURFACE_DARK_TOKEN, "#f76b15")).toEqual({
+      surface: "dark",
+      tint: null,
+    });
+    expect(resolveSurfaceAppearance("#30a46c", SURFACE_LIGHT_TOKEN)).toEqual({
+      surface: "light",
+      tint: "#30a46c",
+    });
+    expect(resolveSurfaceAppearance("#30a46c", "#f76b15")).toEqual({
+      surface: null,
+      tint: "#30a46c",
+    });
+
+    const styleMap = new Map<string, string>();
+    const doc: AppearanceDocument = {
+      documentElement: {
+        dataset: {},
+        style: {
+          setProperty: (name, value) => {
+            styleMap.set(name, value);
+          },
+          removeProperty: (name) => {
+            styleMap.delete(name);
+          },
+        },
+      },
+    };
+    applyAppearance(
+      {
+        panelAppearance: "solid",
+        columnColorsEnabled: true,
+        cardCodeVisible: true,
+        cardProjectVisible: true,
+        defaultCardColor: SURFACE_LIGHT_TOKEN,
+        defaultColumnColor: SURFACE_DARK_TOKEN,
+      },
+      doc,
+    );
+    expect(doc.documentElement.dataset.defaultCardColor).toBe(SURFACE_LIGHT_TOKEN);
+    expect(doc.documentElement.dataset.defaultCardSurface).toBe("light");
+    expect(doc.documentElement.dataset.defaultColumnColor).toBe(SURFACE_DARK_TOKEN);
+    expect(doc.documentElement.dataset.defaultColumnSurface).toBe("dark");
     expect(styleMap.has("--default-card-color")).toBe(false);
     expect(styleMap.has("--default-column-color")).toBe(false);
   });

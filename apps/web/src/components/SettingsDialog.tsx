@@ -7,8 +7,8 @@ import {
   type WorkspaceDto,
 } from "@kanset/shared";
 import { api } from "../api";
-import { PANEL_APPEARANCES, type PanelAppearance } from "../lib/appearance";
-import { COLUMN_COLOR_PRESETS } from "../lib/columns";
+import { PANEL_APPEARANCES, resolveSurfaceTone, type PanelAppearance } from "../lib/appearance";
+import { COLUMN_COLOR_PRESETS, resolveColorPresetSwatch } from "../lib/columns";
 import { describeApiError, errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { attachFocusTrap } from "../lib/focus-trap";
@@ -467,12 +467,14 @@ export function SettingsDialog({
                     >
                       {COLUMN_COLOR_PRESETS.map((preset) => {
                         const active = defaultColumnColor === preset.value;
+                        const surfaceTone = resolveSurfaceTone(preset.value);
                         return (
                           <button
                             key={preset.value}
                             type="button"
                             className={`column-color-swatch ${active ? "active" : ""}`.trim()}
-                            style={{ background: preset.value }}
+                            data-surface-swatch={surfaceTone ?? undefined}
+                            style={{ background: resolveColorPresetSwatch(preset) }}
                             aria-label={`Цвет колонок по умолчанию: ${preset.label}`}
                             aria-pressed={active}
                             title={preset.label}
@@ -525,12 +527,14 @@ export function SettingsDialog({
                     >
                       {COLUMN_COLOR_PRESETS.map((preset) => {
                         const active = defaultCardColor === preset.value;
+                        const surfaceTone = resolveSurfaceTone(preset.value);
                         return (
                           <button
                             key={preset.value}
                             type="button"
                             className={`column-color-swatch ${active ? "active" : ""}`.trim()}
-                            style={{ background: preset.value }}
+                            data-surface-swatch={surfaceTone ?? undefined}
+                            style={{ background: resolveColorPresetSwatch(preset) }}
                             aria-label={`Цвет карточек по умолчанию: ${preset.label}`}
                             aria-pressed={active}
                             title={preset.label}

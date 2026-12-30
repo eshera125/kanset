@@ -1,4 +1,5 @@
 import { validateColumnName, type ColumnDto, type ViewFiltersDto } from "@kanset/shared";
+import { SURFACE_DARK_TOKEN, SURFACE_LIGHT_TOKEN } from "./appearance";
 import { describeApiError } from "./errors";
 
 export type ColumnDirection = "left" | "right";
@@ -6,6 +7,7 @@ export type ColumnDirection = "left" | "right";
 export interface ColumnColorPreset {
   readonly value: string;
   readonly label: string;
+  readonly swatch?: string;
 }
 
 export const COLUMN_COLOR_PRESETS: readonly ColumnColorPreset[] = [
@@ -17,7 +19,12 @@ export const COLUMN_COLOR_PRESETS: readonly ColumnColorPreset[] = [
   { value: "#8b5cf6", label: "Фиолетовый" },
   { value: "#ec4899", label: "Розовый" },
   { value: "#64748b", label: "Серый" },
+  { value: SURFACE_LIGHT_TOKEN, label: "Светлая", swatch: "#f8fafc" },
+  { value: SURFACE_DARK_TOKEN, label: "Тёмная", swatch: "#232833" },
 ];
+
+export const resolveColorPresetSwatch = (preset: ColumnColorPreset): string =>
+  preset.swatch ?? preset.value;
 
 export type ColumnNameDraftResult =
   { readonly ok: true; readonly value: string } | { readonly ok: false; readonly error: string };

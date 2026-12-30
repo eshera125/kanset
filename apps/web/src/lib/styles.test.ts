@@ -237,4 +237,30 @@ describe("panel appearance, column colors toggle, and global wallpaper css", () 
     expect(styles).not.toContain("wallpaper-scope");
     expect(styles).toContain(".wallpaper-panel-embedded");
   });
+
+  it("defines independent light/dark surface tokens for cards and columns", () => {
+    const normalized = styles.replace(/\s+/g, " ");
+    expect(normalized).toContain('.task-card[data-card-surface="light"]');
+    expect(normalized).toContain('.task-card[data-card-surface="dark"]');
+    expect(normalized).toContain(
+      ':root:not([data-theme="light"]) .task-card[data-card-surface] .task-card:not([data-card-surface])',
+    );
+    expect(normalized).toContain(
+      ':root[data-theme="light"] .task-card[data-card-surface] .task-card:not([data-card-surface])',
+    );
+    expect(normalized).toContain(
+      '.task-card[data-card-surface="light"] > .card-meta > .chip.priority-high',
+    );
+    expect(normalized).toContain('.board-column[data-column-surface="light"]');
+    expect(normalized).toContain('.board-column[data-column-surface="dark"]');
+    expect(normalized).toContain('.board-column[data-column-surface="light"] > .column-header');
+    expect(normalized).toContain(
+      '.board-column[data-column-surface="light"] > .column-cards > .column-empty',
+    );
+    expect(normalized).toContain(
+      '.board-column[data-column-surface="light"] > .collapsed-column-toggle',
+    );
+    expect(normalized).toContain('.column-color-swatch[data-surface-swatch="light"]');
+    expect(normalized).toContain('.column-color[data-surface-dot="dark"]');
+  });
 });

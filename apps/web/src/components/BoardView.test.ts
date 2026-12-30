@@ -1116,3 +1116,82 @@ describe("BoardView mirror badge", () => {
     expect(mirroredHtml).toContain('aria-label="Зеркало задачи P-MIRROR: открыть оригинал"');
   });
 });
+
+describe("BoardView surface tones", () => {
+  it("applies surface attributes without leaking tokens into tint or background css", () => {
+    const html = renderBoard(
+      [
+        makeGroup({
+          id: "col-1",
+          key: "col-1",
+          color: null,
+          tasks: [{ ...task, color: null }],
+        }),
+      ],
+      {
+        defaultColumnColor: "surface-dark",
+        defaultCardColor: "surface-light",
+      },
+    );
+    expect(html).toContain('data-column-surface="dark"');
+    expect(html).toContain('data-surface-dot="dark"');
+    expect(html).toContain('data-card-surface="light"');
+    expect(html).toContain('data-task-color="default"');
+    expect(html).not.toContain("--column-tint");
+    expect(html).not.toContain("--card-tint");
+    expect(html).not.toContain("background:surface-");
+  });
+
+  it("combines default surface with hex tint and respects individual overrides", () => {
+    const combinedHtml = renderBoard(
+      [
+        makeGroup({
+          id: "col-1",
+          key: "col-1",
+          color: "#3e63dd",
+          tasks: [{ ...task, color: "#30a46c" }],
+        }),
+      ],
+      {
+        defaultColumnColor: "surface-dark",
+        defaultCardColor: "surface-light",
+      },
+    );
+    expect(combinedHtml).toContain('data-column-surface="dark"');
+    expect(combinedHtml).toContain("--column-tint:#3e63dd");
+    expect(combinedHtml).toContain('data-card-surface="light"');
+    expect(combinedHtml).toContain("--card-tint:#30a46c");
+    expect(combinedHtml).toContain('data-task-color="custom"');
+
+    const overrideHtml = renderBoard(
+      [
+        makeGroup({
+          id: "col-1",
+          key: "col-1",
+          color: "surface-light",
+          tasks: [{ ...task, color: "surface-dark" }],
+        }),
+      ],
+      {
+        defaultColumnColor: "#f76b15",
+        defaultCardColor: "surface-light",
+      },
+    );
+    expect(overrideHtml).toContain('data-column-surface="light"');
+    expect(overrideHtml).toContain('data-card-surface="dark"');
+    expect(overrideHtml).toContain('data-task-color="custom"');
+    expect(overrideHtml).not.toContain("--column-tint");
+    expect(overrideHtml).not.toContain("--card-tint");
+  });
+
+  it("keeps surface token on collapsed summary column without tint", () => {
+    const html = renderBoard([makeGroup({ id: "col-1", key: "col-1", hidden: true })], {
+      columnColorSource: "local",
+      columnPreferences: { sort: {}, colors: { "col-1": "surface-light" } },
+    });
+    expect(html).toContain("column-collapsed");
+    expect(html).toContain('data-column-surface="light"');
+    expect(html).toContain('data-surface-dot="light"');
+    expect(html).not.toContain("--column-tint");
+  });
+});
