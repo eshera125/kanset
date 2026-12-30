@@ -35,7 +35,6 @@ import {
   SummarySettings,
 } from "./components/SummaryBoardWorkspace";
 import { Sidebar } from "./components/Sidebar";
-import { WorkspaceMobileTabs } from "./components/WorkspaceMobileTabs";
 import {
   actionForProject,
   type PendingProjectAction,
@@ -1952,7 +1951,6 @@ export function App() {
     "app-shell",
     wallpaperImage ? "has-wallpaper" : "",
     sidebarCollapsed ? "sidebar-is-collapsed" : "",
-    selectedWorkspace ? "has-mobile-workspace-tabs" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -2006,16 +2004,6 @@ export function App() {
           />
         </div>
       </header>
-      {selectedWorkspace ? (
-        <WorkspaceMobileTabs
-          projects={activeProjects}
-          summaryActive={navMode === "summary"}
-          projectActive={navMode === "project"}
-          selectedProjectId={selectedProjectId}
-          onSelectSummary={handleSelectSummary}
-          onSelectProject={handleSelectProject}
-        />
-      ) : null}
       {sidebarOpen ? (
         <button
           type="button"

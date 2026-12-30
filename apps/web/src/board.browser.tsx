@@ -643,8 +643,15 @@ async function run() {
     if (path === "/api/projects/9/board") return Response.json({ board: projectBoard });
     return new Response(null, { status: 503 });
   };
-  const summaryTab = ".mobile-workspace-tab:first-child";
-  const projectTab = ".mobile-workspace-tab:last-child";
+  const selectWorkspaceView = async (summary: boolean) => {
+    if (mobile && !find(".sidebar").classList.contains("open")) {
+      find('[aria-label="Открыть боковую панель"]').click();
+      await settle();
+    }
+    const label = summary ? "Сводная" : project.name;
+    find(`.sidebar [aria-label="${label}"]`).click();
+    await settle();
+  };
   try {
     root.render(<App />);
     for (let i = 0; i < 60 && !document.querySelector(".summary-board-workspace"); i++) {
@@ -684,7 +691,7 @@ async function run() {
       find(`.theme-switcher [aria-label="${label}"]`).click();
       await settle();
       for (const selector of mobile
-        ? [".sidebar", ".mobile-topbar", ".mobile-workspace-tabs"]
+        ? [".sidebar", ".mobile-topbar"]
         : [".sidebar", ".summary-compact-header"]) {
         assert(
           getComputedStyle(find(selector)).backgroundColor === expected,
@@ -828,7 +835,7 @@ async function run() {
       Boolean(document.querySelector(".summary-board-workspace .card-meta")),
       "summary card metadata missing",
     );
-    find(projectTab).click();
+    await selectWorkspaceView(false);
     for (
       let i = 0;
       i < 60 && !document.querySelector("#workspace-tabpanel .task-card .card-meta");
@@ -1087,7 +1094,7 @@ async function run() {
     );
     find('[aria-label="Закрыть настройки"]').click();
     await settle();
-    find(summaryTab).click();
+    await selectWorkspaceView(true);
     await settle();
     root.render(null);
     await settle();
@@ -1272,18 +1279,32 @@ async function run() {
         visibleCards,
       });
       host.dataset.measurements = JSON.stringify(measurements);
+      const originalTheme = document.documentElement.dataset.theme;
+      for (const theme of ["light", "dark"]) {
+        document.documentElement.dataset.theme = theme;
+        assert(
+          !document.querySelector('[aria-label="Вкладки пространства"]'),
+          "workspace tabs rendered",
+        );
+        if (mobile) {
+          const headerBottom = find(".mobile-topbar").getBoundingClientRect().bottom;
+          const columnTop = find(`${selector} .board-column`).getBoundingClientRect().top;
+          assert(columnTop >= headerBottom && columnTop - headerBottom <= 16, "board gap");
+        } else {
+          const header = find(isSummary ? ".summary-compact-header" : ".topbar");
+          const content = find(isSummary ? `${selector} .board-column` : ".board-toolbar");
+          const gap = content.getBoundingClientRect().top - header.getBoundingClientRect().bottom;
+          assert(gap >= 0 && gap <= 16, `desktop board gap in ${theme}`);
+        }
+      }
+      if (originalTheme === undefined) delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = originalTheme;
       assert(column.width > 0 && card.top < innerHeight, "first card off screen");
       assert(visibleCards >= 1, "no visible cards in viewport");
       assert(document.documentElement.scrollWidth <= innerWidth, "page overflow");
       if (mobile) {
         const header = find(".mobile-topbar").getBoundingClientRect();
-        const tabs = find(".mobile-workspace-tabs").getBoundingClientRect();
-        const active = find('.mobile-workspace-tab[aria-current="page"]');
-        assert(active.matches(isSummary ? summaryTab : projectTab), "wrong active tab");
-        const tab = active.getBoundingClientRect();
-        assert(tab.left >= tabs.left && tab.right <= tabs.right && tab.width > 0, "clipped tab");
         assert(header.height >= 48 && header.height <= 52, "header height");
-        assert(column.top >= tabs.bottom && column.top - tabs.bottom <= 16, "board gap");
         for (const button of document.querySelectorAll<HTMLButtonElement>(
           ".mobile-topbar button",
         )) {
@@ -1406,13 +1427,22 @@ async function run() {
             newColInput.value === "Unsaved column",
           "view switch lost unsaved column name",
         );
-        find(summaryTab).click();
+        await selectWorkspaceView(true);
         await settle();
         assert(
           find('[aria-label="Название новой колонки"]') === newColInput &&
             newColInput.value === "Unsaved column",
           "project/summary switch lost unsaved column name",
         );
+        if (mobile) {
+          assert(
+            find(".sidebar").classList.contains("open"),
+            "sidebar closed after cancelled switch",
+          );
+          find(".sidebar-close").click();
+          await settle();
+          assert(!find(".sidebar").classList.contains("open"), "sidebar did not close");
+        }
         let colConfirmCalls = 0;
         window.confirm = () => {
           colConfirmCalls += 1;
@@ -1506,14 +1536,15 @@ async function run() {
         await settle();
         assert(find(".column-composer input") === draft, "view lost draft");
       }
-      const target = find(isSummary ? projectTab : summaryTab);
-      target.click();
-      await settle();
+      await selectWorkspaceView(!isSummary);
       assert(find(".column-composer input") === draft, "navigation lost draft");
       window.confirm = () => true;
-      target.click();
-      await settle();
-      assert(target.getAttribute("aria-current") === "page", "confirmed navigation blocked");
+      await selectWorkspaceView(!isSummary);
+      const targetLabel = isSummary ? project.name : "Сводная";
+      assert(
+        find(`.sidebar [aria-label="${targetLabel}"]`).classList.contains("active"),
+        "confirmed navigation blocked",
+      );
     }
   } finally {
     root.render(null);
