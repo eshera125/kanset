@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { FieldChip } from "../lib/fields";
+import { fitChipsByWidth } from "../lib/filters";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import { stickerChipStyle, type StickerChipStyle } from "../lib/stickers";
 import { BottomSheet, useMobileLayout } from "./BottomSheet";
@@ -69,6 +70,93 @@ function FieldChipItems({ chips }: { readonly chips: readonly FieldChip[] }) {
         );
       })}
     </>
+  );
+}
+
+export function CardFieldChips({
+  chips,
+  maxCount,
+}: {
+  readonly chips: readonly FieldChip[];
+  readonly maxCount: number;
+}) {
+  const [ready, setReady] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(maxCount);
+  const rowRef = useRef<HTMLSpanElement | null>(null);
+  const measureRef = useRef<HTMLSpanElement | null>(null);
+  const signature = JSON.stringify(chips);
+
+  useEffect(() => setReady(true), []);
+  useLayoutEffect(() => {
+    const row = rowRef.current;
+    const measureRow = measureRef.current;
+    if (!row || !measureRow) return;
+    let active = true;
+    const measure = () => {
+      if (!active) return;
+      const width = row.getBoundingClientRect().width;
+      if (width <= 0) return;
+      const items = Array.from(measureRow.querySelectorAll<HTMLElement>("[data-chip-measure]"));
+      const overflows = Array.from(
+        measureRow.querySelectorAll<HTMLElement>("[data-overflow-measure]"),
+      );
+      const indices = items.map((_, index) => index);
+      const fitted = fitChipsByWidth(indices, {
+        maxWidth: width,
+        maxRows: 1,
+        maxCount,
+        gap: 4,
+        measureItem: (index) => items[index]?.getBoundingClientRect().width ?? 0,
+        overflowWidth: (count) => overflows[count - 1]?.getBoundingClientRect().width ?? 0,
+      });
+      setVisibleCount(fitted.visible.length);
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(row);
+    const measuredItems = measureRow.querySelectorAll<HTMLElement>(
+      "[data-chip-measure], [data-overflow-measure]",
+    );
+    measuredItems.forEach((item) => observer?.observe(item));
+    window.addEventListener("resize", measure);
+    document.fonts?.addEventListener("loadingdone", measure);
+    void document.fonts?.ready.then(measure);
+    return () => {
+      active = false;
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+      document.fonts?.removeEventListener("loadingdone", measure);
+    };
+  }, [ready, signature, maxCount]);
+
+  if (chips.length === 0) return null;
+  const count = Math.min(visibleCount, maxCount, chips.length);
+  return (
+    <span className="card-field-chips" ref={rowRef}>
+      <FieldChips
+        chips={chips.slice(0, count)}
+        overflowChips={chips.slice(count)}
+        allChips={chips}
+      />
+      {ready ? (
+        <span className="card-chip-measure" ref={measureRef} aria-hidden="true">
+          {chips.map((chip) => (
+            <span data-chip-measure="" key={chip.key}>
+              <FieldChipItems chips={[chip]} />
+            </span>
+          ))}
+          {chips.map((chip, index) => (
+            <span
+              className="chip sticker-chip sticker-overflow-chip"
+              data-overflow-measure=""
+              key={chip.key}
+            >
+              +{index + 1}
+            </span>
+          ))}
+        </span>
+      ) : null}
+    </span>
   );
 }
 

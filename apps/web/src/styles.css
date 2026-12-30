@@ -97,22 +97,18 @@
 :root[data-panel-appearance="translucent"] .sidebar,
 :root[data-panel-appearance="translucent"] .topbar,
 :root[data-panel-appearance="translucent"] .mobile-topbar,
-:root[data-panel-appearance="translucent"] .mobile-workspace-tabs,
 :root[data-panel-appearance="transparent"] .sidebar,
 :root[data-panel-appearance="transparent"] .topbar,
-:root[data-panel-appearance="transparent"] .mobile-topbar,
-:root[data-panel-appearance="transparent"] .mobile-workspace-tabs {
+:root[data-panel-appearance="transparent"] .mobile-topbar {
   --muted: #cbd5e1;
 }
 
 :root[data-theme="light"][data-panel-appearance="translucent"] .sidebar,
 :root[data-theme="light"][data-panel-appearance="translucent"] .topbar,
 :root[data-theme="light"][data-panel-appearance="translucent"] .mobile-topbar,
-:root[data-theme="light"][data-panel-appearance="translucent"] .mobile-workspace-tabs,
 :root[data-theme="light"][data-panel-appearance="transparent"] .sidebar,
 :root[data-theme="light"][data-panel-appearance="transparent"] .topbar,
-:root[data-theme="light"][data-panel-appearance="transparent"] .mobile-topbar,
-:root[data-theme="light"][data-panel-appearance="transparent"] .mobile-workspace-tabs {
+:root[data-theme="light"][data-panel-appearance="transparent"] .mobile-topbar {
   --muted: #475569;
 }
 
@@ -476,10 +472,6 @@ ul {
 }
 
 .mobile-topbar {
-  display: none;
-}
-
-.mobile-workspace-tabs {
   display: none;
 }
 
@@ -2022,10 +2014,17 @@ ul {
   text-align: left;
   font-size: 13px;
   font-weight: 600;
+  line-height: 18px;
+}
+
+.card-title > span {
   overflow: hidden;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
+  max-height: 2lh;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .card-meta {
@@ -2124,6 +2123,35 @@ ul {
   gap: 4px;
   max-width: 100%;
   min-width: 0;
+}
+
+.card-field-chips {
+  position: relative;
+  flex: 0 0 100%;
+  min-width: 0;
+}
+
+.card-field-chips > .field-chips {
+  display: flex;
+  flex-wrap: nowrap;
+}
+
+.card-chip-measure {
+  position: absolute;
+  display: flex;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.card-chip-measure > * {
+  flex: none;
+}
+
+.card-chip-measure .chip.sticker-chip {
+  max-width: none;
 }
 
 .chip.sticker-chip {
@@ -4071,63 +4099,6 @@ tbody tr:last-child td {
     min-height: 100dvh;
   }
 
-  .app-shell.has-mobile-workspace-tabs {
-    grid-template-rows: auto auto minmax(0, 1fr);
-  }
-
-  .mobile-workspace-tabs {
-    grid-column: 1 / -1;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    min-width: 0;
-    max-width: 100%;
-    padding-top: 6px;
-    padding-right: calc(12px + env(safe-area-inset-right));
-    padding-bottom: 6px;
-    padding-left: calc(12px + env(safe-area-inset-left));
-    overflow-x: auto;
-    border-bottom: 1px solid var(--panel-border);
-    background: var(--panel-bg);
-    backdrop-filter: var(--panel-blur);
-    scrollbar-width: thin;
-    z-index: 34;
-  }
-
-  .mobile-workspace-tab {
-    display: inline-flex;
-    flex: 0 0 auto;
-    align-items: center;
-    gap: 6px;
-    min-height: 44px;
-    max-width: 220px;
-    padding: 6px 12px;
-    border: 1px solid transparent;
-    border-radius: 999px;
-    background: transparent;
-    color: var(--text-soft);
-    font-size: 12px;
-    font-weight: 600;
-    white-space: nowrap;
-  }
-
-  .mobile-workspace-tab.active {
-    border-color: rgba(96, 165, 250, 0.4);
-    background: rgba(96, 165, 250, 0.16);
-    color: var(--text);
-  }
-
-  .mobile-workspace-tab .project-dot {
-    width: 7px;
-    height: 7px;
-  }
-
-  .mobile-workspace-tab-label {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
   .mobile-topbar {
     display: flex;
     grid-column: 1 / -1;
@@ -5903,6 +5874,18 @@ summary:focus-visible,
     min-height: 44px;
   }
 
+  .card-header {
+    gap: 0;
+  }
+
+  .card-header .card-complete {
+    margin-left: -8px;
+  }
+
+  .card-header .quick-move {
+    margin-right: -8px;
+  }
+
   .card-complete {
     min-width: 44px;
     min-height: 44px;
@@ -7362,24 +7345,6 @@ summary:focus-visible,
   .summary-compact-header {
     display: none;
   }
-  .mobile-workspace-tabs {
-    padding-block: 0;
-    gap: 8px;
-  }
-  .mobile-workspace-tab,
-  .mobile-workspace-tab.active {
-    font-size: 13px;
-    line-height: 18px;
-    border: 0;
-    border-bottom: 2px solid transparent;
-    border-radius: 0;
-    background: transparent;
-    padding-inline: 6px;
-  }
-  .mobile-workspace-tab.active {
-    border-color: var(--accent);
-    color: var(--text);
-  }
   .task-card {
     gap: 4px;
     padding: 8px;
@@ -7744,8 +7709,7 @@ summary:focus-visible,
 }
 
 .sidebar-item,
-.tab,
-.mobile-workspace-tab {
+.tab {
   transition:
     background 120ms ease,
     border-color 120ms ease,

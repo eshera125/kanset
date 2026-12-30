@@ -1,5 +1,4 @@
 import type { ViewFiltersDto, ViewSortDto } from "@kanset/shared";
-import type { FieldChip } from "./fields";
 
 export const DEFAULT_CARD_TAG_LIMIT = 3;
 export const DEFAULT_CARD_FIELD_LIMIT = 4;
@@ -33,19 +32,12 @@ export const cardChipLimits = (): { readonly tags: number; readonly fields: numb
   fields: DEFAULT_CARD_FIELD_LIMIT,
 });
 
-export const estimateFieldChipWidth = (chip: FieldChip): number => {
-  const iconWidth = chip.icon ? 16 : 0;
-  const labelWidth = chip.hideFieldLabel ? 0 : chip.fieldLabel.length * 6.5 + 8;
-  const textWidth = chip.text.length * 6.5;
-  return Math.round(16 + iconWidth + labelWidth + textWidth);
-};
-
 export interface FitChipsWidthOptions<T> {
   readonly maxWidth: number;
   readonly maxRows?: number;
   readonly maxCount?: number;
   readonly gap?: number;
-  readonly overflowWidth?: number;
+  readonly overflowWidth?: number | ((hiddenCount: number) => number);
   readonly measureItem: (item: T) => number;
 }
 
@@ -80,7 +72,6 @@ export const fitChipsByWidth = <T>(
   const maxRows = Math.max(1, Math.floor(options.maxRows ?? 2));
   const maxCount = Math.max(0, Math.floor(options.maxCount ?? items.length));
   const gap = Math.max(0, options.gap ?? 4);
-  const overflowWidth = Math.max(0, options.overflowWidth ?? 40);
 
   if (items.length === 0) {
     return { visible: [], hidden: [] };
@@ -96,6 +87,12 @@ export const fitChipsByWidth = <T>(
 
   const maxVisible = Math.min(items.length - 1, maxCount);
   for (let count = maxVisible; count >= 1; count -= 1) {
+    const overflowWidth = Math.max(
+      0,
+      typeof options.overflowWidth === "function"
+        ? options.overflowWidth(items.length - count)
+        : (options.overflowWidth ?? 40),
+    );
     if (fitsInChipRows([...widths.slice(0, count), overflowWidth], maxWidth, maxRows, gap)) {
       return { visible: items.slice(0, count), hidden: items.slice(count) };
     }

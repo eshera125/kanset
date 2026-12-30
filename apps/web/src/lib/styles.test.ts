@@ -139,6 +139,12 @@ describe("dark theme, mobile typography, and motion regressions", () => {
     );
   });
 
+  it("does not reserve a mobile workspace tabs row", () => {
+    expect(styles).not.toContain("mobile-workspace-tab");
+    expect(styles).not.toContain("has-mobile-workspace-tabs");
+    expect(styles).toMatch(/\.app-shell\s*\{[^}]*grid-template-rows:\s*auto minmax\(0, 1fr\);/s);
+  });
+
   it("enforces mobile typography scale for 360/390 viewports", () => {
     expect(styles).toMatch(
       /\.card-title\s*\{[^}]*font-size:\s*14px;\s*line-height:\s*19px;\s*font-weight:\s*400;/s,
@@ -149,9 +155,6 @@ describe("dark theme, mobile typography, and motion regressions", () => {
     );
     expect(styles).toMatch(
       /\.project-title,\s*\.task-panel-header h2\s*\{[^}]*font-size:\s*16px;\s*line-height:\s*21px;\s*font-weight:\s*600;/s,
-    );
-    expect(styles).toMatch(
-      /\.mobile-workspace-tab,\s*\.mobile-workspace-tab\.active\s*\{[^}]*font-size:\s*13px;\s*line-height:\s*18px;/s,
     );
     expect(styles).toMatch(
       /\.task-mobile-tabs button,\s*\.topbar \.tab\s*\{[^}]*font-size:\s*13px;\s*line-height:\s*18px;/s,
@@ -204,9 +207,6 @@ describe("panel appearance, column colors toggle, and global wallpaper css", () 
     );
     expect(styles).toMatch(
       /\.mobile-topbar\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
-    );
-    expect(styles).toMatch(
-      /\.mobile-workspace-tabs\s*\{[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
     );
     expect(styles).toContain(':root[data-panel-appearance="translucent"] .sidebar');
     expect(styles).toContain(':root[data-panel-appearance="transparent"] .sidebar');
