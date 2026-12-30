@@ -1956,10 +1956,14 @@ export function App() {
     .join(" ");
 
   return (
-    <div
-      className={shellClassName}
-      style={wallpaperImage ? { backgroundImage: wallpaperImage } : undefined}
-    >
+    <div className={shellClassName}>
+      {wallpaperImage ? (
+        <div
+          className="app-wallpaper"
+          style={{ backgroundImage: wallpaperImage }}
+          aria-hidden="true"
+        />
+      ) : null}
       <header className="mobile-topbar">
         <button
           ref={sidebarToggleRef}

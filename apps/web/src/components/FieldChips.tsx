@@ -94,12 +94,27 @@ export function CardFieldChips({
     let active = true;
     const measure = () => {
       if (!active) return;
-      const width = row.getBoundingClientRect().width;
-      if (width <= 0) return;
       const items = Array.from(measureRow.querySelectorAll<HTMLElement>("[data-chip-measure]"));
       const overflows = Array.from(
         measureRow.querySelectorAll<HTMLElement>("[data-overflow-measure]"),
       );
+      const firstWidth = items[0]?.getBoundingClientRect().width ?? 0;
+      const overflowWidth =
+        chips.length > 1
+          ? (overflows[chips.length - 2]?.getBoundingClientRect().width ?? 0) + 4
+          : 0;
+      const allWidth =
+        items.reduce((sum, item) => sum + item.getBoundingClientRect().width, 0) +
+        Math.max(0, items.length - 1) * 4;
+      const minWidth =
+        maxCount === 0
+          ? (overflows[chips.length - 1]?.getBoundingClientRect().width ?? 0)
+          : chips.length <= maxCount
+            ? Math.min(allWidth, firstWidth + overflowWidth)
+            : firstWidth + overflowWidth;
+      row.style.setProperty("--card-field-min-width", `${minWidth}px`);
+      const width = row.getBoundingClientRect().width;
+      if (width <= 0) return;
       const indices = items.map((_, index) => index);
       const fitted = fitChipsByWidth(indices, {
         maxWidth: width,
@@ -127,7 +142,7 @@ export function CardFieldChips({
       window.removeEventListener("resize", measure);
       document.fonts?.removeEventListener("loadingdone", measure);
     };
-  }, [ready, signature, maxCount]);
+  }, [ready, signature, maxCount, chips.length]);
 
   if (chips.length === 0) return null;
   const count = Math.min(visibleCount, maxCount, chips.length);

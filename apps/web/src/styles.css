@@ -1,4 +1,5 @@
 :root {
+  scrollbar-gutter: stable;
   color-scheme: dark;
   font-family:
     Inter,
@@ -465,10 +466,17 @@ ul {
   min-height: 100vh;
   display: grid;
   grid-template-columns: 272px minmax(0, 1fr);
+  isolation: isolate;
+}
+
+.app-wallpaper {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
   background-repeat: no-repeat;
   background-size: cover;
   background-position: center;
-  background-attachment: fixed;
 }
 
 .mobile-topbar {
@@ -2030,6 +2038,7 @@ ul {
 .card-meta {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 5px;
 }
 
@@ -2127,8 +2136,8 @@ ul {
 
 .card-field-chips {
   position: relative;
-  flex: 0 0 100%;
-  min-width: 0;
+  flex: 1 1 0;
+  min-width: min(100%, var(--card-field-min-width, 0px));
 }
 
 .card-field-chips > .field-chips {

@@ -257,7 +257,9 @@ describe("BoardView hidden columns", () => {
         cardProjects: [{ id: task.projectId, name: "Проект", color: "#3b82f6" }],
       },
     );
-    expect(html.indexOf('class="card-header"')).toBeLessThan(html.indexOf('class="card-top"'));
+    expect(html.indexOf('class="card-header"')).toBeLessThan(
+      html.indexOf('class="card-meta card-top"'),
+    );
     expect(html.indexOf('class="card-title"')).toBeLessThan(html.indexOf("quick-move-trigger"));
     expect(html.indexOf("quick-move-trigger")).toBeLessThan(html.indexOf('class="human-id"'));
     expect(html.indexOf('class="human-id"')).toBeLessThan(html.indexOf("Проект"));
@@ -282,7 +284,7 @@ describe("BoardView hidden columns", () => {
       ],
     };
     const defaultHtml = renderBoard([makeGroup({ tasks: [plainTask] })], { cardProjects });
-    expect(defaultHtml).toContain('class="card-top"');
+    expect(defaultHtml).toContain('class="card-meta card-top"');
     expect(defaultHtml).toContain(`<span class="human-id">${task.humanId}</span>`);
     expect(defaultHtml).toContain("project-chip");
 
@@ -290,7 +292,7 @@ describe("BoardView hidden columns", () => {
       cardProjects,
       cardProjectVisible: false,
     });
-    expect(codeOnlyHtml).toContain('class="card-top"');
+    expect(codeOnlyHtml).toContain('class="card-meta card-top"');
     expect(codeOnlyHtml).toContain(`<span class="human-id">${task.humanId}</span>`);
     expect(codeOnlyHtml).not.toContain("project-chip");
 
@@ -298,7 +300,7 @@ describe("BoardView hidden columns", () => {
       cardProjects,
       cardCodeVisible: false,
     });
-    expect(projectOnlyHtml).toContain('class="card-top"');
+    expect(projectOnlyHtml).toContain('class="card-meta card-top"');
     expect(projectOnlyHtml).not.toContain('class="human-id"');
     expect(projectOnlyHtml).toContain("project-chip");
 
@@ -307,7 +309,7 @@ describe("BoardView hidden columns", () => {
       cardCodeVisible: false,
       cardProjectVisible: false,
     });
-    expect(hiddenPlainHtml).not.toContain('class="card-top"');
+    expect(hiddenPlainHtml).not.toContain("card-top");
     expect(hiddenPlainHtml).not.toContain('class="human-id"');
     expect(hiddenPlainHtml).not.toContain("project-chip");
     expect(hiddenPlainHtml).toContain(plainTask.title);
@@ -326,7 +328,10 @@ describe("BoardView hidden columns", () => {
       cardCodeVisible: false,
       cardProjectVisible: false,
     });
-    expect(hiddenWithMetaHtml).toContain('class="card-top"');
+    expect(hiddenWithMetaHtml).toContain('class="card-meta card-top"');
+    expect(hiddenWithMetaHtml.indexOf("priority-chip")).toBeLessThan(
+      hiddenWithMetaHtml.indexOf("Важное"),
+    );
     expect(hiddenWithMetaHtml).not.toContain('class="human-id"');
     expect(hiddenWithMetaHtml).not.toContain("project-chip");
     expect(hiddenWithMetaHtml).toContain("priority-chip priority-high");

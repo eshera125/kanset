@@ -615,7 +615,7 @@ export function BoardView({
 
   useEffect(() => {
     if (composerGroupKey !== null) {
-      composerInputRef.current?.focus();
+      composerInputRef.current?.focus({ preventScroll: true });
     }
   }, [composerGroupKey]);
 
@@ -2192,8 +2192,12 @@ export function BoardView({
                             </div>
                           ) : null}
                         </div>
-                        {hasCardTop ? (
-                          <div className="card-top">
+                        {hasCardTop ||
+                        task.dueDate ||
+                        task.assignees.length > 0 ||
+                        task.tags.length > 0 ||
+                        fieldChips.length > 0 ? (
+                          <div className={hasCardTop ? "card-meta card-top" : "card-meta"}>
                             {cardCodeVisible ? (
                               <span className="human-id">{task.humanId}</span>
                             ) : null}
@@ -2240,13 +2244,6 @@ export function BoardView({
                                 <NavIcon name="archive" size={16} />
                               </span>
                             ) : null}
-                          </div>
-                        ) : null}
-                        {task.dueDate ||
-                        task.assignees.length > 0 ||
-                        task.tags.length > 0 ||
-                        fieldChips.length > 0 ? (
-                          <div className="card-meta">
                             {dueText && dueLabel ? (
                               <span
                                 className={`chip due ${dueOverdue ? "due-overdue" : ""}`.trim()}

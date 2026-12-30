@@ -443,7 +443,7 @@ async function run() {
   }));
   const columns = Array.from({ length: 5 }, (_, position): ColumnDto => ({
     id: `col-${position + 1}`,
-    name: `Column ${position + 1}`,
+    name: position === 0 ? "Входящие" : `Column ${position + 1}`,
     workspaceId: project.workspaceId,
     projectId: project.id,
     position,
@@ -578,6 +578,39 @@ async function run() {
   let wallpaperUploadCount = 0;
   let failNextWallpaperPatch = false;
   let wallpaperPatchFailed = false;
+  let wallpaperTasksOverride: TaskDto[] | null = null;
+  let wallpaperTaskSeq = 0;
+  const pendingWallpaperPost: { resolve?: () => void } = {};
+  const getPendingWallpaperPost = (): (() => void) | undefined => pendingWallpaperPost.resolve;
+  let holdWallpaperRefresh = false;
+  let projectBoardGets = 0;
+  let summaryBoardGets = 0;
+  const pendingProjectBoardRefreshes: Array<() => void> = [];
+  const pendingSummaryBoardRefreshes: Array<() => void> = [];
+  const flushWallpaperRefreshes = () => {
+    while (pendingProjectBoardRefreshes.length > 0) {
+      pendingProjectBoardRefreshes.shift()!();
+    }
+    while (pendingSummaryBoardRefreshes.length > 0) {
+      pendingSummaryBoardRefreshes.shift()!();
+    }
+  };
+  const getWallpaperProjectBoard = (): BoardDto =>
+    wallpaperTasksOverride
+      ? {
+          ...projectBoard,
+          columns: projectBoard.columns.map((column, index) =>
+            index === 0 ? { ...column, tasks: wallpaperTasksOverride! } : column,
+          ),
+        }
+      : projectBoard;
+  const getWallpaperSummaryBoard = (): WorkspaceSummaryBoardDto =>
+    wallpaperTasksOverride
+      ? {
+          ...summary,
+          columns: getWallpaperProjectBoard().columns,
+        }
+      : summary;
   window.fetch = async (url, init) => {
     const path = String(url).split("?")[0];
     const user = {
@@ -633,14 +666,58 @@ async function run() {
     if (path === "/api/workspaces") return Response.json({ workspaces });
     if (path === "/api/workspaces/ws/projects") return Response.json({ projects });
     if (path === "/api/workspaces/other/projects") return Response.json({ projects: [] });
-    if (path === "/api/workspaces/ws/summary-board") return Response.json({ board: summary });
+    if (path === "/api/workspaces/ws/summary-board") {
+      summaryBoardGets += 1;
+      const response = () => Response.json({ board: getWallpaperSummaryBoard() });
+      if (holdWallpaperRefresh) {
+        return new Promise<Response>((resolve) => {
+          pendingSummaryBoardRefreshes.push(() => resolve(response()));
+        });
+      }
+      return response();
+    }
     if (path === "/api/projects/9/permissions") return Response.json({ permissions: editor });
     if (path === "/api/projects/9/columns") return Response.json({ columns });
     if (path === "/api/projects/9/fields") return Response.json({ fields });
     if (path === "/api/task-fields/batch") {
       return Response.json({ fieldValuesByTask: summary.fieldValuesByTask });
     }
-    if (path === "/api/projects/9/board") return Response.json({ board: projectBoard });
+    if (path === "/api/projects/9/board") {
+      projectBoardGets += 1;
+      const response = () => Response.json({ board: getWallpaperProjectBoard() });
+      if (holdWallpaperRefresh) {
+        return new Promise<Response>((resolve) => {
+          pendingProjectBoardRefreshes.push(() => resolve(response()));
+        });
+      }
+      return response();
+    }
+    if (path === "/api/projects/9/tasks" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body ?? "{}")) as {
+        readonly title?: string;
+        readonly columnId?: string;
+      };
+      wallpaperTaskSeq += 1;
+      const columnId = body.columnId ?? "col-1";
+      const created: TaskDto = {
+        ...task,
+        id: `wallpaper-created-${wallpaperTaskSeq}`,
+        humanId: `P9-C${wallpaperTaskSeq}`,
+        projectId: project.id,
+        title: body.title ?? "Wallpaper regression",
+        columnId,
+        status: columnId,
+        position: wallpaperTasksOverride?.length ?? 0,
+      };
+      return new Promise<Response>((resolve) => {
+        pendingWallpaperPost.resolve = () => {
+          wallpaperTasksOverride = wallpaperTasksOverride
+            ? [...wallpaperTasksOverride, created]
+            : [created];
+          resolve(Response.json({ task: created }));
+        };
+      });
+    }
     return new Response(null, { status: 503 });
   };
   const selectWorkspaceView = async (summary: boolean) => {
@@ -816,7 +893,7 @@ async function run() {
     assert(latestPreset!.getAttribute("aria-pressed") === "true", "latest wallpaper not applied");
     find('[aria-label="Закрыть настройки"]').click();
     await settle();
-    const summaryWallpaper = find(".app-shell").style.backgroundImage;
+    const summaryWallpaper = find(".app-wallpaper").style.backgroundImage;
     assert(Boolean(summaryWallpaper), "summary wallpaper missing");
     assert(!document.querySelector(".summary-board-workspace .human-id"), "summary code rendered");
     assert(
@@ -859,7 +936,7 @@ async function run() {
       "board card metadata missing",
     );
     assert(
-      find(".app-shell").style.backgroundImage === summaryWallpaper,
+      find(".app-wallpaper").style.backgroundImage === summaryWallpaper,
       "board wallpaper differs",
     );
     root.render(null);
@@ -902,7 +979,7 @@ async function run() {
       "empty summary card-top rendered after remount",
     );
     assert(
-      find(".app-shell").style.backgroundImage === summaryWallpaper,
+      find(".app-wallpaper").style.backgroundImage === summaryWallpaper,
       "wallpaper lost after remount",
     );
     assert(userBackground === "aurora", "latest wallpaper lost on server after remount");
@@ -959,7 +1036,7 @@ async function run() {
       ).some((button) => button.getAttribute("aria-pressed") === "true");
       assert(!anyActivePreset, `preset remained active ${phase}`);
       assert(
-        find(".app-shell").style.backgroundImage === `url("${expectedUrl}")`,
+        find(".app-wallpaper").style.backgroundImage === `url("${expectedUrl}")`,
         `uploaded wallpaper URL incorrect ${phase}`,
       );
       const previewSelector = '.wallpaper-upload-preview img[alt="Загруженные обои"]';
@@ -1068,6 +1145,257 @@ async function run() {
       "uploaded filename missing",
     );
     await assertUploadedWallpaperActive("after valid upload", "/api/auth/wallpaper?v=fixture-3");
+    const savedWallpaperTheme = document.documentElement.dataset.theme;
+    const makeWallpaperTask = (index: number): TaskDto => ({
+      ...task,
+      id: `wallpaper-fixture-${index}`,
+      humanId: `P9-${index + 1}`,
+      title: "Wallpaper regression",
+      projectId: project.id,
+      columnId: "col-1",
+      status: "col-1",
+      position: index,
+    });
+    const firstColumnTaskCount = (boardSelector: string): number => {
+      const column = document.querySelector(`${boardSelector} .board-column`);
+      return column ? column.querySelectorAll(".task-card").length : -1;
+    };
+    const loadWallpaperTasks = async (isSummary: boolean, count: number) => {
+      const boardSelector = isSummary ? ".summary-board-workspace" : "#workspace-tabpanel";
+      wallpaperTasksOverride = Array.from({ length: count }, (_, index) =>
+        makeWallpaperTask(index),
+      );
+      await selectWorkspaceView(!isSummary);
+      await selectWorkspaceView(isSummary);
+      for (let i = 0; i < 60; i += 1) {
+        const sidebarOpen = mobile && find(".sidebar").classList.contains("open");
+        if (firstColumnTaskCount(boardSelector) === count && !sidebarOpen) break;
+        await frame();
+      }
+      await settle();
+      assert(
+        firstColumnTaskCount(boardSelector) === count,
+        "wallpaper fixture did not render expected task count",
+      );
+      window.scrollTo(0, 0);
+      await settle();
+    };
+    const prepareThresholdCount = async (isSummary: boolean): Promise<number> => {
+      await loadWallpaperTasks(isSummary, 1);
+      const boardSelector = isSummary ? ".summary-board-workspace" : "#workspace-tabpanel";
+      const column = find(`${boardSelector} .board-column`);
+      const card = column.querySelector<HTMLElement>(".task-card")!;
+      const cardsContainer = column.querySelector<HTMLElement>(".column-cards")!;
+      const cardGap = Number.parseFloat(getComputedStyle(cardsContainer).rowGap) || 8;
+      const step = card.getBoundingClientRect().height + cardGap;
+      const mainPaddingBottom =
+        Number.parseFloat(getComputedStyle(find(".app-main")).paddingBottom) || 0;
+      const freeSpace =
+        document.documentElement.clientHeight -
+        column.getBoundingClientRect().bottom -
+        mainPaddingBottom;
+      let count = Math.max(1, 1 + Math.floor(freeSpace / step));
+      let overflowedOnce = false;
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        await loadWallpaperTasks(isSummary, count);
+        if (document.documentElement.scrollHeight > document.documentElement.clientHeight) {
+          assert(count > 1, "single task already overflows viewport for threshold check");
+          overflowedOnce = true;
+          count -= 1;
+          continue;
+        }
+        if (overflowedOnce) break;
+        count += 1;
+      }
+      assert(
+        overflowedOnce &&
+          document.documentElement.scrollHeight <= document.documentElement.clientHeight,
+        "threshold fixture could not find exact scroll boundary",
+      );
+      return count;
+    };
+    find('[aria-label="Закрыть настройки"]').click();
+    await settle();
+    try {
+      for (const theme of ["light", "dark"]) {
+        document.documentElement.dataset.theme = theme;
+        for (const isSummary of [false, true]) {
+          const boardSelector = isSummary ? ".summary-board-workspace" : "#workspace-tabpanel";
+          for (const scenario of ["threshold", "scroll"] as const) {
+            const beforeCount =
+              scenario === "threshold" ? await prepareThresholdCount(isSummary) : 24;
+            if (scenario === "scroll") {
+              await loadWallpaperTasks(isSummary, beforeCount);
+              assert(
+                document.documentElement.scrollHeight > document.documentElement.clientHeight,
+                "long board fixture did not overflow",
+              );
+              window.scrollTo(0, 40);
+              await settle();
+              assert(window.scrollY > 0, "long board fixture did not scroll");
+            }
+            const wallpaper = find(".app-wallpaper");
+            assert(
+              wallpaper.style.backgroundImage === 'url("/api/auth/wallpaper?v=fixture-3")',
+              "uploaded wallpaper missing during composer regression",
+            );
+            const wallpaperRect = wallpaper.getBoundingClientRect();
+            const wallpaperStyle = getComputedStyle(wallpaper);
+            const wallpaperPosition = wallpaperStyle.backgroundPosition;
+            const wallpaperWidth = document.documentElement.clientWidth;
+            const expectedScrollY = window.scrollY;
+            assert(
+              wallpaperStyle.backgroundSize === "cover",
+              "wallpaper background-size is not cover",
+            );
+            const checkWallpaper = (phase: string) => {
+              const active = document.querySelector<HTMLElement>(".app-wallpaper");
+              assert(active === wallpaper, `wallpaper element remounted during ${phase}`);
+              const rect = wallpaper.getBoundingClientRect();
+              const style = getComputedStyle(wallpaper);
+              assert(
+                rect.left === wallpaperRect.left &&
+                  rect.top === wallpaperRect.top &&
+                  rect.width === wallpaperRect.width &&
+                  rect.height === wallpaperRect.height &&
+                  document.documentElement.clientWidth === wallpaperWidth &&
+                  window.scrollY === expectedScrollY &&
+                  style.backgroundSize === "cover" &&
+                  style.backgroundPosition === wallpaperPosition,
+                `wallpaper geometry or scroll changed during ${phase}`,
+              );
+            };
+            const watcher: { active: boolean; phase: string; error: unknown } = {
+              active: true,
+              phase: "composer open",
+              error: null,
+            };
+            const watchFrames = () => {
+              if (!watcher.active) return;
+              try {
+                checkWallpaper(watcher.phase);
+              } catch (error) {
+                watcher.error = error;
+                watcher.active = false;
+                return;
+              }
+              requestAnimationFrame(watchFrames);
+            };
+            requestAnimationFrame(watchFrames);
+            try {
+              const label = `${theme}-${isSummary ? "summary" : "project"}-${scenario}`;
+              const addLabel = "Добавить задачу в начало колонки Входящие";
+              const addSelector = `${boardSelector} [aria-label="${addLabel}"]`;
+              watcher.phase = `${label} open`;
+              find(addSelector).click();
+              await settle();
+              checkWallpaper(watcher.phase);
+
+              watcher.phase = `${label} cancel`;
+              find(`${boardSelector} [aria-label="Отменить добавление задачи"]`).click();
+              await settle();
+              checkWallpaper(watcher.phase);
+
+              watcher.phase = `${label} reopen`;
+              find(addSelector).click();
+              await settle();
+              checkWallpaper(watcher.phase);
+
+              setInput(find(`${boardSelector} .column-composer input`), "Wallpaper regression");
+              await settle();
+              const boardGetsBefore = isSummary ? summaryBoardGets : projectBoardGets;
+              pendingWallpaperPost.resolve = undefined;
+              watcher.phase = `${label} post pending`;
+              find(`${boardSelector} .column-composer button[type="submit"]`).click();
+              for (let i = 0; i < 60 && !pendingWallpaperPost.resolve; i += 1) {
+                await frame();
+              }
+              assert(
+                Boolean(pendingWallpaperPost.resolve),
+                `creation POST did not start (${label})`,
+              );
+              await frame();
+              checkWallpaper(watcher.phase);
+
+              watcher.phase = `${label} refresh pending`;
+              holdWallpaperRefresh = true;
+              const releasePost = getPendingWallpaperPost();
+              if (!releasePost) throw new Error(`creation POST callback missing (${label})`);
+              pendingWallpaperPost.resolve = undefined;
+              releasePost();
+              const pendingRefreshes = isSummary
+                ? pendingSummaryBoardRefreshes
+                : pendingProjectBoardRefreshes;
+              for (let i = 0; i < 60; i += 1) {
+                const currentGets = isSummary ? summaryBoardGets : projectBoardGets;
+                if (currentGets > boardGetsBefore && pendingRefreshes.length > 0) break;
+                await frame();
+              }
+              assert(
+                (isSummary ? summaryBoardGets : projectBoardGets) > boardGetsBefore &&
+                  pendingRefreshes.length > 0,
+                `board GET refresh did not start (${label})`,
+              );
+              await frame();
+              await frame();
+              checkWallpaper(watcher.phase);
+
+              watcher.phase = `${label} refresh settle`;
+              holdWallpaperRefresh = false;
+              flushWallpaperRefreshes();
+              for (let i = 0; i < 60; i += 1) {
+                const composerOpen = Boolean(
+                  document.querySelector(`${boardSelector} .column-composer`),
+                );
+                if (firstColumnTaskCount(boardSelector) === beforeCount + 1 && !composerOpen) {
+                  break;
+                }
+                await frame();
+              }
+              await settle();
+              checkWallpaper(watcher.phase);
+              assert(
+                firstColumnTaskCount(boardSelector) === beforeCount + 1,
+                `created card missing (${label})`,
+              );
+              assert(
+                !document.querySelector(`${boardSelector} .column-composer`),
+                `composer did not close (${label})`,
+              );
+              if (scenario === "threshold") {
+                assert(
+                  document.documentElement.scrollHeight > document.documentElement.clientHeight,
+                  `task insertion did not cross scroll threshold (${label})`,
+                );
+              }
+            } finally {
+              watcher.active = false;
+              holdWallpaperRefresh = false;
+              pendingWallpaperPost.resolve = undefined;
+              flushWallpaperRefreshes();
+            }
+            if (watcher.error) throw watcher.error;
+          }
+        }
+      }
+    } finally {
+      wallpaperTasksOverride = null;
+      holdWallpaperRefresh = false;
+      pendingWallpaperPost.resolve = undefined;
+      flushWallpaperRefreshes();
+      if (savedWallpaperTheme === undefined) delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = savedWallpaperTheme;
+      window.scrollTo(0, 0);
+      await settle();
+      if (mobile && !find(".sidebar").classList.contains("open")) {
+        find('[aria-label="Открыть боковую панель"]').click();
+        await settle();
+      }
+      find('[aria-label="Открыть профиль и настройки"]').click();
+      await settle();
+      find("#settings-nav-appearance").click();
+      await settle();
+    }
     const deleteTrigger = Array.from(
       document.querySelectorAll<HTMLButtonElement>("#global-wallpaper-panel button"),
     ).find((button) => button.textContent?.includes("Удалить свои обои"));
@@ -4138,7 +4466,7 @@ async function run() {
   for (const theme of ["light", "dark"]) {
     document.documentElement.dataset.theme = theme;
     for (const isSummary of [false, true]) {
-      for (const count of [2, 3, 4]) {
+      for (const count of [1, 2, 3, 4]) {
         const stickerFields = fields.slice(0, count).map((field, index) => ({
           ...field,
           projectId: task.projectId,
@@ -4162,6 +4490,7 @@ async function run() {
             fieldSettings={isSummary ? undefined : stickerFields}
             fieldSettingsByProject={isSummary ? { [task.projectId]: stickerFields } : undefined}
             cardProjects={isSummary ? [{ id: task.projectId, name: "Project" }] : undefined}
+            cardCodeVisible={false}
             fieldValuesByTask={{
               [task.id]: Object.fromEntries(stickerFields.map((field) => [field.fieldId, true])),
             }}
@@ -4203,6 +4532,23 @@ async function run() {
         );
         assert(titleRect.bottom <= meta.getBoundingClientRect().top, "title overlaps metadata");
         assertCardStickerFit(card, count);
+        if (isSummary && count === 1) {
+          const projectChip = card.querySelector<HTMLElement>(".project-chip")!;
+          const sticker = card.querySelector<HTMLElement>(".card-field-chips .sticker-chip")!;
+          const row = card.querySelector<HTMLElement>(".card-meta")!;
+          const gap = Number.parseFloat(getComputedStyle(row).columnGap);
+          const measuredSticker = card.querySelector<HTMLElement>("[data-chip-measure]")!;
+          assert(
+            projectChip.offsetWidth + measuredSticker.offsetWidth + gap <= row.clientWidth,
+            "project and sticker fixture does not fit on one row",
+          );
+          const projectRect = projectChip.getBoundingClientRect();
+          const stickerRect = sticker.getBoundingClientRect();
+          assert(
+            projectRect.top < stickerRect.bottom && stickerRect.top < projectRect.bottom,
+            "project and sticker did not share a row",
+          );
+        }
         await document.fonts.ready;
         await settle();
         assertCardStickerFit(card, count);
@@ -4267,6 +4613,79 @@ async function run() {
             restoredVisibleCount === originalVisibleCount,
             "visible sticker count did not restore",
           );
+        }
+      }
+    }
+  }
+  for (const theme of ["light", "dark"]) {
+    document.documentElement.dataset.theme = theme;
+    for (const isSummary of [false, true]) {
+      for (const projectVisible of [false, true]) {
+        for (const codeVisible of [false, true]) {
+          const stickerField = {
+            ...fields[0]!,
+            projectId: task.projectId,
+            label: "Дела",
+            field: { ...fields[0]!.field, type: "text" as const },
+          };
+          root.render(
+            <BoardView
+              groups={[makeGroup({ tasks: [task] })]}
+              groupBy="status"
+              members={[]}
+              permissionsByProject={{ [task.projectId]: permissions }}
+              columnsByProject={{ [task.projectId]: [{ id: task.columnId }] }}
+              userId="u"
+              movingTaskId={null}
+              onOpenTask={() => {}}
+              onMove={() => {}}
+              fieldSettings={isSummary ? undefined : [stickerField]}
+              fieldSettingsByProject={isSummary ? { [task.projectId]: [stickerField] } : undefined}
+              cardProjects={[{ id: task.projectId, name: "Управление" }]}
+              cardProjectVisible={projectVisible}
+              cardCodeVisible={codeVisible}
+              fieldValuesByTask={{ [task.id]: { [stickerField.fieldId]: "Задачи" } }}
+            />,
+          );
+          await settle();
+          const card = find(".task-card");
+          const projectChip = card.querySelector<HTMLElement>(".project-chip");
+          const sticker = card.querySelector<HTMLElement>(".card-field-chips .sticker-chip");
+          assert(Boolean(projectChip) === projectVisible, "project visibility incorrect");
+          assert(
+            Boolean(card.querySelector(".human-id")) === codeVisible,
+            "code visibility incorrect",
+          );
+          assert(sticker?.getAttribute("title") === "Дела: Задачи", "sticker missing");
+          assertCardStickerFit(card, 1);
+          if (projectChip && sticker) {
+            const row = card.querySelector<HTMLElement>(".card-meta")!;
+            const code = card.querySelector<HTMLElement>(".human-id");
+            const measuredSticker = card.querySelector<HTMLElement>("[data-chip-measure]")!;
+            const gap = Number.parseFloat(getComputedStyle(row).columnGap);
+            const required =
+              projectChip.getBoundingClientRect().width +
+              (code ? code.getBoundingClientRect().width + gap : 0) +
+              measuredSticker.getBoundingClientRect().width +
+              gap;
+            assert(
+              required <= row.getBoundingClientRect().width,
+              "project and sticker fixture does not fit on one row",
+            );
+            const projectRect = projectChip.getBoundingClientRect();
+            const stickerRect = sticker.getBoundingClientRect();
+            assert(
+              projectRect.top < stickerRect.bottom && stickerRect.top < projectRect.bottom,
+              "project and sticker did not share available row",
+            );
+            if (code) {
+              const codeRect = code.getBoundingClientRect();
+              assert(
+                codeRect.top < projectRect.bottom && projectRect.top < codeRect.bottom,
+                "code and project did not share available row",
+              );
+            }
+          }
         }
       }
     }

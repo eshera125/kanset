@@ -4,6 +4,13 @@ import { describe, expect, it } from "vitest";
 const styles = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
 
 describe("board layout css regressions", () => {
+  it("keeps wallpaper and scrollbar geometry independent of document height", () => {
+    expect(styles).toMatch(/:root\s*\{[^}]*scrollbar-gutter:\s*stable;/s);
+    expect(styles).toMatch(
+      /\.app-wallpaper\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*background-size:\s*cover;/s,
+    );
+  });
+
   it("uses one fixed desktop column width independent of column count", () => {
     expect(styles).toContain("--board-column-width: 300px;");
     expect(styles).toMatch(
