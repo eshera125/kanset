@@ -20,6 +20,7 @@ import {
   canSwitchComposer,
   executeTaskColorRequest,
   isBoardComposerDirty,
+  positionCardMenu,
   type BoardHiddenGroupOption,
   type BoardViewProjectOption,
 } from "./BoardView";
@@ -27,6 +28,29 @@ import { NewTaskModal } from "./NewTaskModal";
 import type { ArchiveTaskPage, ArchiveTaskQuery } from "../lib/task-archive";
 import { ArchiveSection } from "./ArchiveSection";
 import { makeGroup, task } from "./board-fixtures";
+
+describe("card menu placement", () => {
+  const viewport = { left: 20, top: 30, width: 1000, height: 768 };
+  const menu = { width: 260, height: 600 };
+
+  it("opens below the top edge and clamps to the right edge", () => {
+    expect(positionCardMenu({ top: 40, bottom: 70, right: 1030 }, menu, viewport)).toEqual({
+      top: 76,
+      left: 752,
+    });
+  });
+
+  it("flips above the bottom edge and clamps to the left edge", () => {
+    expect(positionCardMenu({ top: 770, bottom: 790, right: 100 }, menu, viewport)).toEqual({
+      top: 164,
+      left: 28,
+    });
+  });
+
+  it("clamps vertically when neither side has enough room", () => {
+    expect(positionCardMenu({ top: 400, bottom: 430, right: 500 }, menu, viewport).top).toBe(38);
+  });
+});
 
 const stickerFields = (count: number): ProjectFieldSettingDto[] =>
   Array.from({ length: count }, (_, index) => {

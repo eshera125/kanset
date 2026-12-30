@@ -29,6 +29,7 @@ import {
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { TaskPanel } from "./components/TaskPanel";
 import type { ColumnPreferences } from "./lib/column-preferences";
+import { FOCUSABLE_SELECTOR } from "./lib/focus-trap";
 import { DEFAULT_MAP_ZOOM } from "./lib/places";
 import { SUBTASK_TEMPLATES_STORAGE_KEY } from "./lib/subtask-templates";
 import { summaryBoardProjectOptions } from "./lib/summary-board";
@@ -1829,7 +1830,9 @@ async function run() {
                 `${label}: banner overlaps merged header`,
               );
               const content = find(
-                isSummary ? ".summary-board-workspace .board-column" : ".board-toolbar",
+                isSummary
+                  ? ".summary-board-workspace .board-column"
+                  : ".project-workspace .board-scroll",
               );
               assert(
                 content.getBoundingClientRect().top >= bannerRect.bottom - 1,
@@ -2130,7 +2133,9 @@ async function run() {
               `project header kept workspace context in ${theme}`,
             );
           }
-          const content = find(isSummary ? `${selector} .board-column` : ".board-toolbar");
+          const content = find(
+            isSummary ? `${selector} .board-column` : ".project-workspace .board-scroll",
+          );
           const gap = content.getBoundingClientRect().top - header.getBoundingClientRect().bottom;
           assert(gap >= 0 && gap <= 16, `desktop board gap in ${theme}`);
         }
@@ -2569,6 +2574,18 @@ async function run() {
         },
       });
     }
+    if (path === "/api/projects/pers-p1/tasks" && method === "GET") {
+      return Response.json({
+        tasks: [...personalTasks],
+        total: personalTasks.length,
+        limit: 500,
+        offset: 0,
+      });
+    }
+    if (path === "/api/projects/pers-p1/notes" && method === "GET") {
+      const notes = personalNotes.filter((note) => note.projectId === "pers-p1");
+      return Response.json({ notes, total: notes.length, limit: 100, offset: 0 });
+    }
     if (path === "/api/projects/pers-p1/tasks" && method === "POST") {
       const input = JSON.parse(String(init?.body ?? "{}")) as { title?: string; columnId?: string };
       const createdTask: TaskDto = {
@@ -2759,6 +2776,22 @@ async function run() {
     }
     return new Response(null, { status: 503 });
   };
+  const narrowDesktop = !mobile && innerWidth <= 1024;
+  const assertReachable = (element: HTMLElement, label: string) => {
+    if (!narrowDesktop) return;
+    const rect = element.getBoundingClientRect();
+    assert(
+      rect.width > 0 &&
+        rect.height > 0 &&
+        rect.left >= 0 &&
+        rect.right <= innerWidth &&
+        rect.top >= 0 &&
+        rect.bottom <= innerHeight,
+      `${label}: clipped by viewport`,
+    );
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    assert(Boolean(hit && element.contains(hit)), `${label}: covered by another element`);
+  };
   const clickPersonalTool = async (label: string) => {
     if (mobile) {
       find('[aria-label="Открыть боковую панель"]').click();
@@ -2771,6 +2804,15 @@ async function run() {
       assert(!find(".sidebar").classList.contains("open"), `mobile drawer stayed open: ${label}`);
     }
   };
+  const headingStyles: { label: string; values: string[] }[] = [];
+  const headingProperties = ["font-size", "font-weight", "line-height", "color"];
+  const assertHeadingTypography = (heading: HTMLElement) => {
+    const style = getComputedStyle(heading);
+    headingStyles.push({
+      label: heading.textContent ?? "",
+      values: headingProperties.map((property) => style.getPropertyValue(property)),
+    });
+  };
   const assertPersonalPageHeader = async (label: string, title: string) => {
     window.scrollTo(0, 0);
     await settle();
@@ -2779,6 +2821,7 @@ async function run() {
       header.querySelector("h1.project-title")?.textContent?.trim() === title,
       `${label}: heading changed`,
     );
+    assertHeadingTypography(header.querySelector<HTMLElement>("h1")!);
     assert(!header.querySelector(".breadcrumb"), `${label}: workspace breadcrumb kept`);
     assertNoPersonalWorkspaceName(label, header);
     assertHeaderChrome(label, header);
@@ -2842,7 +2885,56 @@ async function run() {
       personalProjectHeader.querySelectorAll('[role="tab"]').length === 4,
       "personal project tabs missing",
     );
+    assertHeadingTypography(personalProjectHeader.querySelector<HTMLElement>("h1")!);
+    assert(!document.querySelector(".board-toolbar"), "obsolete board toolbar rendered");
     if (mobile) {
+      assertHeadingTypography(find(".mobile-topbar strong"));
+      assert(
+        Boolean(document.querySelector(".mobile-columns-slot .filter-trigger-btn")),
+        "mobile filter missing",
+      );
+      find('.mobile-columns-slot [aria-label="Действия проекта"]').click();
+      await settle();
+      assert(
+        document.querySelectorAll(".filter-trigger-btn").length === 1,
+        "mobile project mounted duplicate filter triggers",
+      );
+      for (const label of ["Сортировка", "Группировка", "Дополнительные действия"]) {
+        assert(
+          Boolean(document.querySelector(`.project-mobile-actions [aria-label="${label}"]`)),
+          `${label}: mobile action missing`,
+        );
+      }
+      const sheet = find('.bottom-sheet[aria-label="Действия проекта"]');
+      const summaries = Array.from(
+        sheet.querySelectorAll<HTMLElement>(".project-mobile-actions summary"),
+      );
+      const focusable = Array.from(sheet.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (element) =>
+          element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden",
+      );
+      assert(summaries.length === 3, "mobile menu summaries missing");
+      for (const summary of summaries) {
+        const index = focusable.indexOf(summary);
+        assert(index >= 0 && index < focusable.length - 1, "summary missing from focus order");
+        summary.focus();
+        const tabEvent = new KeyboardEvent("keydown", {
+          key: "Tab",
+          bubbles: true,
+          cancelable: true,
+        });
+        summary.dispatchEvent(tabEvent);
+        assert(!tabEvent.defaultPrevented, "focus trap intercepted Tab on summary");
+        assert(document.activeElement === summary, "focus trap moved focus from summary");
+        focusable[index + 1]!.focus();
+        assert(document.activeElement === focusable[index + 1], "next action cannot receive focus");
+      }
+      assert(
+        document.querySelectorAll(".project-mobile-actions [aria-pressed]").length === 4,
+        "mobile tabs missing",
+      );
+      find('.bottom-sheet[aria-label="Действия проекта"] .sheet-close').click();
+      await settle();
       assert(
         getComputedStyle(personalProjectHeader).display === "none",
         "personal project topbar shown on mobile",
@@ -2853,6 +2945,181 @@ async function run() {
       );
     } else {
       assertHeaderChrome("personal project", personalProjectHeader);
+      for (const selector of [
+        ".filter-trigger-btn",
+        ".board-sort-menu",
+        ".board-group-menu",
+        '[aria-label="Дополнительные действия"]',
+      ]) {
+        assert(
+          Boolean(personalProjectHeader.querySelector(selector)),
+          `${selector}: topbar action missing`,
+        );
+        assertReachable(
+          find(
+            `.project-workspace > .topbar ${selector}${selector.includes("-menu") ? " summary" : ""}`,
+          ),
+          selector,
+        );
+      }
+      for (const tab of personalProjectHeader.querySelectorAll<HTMLElement>('[role="tab"]')) {
+        assertReachable(tab, "project tab");
+      }
+      const gap =
+        find(".project-workspace .board-scroll").getBoundingClientRect().top -
+        personalProjectHeader.getBoundingClientRect().bottom;
+      assert(gap >= 0 && gap <= 16, "narrow desktop board gap");
+    }
+
+    const filterTrigger = find(
+      mobile ? ".mobile-columns-slot .filter-trigger-btn" : ".topbar .filter-trigger-btn",
+    );
+    filterTrigger.click();
+    await settle();
+    assertReachable(find(".filter-dialog"), "filter popover bounds");
+    assertReachable(find('.filter-dialog input[type="search"]'), "filter popover");
+    setInput(find('.filter-dialog input[type="search"]'), "Личная задача");
+    await settle();
+    find(".filter-dialog .filter-actions .primary").click();
+    await settle();
+    assert(Boolean(filterTrigger.querySelector(".filter-badge")), "filter badge missing");
+    if (mobile) {
+      find('.mobile-columns-slot [aria-label="Действия проекта"]').click();
+      await settle();
+    }
+    const toolsSelector = mobile ? ".project-mobile-actions" : ".project-workspace > .topbar";
+    const filterChip = find(`${toolsSelector} .active-filter-chips [aria-label^="Убрать фильтр"]`);
+    filterChip.click();
+    await settle();
+    assert(!filterTrigger.querySelector(".filter-badge"), "filter chip did not clear badge");
+
+    const sortSummary = find(`${toolsSelector} .board-sort-menu summary`);
+    sortSummary.click();
+    await settle();
+    assertReachable(find(`${toolsSelector} .board-sort-menu .toolbar-menu-content`), "sort bounds");
+    assertReachable(find(`${toolsSelector} .board-sort-menu select`), "sort popover");
+    const sortField = find(`${toolsSelector} .board-sort-menu select`) as HTMLSelectElement;
+    const otherField = Array.from(sortField.options).find((option) => option.value !== "position");
+    assert(Boolean(otherField), "sort options missing");
+    setSelect(sortField, otherField!.value);
+    await settle();
+    find(`${toolsSelector} .active-filter-chips [aria-label="Сбросить сортировку"]`).click();
+    await settle();
+    assert(sortField.value === "position", "sort chip did not reset sorting");
+    sortSummary.click();
+    await settle();
+
+    const groupSummary = find(`${toolsSelector} .board-group-menu summary`);
+    groupSummary.click();
+    await settle();
+    assertReachable(
+      find(`${toolsSelector} .board-group-menu .toolbar-menu-content`),
+      "group bounds",
+    );
+    assertReachable(
+      find(`${toolsSelector} .board-group-menu [role="menuitemradio"]`),
+      "group popover",
+    );
+    const groupOptions = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(
+        `${toolsSelector} .board-group-menu [role="menuitemradio"]`,
+      ),
+    );
+    const initialGroup = groupOptions.find(
+      (option) => option.getAttribute("aria-checked") === "true",
+    );
+    const otherGroup = groupOptions.find(
+      (option) => option.getAttribute("aria-checked") === "false",
+    );
+    assert(Boolean(initialGroup && otherGroup), "group options missing");
+    otherGroup!.click();
+    await settle();
+    groupSummary.click();
+    await settle();
+    assert(otherGroup!.getAttribute("aria-checked") === "true", "grouping did not change");
+    initialGroup!.click();
+    await settle();
+
+    const moreSummary = find(`${toolsSelector} [aria-label="Дополнительные действия"]`);
+    moreSummary.click();
+    await settle();
+    assertReachable(
+      find(`${toolsSelector} [aria-label="Дополнительные действия"] + .toolbar-menu-content`),
+      "additional actions bounds",
+    );
+    assertReachable(
+      find(
+        `${toolsSelector} [aria-label="Дополнительные действия"] + .toolbar-menu-content button`,
+      ),
+      "additional actions popover",
+    );
+    assert(
+      Array.from(document.querySelectorAll<HTMLButtonElement>(`${toolsSelector} button`)).some(
+        (button) => button.textContent?.trim() === "Новая задача (полная форма)",
+      ),
+      "full task action missing",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    await settle();
+    assert(
+      !moreSummary.closest<HTMLDetailsElement>("details")?.open,
+      "Escape did not close nested menu",
+    );
+    assert(document.activeElement === moreSummary, "Escape did not restore menu focus");
+    if (mobile) {
+      assert(
+        Boolean(document.querySelector('.bottom-sheet[aria-label="Действия проекта"]')),
+        "Escape closed project actions sheet",
+      );
+      find('.bottom-sheet[aria-label="Действия проекта"] .sheet-close').click();
+      await settle();
+    }
+
+    for (const [value, label] of [
+      ["table", "Таблица"],
+      ["calendar", "Календарь"],
+      ["notes", "Заметки"],
+      ["board", "Доска"],
+    ]) {
+      if (mobile) {
+        find('.mobile-columns-slot [aria-label="Действия проекта"]').click();
+        await settle();
+        const tab = Array.from(
+          document.querySelectorAll<HTMLButtonElement>(".project-mobile-actions [aria-pressed]"),
+        ).find((button) => button.textContent?.trim() === label);
+        assert(Boolean(tab), `${label}: mobile tab missing`);
+        tab!.click();
+      } else {
+        find(`.topbar [role="tab"][data-tab="${value}"]`).click();
+      }
+      await settle();
+      assert(
+        find(`.topbar [role="tab"][data-tab="${value}"]`).getAttribute("aria-selected") === "true",
+        `${label}: tab did not switch`,
+      );
+      assert(!document.querySelector(".board-toolbar"), `${label}: obsolete toolbar rendered`);
+      const contentSelector =
+        value === "table"
+          ? ".table-view .task-row .table-title"
+          : value === "calendar"
+            ? ".calendar-view .calendar-task-title"
+            : value === "notes"
+              ? ".notes-list"
+              : ".board-scroll";
+      for (let i = 0; i < 60; i++) {
+        const content = document.querySelector(contentSelector);
+        if (content && (value !== "notes" || content.textContent?.includes("Заметок пока нет"))) {
+          break;
+        }
+        await frame();
+      }
+      const content = find(contentSelector);
+      if (value === "table" || value === "calendar") {
+        assert(content.textContent?.includes("Личная задача"), `${label}: task did not load`);
+      } else if (value === "notes") {
+        assert(content.textContent?.includes("Заметок пока нет"), `${label}: notes did not load`);
+      }
+      assert(!document.querySelector("#workspace-tabpanel .error"), `${label}: content load error`);
     }
 
     // Open My Tasks, Notes (create note), Places (create place), Calendar (see due task)
@@ -3006,6 +3273,16 @@ async function run() {
     );
     window.scrollTo(0, 0);
     await settle();
+    const summaryHeading = find(".summary-compact-title");
+    const summaryStyle = getComputedStyle(summaryHeading);
+    for (const heading of headingStyles) {
+      headingProperties.forEach((property, index) => {
+        assert(
+          heading.values[index] === summaryStyle.getPropertyValue(property),
+          `${heading.label}: ${property} differs from summary`,
+        );
+      });
+    }
     if (mobile) {
       assert(
         find(".mobile-topbar strong").textContent?.trim() === "Сводная",
@@ -3350,6 +3627,15 @@ async function run() {
           </main>
         </div>,
       );
+      for (
+        let i = 0;
+        i < 60 &&
+        (!document.querySelector(".topbar .filter-trigger-btn") ||
+          !document.querySelector(".project-workspace .board-scroll"));
+        i++
+      ) {
+        await frame();
+      }
       await settle();
       const header = find(".project-workspace > .topbar");
       const title = find(".project-title-name");
@@ -3373,6 +3659,30 @@ async function run() {
           }),
         "archived project tabs clipped",
       );
+      const actions = Array.from(
+        header.querySelectorAll<HTMLElement>(
+          '.filter-trigger-btn, .board-sort-menu summary, .board-group-menu summary, [aria-label="Дополнительные действия"], [role="tab"]',
+        ),
+      );
+      assert(actions.length === 8, "archived project actions missing");
+      const rectangles = [badge, ...actions].map((element) => element.getBoundingClientRect());
+      for (let i = 0; i < rectangles.length; i++) {
+        for (let j = i + 1; j < rectangles.length; j++) {
+          const first = rectangles[i]!;
+          const second = rectangles[j]!;
+          assert(
+            first.right <= second.left + 1 ||
+              second.right <= first.left + 1 ||
+              first.bottom <= second.top + 1 ||
+              second.bottom <= first.top + 1,
+            "archived project badge, tabs or tools overlap",
+          );
+        }
+      }
+      assert(headerRect.height <= 64, "archived project header is not compact");
+      const boardGap =
+        find(".project-workspace .board-scroll").getBoundingClientRect().top - headerRect.bottom;
+      assert(boardGap >= 0 && boardGap <= 16, "archived project board gap");
       assert(header.scrollWidth <= header.clientWidth, "archived project header overflows");
       root.render(null);
       await settle();
@@ -3401,9 +3711,11 @@ async function run() {
     if (mobile) {
       find('[aria-label="Действия проекта"]').click();
       await settle();
+      find('.project-mobile-actions [aria-label="Дополнительные действия"]').click();
+      await settle();
       const action = Array.from(
-        document.querySelectorAll<HTMLButtonElement>(".bottom-sheet button"),
-      ).find((button) => button.textContent?.trim() === "Новая задача");
+        document.querySelectorAll<HTMLButtonElement>(".project-mobile-actions button"),
+      ).find((button) => button.textContent?.trim() === "Новая задача (полная форма)");
       assert(Boolean(action), "missing new task action");
       action!.click();
     } else {
@@ -5221,6 +5533,266 @@ async function run() {
   assert(!document.querySelector(".column-composer"), "composer did not close after create");
   root.render(null);
   await settle();
+
+  const savedMenuTemplates = localStorage.getItem(SUBTASK_TEMPLATES_STORAGE_KEY);
+  localStorage.setItem(
+    SUBTASK_TEMPLATES_STORAGE_KEY,
+    JSON.stringify(
+      Array.from({ length: 40 }, (_, index) => ({
+        id: `menu-template-${index}`,
+        title: `Шаблон ${index + 1}`,
+        description: "",
+        checklistTitle: null,
+        checklistItems: [],
+      })),
+    ),
+  );
+  const menuBoard = (
+    <BoardView
+      groups={[
+        makeGroup({ tasks: [{ ...task, coverUrl: "/cover" }] }),
+        makeGroup({ id: "done", key: "done", title: "Готово", isDone: true, tasks: [] }),
+      ]}
+      groupBy="status"
+      members={[]}
+      permissionsByProject={{ [task.projectId]: permissions }}
+      columnsByProject={{ [task.projectId]: [{ id: task.columnId }, { id: "done" }] }}
+      userId="u"
+      movingTaskId={null}
+      onOpenTask={() => {}}
+      onMove={async () => {}}
+      onCreateSubtask={async () => {}}
+      onCreateMirror={async () => {}}
+      onToggleComplete={async () => {}}
+      onRenameTask={async () => {}}
+      onTogglePinTask={async () => {}}
+      onArchiveTask={async () => {}}
+      onDuplicateTask={async () => {}}
+      onUploadTaskCover={async () => {}}
+      onDeleteTaskCover={async () => {}}
+      onSetTaskColor={async () => {}}
+      onDeleteTask={async () => {}}
+    />
+  );
+  root.render(menuBoard);
+  await settle();
+  const fullMenuTrigger = find('[aria-label="Действия с задачей P-1"]');
+  if (!mobile) {
+    const viewportDescriptor = Object.getOwnPropertyDescriptor(window, "visualViewport");
+    const originalTriggerRect = fullMenuTrigger.getBoundingClientRect;
+    try {
+      for (const [viewportWidth, viewportHeight, left, top, edge] of [
+        [1000, 768, 0, 0, "top"],
+        [1000, 768, 0, 0, "bottom"],
+        [1000, 768, 0, 0, "middle"],
+        [1000, 1080, 0, 0, "top"],
+        [1000, 1080, 0, 0, "bottom"],
+        [220, 768, 100, 40, "bottom"],
+      ] as const) {
+        const mockViewport = Object.assign(new EventTarget(), {
+          width: viewportWidth,
+          height: viewportHeight,
+          offsetLeft: left,
+          offsetTop: top,
+          scale: 1,
+        });
+        Object.defineProperty(window, "visualViewport", {
+          configurable: true,
+          value: mockViewport,
+        });
+        const x = edge === "middle" ? left + 40 : left + viewportWidth - 16;
+        const y =
+          edge === "top"
+            ? top + 10
+            : edge === "middle"
+              ? top + viewportHeight / 2
+              : top + viewportHeight - 36;
+        fullMenuTrigger.getBoundingClientRect = () => new DOMRect(x - 24, y, 24, 24);
+        const scrollBefore = window.scrollY;
+        fullMenuTrigger.click();
+        await settle();
+        const menu = find(".card-menu");
+        const bounds = menu.getBoundingClientRect();
+        assert(
+          bounds.left >= left &&
+            bounds.right <= left + viewportWidth &&
+            bounds.top >= top &&
+            bounds.bottom <= top + viewportHeight,
+          "card menu exceeds viewport",
+        );
+        if (viewportWidth >= 1000) {
+          assert(menu.scrollHeight <= menu.clientHeight, "card menu scrolls internally");
+        }
+        for (const label of [
+          "Создать подзадачу",
+          "Создать подзадачу по шаблону",
+          "Создать зеркало",
+          "Сохранить как шаблон",
+          "Отметить выполненной",
+          "Переименовать",
+          "Переместить",
+          "Закрепить в колонке",
+          "Поместить в архив",
+          "Дублировать",
+          "Копировать ссылку",
+          "Выделить несколько",
+          "Заменить обложку",
+          "Удалить обложку",
+          "Цвет задачи",
+        ]) {
+          assert(menu.textContent?.includes(label) === true, `card menu action missing: ${label}`);
+        }
+        assert(
+          Array.from(menu.querySelectorAll(".card-menu-item.danger")).some(
+            (item) => item.textContent?.trim() === "Удалить",
+          ),
+          "delete action missing",
+        );
+        for (const item of viewportWidth >= 1000
+          ? menu.querySelectorAll<HTMLElement>("button, .card-menu-section-title")
+          : []) {
+          const rect = item.getBoundingClientRect();
+          const style = getComputedStyle(item);
+          assert(
+            rect.width > 0 &&
+              rect.height > 0 &&
+              style.visibility === "visible" &&
+              style.display !== "none" &&
+              Number(style.opacity) > 0 &&
+              rect.top >= top &&
+              rect.bottom <= top + viewportHeight &&
+              rect.left >= left &&
+              rect.right <= left + viewportWidth,
+            "card menu item is hidden or exceeds viewport",
+          );
+        }
+        assert(window.scrollY === scrollBefore, "opening card menu moved the page");
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+        await settle();
+      }
+    } finally {
+      fullMenuTrigger.getBoundingClientRect = originalTriggerRect;
+      if (viewportDescriptor) Object.defineProperty(window, "visualViewport", viewportDescriptor);
+      else delete (window as { visualViewport?: unknown }).visualViewport;
+    }
+    fullMenuTrigger.click();
+    await settle();
+    const rootElement = document.documentElement;
+    const originalTheme = rootElement.getAttribute("data-theme");
+    const originalAppearance = rootElement.getAttribute("data-panel-appearance");
+    const themeBackgrounds = new Set<string>();
+    for (const theme of ["light", "dark"]) {
+      rootElement.setAttribute("data-theme", theme);
+      const backgrounds = new Set<string>();
+      for (const appearance of ["solid", "translucent", "transparent"]) {
+        rootElement.setAttribute("data-panel-appearance", appearance);
+        const style = getComputedStyle(find(".card-menu"));
+        const alpha = Number(
+          style.backgroundColor.match(/^rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\s*\)$/)?.[1] ?? "1",
+        );
+        assert(
+          appearance === "solid" ? alpha === 1 : alpha > 0 && alpha < 1,
+          `${theme} ${appearance} panel has incorrect alpha`,
+        );
+        backgrounds.add(style.backgroundColor);
+        themeBackgrounds.add(style.backgroundColor);
+        assert(
+          appearance === "solid"
+            ? style.backdropFilter === "none"
+            : style.backdropFilter !== "none",
+          "card menu blur does not match panel appearance",
+        );
+      }
+      assert(backgrounds.size === 3, `${theme} panel backgrounds do not differ`);
+    }
+    assert(themeBackgrounds.size === 6, "light and dark panel backgrounds do not differ");
+    if (originalTheme === null) rootElement.removeAttribute("data-theme");
+    else rootElement.setAttribute("data-theme", originalTheme);
+    if (originalAppearance === null) rootElement.removeAttribute("data-panel-appearance");
+    else rootElement.setAttribute("data-panel-appearance", originalAppearance);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+  }
+  fullMenuTrigger.click();
+  await settle();
+  assert(!mobile || Boolean(find(".card-menu").closest(".bottom-sheet")), "card sheet missing");
+  find("[data-card-menu-templates-trigger]").click();
+  await settle();
+  assert(Boolean(find(".card-menu-back")), "templates submenu missing back action");
+  assert(find("[data-card-template-item]").textContent?.includes("Шаблон 1"), "template missing");
+  if (!mobile) {
+    const menu = find(".card-menu");
+    const bounds = menu.getBoundingClientRect();
+    assert(bounds.top >= 0 && bounds.bottom <= innerHeight, "templates submenu exceeds viewport");
+    assert(menu.scrollHeight > menu.clientHeight, "long templates submenu does not overflow");
+    assert(getComputedStyle(menu).overflowY === "auto", "templates submenu cannot scroll");
+    menu.scrollTop = menu.scrollHeight;
+    const lastTemplate = Array.from(
+      menu.querySelectorAll<HTMLElement>("[data-card-template-item]"),
+    ).at(-1);
+    assert(Boolean(lastTemplate), "last template missing");
+    const lastBounds = lastTemplate!.getBoundingClientRect();
+    assert(
+      lastBounds.height > 0 && lastBounds.top >= bounds.top && lastBounds.bottom <= bounds.bottom,
+      "last template is inaccessible after scrolling",
+    );
+  }
+  find(".card-menu-back").click();
+  await settle();
+  find("[data-card-menu-move-trigger]").click();
+  await settle();
+  assert(Boolean(find("[data-card-move-item]")), "move submenu missing target");
+  if (!mobile) {
+    const menu = find(".card-menu");
+    const bounds = menu.getBoundingClientRect();
+    assert(bounds.top >= 0 && bounds.bottom <= innerHeight, "move submenu exceeds viewport");
+    assert(menu.scrollHeight <= menu.clientHeight, "move submenu scrolls internally");
+  }
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await settle();
+  root.render(null);
+  await settle();
+  localStorage.setItem(
+    SUBTASK_TEMPLATES_STORAGE_KEY,
+    JSON.stringify(
+      Array.from({ length: 3 }, (_, index) => ({
+        id: `short-menu-template-${index}`,
+        title: `Короткий шаблон ${index + 1}`,
+        description: "",
+        checklistTitle: null,
+        checklistItems: [],
+      })),
+    ),
+  );
+  root.render(menuBoard);
+  await settle();
+  find('[aria-label="Действия с задачей P-1"]').click();
+  await settle();
+  find("[data-card-menu-templates-trigger]").click();
+  await settle();
+  const shortMenu = find(".card-menu");
+  const shortTemplates = shortMenu.querySelectorAll<HTMLElement>("[data-card-template-item]");
+  assert(shortTemplates.length === 3, "short templates list is incomplete");
+  for (const [index, item] of Array.from(shortTemplates).entries()) {
+    const bounds = item.getBoundingClientRect();
+    const menuBounds = shortMenu.getBoundingClientRect();
+    assert(item.textContent?.includes(`Короткий шаблон ${index + 1}`), "short template missing");
+    assert(
+      bounds.width > 0 &&
+        bounds.height > 0 &&
+        bounds.top >= menuBounds.top &&
+        bounds.bottom <= menuBounds.bottom &&
+        bounds.top >= 0 &&
+        bounds.bottom <= innerHeight &&
+        getComputedStyle(item).visibility === "visible",
+      "short template is not visible",
+    );
+  }
+  assert(shortMenu.scrollHeight <= shortMenu.clientHeight, "short templates submenu scrolls");
+  root.render(null);
+  await settle();
+  if (savedMenuTemplates === null) localStorage.removeItem(SUBTASK_TEMPLATES_STORAGE_KEY);
+  else localStorage.setItem(SUBTASK_TEMPLATES_STORAGE_KEY, savedMenuTemplates);
 
   const pendingColors = new Map<string, () => void>();
   const colorRequests: string[] = [];
@@ -9780,6 +10352,7 @@ if (window === window.parent) {
     [360, 800],
     [375, 812],
     [390, 844],
+    [960, 768],
     [1024, 768],
     [1280, 800],
     [1440, 900],

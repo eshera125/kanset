@@ -4,6 +4,75 @@ import { describe, expect, it } from "vitest";
 const styles = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
 
 describe("board layout css regressions", () => {
+  it("shares page heading typography and removes the board toolbar", () => {
+    expect(styles).toMatch(
+      /\.project-title,\s*\.summary-compact-title\s*\{[^}]*font-size:\s*15px;[^}]*font-weight:\s*600;[^}]*line-height:\s*1\.45;[^}]*color:\s*var\(--text-soft\);/s,
+    );
+    expect(styles).not.toContain(".board-toolbar");
+    expect(styles).toMatch(
+      /\.project-workspace > \.topbar \.toolbar-menu-content\s*\{[^}]*right:\s*0;/s,
+    );
+  });
+
+  it("keeps panel text readable over contrasting wallpaper and hover layers", () => {
+    expect(styles).toContain("color-mix(in srgb, var(--panel-accent) 16%, transparent)");
+    expect(styles).toContain("color-mix(in srgb, var(--panel-danger) 16%, transparent)");
+    const rootTokens = styles.match(/:root\s*\{([^}]*)\}/)?.[1] ?? "";
+    const lightTokens = styles.match(/:root\[data-theme="light"\]\s*\{([^}]*)\}/)?.[1] ?? "";
+    const color = (tokens: string, name: string) => {
+      const hex = tokens.match(new RegExp(`--panel-${name}:\\s*#([0-9a-f]{6})`, "i"))?.[1];
+      expect(hex).toBeDefined();
+      return (hex ?? "000000").match(/\w{2}/g)!.map((channel) => parseInt(channel, 16));
+    };
+    const blend = (foreground: number[], background: number[], alpha: number) =>
+      foreground.map((channel, index) => channel * alpha + background[index]! * (1 - alpha));
+    const luminance = (channels: number[]) =>
+      channels.reduce((sum, channel, index) => {
+        const value = channel / 255;
+        const linear = value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+        return sum + linear * ([0.2126, 0.7152, 0.0722][index] ?? 0);
+      }, 0);
+    for (const [theme, tokens, wallpaper] of [
+      ["light", lightTokens, [0, 0, 0]],
+      ["dark", rootTokens, [255, 255, 255]],
+    ] as const) {
+      for (const appearance of ["solid", "translucent", "transparent"]) {
+        const selector =
+          theme === "light"
+            ? `:root[data-theme="light"][data-panel-appearance="${appearance}"]`
+            : `:root[data-panel-appearance="${appearance}"]`;
+        const rule = styles.split(`${selector} {`)[1]?.split("}")[0] ?? "";
+        const background = rule.match(
+          /--panel-bg:\s*(?:#([0-9a-f]{6})|rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\))/i,
+        );
+        expect(background).not.toBeNull();
+        const panel = background?.[1]
+          ? background[1].match(/\w{2}/g)!.map((channel) => parseInt(channel, 16))
+          : [Number(background?.[2]), Number(background?.[3]), Number(background?.[4])];
+        const base = blend(panel, [...wallpaper], Number(background?.[5] ?? 1));
+        for (const token of ["text-soft", "muted", "danger"]) {
+          const text = color(tokens, token);
+          const hover = blend(color(tokens, token === "danger" ? "danger" : "accent"), base, 0.16);
+          for (const surface of [base, hover]) {
+            const values = [luminance(text), luminance(surface)].sort((a, b) => a - b);
+            expect((values[1]! + 0.05) / (values[0]! + 0.05)).toBeGreaterThanOrEqual(4.5);
+          }
+        }
+      }
+    }
+  });
+
+  it("uses panel appearance and theme tokens for board popovers", () => {
+    expect(styles).toMatch(
+      /\.toolbar-menu-content,\s*\.column-menu,\s*\.quick-move-menu,\s*\.bulk-popover,\s*\.card-color-popover,\s*\.card-menu\s*\{[^}]*--text:\s*var\(--panel-text\);[^}]*border-color:\s*var\(--panel-border\);[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(styles).toMatch(/\.card-menu\s*\{[^}]*gap:\s*0;[^}]*padding:\s*4px;/s);
+    expect(styles).not.toMatch(/\.card-menu\s*\{[^}]*(max-height|overflow-y)\s*:/s);
+    expect(styles).not.toMatch(/\.card-menu-templates-list\s*\{[^}]*(max-height|overflow-y)\s*:/s);
+    expect(styles).toMatch(/\.card-menu \.column-color-row\s*\{[^}]*padding:\s*0;/s);
+    expect(styles).toMatch(/\.bottom-sheet \.card-menu[\s\S]*?background:\s*transparent;/);
+  });
+
   it("keeps wallpaper and scrollbar geometry independent of document height", () => {
     expect(styles).not.toMatch(/scrollbar-gutter\s*:/);
     expect(styles).toMatch(
@@ -167,10 +236,10 @@ describe("dark theme, mobile typography, and motion regressions", () => {
     );
     expect(styles).toMatch(/\.filter-row\s*\{[^}]*font-size:\s*15px;\s*line-height:\s*20px;/s);
     expect(styles).toMatch(
-      /\.mobile-topbar strong\s*\{[^}]*font-size:\s*16px;\s*line-height:\s*21px;\s*font-weight:\s*600;/s,
+      /\.mobile-topbar strong\s*\{[^}]*font-size:\s*15px;\s*line-height:\s*1\.45;\s*font-weight:\s*600;[^}]*color:\s*var\(--text-soft\);/s,
     );
     expect(styles).toMatch(
-      /\.project-title,\s*\.task-panel-header h2\s*\{[^}]*font-size:\s*16px;\s*line-height:\s*21px;\s*font-weight:\s*600;/s,
+      /\.task-panel-header h2\s*\{[^}]*font-size:\s*16px;\s*line-height:\s*21px;\s*font-weight:\s*600;/s,
     );
     expect(styles).toMatch(
       /\.task-mobile-tabs button,\s*\.topbar \.tab\s*\{[^}]*font-size:\s*13px;\s*line-height:\s*18px;/s,
@@ -260,7 +329,7 @@ describe("panel appearance, column colors toggle, and global wallpaper css", () 
     );
     expect(desktop).toMatch(/\.topbar \.breadcrumb\s*\{[^}]*margin:\s*0;/s);
     expect(desktop).toMatch(
-      /\.topbar \.project-title\s*\{[^}]*display:\s*flex;[^}]*min-width:\s*0;[^}]*font-size:\s*18px;[^}]*line-height:\s*24px;/s,
+      /\.topbar \.project-title\s*\{[^}]*display:\s*flex;[^}]*min-width:\s*0;[^}]*gap:\s*4px;/s,
     );
     expect(desktop).toMatch(
       /\.topbar \.project-title-name\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,

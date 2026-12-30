@@ -99,6 +99,29 @@ import {
   SubtaskTemplateDialog,
 } from "./TaskDialogs";
 
+export function positionCardMenu(
+  trigger: Pick<DOMRect, "top" | "bottom" | "right">,
+  menu: { width: number; height: number },
+  viewport: { left: number; top: number; width: number; height: number },
+) {
+  const margin = 8;
+  const gap = 6;
+  const below = viewport.top + viewport.height - margin - trigger.bottom - gap;
+  const above = trigger.top - viewport.top - margin - gap;
+  const flip = below < menu.height && above > below;
+  const desiredTop = flip ? trigger.top - gap - menu.height : trigger.bottom + gap;
+  return {
+    top: Math.max(
+      viewport.top + margin,
+      Math.min(desiredTop, viewport.top + viewport.height - margin - menu.height),
+    ),
+    left: Math.max(
+      viewport.left + margin,
+      Math.min(trigger.right - menu.width, viewport.left + viewport.width - margin - menu.width),
+    ),
+  };
+}
+
 export interface BoardViewProjectOption {
   readonly id: string;
   readonly name: string;
@@ -677,14 +700,29 @@ export function BoardView({
     if (!menu || !trigger || mobile || !cardMenu) return;
     const place = () => {
       const rect = trigger.getBoundingClientRect();
-      const below = window.innerHeight - rect.bottom;
-      const above = rect.top;
-      const flip = below < menu.scrollHeight + 14 && above > below;
-      menu.style.maxHeight = `${Math.min(520, Math.max(120, (flip ? above : below) - 14))}px`;
-      menu.style.top = flip ? "auto" : `${rect.bottom + 6}px`;
-      menu.style.bottom = flip ? `${window.innerHeight - rect.top + 6}px` : "auto";
-      const right = Math.min(rect.right, window.innerWidth - 8);
-      menu.style.left = `${Math.max(8, right - menu.offsetWidth)}px`;
+      const viewport = window.visualViewport;
+      const left = viewport?.offsetLeft ?? 0;
+      const top = viewport?.offsetTop ?? 0;
+      const width = viewport?.width ?? window.innerWidth;
+      const height = viewport?.height ?? window.innerHeight;
+      const margin = 8;
+      menu.style.minWidth = "0";
+      menu.style.maxWidth = `${Math.max(0, Math.min(300, width - margin * 2))}px`;
+      menu.style.maxHeight = "none";
+      menu.style.overflowY = "visible";
+      const availableHeight = Math.max(0, height - margin * 2);
+      if (menu.scrollHeight > availableHeight) {
+        menu.style.maxHeight = `${availableHeight}px`;
+        menu.style.overflowY = "auto";
+      }
+      const position = positionCardMenu(
+        rect,
+        { width: menu.offsetWidth, height: menu.offsetHeight },
+        { left, top, width, height },
+      );
+      menu.style.top = `${position.top}px`;
+      menu.style.bottom = "auto";
+      menu.style.left = `${position.left}px`;
     };
     place();
     if (cardMenu.focusOnOpen && focusedCardMenuSessionRef.current !== taskColorSessionRef.current) {
@@ -694,13 +732,21 @@ export function BoardView({
         menu.querySelector<HTMLButtonElement>("button:not(:disabled)");
       target?.focus({ preventScroll: true });
     }
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && menu.contains(event.target)) return;
+      place();
+    };
     window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
+    window.addEventListener("scroll", handleScroll, true);
+    window.visualViewport?.addEventListener("resize", place);
+    window.visualViewport?.addEventListener("scroll", place);
     return () => {
       window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
+      window.removeEventListener("scroll", handleScroll, true);
+      window.visualViewport?.removeEventListener("resize", place);
+      window.visualViewport?.removeEventListener("scroll", place);
     };
-  }, [mobile, cardMenu]);
+  }, [mobile, cardMenu, cardMenuError, taskColorError, subtaskTemplates, groups]);
 
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
   const cardProjectById = new Map((cardProjects ?? []).map((project) => [project.id, project]));

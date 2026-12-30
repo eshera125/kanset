@@ -4,9 +4,10 @@ import { registerEscapeLayer } from "../lib/escape-stack";
 interface DetailsMenuProps {
   className: string;
   children: ReactNode;
+  escapePriority?: number;
 }
 
-export function DetailsMenu({ className, children }: DetailsMenuProps) {
+export function DetailsMenu({ className, children, escapePriority = 20 }: DetailsMenuProps) {
   const ref = useRef<HTMLDetailsElement>(null);
   const [open, setOpen] = useState(false);
 
@@ -23,12 +24,12 @@ export function DetailsMenu({ className, children }: DetailsMenuProps) {
     const unregister = registerEscapeLayer(() => {
       close();
       ref.current?.querySelector("summary")?.focus();
-    }, 20);
+    }, escapePriority);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
       unregister();
     };
-  }, [open]);
+  }, [open, escapePriority]);
 
   return (
     <details
