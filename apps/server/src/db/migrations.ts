@@ -2581,4 +2581,102 @@ export const migrations: readonly Migration[] = [
       CREATE INDEX idx_invites_project_id ON invites (project_id);
     `,
   },
+  {
+    version: 33,
+    name: "task_color",
+    sql: `
+      ALTER TABLE tasks ADD COLUMN color TEXT;
+    `,
+  },
+  {
+    version: 34,
+    name: "task_pinned",
+    sql: `
+      ALTER TABLE tasks
+        ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1));
+    `,
+  },
+  {
+    version: 35,
+    name: "task_covers",
+    sql: `
+      CREATE TABLE task_covers (
+        task_id TEXT PRIMARY KEY REFERENCES tasks (id) ON DELETE CASCADE,
+        storage_key TEXT NOT NULL UNIQUE,
+        filename TEXT NOT NULL CHECK (length(filename) BETWEEN 1 AND 200),
+        mime TEXT NOT NULL CHECK (mime IN ('image/png', 'image/jpeg', 'image/webp')),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+        checksum TEXT NOT NULL CHECK (length(checksum) BETWEEN 1 AND 128),
+        uploaded_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+    `,
+  },
+  {
+    version: 36,
+    name: "task_mirror",
+    sql: `
+      ALTER TABLE tasks
+        ADD COLUMN mirror_of_task_id TEXT REFERENCES tasks (id) ON DELETE SET NULL;
+      CREATE INDEX idx_tasks_mirror_of_task_id ON tasks (mirror_of_task_id);
+    `,
+  },
+  {
+    version: 37,
+    name: "shared_task_covers",
+    sql: `
+      CREATE TABLE task_cover_refs (
+        storage_key TEXT PRIMARY KEY,
+        ref_count INTEGER NOT NULL CHECK (ref_count > 0),
+        created_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+      CREATE TABLE task_cover_assets (
+        task_id TEXT PRIMARY KEY REFERENCES tasks (id) ON DELETE CASCADE,
+        storage_key TEXT NOT NULL,
+        filename TEXT NOT NULL CHECK (length(filename) BETWEEN 1 AND 200),
+        mime TEXT NOT NULL CHECK (mime IN ('image/png', 'image/jpeg', 'image/webp')),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+        checksum TEXT NOT NULL CHECK (length(checksum) BETWEEN 1 AND 128),
+        uploaded_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT ${NOW},
+        updated_at TEXT NOT NULL DEFAULT ${NOW}
+      );
+      INSERT INTO task_cover_assets (
+        task_id, storage_key, filename, mime, size_bytes, checksum, uploaded_by,
+        created_at, updated_at
+      )
+      SELECT
+        task_id, storage_key, filename, mime, size_bytes, checksum, uploaded_by,
+        created_at, updated_at
+      FROM task_covers;
+      INSERT INTO task_cover_refs (storage_key, ref_count)
+      SELECT storage_key, COUNT(*) FROM task_cover_assets GROUP BY storage_key;
+      CREATE INDEX idx_task_cover_assets_storage_key ON task_cover_assets (storage_key);
+      CREATE TRIGGER task_cover_assets_ref_insert AFTER INSERT ON task_cover_assets
+      BEGIN
+        INSERT INTO task_cover_refs (storage_key, ref_count)
+        VALUES (NEW.storage_key, 1)
+        ON CONFLICT(storage_key) DO UPDATE SET ref_count = ref_count + 1;
+      END;
+      CREATE TRIGGER task_cover_assets_ref_update AFTER UPDATE OF storage_key ON task_cover_assets
+      WHEN OLD.storage_key IS NOT NEW.storage_key
+      BEGIN
+        DELETE FROM task_cover_refs
+        WHERE storage_key = OLD.storage_key AND ref_count <= 1;
+        UPDATE task_cover_refs SET ref_count = ref_count - 1
+        WHERE storage_key = OLD.storage_key;
+        INSERT INTO task_cover_refs (storage_key, ref_count)
+        VALUES (NEW.storage_key, 1)
+        ON CONFLICT(storage_key) DO UPDATE SET ref_count = ref_count + 1;
+      END;
+      CREATE TRIGGER task_cover_assets_ref_delete AFTER DELETE ON task_cover_assets
+      BEGIN
+        DELETE FROM task_cover_refs
+        WHERE storage_key = OLD.storage_key AND ref_count <= 1;
+        UPDATE task_cover_refs SET ref_count = ref_count - 1
+        WHERE storage_key = OLD.storage_key;
+      END;
+    `,
+  },
 ];

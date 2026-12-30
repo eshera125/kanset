@@ -8,12 +8,14 @@ import {
   TASK_AUTOSAVE_DEBOUNCE_MS,
   areStringArraysEqual,
   areTaskDraftsEqual,
+  buildChangedTaskColorPayload,
   decideTaskCloseAction,
   getDirtyCustomFields,
   getDirtyTaskFields,
   getTaskSaveStatusLabel,
   getVisibleActivity,
   isAutosaveTaskField,
+  reconcileSavedTaskColor,
   shouldScheduleTaskAutosave,
   validateTaskDraft,
   type TaskDraftState,
@@ -23,6 +25,7 @@ const baseDraft = (overrides: Partial<TaskDraftState> = {}): TaskDraftState => (
   title: "Подготовить релиз",
   description: "Проверить чек-лист",
   priority: "medium",
+  color: null,
   dueDate: "2026-12-30",
   dueTime: "10:00",
   columnId: "col-1",
@@ -49,12 +52,13 @@ describe("task-panel helpers", () => {
     expect(areStringArraysEqual(["a", "b"], ["a", "c"])).toBe(false);
   });
 
-  it("detects dirty fields across all 14 draft properties", () => {
+  it("detects dirty fields across all draft properties", () => {
     const baseline = baseDraft();
     expect(areTaskDraftsEqual(baseline, baseDraft({ assignees: ["u2", "u1"] }))).toBe(true);
     expect(getDirtyTaskFields(baseline, baseDraft({ title: "Новый заголовок" }))).toEqual([
       "title",
     ]);
+    expect(getDirtyTaskFields(baseline, baseDraft({ color: "#3e63dd" }))).toEqual(["color"]);
     expect(
       getDirtyTaskFields(
         baseline,
@@ -63,10 +67,43 @@ describe("task-panel helpers", () => {
     ).toEqual(["dueDate", "tagIds", "latitude"]);
   });
 
+  it("includes color in task update payload only when changed from baseline", () => {
+    expect(
+      buildChangedTaskColorPayload(baseDraft({ color: null }), baseDraft({ color: null })),
+    ).toEqual({});
+    expect(
+      "color" in buildChangedTaskColorPayload({ color: "#3e63dd" }, { color: "#3e63dd" }),
+    ).toBe(false);
+    expect(buildChangedTaskColorPayload({ color: null }, { color: "#3e63dd" })).toEqual({
+      color: "#3e63dd",
+    });
+    expect(buildChangedTaskColorPayload({ color: "#3e63dd" }, { color: null })).toEqual({
+      color: null,
+    });
+    expect(buildChangedTaskColorPayload({ color: "#3e63dd" }, { color: "#30a46c" })).toEqual({
+      color: "#30a46c",
+    });
+  });
+
+  it("preserves a remote color while a title changes during a save", () => {
+    const sent = baseDraft({ title: "First" });
+    const current = { ...sent, title: "Second" };
+    const updated = { ...sent, color: "#3e63dd" };
+    const reconciled = reconcileSavedTaskColor(current, sent.color, updated.color);
+    expect(reconciled.title).toBe("Second");
+    expect(reconciled.color).toBe("#3e63dd");
+    expect(buildChangedTaskColorPayload(updated, reconciled)).toEqual({});
+
+    const editedColor = { ...current, color: "#30a46c" };
+    const preserved = reconcileSavedTaskColor(editedColor, sent.color, updated.color);
+    expect(buildChangedTaskColorPayload(updated, preserved)).toEqual({ color: "#30a46c" });
+  });
+
   it("distinguishes autosave fields from blur/validation fields", () => {
     expect(isAutosaveTaskField("title")).toBe(true);
     expect(isAutosaveTaskField("description")).toBe(true);
     expect(isAutosaveTaskField("priority")).toBe(true);
+    expect(isAutosaveTaskField("color")).toBe(true);
     expect(isAutosaveTaskField("columnId")).toBe(true);
     expect(isAutosaveTaskField("assignees")).toBe(true);
     expect(isAutosaveTaskField("responsible")).toBe(true);

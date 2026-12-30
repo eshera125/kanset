@@ -1669,10 +1669,12 @@ export class ViewsService {
         groupBy = "status";
       }
     }
-    const tasks = this.taskService.listAllTasks(userId, projectId, {
-      archived: input.archived,
-      includeArchived: input.includeArchived,
-    });
+    const tasks = [
+      ...this.taskService.listAllTasks(userId, projectId, {
+        archived: input.archived,
+        includeArchived: input.includeArchived,
+      }),
+    ].sort((left, right) => (left.pinned === right.pinned ? 0 : left.pinned ? -1 : 1));
     return {
       projectId,
       groupBy,

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   isProjectWallpaperMime,
@@ -256,6 +257,7 @@ export class WorkspaceService {
   private readonly revoker?: SyncAccessRevoker;
   private readonly syncMaterializer: SyncMaterializer;
   private readonly wallpaperStore: ProjectWallpaperStore;
+  private readonly taskCoverStore: ProjectWallpaperStore;
   private readonly entitlements?: EntitlementsService;
 
   constructor({ db, now, revoker, wallpapersDir, entitlements }: WorkspaceServiceOptions) {
@@ -263,7 +265,9 @@ export class WorkspaceService {
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
     this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
-    this.wallpaperStore = new ProjectWallpaperStore(wallpapersDir ?? loadWallpapersDir());
+    const resolvedWallpapersDir = wallpapersDir ?? loadWallpapersDir();
+    this.wallpaperStore = new ProjectWallpaperStore(resolvedWallpapersDir);
+    this.taskCoverStore = new ProjectWallpaperStore(join(resolvedWallpapersDir, "task-covers"));
     this.entitlements = entitlements;
   }
 
@@ -797,6 +801,14 @@ export class WorkspaceService {
         )
         .all(workspaceId, workspaceId) as unknown as { storage_key: string }[]
     ).map((item) => item.storage_key);
+    const taskCoverKeys = (
+      this.db
+        .prepare(
+          "SELECT tc.storage_key FROM task_cover_assets tc " +
+            "JOIN tasks t ON t.id = tc.task_id WHERE t.workspace_id = ?",
+        )
+        .all(workspaceId) as unknown as { storage_key: string }[]
+    ).map((item) => item.storage_key);
     const taskIds = (
       this.db
         .prepare("SELECT id FROM tasks WHERE workspace_id = ?")
@@ -807,9 +819,22 @@ export class WorkspaceService {
         .prepare("SELECT id FROM saved_views WHERE workspace_id = ?")
         .all(workspaceId) as unknown as { id: string }[]
     ).map((item) => item.id);
+    this.db
+      .prepare(
+        "DELETE FROM task_cover_assets WHERE task_id IN (SELECT id FROM tasks WHERE workspace_id = ?)",
+      )
+      .run(workspaceId);
     this.db.prepare("DELETE FROM workspaces WHERE id = ?").run(workspaceId);
     for (const storageKey of wallpaperKeys) {
       this.wallpaperStore.remove(storageKey);
+    }
+    for (const coverKey of new Set(taskCoverKeys)) {
+      const stillReferenced = this.db
+        .prepare("SELECT 1 AS ok FROM task_cover_refs WHERE storage_key = ?")
+        .get(coverKey);
+      if (stillReferenced === undefined) {
+        this.taskCoverStore.remove(coverKey);
+      }
     }
     this.syncSnapshot(`workspace:${workspaceId}`);
     for (const projectId of projectIds) {

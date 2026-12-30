@@ -230,4 +230,32 @@ describe("global user wallpaper API", () => {
     expect((fetchMock.mock.calls[2]?.[1] as RequestInit | undefined)?.method).toBe("DELETE");
     expect(api.userWallpaperUrl("chk")).toBe("/api/auth/wallpaper?v=chk");
   });
+
+  it("uploads, builds URL for, and deletes task covers", async () => {
+    const task = { id: "t1", coverVersion: "chk-1", coverUrl: "/api/tasks/t1/cover?v=chk-1" };
+    const cover = {
+      url: "/api/tasks/t1/cover?v=chk-1",
+      mime: "image/png" as const,
+      size: 8,
+      checksum: "chk-1",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ task, cover }))
+      .mockResolvedValueOnce(
+        jsonResponse({ task: { ...task, coverVersion: null, coverUrl: null } }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const blob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" });
+    await expect(api.uploadTaskCover("t1", blob, "image/png")).resolves.toEqual({ task, cover });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/tasks/t1/cover");
+    expect((fetchMock.mock.calls[0]?.[1] as RequestInit | undefined)?.method).toBe("PUT");
+
+    await expect(api.deleteTaskCover("t1")).resolves.toMatchObject({ coverUrl: null });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/tasks/t1/cover");
+    expect((fetchMock.mock.calls[1]?.[1] as RequestInit | undefined)?.method).toBe("DELETE");
+    expect(api.taskCoverUrl("t1", "chk-1")).toBe("/api/tasks/t1/cover?v=chk-1");
+  });
 });

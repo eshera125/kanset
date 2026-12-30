@@ -71,4 +71,27 @@ describe("cardChipLimits and width fitting", () => {
     });
     expect(fitChipsByWidth(widths, { ...options, maxWidth: 0 }).visible).toEqual([]);
   });
+
+  it("packs stickers into the space left by preceding metadata", () => {
+    const options = {
+      maxRows: 1,
+      maxCount: 4,
+      gap: 4,
+      measureItem: (width: number) => width,
+      overflowWidth: (count: number) => (count === 1 ? 20 : 24),
+    };
+    const remaining = (row: number) => row - 80 - 5;
+    expect(fitChipsByWidth([40, 50], { ...options, maxWidth: remaining(179) })).toEqual({
+      visible: [40, 50],
+      hidden: [],
+    });
+    expect(fitChipsByWidth([40, 50], { ...options, maxWidth: remaining(178) })).toEqual({
+      visible: [40],
+      hidden: [50],
+    });
+    expect(fitChipsByWidth([40, 50, 60], { ...options, maxWidth: remaining(153) })).toEqual({
+      visible: [40],
+      hidden: [50, 60],
+    });
+  });
 });

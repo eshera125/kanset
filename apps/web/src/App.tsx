@@ -45,7 +45,14 @@ import { ThemeSwitcher } from "./components/ThemeSwitcher";
 import { WorkspaceCalendar } from "./components/WorkspaceCalendar";
 import { errorMessage } from "./lib/errors";
 import { splitProjectsByArchive } from "./lib/project-archive";
-import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "./lib/escape-stack";
+import { taskIdFromSearch, urlWithTask } from "./lib/task-link";
+import {
+  ESCAPE_LAYER_PRIORITY,
+  isOverlayHistoryBusy,
+  isOverlayPopState,
+  onBackOverlayIdle,
+  registerBackLayer,
+} from "./lib/escape-stack";
 import {
   APP_DOCUMENT_TITLE,
   displayWorkspaceName,
@@ -92,9 +99,13 @@ import {
   CARD_PROJECT_STORAGE_KEY,
   readCardVisibility,
   readColumnColorsEnabled,
+  readDefaultCardColor,
+  readDefaultColumnColor,
   readPanelAppearance,
   writeColumnColorsEnabled,
   writeCardVisibility,
+  writeDefaultCardColor,
+  writeDefaultColumnColor,
   writePanelAppearance,
   type PanelAppearance,
 } from "./lib/appearance";
@@ -238,7 +249,16 @@ export function App() {
   });
   const [navMode, setNavMode] = useState<NavMode>(() => initialStartupView ?? "summary");
   const [startPagePreference, setStartPagePreference] = useState<StartPagePreference | null>(null);
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(() =>
+    typeof window === "undefined" ? null : taskIdFromSearch(window.location.search),
+  );
+  const selectedTaskIdRef = useRef<string | null>(selectedTaskId);
+  selectedTaskIdRef.current = selectedTaskId;
+  const userRef = useRef<UserDto | null>(user);
+  userRef.current = user;
+  const inviteTokenRef = useRef<string | null>(inviteToken);
+  inviteTokenRef.current = inviteToken;
+  const pendingLogoutUrlClearRef = useRef(false);
   const [notesFocus, setNotesFocus] = useState<NoteFocusRequest | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const [projectsReloadToken, setProjectsReloadToken] = useState(0);
@@ -265,6 +285,12 @@ export function App() {
   );
   const [columnColorsEnabled, setColumnColorsEnabled] = useState<boolean>(() =>
     readColumnColorsEnabled(),
+  );
+  const [defaultColumnColor, setDefaultColumnColor] = useState<string | null>(() =>
+    readDefaultColumnColor(),
+  );
+  const [defaultCardColor, setDefaultCardColor] = useState<string | null>(() =>
+    readDefaultCardColor(),
   );
   const [cardCodeVisible, setCardCodeVisible] = useState(() =>
     readCardVisibility(CARD_CODE_STORAGE_KEY),
@@ -360,8 +386,22 @@ export function App() {
   }, [resolvedTheme]);
 
   useEffect(() => {
-    applyAppearance({ panelAppearance, columnColorsEnabled, cardCodeVisible, cardProjectVisible });
-  }, [panelAppearance, columnColorsEnabled, cardCodeVisible, cardProjectVisible]);
+    applyAppearance({
+      panelAppearance,
+      columnColorsEnabled,
+      cardCodeVisible,
+      cardProjectVisible,
+      defaultCardColor,
+      defaultColumnColor,
+    });
+  }, [
+    panelAppearance,
+    columnColorsEnabled,
+    cardCodeVisible,
+    cardProjectVisible,
+    defaultCardColor,
+    defaultColumnColor,
+  ]);
 
   useEffect(() => subscribeSystemTheme((prefersDark) => setSystemDark(prefersDark)), []);
 
@@ -513,6 +553,59 @@ export function App() {
     };
   }, [user, inviteToken]);
 
+  const syncTaskUrlToHistory = useCallback(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    if (pendingLogoutUrlClearRef.current) {
+      if (!isOverlayHistoryBusy()) {
+        pendingLogoutUrlClearRef.current = false;
+        window.history.replaceState(
+          window.history.state,
+          "",
+          urlWithTask(window.location.href, null),
+        );
+      }
+      return;
+    }
+    if (!userRef.current || inviteTokenRef.current) {
+      return;
+    }
+    const targetTaskId = selectedTaskIdRef.current;
+    if (targetTaskId === null) {
+      if (!isOverlayHistoryBusy()) {
+        window.history.replaceState(
+          window.history.state,
+          "",
+          urlWithTask(window.location.href, null),
+        );
+      }
+      return;
+    }
+    const applyTaskUrl = () => {
+      if (
+        !userRef.current ||
+        inviteTokenRef.current ||
+        selectedTaskIdRef.current !== targetTaskId
+      ) {
+        return;
+      }
+      const nextUrl = urlWithTask(window.location.href, targetTaskId);
+      window.history.replaceState(window.history.state, "", nextUrl);
+    };
+    if (isOverlayHistoryBusy()) {
+      queueMicrotask(applyTaskUrl);
+    } else {
+      applyTaskUrl();
+    }
+  }, []);
+
+  useEffect(() => onBackOverlayIdle(syncTaskUrlToHistory), [syncTaskUrlToHistory]);
+
+  useEffect(() => {
+    syncTaskUrlToHistory();
+  }, [user, inviteToken, selectedTaskId, syncTaskUrlToHistory]);
+
   const handleThemeChange = (preference: ThemePreference) => {
     setThemePreference(preference);
     writeThemePreference(preference);
@@ -526,6 +619,16 @@ export function App() {
   const handleColumnColorsChange = (enabled: boolean) => {
     setColumnColorsEnabled(enabled);
     writeColumnColorsEnabled(enabled);
+  };
+
+  const handleDefaultColumnColorChange = (color: string | null) => {
+    setDefaultColumnColor(color);
+    writeDefaultColumnColor(color);
+  };
+
+  const handleDefaultCardColorChange = (color: string | null) => {
+    setDefaultCardColor(color);
+    writeDefaultCardColor(color);
   };
 
   useEffect(() => {
@@ -1030,6 +1133,34 @@ export function App() {
     guard.requestLeave(action, onCancel);
   }, []);
 
+  useEffect(() => {
+    if (!user || inviteToken) {
+      return;
+    }
+    const handlePopState = (event: PopStateEvent) => {
+      if (isOverlayPopState(event)) {
+        return;
+      }
+      const taskId = taskIdFromSearch(window.location.search);
+      const currentTaskId = selectedTaskIdRef.current;
+      if (taskId === currentTaskId) {
+        return;
+      }
+      runWithTaskGuard(
+        () => setSelectedTaskId(taskId),
+        () => {
+          window.history.replaceState(
+            window.history.state,
+            "",
+            urlWithTask(window.location.href, currentTaskId),
+          );
+        },
+      );
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [user, inviteToken, runWithTaskGuard]);
+
   const performLogout = async () => {
     sessionEpochRef.current += 1;
     workspacesUserIdRef.current = null;
@@ -1057,6 +1188,7 @@ export function App() {
     startPagePreferenceRef.current = null;
     setStartPagePreference(null);
     entryNavigationAppliedRef.current = false;
+    pendingLogoutUrlClearRef.current = !inviteToken;
     setUser(null);
     setWorkspaces([]);
     setWorkspaceError(null);
@@ -1066,7 +1198,7 @@ export function App() {
     setSelectedProjectId(null);
     setFailedWallpaperUrl(null);
     setUserWallpaperChecksum(null);
-    setSelectedTaskId(null);
+    setSelectedTaskId(inviteToken ? taskIdFromSearch(window.location.search) : null);
     setNotesFocus(null);
     notesDirtyRef.current = { dirty: false, noteId: null, draftVersion: 0 };
     pendingProjectRef.current = null;
@@ -1713,6 +1845,8 @@ export function App() {
           onCreateProject={handleCreateProject}
           cardCodeVisible={cardCodeVisible}
           cardProjectVisible={cardProjectVisible}
+          defaultCardColor={defaultCardColor}
+          defaultColumnColor={defaultColumnColor}
         />
       );
     }
@@ -1900,6 +2034,8 @@ export function App() {
         onRequestDeleteProject={setDeleteProjectTarget}
         cardCodeVisible={cardCodeVisible}
         cardProjectVisible={cardProjectVisible}
+        defaultCardColor={defaultCardColor}
+        defaultColumnColor={defaultColumnColor}
       />
     );
   };
@@ -1956,10 +2092,14 @@ export function App() {
     .join(" ");
 
   return (
-    <div
-      className={shellClassName}
-      style={wallpaperImage ? { backgroundImage: wallpaperImage } : undefined}
-    >
+    <div className={shellClassName}>
+      {wallpaperImage ? (
+        <div
+          className="app-wallpaper"
+          style={{ backgroundImage: wallpaperImage }}
+          aria-hidden="true"
+        />
+      ) : null}
       <header className="mobile-topbar">
         <button
           ref={sidebarToggleRef}
@@ -2138,6 +2278,10 @@ export function App() {
           onPanelAppearanceChange={handlePanelAppearanceChange}
           columnColorsEnabled={columnColorsEnabled}
           onColumnColorsChange={handleColumnColorsChange}
+          defaultColumnColor={defaultColumnColor}
+          onDefaultColumnColorChange={handleDefaultColumnColorChange}
+          defaultCardColor={defaultCardColor}
+          onDefaultCardColorChange={handleDefaultCardColorChange}
           cardCodeVisible={cardCodeVisible}
           cardProjectVisible={cardProjectVisible}
           onCardCodeChange={(visible) => {

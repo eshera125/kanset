@@ -17,6 +17,7 @@ import { resolveProjectPermissions } from "../projects/permissions";
 export interface AutomationEngineOptions {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
+  readonly syncMirrors?: AutomationMirrorSync;
 }
 
 export interface RemovedAssignee {
@@ -57,6 +58,36 @@ export interface TargetScopeCheck {
 }
 
 export type AssertTargetScope = (target: TargetScopeCheck) => void;
+
+export interface MirrorContentPatch {
+  readonly title?: string;
+  readonly description?: string;
+  readonly priority?: string;
+  readonly dueDate?: string | null;
+  readonly dueTime?: string | null;
+  readonly color?: string | null;
+  readonly responsible?: string | null;
+  readonly assignees?: readonly string[];
+  readonly tagIds?: readonly string[];
+  readonly fieldValues?: Readonly<Record<string, unknown>>;
+}
+
+export type MutableMirrorContentPatch = {
+  -readonly [K in keyof MirrorContentPatch]: MirrorContentPatch[K];
+};
+
+export interface AutomationMirrorSyncInput {
+  readonly taskId: string;
+  readonly actorId: string | null;
+  readonly timestamp: string;
+  readonly patch: MirrorContentPatch;
+  readonly origin?: MutationOrigin;
+  readonly assertTargetScope?: AssertTargetScope;
+}
+
+export type AutomationMirrorSync = (
+  input: AutomationMirrorSyncInput,
+) => readonly string[] | "forbidden";
 
 export interface RunOnCreateInput {
   readonly taskId: string;
@@ -253,10 +284,23 @@ const COLUMN_SELECT =
 export class AutomationEngine {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
+  private readonly syncMirrors?: AutomationMirrorSync;
 
-  constructor({ db, now }: AutomationEngineOptions) {
+  constructor({ db, now, syncMirrors }: AutomationEngineOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
+    this.syncMirrors = syncMirrors;
+  }
+
+  private syncMirrorPeers(input: AutomationMirrorSyncInput): string[] {
+    if (!this.syncMirrors) {
+      return [];
+    }
+    const result = this.syncMirrors(input);
+    if (result === "forbidden") {
+      throw new HttpError("forbidden", 403);
+    }
+    return [...result];
   }
 
   private nowIso(at?: Date): string {
@@ -713,6 +757,7 @@ export class AutomationEngine {
     const acc = createAccumulator();
     const now = this.nowIso();
     const settings = this.getSettings(project.id);
+    const mirrorPatch: MutableMirrorContentPatch = {};
 
     if (input.fieldValues && Object.keys(input.fieldValues).length > 0) {
       const normalized = this.normalizeFieldValuesForProject(project.id, input.fieldValues);
@@ -733,6 +778,7 @@ export class AutomationEngine {
     }
     if (Object.keys(appliedDefaults).length > 0) {
       this.writeFieldValues(task, appliedDefaults, now);
+      mirrorPatch.fieldValues = appliedDefaults;
       acc.changedTaskIds.add(task.id);
       acc.automationsApplied = true;
       if (input.recordActivity !== false) {
@@ -824,6 +870,7 @@ export class AutomationEngine {
     if (assigneesChanged) {
       this.syncAssignees(task.id, nextAssignees, now, input.origin?.source ?? "user");
       this.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(now, task.id);
+      mirrorPatch.assignees = nextAssignees;
       acc.changedTaskIds.add(task.id);
       acc.automationsApplied = true;
       if (input.recordActivity !== false) {
@@ -878,6 +925,21 @@ export class AutomationEngine {
     }
 
     this.assertRequiredValuesCovered(project.id, task.id);
+    if (Object.keys(mirrorPatch).length > 0) {
+      const mirrorPeerIds = this.syncMirrorPeers({
+        taskId: task.id,
+        actorId: input.actorId,
+        timestamp: now,
+        patch: mirrorPatch,
+        ...(input.origin !== undefined ? { origin: input.origin } : {}),
+        ...(input.assertTargetScope !== undefined
+          ? { assertTargetScope: input.assertTargetScope }
+          : {}),
+      });
+      for (const peerTaskId of mirrorPeerIds) {
+        acc.changedTaskIds.add(peerTaskId);
+      }
+    }
     const finalFieldValues = this.loadFieldValues(task.id);
     return {
       ...snapshotResult(acc),
@@ -1251,6 +1313,7 @@ export class AutomationEngine {
           actorId: input.actorId,
           acc,
           origin: input.origin,
+          assertTargetScope: input.assertTargetScope,
         });
         if (applied.newColumnId !== null && applied.newColumnId !== task.column_id) {
           pending.push({ fromColumnId: task.column_id, toColumnId: applied.newColumnId });
@@ -1340,6 +1403,7 @@ export class AutomationEngine {
     actorId: string | null;
     acc: Accumulator;
     origin?: MutationOrigin;
+    assertTargetScope?: AssertTargetScope;
   }): { readonly newColumnId: string | null } {
     const { task, project, rule, actorId, acc, origin } = input;
     const now = this.nowIso();
@@ -1483,6 +1547,36 @@ export class AutomationEngine {
       changes,
       origin,
     });
+    const mirrorPatch: MutableMirrorContentPatch = {};
+    if (dueChanged) {
+      mirrorPatch.dueDate = nextDueDate;
+      mirrorPatch.dueTime = nextDueTime;
+    }
+    if (assigneesChanged) {
+      mirrorPatch.assignees = nextAssignees;
+    }
+    if (fieldsChanged) {
+      const values: Record<string, unknown> = {};
+      for (const fieldId of changedFieldIds) {
+        values[fieldId] = fieldUpdates[fieldId] ?? null;
+      }
+      mirrorPatch.fieldValues = values;
+    }
+    if (Object.keys(mirrorPatch).length > 0) {
+      const mirrorPeerIds = this.syncMirrorPeers({
+        taskId: task.id,
+        actorId,
+        timestamp: now,
+        patch: mirrorPatch,
+        ...(origin !== undefined ? { origin } : {}),
+        ...(input.assertTargetScope !== undefined
+          ? { assertTargetScope: input.assertTargetScope }
+          : {}),
+      });
+      for (const peerTaskId of mirrorPeerIds) {
+        acc.changedTaskIds.add(peerTaskId);
+      }
+    }
     const result: Record<string, unknown> = {
       ruleId: rule.id,
       changedFields: changedFieldIds,
@@ -1768,6 +1862,7 @@ export class AutomationEngine {
     const nextFieldValues = this.loadFieldValues(task.id);
     const fromFieldValues: Record<string, unknown> = {};
     const toFieldValues: Record<string, unknown> = {};
+    const mirrorFieldValues: Record<string, unknown> = {};
     const fieldIds = new Set<string>([
       ...Object.keys(previousFieldValues),
       ...Object.keys(nextFieldValues),
@@ -1779,6 +1874,7 @@ export class AutomationEngine {
       if (JSON.stringify(prevValue) !== JSON.stringify(nextValue)) {
         fromFieldValues[fieldId] = prevValue;
         toFieldValues[fieldId] = nextValue;
+        mirrorFieldValues[fieldId] = nextValue;
       }
     }
     for (const removedUserId of removedAssignees) {
@@ -1804,6 +1900,29 @@ export class AutomationEngine {
       },
       origin,
     });
+    const assigneesChanged =
+      nextAssignees.length !== previousAssignees.length ||
+      nextAssignees.some((id, index) => id !== previousAssignees[index]);
+    const mirrorPatch: MutableMirrorContentPatch = {};
+    if (assigneesChanged) {
+      mirrorPatch.assignees = nextAssignees;
+    }
+    if (Object.keys(mirrorFieldValues).length > 0) {
+      mirrorPatch.fieldValues = mirrorFieldValues;
+    }
+    if (Object.keys(mirrorPatch).length > 0) {
+      const mirrorPeerIds = this.syncMirrorPeers({
+        taskId: task.id,
+        actorId,
+        timestamp: now,
+        patch: mirrorPatch,
+        ...(origin !== undefined ? { origin } : {}),
+        ...(assertTargetScope !== undefined ? { assertTargetScope } : {}),
+      });
+      for (const peerTaskId of mirrorPeerIds) {
+        acc.changedTaskIds.add(peerTaskId);
+      }
+    }
     acc.changedTaskIds.add(task.id);
     acc.transferredTaskIds.add(task.id);
     acc.automationsApplied = true;

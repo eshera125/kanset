@@ -1,4 +1,4 @@
-import type { ProjectFieldSettingDto, TaskPriority } from "@kanset/shared";
+import type { ProjectFieldSettingDto, TaskPriority, UpdateTaskRequest } from "@kanset/shared";
 import { describeApiError } from "./errors";
 import { fieldEditorValue, type FieldEditorValue } from "./fields";
 import { validateTaskLocationDraft, type ValidatedTaskLocation } from "./places";
@@ -10,6 +10,7 @@ export interface TaskDraftState {
   title: string;
   description: string;
   priority: TaskPriority;
+  color: string | null;
   dueDate: string;
   dueTime: string;
   columnId: string;
@@ -41,6 +42,7 @@ export const TASK_DRAFT_FIELDS: readonly TaskDraftField[] = [
   "title",
   "description",
   "priority",
+  "color",
   "dueDate",
   "dueTime",
   "columnId",
@@ -58,6 +60,7 @@ const AUTOSAVE_FIELD_SET: ReadonlySet<TaskDraftField> = new Set<TaskDraftField>(
   "title",
   "description",
   "priority",
+  "color",
   "columnId",
   "assignees",
   "responsible",
@@ -134,6 +137,18 @@ export const getDirtyCustomFields = (
 
 export const areTaskDraftsEqual = (baseline: TaskDraftState, draft: TaskDraftState): boolean =>
   getDirtyTaskFields(baseline, draft).length === 0;
+
+export const buildChangedTaskColorPayload = (
+  baseline: Pick<TaskDraftState, "color">,
+  draft: Pick<TaskDraftState, "color">,
+): Pick<UpdateTaskRequest, "color"> =>
+  baseline.color === draft.color ? {} : { color: draft.color };
+
+export const reconcileSavedTaskColor = (
+  draft: TaskDraftState,
+  savedColor: string | null,
+  updatedColor: string | null,
+): TaskDraftState => (draft.color === savedColor ? { ...draft, color: updatedColor } : draft);
 
 export const shouldScheduleTaskAutosave = (input: {
   readonly canEdit: boolean;

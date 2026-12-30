@@ -17,6 +17,7 @@ import {
 import {
   BoardView,
   canSwitchComposer,
+  executeTaskColorRequest,
   isBoardComposerDirty,
   type BoardHiddenGroupOption,
   type BoardViewProjectOption,
@@ -57,6 +58,8 @@ const stickerFields = (count: number): ProjectFieldSettingDto[] =>
 const renderBoard = (
   groups: BoardGroupDto[],
   options: {
+    readonly positionKey?: string;
+    readonly columnColorSource?: "server" | "local";
     readonly onSetGroupCollapsed?: (group: BoardGroupDto, collapsed: boolean) => void;
     readonly onHideGroup?: (group: BoardGroupDto) => void;
     readonly canCreateTasks?: boolean;
@@ -87,6 +90,12 @@ const renderBoard = (
     readonly cardProjects?: readonly BoardViewProjectOption[];
     readonly cardCodeVisible?: boolean;
     readonly cardProjectVisible?: boolean;
+    readonly defaultCardColor?: string | null;
+    readonly defaultColumnColor?: string | null;
+    readonly onSetTaskColor?: (
+      task: TaskDto,
+      color: string | null,
+    ) => Promise<string | void> | string | void;
     readonly sortProjects?: readonly BoardViewProjectOption[];
     readonly columnPreferences?: ColumnPreferences;
     readonly onColumnPreferencesChange?: (preferences: ColumnPreferences) => void;
@@ -257,7 +266,9 @@ describe("BoardView hidden columns", () => {
         cardProjects: [{ id: task.projectId, name: "Проект", color: "#3b82f6" }],
       },
     );
-    expect(html.indexOf('class="card-header"')).toBeLessThan(html.indexOf('class="card-top"'));
+    expect(html.indexOf('class="card-header"')).toBeLessThan(
+      html.indexOf('class="card-meta card-top"'),
+    );
     expect(html.indexOf('class="card-title"')).toBeLessThan(html.indexOf("quick-move-trigger"));
     expect(html.indexOf("quick-move-trigger")).toBeLessThan(html.indexOf('class="human-id"'));
     expect(html.indexOf('class="human-id"')).toBeLessThan(html.indexOf("Проект"));
@@ -282,7 +293,7 @@ describe("BoardView hidden columns", () => {
       ],
     };
     const defaultHtml = renderBoard([makeGroup({ tasks: [plainTask] })], { cardProjects });
-    expect(defaultHtml).toContain('class="card-top"');
+    expect(defaultHtml).toContain('class="card-meta card-top"');
     expect(defaultHtml).toContain(`<span class="human-id">${task.humanId}</span>`);
     expect(defaultHtml).toContain("project-chip");
 
@@ -290,7 +301,7 @@ describe("BoardView hidden columns", () => {
       cardProjects,
       cardProjectVisible: false,
     });
-    expect(codeOnlyHtml).toContain('class="card-top"');
+    expect(codeOnlyHtml).toContain('class="card-meta card-top"');
     expect(codeOnlyHtml).toContain(`<span class="human-id">${task.humanId}</span>`);
     expect(codeOnlyHtml).not.toContain("project-chip");
 
@@ -298,7 +309,7 @@ describe("BoardView hidden columns", () => {
       cardProjects,
       cardCodeVisible: false,
     });
-    expect(projectOnlyHtml).toContain('class="card-top"');
+    expect(projectOnlyHtml).toContain('class="card-meta card-top"');
     expect(projectOnlyHtml).not.toContain('class="human-id"');
     expect(projectOnlyHtml).toContain("project-chip");
 
@@ -307,7 +318,7 @@ describe("BoardView hidden columns", () => {
       cardCodeVisible: false,
       cardProjectVisible: false,
     });
-    expect(hiddenPlainHtml).not.toContain('class="card-top"');
+    expect(hiddenPlainHtml).not.toContain("card-top");
     expect(hiddenPlainHtml).not.toContain('class="human-id"');
     expect(hiddenPlainHtml).not.toContain("project-chip");
     expect(hiddenPlainHtml).toContain(plainTask.title);
@@ -326,7 +337,10 @@ describe("BoardView hidden columns", () => {
       cardCodeVisible: false,
       cardProjectVisible: false,
     });
-    expect(hiddenWithMetaHtml).toContain('class="card-top"');
+    expect(hiddenWithMetaHtml).toContain('class="card-meta card-top"');
+    expect(hiddenWithMetaHtml.indexOf("priority-chip")).toBeLessThan(
+      hiddenWithMetaHtml.indexOf("Важное"),
+    );
     expect(hiddenWithMetaHtml).not.toContain('class="human-id"');
     expect(hiddenWithMetaHtml).not.toContain("project-chip");
     expect(hiddenWithMetaHtml).toContain("priority-chip priority-high");
@@ -580,6 +594,225 @@ describe("BoardView hidden columns", () => {
     });
     expect(html.indexOf("Задача B")).toBeLessThan(html.indexOf("Задача A"));
     expect(html).toContain("#30a46c");
+  });
+
+  it("uses the server color for project columns despite stale local preferences", () => {
+    const column: ColumnDto = {
+      id: "col-1",
+      workspaceId: "ws-1",
+      projectId: task.projectId,
+      name: "Колонка",
+      color: "#3e63dd",
+      position: 0,
+      isDoneColumn: false,
+      hidden: false,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    };
+    const html = renderBoard([makeGroup({ id: column.id, key: column.id })], {
+      columnColorSource: "server",
+      columns: [column],
+      columnPreferences: { sort: {}, colors: { "col-1": "#30a46c" } },
+    });
+    expect(html).toContain("--column-tint:#3e63dd");
+    expect(html).not.toContain("#30a46c");
+  });
+
+  it("retains the local color on a collapsed summary column", () => {
+    const html = renderBoard([makeGroup({ id: "col-1", key: "col-1", hidden: true })], {
+      columnColorSource: "local",
+      columnPreferences: { sort: {}, colors: { "col-1": "#30a46c" } },
+    });
+    expect(html).toContain("column-collapsed");
+    expect(html).toContain("--column-tint:#30a46c");
+  });
+
+  it("applies default column color only when column has no own color", () => {
+    const withoutColor = renderBoard([makeGroup({ id: "col-1", key: "col-1", color: null })], {
+      columnColorSource: "local",
+      defaultColumnColor: "#8b5cf6",
+    });
+    expect(withoutColor).toContain("--column-tint:#8b5cf6");
+
+    const withOwnColor = renderBoard([makeGroup({ id: "col-1", key: "col-1", color: "#3e63dd" })], {
+      columnColorSource: "local",
+      defaultColumnColor: "#8b5cf6",
+    });
+    expect(withOwnColor).toContain("--column-tint:#3e63dd");
+    expect(withOwnColor).not.toContain("--column-tint:#8b5cf6");
+  });
+
+  it("falls back to defaults for invalid server colors", () => {
+    const html = renderBoard(
+      [makeGroup({ color: "invalid-color", tasks: [{ ...task, color: "#12345" }] })],
+      {
+        columnColorSource: "server",
+        defaultColumnColor: "#30a46c",
+        defaultCardColor: "#3e63dd",
+      },
+    );
+    expect(html).toContain("--column-tint:#30a46c");
+    expect(html).toContain("--card-tint:#3e63dd");
+    expect(html).not.toContain("invalid-color");
+  });
+
+  it("applies task color over default card color and renders card action menu trigger", () => {
+    const groupWithDefault = makeGroup({
+      tasks: [{ ...task, color: null }],
+    });
+    const defaultHtml = renderBoard([groupWithDefault], {
+      defaultCardColor: "#f76b15",
+      permissionsByProject: { [task.projectId]: makeBoardPermissions(true) },
+      onSetTaskColor: () => {},
+    });
+    expect(defaultHtml).toContain("--card-tint:#f76b15");
+    expect(defaultHtml).toContain('data-task-color="default"');
+    expect(defaultHtml).toContain(`aria-label="Действия с задачей ${task.humanId}"`);
+
+    const groupWithCustom = makeGroup({
+      tasks: [{ ...task, color: "#30a46c" }],
+    });
+    const customHtml = renderBoard([groupWithCustom], {
+      defaultCardColor: "#f76b15",
+      permissionsByProject: { [task.projectId]: makeBoardPermissions(true) },
+      onSetTaskColor: () => {},
+    });
+    expect(customHtml).toContain("--card-tint:#30a46c");
+    expect(customHtml).toContain('data-task-color="custom"');
+    expect(customHtml).not.toContain("--card-tint:#f76b15");
+  });
+
+  it("renders nested subtasks inside parent, counts top-level tasks, and shows progress", () => {
+    const parent: TaskDto = { ...task, id: "p-1", humanId: "P-1", title: "Родитель" };
+    const sub1: TaskDto = {
+      ...task,
+      id: "s-1",
+      humanId: "P-2",
+      title: "Подзадача 1",
+      parentId: "p-1",
+    };
+    const subDone: TaskDto = {
+      ...task,
+      id: "s-2",
+      humanId: "P-3",
+      title: "Подзадача 2",
+      parentId: "p-1",
+      columnId: "col-done",
+      status: "col-done",
+      completedAt: "2026-12-03T10:00:00.000Z",
+    };
+    const orphan: TaskDto = {
+      ...task,
+      id: "s-orphan",
+      humanId: "P-4",
+      title: "Сиротская подзадача",
+      parentId: "missing-parent",
+    };
+    const html = renderBoard([
+      makeGroup({ id: "col-1", key: "col-1", title: "В работе", tasks: [parent, sub1, orphan] }),
+      makeGroup({
+        id: "col-done",
+        key: "col-done",
+        title: "Готово",
+        isDone: true,
+        tasks: [subDone],
+      }),
+    ]);
+
+    expect(html).toContain('aria-label="Подзадачи P-1: 1 из 2"');
+    expect(html).toContain(">1/2<");
+    expect(html).toContain("Сиротская подзадача");
+    expect(html).toContain('<span class="count">2</span>');
+    expect(html).toContain('<span class="count">0</span>');
+  });
+
+  it("renders pin marker and sorts pinned tasks above unpinned in column", () => {
+    const regular: TaskDto = {
+      ...task,
+      id: "t-reg",
+      humanId: "P-1",
+      title: "Обычная",
+      pinned: false,
+    };
+    const pinned: TaskDto = {
+      ...task,
+      id: "t-pin",
+      humanId: "P-2",
+      title: "Закреплённая",
+      pinned: true,
+    };
+    const html = renderBoard([makeGroup({ tasks: [regular, pinned] })]);
+    expect(html).toContain('data-task-pinned="true"');
+    expect(html).toContain('aria-label="Закреплено в колонке"');
+    expect(html.indexOf("Закреплённая")).toBeLessThan(html.indexOf("Обычная"));
+  });
+
+  it("ignores stale task color responses after switching or closing the picker", async () => {
+    let activeSession = 1;
+    let mounted = true;
+    const onSuccess = vi.fn();
+    const onError = vi.fn();
+    const onSettled = vi.fn();
+
+    let resolveFirst!: (value: string | void) => void;
+    const firstPromise = new Promise<string | void>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const staleSuccess = executeTaskColorRequest(task, "#30a46c", () => firstPromise, {
+      isActive: () => activeSession === 1,
+      isMounted: () => mounted,
+      onError,
+      onSuccess,
+      onSettled,
+    });
+    activeSession = 2;
+    resolveFirst(undefined);
+    await staleSuccess;
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onSettled).toHaveBeenCalledTimes(1);
+
+    let rejectSecond!: (reason?: unknown) => void;
+    const secondPromise = new Promise<string | void>((_, reject) => {
+      rejectSecond = reject;
+    });
+    const staleError = executeTaskColorRequest(task, "#e5484d", () => secondPromise, {
+      isActive: () => activeSession === 2,
+      isMounted: () => mounted,
+      onError,
+      onSuccess,
+      onSettled,
+    });
+    activeSession = 3;
+    rejectSecond(new Error("boom"));
+    await staleError;
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onSettled).toHaveBeenCalledTimes(2);
+
+    const activeError = executeTaskColorRequest(task, null, () => "Ошибка сохранения", {
+      isActive: () => activeSession === 3,
+      isMounted: () => mounted,
+      onError,
+      onSuccess,
+      onSettled,
+    });
+    await activeError;
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith("Ошибка сохранения");
+    expect(onSettled).toHaveBeenCalledTimes(3);
+
+    mounted = false;
+    const unmountedDone = executeTaskColorRequest(task, "#3e63dd", () => undefined, {
+      isActive: () => false,
+      isMounted: () => mounted,
+      onError,
+      onSuccess,
+      onSettled,
+    });
+    await unmountedDone;
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onSettled).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -845,5 +1078,41 @@ describe("NewTaskModal", () => {
         },
       ),
     ).toBe(false);
+  });
+});
+
+describe("BoardView cover banner", () => {
+  it("renders cover image banner when coverUrl is present and omits it otherwise", () => {
+    const plainHtml = renderBoard([makeGroup({ tasks: [task] })]);
+    expect(plainHtml).not.toContain("card-cover");
+
+    const covered: TaskDto = {
+      ...task,
+      id: "t-cover",
+      humanId: "P-99",
+      coverVersion: "chk-1",
+      coverUrl: "/api/tasks/t-cover/cover?v=chk-1",
+    };
+    const coveredHtml = renderBoard([makeGroup({ tasks: [covered] })]);
+    expect(coveredHtml).toContain('class="card-cover"');
+    expect(coveredHtml).toContain('src="/api/tasks/t-cover/cover?v=chk-1"');
+  });
+});
+
+describe("BoardView mirror badge", () => {
+  it("renders a mirror badge for mirrored tasks and omits it for regular tasks", () => {
+    const plainHtml = renderBoard([makeGroup({ tasks: [task] })]);
+    expect(plainHtml).not.toContain("card-mirror-badge");
+
+    const mirrored: TaskDto = {
+      ...task,
+      id: "t-mirror",
+      humanId: "P-MIRROR",
+      mirrorOfTaskId: "t-root",
+    };
+    const mirroredHtml = renderBoard([makeGroup({ tasks: [mirrored] })]);
+    expect(mirroredHtml).toContain("card-mirror-badge");
+    expect(mirroredHtml).toContain('data-card-mirror-root="t-root"');
+    expect(mirroredHtml).toContain('aria-label="Зеркало задачи P-MIRROR: открыть оригинал"');
   });
 });

@@ -10,6 +10,10 @@ export interface Task {
   description: string;
   status: string;
   priority: TaskPriority;
+  color: string | null;
+  pinned: boolean;
+  coverVersion: string | null;
+  coverUrl: string | null;
   dueDate: string | null;
   dueTime: string | null;
   completedAt: string | null;
@@ -18,6 +22,7 @@ export interface Task {
   assignees: string[];
   responsible: string | null;
   parentId: string | null;
+  mirrorOfTaskId: string | null;
   position: number;
   createdAt: string;
   updatedAt: string;
@@ -128,12 +133,19 @@ export interface ActivityEventDto {
   createdAt: string;
 }
 
+export interface CreateTaskMirrorRequest {
+  projectId?: string;
+  columnId?: string;
+}
+
 export interface CreateTaskRequest {
   title: string;
   description?: string | null;
   status?: string;
   columnId?: string;
   priority?: TaskPriority;
+  color?: string | null;
+  pinned?: boolean;
   dueDate?: string | null;
   dueTime?: string | null;
   assignees?: string[];
@@ -159,6 +171,8 @@ export interface UpdateTaskRequest {
   status?: string;
   columnId?: string;
   priority?: TaskPriority;
+  color?: string | null;
+  pinned?: boolean;
   dueDate?: string | null;
   dueTime?: string | null;
   assignees?: string[];
@@ -177,6 +191,32 @@ export interface UpdateTaskRequest {
 }
 
 export type UpdateTaskInput = UpdateTaskRequest;
+
+export const TASK_COVER_MIME_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+export type TaskCoverMimeType = (typeof TASK_COVER_MIME_TYPES)[number];
+export const TASK_COVER_MAX_SIZE_BYTES = 5 * 1024 * 1024;
+
+export interface TaskCoverDto {
+  url: string;
+  mime: TaskCoverMimeType;
+  size: number;
+  checksum: string;
+  updatedAt: string;
+}
+
+export interface TaskCoverResponse {
+  task: TaskDto;
+  cover: TaskCoverDto;
+}
+
+export const isTaskCoverMime = (value: unknown): value is TaskCoverMimeType =>
+  typeof value === "string" &&
+  (TASK_COVER_MIME_TYPES as readonly string[]).includes(value.toLowerCase());
+
+export const taskCoverUrl = (taskId: string, version?: string | null): string => {
+  const base = `/api/tasks/${encodeURIComponent(taskId)}/cover`;
+  return version ? `${base}?v=${encodeURIComponent(version)}` : base;
+};
 
 export interface TaskListResponse {
   tasks: TaskDto[];
@@ -552,6 +592,17 @@ export function validateTagColor(color: unknown): ValidationResult<string | null
   return validateLabelColor(color);
 }
 
+export function validateTaskColor(color: unknown): ValidationResult<string | null> {
+  return validateLabelColor(color);
+}
+
+export function validateTaskPinned(pinned: unknown): ValidationResult<boolean> {
+  if (typeof pinned !== "boolean") {
+    return { ok: false, error: "pinned_invalid" };
+  }
+  return { ok: true, value: pinned };
+}
+
 export function validateChecklistTitle(title: unknown): TaskTitleValidationResult {
   return validateTaskTitle(title);
 }
@@ -593,6 +644,52 @@ export function validateTaskCoordinates(
     return result;
   }
   return { ok: true, value: { latitude: result.value.lat, longitude: result.value.lon } };
+}
+
+export type MirrorValidationError = "self_mirror" | "mirror_cycle" | "mirror_not_root";
+
+export interface MirrorValidationInput {
+  taskId: string;
+  mirrorOfTaskId: string | null;
+  getMirrorOfTaskId: (taskId: string) => string | null | undefined;
+  hasMirrors?: (taskId: string) => boolean;
+}
+
+export function validateMirrorOf({
+  taskId,
+  mirrorOfTaskId,
+  getMirrorOfTaskId,
+  hasMirrors,
+}: MirrorValidationInput): { ok: true } | { ok: false; error: MirrorValidationError } {
+  if (mirrorOfTaskId === null) {
+    return { ok: true };
+  }
+  if (mirrorOfTaskId === taskId) {
+    return { ok: false, error: "self_mirror" };
+  }
+  if (hasMirrors?.(taskId)) {
+    return { ok: false, error: "mirror_not_root" };
+  }
+  const visited = new Set<string>();
+  let current: string | null | undefined = mirrorOfTaskId;
+  while (current !== null && current !== undefined) {
+    if (current === taskId) {
+      return { ok: false, error: "mirror_cycle" };
+    }
+    if (visited.has(current)) {
+      return { ok: false, error: "mirror_cycle" };
+    }
+    visited.add(current);
+    const next = getMirrorOfTaskId(current);
+    if (next !== null && next !== undefined) {
+      if (next === taskId || visited.has(next)) {
+        return { ok: false, error: "mirror_cycle" };
+      }
+      return { ok: false, error: "mirror_not_root" };
+    }
+    return { ok: true };
+  }
+  return { ok: true };
 }
 
 export interface ParentValidationInput {

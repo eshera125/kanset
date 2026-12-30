@@ -2147,6 +2147,7 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
       body: JSON.stringify({
         title: "REST task title",
         priority: "urgent",
+        color: "#3e63dd",
         assignees: [bob.id],
       }),
     });
@@ -2155,25 +2156,63 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
     const reconnectedTask = await connect(context, owner.token, `task:${task.id}`);
     await waitFor(() => reconnectedTask.doc.getMap("fields").get("title") === "REST task title");
     expect(reconnectedTask.doc.getMap("fields").get("priority")).toBe("urgent");
+    expect(reconnectedTask.doc.getMap("fields").get("color")).toBe("#3e63dd");
     expect(reconnectedTask.doc.getArray("assignees").toArray()).toEqual([bob.id]);
 
     reconnectedTask.doc.getMap("fields").set("description", "WS task desc");
+    reconnectedTask.doc.getMap("fields").set("color", null);
     await waitFor(
       () =>
         (
           context.db.prepare("SELECT description FROM tasks WHERE id = ?").get(task.id) as {
             description: string;
           }
-        ).description === "WS task desc",
+        ).description === "WS task desc" &&
+        (
+          context.db.prepare("SELECT color FROM tasks WHERE id = ?").get(task.id) as {
+            color: string | null;
+          }
+        ).color === null,
     );
     const taskRow = context.db
-      .prepare("SELECT title, priority, description FROM tasks WHERE id = ?")
-      .get(task.id) as { title: string; priority: string; description: string };
+      .prepare("SELECT title, priority, description, color FROM tasks WHERE id = ?")
+      .get(task.id) as {
+      title: string;
+      priority: string;
+      description: string;
+      color: string | null;
+    };
     expect(taskRow).toEqual({
       title: "REST task title",
       priority: "urgent",
       description: "WS task desc",
+      color: null,
     });
+    const getTaskRes = await context.app.request(`/api/tasks/${task.id}`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(getTaskRes.status).toBe(200);
+    expect(((await getTaskRes.json()) as { task: TaskDto }).task.color).toBeNull();
+    reconnectedTask.doc.getMap("fields").set("color", "#30a46c");
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT color FROM tasks WHERE id = ?").get(task.id) as {
+            color: string | null;
+          }
+        ).color === "#30a46c",
+    );
+    reconnectedTask.provider.destroy();
+    reconnectedTask.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+    const resetTaskRes = await context.app.request(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ color: null }),
+    });
+    expect(resetTaskRes.status).toBe(200);
+    const resetTaskClient = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => resetTaskClient.doc.getMap("fields").get("color") === null);
     const assigneeRows = context.db
       .prepare("SELECT user_id FROM task_assignees WHERE task_id = ?")
       .all(task.id) as unknown as { user_id: string }[];
@@ -3785,6 +3824,166 @@ describe("sync custom fields materialization and ACL", () => {
     projectClient.provider.destroy();
     projectClient.socket.destroy();
     await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("normalizes invalid task color in Yjs snapshot, on reconnect and rebuild", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "color-owner@example.com", "Color Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Task colors",
+      prefix: "CLR",
+    });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial color",
+      color: "#3e63dd",
+    });
+    const documentName = `task:${task.id}`;
+    const readTaskRow = () =>
+      context.db.prepare("SELECT title, color FROM tasks WHERE id = ?").get(task.id) as {
+        title: string;
+        color: string | null;
+      };
+    const readSnapshotColor = () => {
+      const saved = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(documentName) as { state: Uint8Array };
+      const decoded = new Y.Doc();
+      Y.applyUpdate(decoded, new Uint8Array(saved.state));
+      const value = decoded.getMap("fields").get("color");
+      decoded.destroy();
+      return value;
+    };
+
+    const client = await connect(context, owner.token, documentName);
+    await waitFor(() => client.doc.getMap("fields").get("color") === "#3e63dd");
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("color", "a".repeat(33));
+      client.doc.getMap("fields").set("title", "After overlong");
+    });
+    await waitFor(() => readTaskRow().title === "After overlong");
+    expect(readTaskRow()).toEqual({ title: "After overlong", color: "#3e63dd" });
+    expect(readSnapshotColor()).toBe("#3e63dd");
+    await waitFor(() => client.doc.getMap("fields").get("color") === "#3e63dd");
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("color", 123);
+      client.doc.getMap("fields").set("title", "After invalid type");
+    });
+    await waitFor(() => readTaskRow().title === "After invalid type");
+    expect(readTaskRow()).toEqual({ title: "After invalid type", color: "#3e63dd" });
+    expect(readSnapshotColor()).toBe("#3e63dd");
+    await waitFor(() => client.doc.getMap("fields").get("color") === "#3e63dd");
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    const reconnected = await connect(context, owner.token, documentName);
+    await waitFor(() => reconnected.doc.getMap("fields").get("title") === "After invalid type");
+    expect(reconnected.doc.getMap("fields").get("color")).toBe("#3e63dd");
+
+    reconnected.doc.transact(() => {
+      reconnected.doc.getMap("fields").set("color", "  #30a46c  ");
+      reconnected.doc.getMap("fields").set("title", "After padded");
+    });
+    await waitFor(() => readTaskRow().title === "After padded");
+    expect(readTaskRow()).toEqual({ title: "After padded", color: "#30a46c" });
+    expect(readSnapshotColor()).toBe("#30a46c");
+    await waitFor(() => reconnected.doc.getMap("fields").get("color") === "#30a46c");
+
+    reconnected.provider.destroy();
+    reconnected.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    context.db.prepare("UPDATE tasks SET color = NULL WHERE id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(readTaskRow()).toEqual({ title: "After padded", color: "#30a46c" });
+
+    const resetRes = await context.app.request(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ color: null }),
+    });
+    expect(resetRes.status).toBe(200);
+
+    const nullClient = await connect(context, owner.token, documentName);
+    await waitFor(() => nullClient.doc.getMap("fields").get("color") === null);
+    nullClient.doc.transact(() => {
+      nullClient.doc.getMap("fields").set("color", "a".repeat(33));
+      nullClient.doc.getMap("fields").set("title", "After null invalid");
+    });
+    await waitFor(() => readTaskRow().title === "After null invalid");
+    expect(readTaskRow()).toEqual({ title: "After null invalid", color: null });
+    expect(readSnapshotColor()).toBeNull();
+    await waitFor(() => nullClient.doc.getMap("fields").get("color") === null);
+
+    nullClient.provider.destroy();
+    nullClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("normalizes task pinned in Yjs snapshot, syncs toggle, and survives rebuild", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "pin-owner@example.com", "Pin Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Task pins",
+      prefix: "PIN",
+    });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial pin",
+      pinned: true,
+    });
+    const documentName = `task:${task.id}`;
+    const readPinned = () =>
+      (
+        context.db.prepare("SELECT pinned FROM tasks WHERE id = ?").get(task.id) as {
+          pinned: number;
+        }
+      ).pinned === 1;
+
+    const client = await connect(context, owner.token, documentName);
+    await waitFor(() => client.doc.getMap("fields").get("pinned") === true);
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("pinned", "nope");
+      client.doc.getMap("fields").set("title", "After invalid pinned");
+    });
+    await waitFor(() => client.doc.getMap("fields").get("title") === "After invalid pinned");
+    await waitFor(() => client.doc.getMap("fields").get("pinned") === true);
+    expect(readPinned()).toBe(true);
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("pinned", false);
+    });
+    await waitFor(() => !readPinned());
+
+    const patchRes = await context.app.request(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ pinned: true }),
+    });
+    expect(patchRes.status).toBe(200);
+    expect(readPinned()).toBe(true);
+    const saved = context.db
+      .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+      .get(documentName) as { state: Uint8Array };
+    const snapshot = new Y.Doc();
+    Y.applyUpdate(snapshot, new Uint8Array(saved.state));
+    expect(snapshot.getMap("fields").get("pinned")).toBe(true);
+    snapshot.destroy();
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    context.db.prepare("UPDATE tasks SET pinned = 0 WHERE id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(readPinned()).toBe(true);
   });
 });
 
@@ -5988,5 +6187,197 @@ describe("sync task place and location fields", () => {
       kind: string;
     }[];
     expect(thirdRows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
+  });
+});
+
+describe("task mirror viewer redaction", () => {
+  it("redacts hidden mirror roots from shared task documents per connection", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "mirror-sync-owner@example.com", "Owner");
+    const viewer = await register(context.app, "mirror-sync-viewer@example.com", "Viewer");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, viewer.id);
+    const projectA = await createProject(context.app, owner.token, team.id, {
+      name: "Mirror source",
+      prefix: "MSA",
+    });
+    const projectB = await createProject(context.app, owner.token, team.id, {
+      name: "Mirror target",
+      prefix: "MSB",
+    });
+    const rolesB = await listRoles(context.app, owner.token, projectB.id);
+    await addProjectMember(
+      context.app,
+      owner.token,
+      projectB.id,
+      viewer.id,
+      roleByPreset(rolesB, "viewer").id,
+    );
+    const original = await createTask(context.app, owner.token, projectA.id, {
+      title: "Original task",
+    });
+    const columnsRes = await context.app.request(`/api/projects/${projectB.id}/columns`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(columnsRes.status).toBe(200);
+    const targetColumn = context.db
+      .prepare("SELECT id FROM columns WHERE project_id = ? ORDER BY position ASC LIMIT 1")
+      .get(projectB.id) as { id: string } | undefined;
+    expect(targetColumn).toBeDefined();
+    const mirrorRes = await context.app.request(
+      `/api/tasks/${original.id}/mirror`,
+      jsonRequest({ projectId: projectB.id, columnId: targetColumn?.id }, owner.token),
+    );
+    expect(mirrorRes.status).toBe(201);
+    const mirror = ((await mirrorRes.json()) as { task: TaskDto }).task;
+
+    const ownerClient = await connect(context, owner.token, `task:${mirror.id}`);
+    await waitFor(() => ownerClient.doc.getMap("fields").get("title") === "Original task");
+    const viewerClient = await connect(context, viewer.token, `task:${mirror.id}`);
+    await waitFor(() => viewerClient.doc.getMap("fields").get("title") === "Original task");
+
+    expect(ownerClient.doc.getMap("fields").get("mirrorOfTaskId")).toBe(original.id);
+    expect(viewerClient.doc.getMap("fields").get("mirrorOfTaskId") ?? null).toBeNull();
+
+    ownerClient.doc.getMap("fields").set("title", "Updated by owner");
+    await waitFor(() => viewerClient.doc.getMap("fields").get("title") === "Updated by owner");
+    expect(viewerClient.doc.getMap("fields").get("mirrorOfTaskId") ?? null).toBeNull();
+    expect(ownerClient.doc.getMap("fields").get("mirrorOfTaskId")).toBe(original.id);
+
+    ownerClient.provider.destroy();
+    ownerClient.socket.destroy();
+    viewerClient.provider.destroy();
+    viewerClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("propagates live bidirectional mirror updates across open Yjs docs and revokes ownOnly sessions", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "mirror-live-owner@example.com", "Owner");
+    const editor = await register(context.app, "mirror-live-editor@example.com", "Editor");
+    const worker = await register(context.app, "mirror-live-worker@example.com", "Worker");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, editor.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, worker.id);
+    const projectA = await createProject(context.app, owner.token, team.id, {
+      name: "Live A",
+      prefix: "LA",
+    });
+    const projectB = await createProject(context.app, owner.token, team.id, {
+      name: "Live B",
+      prefix: "LB",
+    });
+    const rolesA = await listRoles(context.app, owner.token, projectA.id);
+    const rolesB = await listRoles(context.app, owner.token, projectB.id);
+    const ownOnlyRoleA = await createRole(context.app, owner.token, projectA.id, {
+      name: "Own Only",
+      flags: { view_project: true, edit_tasks: true, comment: true },
+      ownOnly: true,
+    });
+    const ownOnlyRoleB = await createRole(context.app, owner.token, projectB.id, {
+      name: "Own Only",
+      flags: { view_project: true, edit_tasks: true, comment: true },
+      ownOnly: true,
+    });
+    await addProjectMember(
+      context.app,
+      owner.token,
+      projectA.id,
+      editor.id,
+      roleByPreset(rolesA, "member").id,
+    );
+    await addProjectMember(
+      context.app,
+      owner.token,
+      projectB.id,
+      editor.id,
+      roleByPreset(rolesB, "member").id,
+    );
+    await addProjectMember(context.app, owner.token, projectA.id, worker.id, ownOnlyRoleA.id);
+    await addProjectMember(context.app, owner.token, projectB.id, worker.id, ownOnlyRoleB.id);
+
+    const original = await createTask(context.app, owner.token, projectA.id, {
+      title: "Live initial",
+      assignees: [worker.id],
+      responsible: worker.id,
+    });
+    const columnsRes = await context.app.request(`/api/projects/${projectB.id}/columns`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(columnsRes.status).toBe(200);
+    const columnsA = context.db
+      .prepare("SELECT id FROM columns WHERE project_id = ? ORDER BY position ASC")
+      .all(projectA.id) as { id: string }[];
+    const columnsB = context.db
+      .prepare("SELECT id FROM columns WHERE project_id = ? ORDER BY position ASC")
+      .all(projectB.id) as { id: string }[];
+    expect(columnsA.length).toBeGreaterThan(0);
+    expect(columnsB.length).toBeGreaterThan(0);
+    const mirrorRes = await context.app.request(
+      `/api/tasks/${original.id}/mirror`,
+      jsonRequest({ projectId: projectB.id, columnId: columnsB[0]!.id }, owner.token),
+    );
+    expect(mirrorRes.status).toBe(201);
+    const mirror = ((await mirrorRes.json()) as { task: TaskDto }).task;
+
+    const ownerOrig = await connect(context, owner.token, `task:${original.id}`);
+    const editorMirror = await connect(context, editor.token, `task:${mirror.id}`);
+    const workerOrig = await connect(context, worker.token, `task:${original.id}`);
+    const workerMirror = await connect(context, worker.token, `task:${mirror.id}`);
+    await waitFor(() => editorMirror.doc.getMap("fields").get("title") === "Live initial");
+    await waitFor(() => workerOrig.doc.getMap("fields").get("title") === "Live initial");
+
+    // Author A edits original -> propagates live to Author B's already-open mirror doc.
+    ownerOrig.doc.getMap("fields").set("title", "From original live");
+    await waitFor(() => editorMirror.doc.getMap("fields").get("title") === "From original live");
+    await waitFor(() => workerMirror.doc.getMap("fields").get("title") === "From original live");
+
+    // Concurrent non-mirrored column move on mirror + title edit from original preserve both.
+    const targetColB = columnsB[1]?.id ?? columnsB[0]!.id;
+    editorMirror.doc.getMap("fields").set("columnId", targetColB);
+    ownerOrig.doc.getMap("fields").set("title", "Concurrent title");
+    await waitFor(() => editorMirror.doc.getMap("fields").get("title") === "Concurrent title");
+    await waitFor(() => {
+      const origCol = context.db
+        .prepare("SELECT column_id FROM tasks WHERE id = ?")
+        .get(original.id) as { column_id: string } | undefined;
+      const mirrorCol = context.db
+        .prepare("SELECT column_id FROM tasks WHERE id = ?")
+        .get(mirror.id) as { column_id: string } | undefined;
+      return origCol?.column_id === columnsA[0]!.id && mirrorCol?.column_id === targetColB;
+    });
+
+    // Author B removes worker via mirror -> propagates live to original AND revokes worker's
+    // active ownOnly sessions on both mirror and original.
+    const workerOrigDisconnected = waitForDisconnect(workerOrig.provider);
+    const workerMirrorDisconnected = waitForDisconnect(workerMirror.provider);
+    const assignees = editorMirror.doc.getArray("assignees");
+    editorMirror.doc.transact(() => {
+      editorMirror.doc.getMap("fields").set("title", "From mirror live");
+      editorMirror.doc.getMap("fields").set("responsible", null);
+      if (assignees.length > 0) {
+        assignees.delete(0, assignees.length);
+      }
+    });
+    await waitFor(() => ownerOrig.doc.getMap("fields").get("title") === "From mirror live");
+    await Promise.all([workerOrigDisconnected, workerMirrorDisconnected]);
+    expect(
+      context.db.prepare("SELECT 1 FROM task_assignees WHERE task_id = ?").get(original.id),
+    ).toBeUndefined();
+
+    // Ensure worker's revoked sockets stay disconnected and cannot read subsequent updates.
+    ownerOrig.doc.getMap("fields").set("title", "Secret after unassign");
+    await waitFor(() => editorMirror.doc.getMap("fields").get("title") === "Secret after unassign");
+    expect(workerOrig.doc.getMap("fields").get("title")).not.toBe("Secret after unassign");
+
+    ownerOrig.provider.destroy();
+    ownerOrig.socket.destroy();
+    editorMirror.provider.destroy();
+    editorMirror.socket.destroy();
+    workerOrig.provider.destroy();
+    workerOrig.socket.destroy();
+    workerMirror.provider.destroy();
+    workerMirror.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
   });
 });

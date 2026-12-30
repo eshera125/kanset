@@ -24,7 +24,7 @@ export function provisionBackupVolumes(
             db
               .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' " +
-                  "AND name IN ('project_wallpapers', 'workspace_wallpapers', 'user_wallpapers')",
+                  "AND name IN ('project_wallpapers', 'workspace_wallpapers', 'user_wallpapers', 'task_covers', 'task_cover_assets')",
               )
               .all() as Array<{ name: string }>
           ).map((row) => row.name);

@@ -599,4 +599,71 @@ describe("entitlements", () => {
       ).toMatchObject({ status, provider: "static_cloud" });
     },
   );
+
+  it("initializes cloud entitlements on POST /api/tasks/:id/duplicate", async () => {
+    const db = openDatabase(":memory:");
+    databases.push(db);
+    runMigrations(db);
+    const dir = mkdtempSync(join(tmpdir(), "kanset-entitlements-"));
+    directories.push(dir);
+    const seedApp = createApp({ db, edition: "self_hosted", wallpapersDir: dir });
+    const json = (body: unknown, token?: string): RequestInit => ({
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    const regRes = await seedApp.request(
+      "/api/auth/register",
+      json({ email: "dup@example.com", password: "password123", displayName: "Dup" }),
+    );
+    expect(regRes.status).toBe(201);
+    const { token } = (await regRes.json()) as { token: string };
+    const wsRes = await seedApp.request("/api/workspaces", json({ name: "Team" }, token));
+    expect(wsRes.status).toBe(201);
+    const { workspace } = (await wsRes.json()) as { workspace: { id: string } };
+    const projRes = await seedApp.request(
+      `/api/workspaces/${workspace.id}/projects`,
+      json({ name: "Project", prefix: "DUP" }, token),
+    );
+    expect(projRes.status).toBe(201);
+    const { project } = (await projRes.json()) as { project: { id: string } };
+    const taskRes = await seedApp.request(
+      `/api/projects/${project.id}/tasks`,
+      json({ title: "Covered" }, token),
+    );
+    expect(taskRes.status).toBe(201);
+    const { task } = (await taskRes.json()) as { task: { id: string } };
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const coverRes = await seedApp.request(`/api/tasks/${task.id}/cover`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${token}`, "content-type": "image/png" },
+      body: png,
+    });
+    expect(coverRes.status).toBe(200);
+    const { task: coveredTask } = (await coverRes.json()) as {
+      task: { coverVersion: string | null };
+    };
+
+    const cloudApp = createApp({
+      db,
+      edition: "cloud",
+      tenantId: "team-one",
+      wallpapersDir: dir,
+    });
+    const dupRes = await cloudApp.request(`/api/tasks/${task.id}/duplicate`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(dupRes.status).toBe(201);
+    const { task: duplicated } = (await dupRes.json()) as {
+      task: { coverVersion: string | null };
+    };
+    expect(duplicated.coverVersion).toBe(coveredTask.coverVersion);
+    expect(
+      db.prepare("SELECT provider FROM instance_entitlements WHERE id = 1").get(),
+    ).toMatchObject({ provider: "static_cloud" });
+  });
 });

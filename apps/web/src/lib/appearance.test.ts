@@ -6,15 +6,23 @@ import {
   CARD_CODE_STORAGE_KEY,
   CARD_PROJECT_STORAGE_KEY,
   COLUMN_COLORS_STORAGE_KEY,
+  DEFAULT_CARD_COLOR_STORAGE_KEY,
+  DEFAULT_COLUMN_COLOR_STORAGE_KEY,
   DEFAULT_PANEL_APPEARANCE,
+  isHexColorToken,
   isPanelAppearance,
   PANEL_APPEARANCE_STORAGE_KEY,
   PANEL_APPEARANCES,
   readCardVisibility,
   readColumnColorsEnabled,
+  readDefaultCardColor,
+  readDefaultColumnColor,
   readPanelAppearance,
+  resolveTaskColor,
   writeCardVisibility,
   writeColumnColorsEnabled,
+  writeDefaultCardColor,
+  writeDefaultColumnColor,
   writePanelAppearance,
   type AppearanceDocument,
   type AppearanceStorage,
@@ -26,6 +34,9 @@ const makeStorage = (initial: Record<string, string> = {}) => {
     getItem: (key) => values.get(key) ?? null,
     setItem: (key, value) => {
       values.set(key, value);
+    },
+    removeItem: (key) => {
+      values.delete(key);
     },
   };
   return { storage, values };
@@ -110,6 +121,84 @@ describe("appearance helpers", () => {
     };
     expect(readColumnColorsEnabled(broken)).toBe(true);
     expect(() => writeColumnColorsEnabled(false, broken)).not.toThrow();
+  });
+
+  it("reads, validates, persists, resolves, and applies default card and column colors", () => {
+    expect(isHexColorToken("#3e63dd")).toBe(true);
+    expect(isHexColorToken("#fff")).toBe(true);
+    expect(isHexColorToken("#ffff")).toBe(true);
+    expect(isHexColorToken("#ffffffff")).toBe(true);
+    expect(isHexColorToken("#fffff")).toBe(false);
+    expect(isHexColorToken("#fffffff")).toBe(false);
+    expect(isHexColorToken("red")).toBe(false);
+    expect(isHexColorToken("#3e63dd; background: red")).toBe(false);
+
+    const { storage, values } = makeStorage();
+    expect(readDefaultCardColor(storage)).toBeNull();
+    expect(readDefaultColumnColor(storage)).toBeNull();
+
+    writeDefaultCardColor("#30a46c", storage);
+    writeDefaultColumnColor("#3e63dd", storage);
+    expect(values.get(DEFAULT_CARD_COLOR_STORAGE_KEY)).toBe("#30a46c");
+    expect(values.get(DEFAULT_COLUMN_COLOR_STORAGE_KEY)).toBe("#3e63dd");
+    expect(readDefaultCardColor(storage)).toBe("#30a46c");
+    expect(readDefaultColumnColor(storage)).toBe("#3e63dd");
+
+    writeDefaultCardColor("invalid", storage);
+    expect(values.has(DEFAULT_CARD_COLOR_STORAGE_KEY)).toBe(false);
+    writeDefaultColumnColor(null, storage);
+    expect(values.has(DEFAULT_COLUMN_COLOR_STORAGE_KEY)).toBe(false);
+
+    expect(resolveTaskColor("#e5484d", "#30a46c")).toBe("#e5484d");
+    expect(resolveTaskColor(null, "#30a46c")).toBe("#30a46c");
+    expect(resolveTaskColor(null, null)).toBeNull();
+    expect(resolveTaskColor("not-a-color", "#30a46c")).toBe("#30a46c");
+
+    const styleMap = new Map<string, string>();
+    const doc: AppearanceDocument = {
+      documentElement: {
+        dataset: {},
+        style: {
+          setProperty: (name, value) => {
+            styleMap.set(name, value);
+          },
+          removeProperty: (name) => {
+            styleMap.delete(name);
+          },
+        },
+      },
+    };
+    applyAppearance(
+      {
+        panelAppearance: "solid",
+        columnColorsEnabled: true,
+        cardCodeVisible: true,
+        cardProjectVisible: true,
+        defaultCardColor: "#30a46c",
+        defaultColumnColor: "#3e63dd",
+      },
+      doc,
+    );
+    expect(doc.documentElement.dataset.defaultCardColor).toBe("#30a46c");
+    expect(doc.documentElement.dataset.defaultColumnColor).toBe("#3e63dd");
+    expect(styleMap.get("--default-card-color")).toBe("#30a46c");
+    expect(styleMap.get("--default-column-color")).toBe("#3e63dd");
+
+    applyAppearance(
+      {
+        panelAppearance: "solid",
+        columnColorsEnabled: true,
+        cardCodeVisible: true,
+        cardProjectVisible: true,
+        defaultCardColor: null,
+        defaultColumnColor: null,
+      },
+      doc,
+    );
+    expect(doc.documentElement.dataset.defaultCardColor).toBeUndefined();
+    expect(doc.documentElement.dataset.defaultColumnColor).toBeUndefined();
+    expect(styleMap.has("--default-card-color")).toBe(false);
+    expect(styleMap.has("--default-column-color")).toBe(false);
   });
 
   it("persists card visibility with a visible fallback", () => {

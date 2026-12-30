@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   PLACE_ADDRESS_MAX_LENGTH,
@@ -23,7 +31,7 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { api } from "../api";
-import { resolveColumnForTaskDraft } from "../lib/columns";
+import { COLUMN_COLOR_PRESETS, resolveColumnForTaskDraft } from "../lib/columns";
 import { describeApiError, errorMessage } from "../lib/errors";
 import { lockScroll } from "./BottomSheet";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
@@ -64,11 +72,13 @@ import {
 import {
   DEFAULT_ACTIVITY_LIMIT,
   TASK_AUTOSAVE_DEBOUNCE_MS,
+  buildChangedTaskColorPayload,
   decideTaskCloseAction,
   getDirtyCustomFields,
   getDirtyTaskFields,
   getTaskSaveStatusLabel,
   getVisibleActivity,
+  reconcileSavedTaskColor,
   shouldScheduleTaskAutosave,
   validateTaskDraft,
   type TaskDraftState,
@@ -76,6 +86,7 @@ import {
 } from "../lib/task-panel";
 import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/view-utils";
+import { validateWallpaperFile } from "../lib/wallpapers";
 import { FieldChips } from "./FieldChips";
 import { MultiSelectPicker } from "./MultiSelectPicker";
 import { NavIcon } from "./NavIcons";
@@ -124,6 +135,7 @@ const createEmptyDraft = (): TaskDraft => ({
   title: "",
   description: "",
   priority: "none",
+  color: null,
   dueDate: "",
   dueTime: "",
   columnId: "",
@@ -141,6 +153,7 @@ const toDraft = (task: TaskDto): TaskDraft => ({
   title: task.title,
   description: task.description,
   priority: task.priority,
+  color: task.color,
   dueDate: task.dueDate ? task.dueDate.slice(0, 10) : "",
   dueTime: formatDueTime(task.dueTime),
   columnId: task.columnId,
@@ -178,6 +191,9 @@ export function TaskPanel({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [dirtyGuardOpen, setDirtyGuardOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [coverBusy, setCoverBusy] = useState(false);
+  const [coverFailedUrl, setCoverFailedUrl] = useState<string | null>(null);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
   const [activityExpanded, setActivityExpanded] = useState(false);
   const [openSections, setOpenSections] = useState<TaskPanelSectionsState>(DEFAULT_OPEN_SECTIONS);
   const [loadLoading, setLoadLoading] = useState(true);
@@ -436,6 +452,8 @@ export function TaskPanel({
     setFieldErrors({});
     setFlushingFields(false);
     setStickerModalOpen(false);
+    setCoverBusy(false);
+    setCoverFailedUrl(null);
     setActionError(null);
     setChecklistTitle("");
     setItemDrafts({});
@@ -1039,6 +1057,7 @@ export function TaskPanel({
         assignees: currentDraft.assignees,
         responsible: currentDraft.responsible || null,
         tagIds: currentDraft.tagIds,
+        ...buildChangedTaskColorPayload(baselineDraftRef.current, currentDraft),
         ...buildTaskLocationPayload(validation.location, currentTask, currentDraft),
       };
       if (currentDraft.columnId) {
@@ -1062,6 +1081,13 @@ export function TaskPanel({
           setSaveStatus("saved");
           setSaveError(null);
         } else {
+          const reconciledDraft = reconcileSavedTaskColor(
+            draftRef.current,
+            currentDraft.color,
+            updatedDraft.color,
+          );
+          draftRef.current = reconciledDraft;
+          setDraft(reconciledDraft);
           saveStatusRef.current = "dirty";
           setSaveStatus("dirty");
         }
@@ -1641,6 +1667,71 @@ export function TaskPanel({
     }
   };
 
+  const handleCoverUploadChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !task || !canEdit || coverBusy) {
+      return;
+    }
+    const validation = validateWallpaperFile(file);
+    if (!validation.ok) {
+      setActionError(
+        validation.error === "wallpaper_too_large"
+          ? "Файл обложки слишком большой (максимум 5 МБ)."
+          : validation.error === "wallpaper_empty"
+            ? "Файл обложки пустой."
+            : "Для обложки поддерживаются только PNG, JPEG и WebP.",
+      );
+      return;
+    }
+    const currentTaskId = task.id;
+    setCoverBusy(true);
+    setActionError(null);
+    try {
+      const result = await api.uploadTaskCover(currentTaskId, file, validation.mime);
+      if (isCurrent(currentTaskId)) {
+        setCoverFailedUrl(null);
+        setTask(result.task);
+        setActivityVersion((value) => value + 1);
+      }
+      onChanged();
+    } catch (caught) {
+      if (isCurrent(currentTaskId)) {
+        setActionError(errorMessage(caught));
+      }
+    } finally {
+      if (isCurrent(currentTaskId)) {
+        setCoverBusy(false);
+      }
+    }
+  };
+
+  const handleDeleteCover = async () => {
+    if (!task || !canEdit || coverBusy) {
+      return;
+    }
+    const currentTaskId = task.id;
+    setCoverBusy(true);
+    setActionError(null);
+    try {
+      const updated = await api.deleteTaskCover(currentTaskId);
+      if (isCurrent(currentTaskId)) {
+        setCoverFailedUrl(null);
+        setTask(updated);
+        setActivityVersion((value) => value + 1);
+      }
+      onChanged();
+    } catch (caught) {
+      if (isCurrent(currentTaskId)) {
+        setActionError(errorMessage(caught));
+      }
+    } finally {
+      if (isCurrent(currentTaskId)) {
+        setCoverBusy(false);
+      }
+    }
+  };
+
   const handleAddSubtask = async () => {
     if (!task || !canEdit || !subtaskTitle.trim()) {
       return;
@@ -2157,6 +2248,22 @@ export function TaskPanel({
           <div>
             <p className="eyebrow">{task ? task.humanId : "Задача"}</p>
             <h2>{task ? task.title : "Задача"}</h2>
+            {task?.mirrorOfTaskId ? (
+              <button
+                type="button"
+                className="task-mirror-badge"
+                title="Открыть оригинал задачи"
+                aria-label="Зеркало задачи: открыть оригинал"
+                onClick={() => {
+                  if (task?.mirrorOfTaskId) {
+                    onOpenTask(task.mirrorOfTaskId);
+                  }
+                }}
+              >
+                <NavIcon name="mirror" size={14} />
+                <span>Зеркало · открыть оригинал</span>
+              </button>
+            ) : null}
           </div>
           <button
             type="button"
@@ -2280,6 +2387,69 @@ export function TaskPanel({
               <p className="muted small">В архиве: {formatDateTime(task.archivedAt)}</p>
             ) : null}
 
+            <input
+              ref={coverInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="sr-only"
+              aria-hidden="true"
+              tabIndex={-1}
+              onChange={(event) => void handleCoverUploadChange(event)}
+            />
+            {task.coverUrl ? (
+              <div className="task-panel-cover">
+                {coverFailedUrl === task.coverUrl ? (
+                  <div
+                    className="card-cover card-cover-fallback"
+                    role="img"
+                    aria-label="Обложка недоступна"
+                  >
+                    <NavIcon name="image" size={16} />
+                    <span>Обложка недоступна</span>
+                  </div>
+                ) : (
+                  <img
+                    src={task.coverUrl}
+                    alt={`Обложка задачи ${task.humanId}`}
+                    className="task-panel-cover-image"
+                    onError={() => setCoverFailedUrl(task.coverUrl)}
+                  />
+                )}
+                {canEdit ? (
+                  <div className="button-row">
+                    <button
+                      type="button"
+                      className="ghost small"
+                      disabled={busy || coverBusy}
+                      onClick={() => coverInputRef.current?.click()}
+                    >
+                      Заменить обложку
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost small"
+                      disabled={busy || coverBusy}
+                      onClick={() => void handleDeleteCover()}
+                    >
+                      Удалить обложку
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : canEdit ? (
+              <div className="task-panel-cover-actions">
+                <button
+                  type="button"
+                  className="ghost small"
+                  disabled={busy || coverBusy}
+                  onClick={() => coverInputRef.current?.click()}
+                >
+                  <NavIcon name="image" size={15} />
+                  <span>Загрузить обложку…</span>
+                </button>
+              </div>
+            ) : null}
+
             <fieldset className="task-form" disabled={!canEdit || busy}>
               <label className="field">
                 <span>Название</span>
@@ -2298,6 +2468,39 @@ export function TaskPanel({
                   onChange={(event) => patchDraft({ description: event.target.value })}
                 />
               </label>
+              <div className="field">
+                <span>Цвет задачи</span>
+                <div
+                  className="column-color-row task-color-row"
+                  role="group"
+                  aria-label="Цвет задачи"
+                >
+                  {COLUMN_COLOR_PRESETS.map((preset) => {
+                    const active = draft.color === preset.value;
+                    return (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        className={`column-color-swatch ${active ? "active" : ""}`.trim()}
+                        style={{ background: preset.value }}
+                        aria-label={`Цвет задачи: ${preset.label}`}
+                        aria-pressed={active}
+                        title={preset.label}
+                        onClick={() => patchDraft({ color: preset.value })}
+                      />
+                    );
+                  })}
+                  <button
+                    type="button"
+                    className={`column-color-clear ${draft.color === null ? "active" : ""}`.trim()}
+                    aria-pressed={draft.color === null}
+                    title="Сбросить цвет задачи к умолчанию"
+                    onClick={() => patchDraft({ color: null })}
+                  >
+                    Без цвета
+                  </button>
+                </div>
+              </div>
               <div className="field-grid">
                 <label className="field">
                   <span>Приоритет</span>

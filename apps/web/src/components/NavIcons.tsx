@@ -30,11 +30,24 @@ export const NAV_ICON_NAMES = [
   "menu",
   "chevron-left",
   "chevron-right",
+  "chevron-down",
   "close",
   "sun",
   "moon",
   "system",
   "grip",
+  "palette",
+  "subtask",
+  "edit",
+  "pin",
+  "copy",
+  "link",
+  "trash",
+  "undo",
+  "image",
+  "check-square",
+  "template",
+  "mirror",
 ] as const;
 
 export type NavIconName = (typeof NAV_ICON_NAMES)[number];
@@ -254,6 +267,12 @@ export function NavIcon({ name, size = 20, ...props }: NavIconProps) {
           <path d="m9.5 6 6 6-6 6" />
         </svg>
       );
+    case "chevron-down":
+      return (
+        <svg {...common}>
+          <path d="m6 9.5 6 6 6-6" />
+        </svg>
+      );
     case "close":
       return (
         <svg {...common}>
@@ -289,6 +308,96 @@ export function NavIcon({ name, size = 20, ...props }: NavIconProps) {
           <circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none" />
           <circle cx="9" cy="18" r="1.4" fill="currentColor" stroke="none" />
           <circle cx="15" cy="18" r="1.4" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "palette":
+      return (
+        <svg {...common}>
+          <path d="M12 3.5a8.5 8.5 0 1 0 0 17h1.4a2.1 2.1 0 0 0 1.4-3.7 1.8 1.8 0 0 1 1.2-3.1h1.5A3.5 3.5 0 0 0 21 10.2C21 6.5 17 3.5 12 3.5Z" />
+          <circle cx="8" cy="10" r="1" fill="currentColor" stroke="none" />
+          <circle cx="11.5" cy="7.5" r="1" fill="currentColor" stroke="none" />
+          <circle cx="15.5" cy="9" r="1" fill="currentColor" stroke="none" />
+          <circle cx="8.5" cy="14" r="1" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "subtask":
+      return (
+        <svg {...common}>
+          <path d="M6 4.5v10a2 2 0 0 0 2 2h4" />
+          <path d="M6 9.5h6" />
+          <rect x="12" y="7.5" width="7" height="4" rx="1" />
+          <rect x="12" y="14.5" width="7" height="4" rx="1" />
+        </svg>
+      );
+    case "edit":
+      return (
+        <svg {...common}>
+          <path d="M14.5 5.5 18.5 9.5M5 19l4.2-1L19 8.2a1.4 1.4 0 0 0 0-2L17.8 5a1.4 1.4 0 0 0-2 0L6 14.8 5 19Z" />
+        </svg>
+      );
+    case "pin":
+      return (
+        <svg {...common}>
+          <path d="M9 4.5h6l-1 5 2.5 2.5v1.5H7.5V12L10 9.5l-1-5Z" />
+          <path d="M12 13.5V20" />
+        </svg>
+      );
+    case "copy":
+      return (
+        <svg {...common}>
+          <rect x="9" y="9" width="11" height="11" rx="2" />
+          <path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5" />
+        </svg>
+      );
+    case "link":
+      return (
+        <svg {...common}>
+          <path d="M10 13.5a4 4 0 0 0 5.7 0l2.8-2.8a4 4 0 0 0-5.7-5.7l-1.5 1.5" />
+          <path d="M14 10.5a4 4 0 0 0-5.7 0L5.5 13.3a4 4 0 1 0 5.7 5.7l1.5-1.5" />
+        </svg>
+      );
+    case "trash":
+      return (
+        <svg {...common}>
+          <path d="M4.5 7h15M9.5 4h5M7 7l1 12.5a1.5 1.5 0 0 0 1.5 1.4h5a1.5 1.5 0 0 0 1.5-1.4L17 7" />
+          <path d="M10 11v6M14 11v6" />
+        </svg>
+      );
+    case "undo":
+      return (
+        <svg {...common}>
+          <path d="M9 8H4.5V3.5" />
+          <path d="M4.5 8A7.5 7.5 0 1 1 6 17" />
+        </svg>
+      );
+    case "image":
+      return (
+        <svg {...common}>
+          <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+          <circle cx="8.5" cy="9.5" r="1.4" fill="currentColor" stroke="none" />
+          <path d="m4.5 17 5-5 3.5 3.5 2.5-2.5 4 4" />
+        </svg>
+      );
+    case "check-square":
+      return (
+        <svg {...common}>
+          <rect x="3.5" y="4" width="17" height="16" rx="2.5" />
+          <path d="m8 12 2.7 2.7L16 9.3" />
+        </svg>
+      );
+    case "template":
+      return (
+        <svg {...common}>
+          <rect x="4" y="4" width="16" height="16" rx="2.5" />
+          <path d="M4 9.5h16M9.5 9.5V20" />
+        </svg>
+      );
+    case "mirror":
+      return (
+        <svg {...common}>
+          <rect x="3.5" y="5" width="10.5" height="14" rx="2" />
+          <path d="M9 19h9.5a2 2 0 0 0 2-2V8" />
+          <path d="M6.5 9.5h4M6.5 12.5h4" />
         </svg>
       );
   }

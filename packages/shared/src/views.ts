@@ -342,7 +342,9 @@ export const buildSummaryBoardColumns = (
     position: column.position,
     isDone: column.isDone,
     hidden: column.hidden,
-    tasks: column.tasks,
+    tasks: [...column.tasks].sort((left, right) =>
+      left.pinned === right.pinned ? 0 : left.pinned ? -1 : 1,
+    ),
   }));
 };
 

@@ -146,6 +146,23 @@ export function createEncryptedArchive(
             throw new Error("Backup missing wallpaper");
         }
       }
+      if (schemaVersion >= 37) {
+        for (const row of snapDb
+          .prepare("SELECT storage_key FROM task_cover_assets")
+          .all() as Array<{
+          storage_key: string;
+        }>) {
+          if (!available.has(`wallpapers/task-covers/${row.storage_key}`))
+            throw new Error("Backup missing wallpaper");
+        }
+      } else if (schemaVersion >= 35) {
+        for (const row of snapDb.prepare("SELECT storage_key FROM task_covers").all() as Array<{
+          storage_key: string;
+        }>) {
+          if (!available.has(`wallpapers/task-covers/${row.storage_key}`))
+            throw new Error("Backup missing wallpaper");
+        }
+      }
     } finally {
       snapDb.close();
     }
@@ -323,6 +340,21 @@ export function restoreEncryptedArchive(
           .all() as Array<{ storage_key: string }>;
         for (const row of userWallpapers)
           if (!seen.has(`wallpapers/${row.storage_key}`))
+            throw new Error("Backup missing wallpaper");
+      }
+      if (Number(metadata.schemaVersion) >= 37) {
+        const taskCovers = db.prepare("SELECT storage_key FROM task_cover_assets").all() as Array<{
+          storage_key: string;
+        }>;
+        for (const row of taskCovers)
+          if (!seen.has(`wallpapers/task-covers/${row.storage_key}`))
+            throw new Error("Backup missing wallpaper");
+      } else if (Number(metadata.schemaVersion) >= 35) {
+        const taskCovers = db.prepare("SELECT storage_key FROM task_covers").all() as Array<{
+          storage_key: string;
+        }>;
+        for (const row of taskCovers)
+          if (!seen.has(`wallpapers/task-covers/${row.storage_key}`))
             throw new Error("Backup missing wallpaper");
       }
     } finally {

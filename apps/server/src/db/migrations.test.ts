@@ -121,6 +121,9 @@ describe("migration runner", () => {
         "project_wallpapers",
         "workspace_wallpapers",
         "user_wallpapers",
+        "task_covers",
+        "task_cover_assets",
+        "task_cover_refs",
         "encryption_key_records",
         "e2ee_documents",
         "e2ee_document_updates",
@@ -438,7 +441,15 @@ describe("migration runner", () => {
         ]),
       );
       expect(columnNames(db, "tasks")).toEqual(
-        expect.arrayContaining(["place_id", "address", "latitude", "longitude"]),
+        expect.arrayContaining([
+          "color",
+          "pinned",
+          "mirror_of_task_id",
+          "place_id",
+          "address",
+          "latitude",
+          "longitude",
+        ]),
       );
       expect(columnNames(db, "calendar_feed_tokens")).toEqual(
         expect.arrayContaining([
@@ -633,7 +644,7 @@ describe("migration runner", () => {
           .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
           .get("idx_reseed_operations_workspace_created"),
       ).toBeDefined();
-      expect(migrations[migrations.length - 1]?.version).toBe(32);
+      expect(migrations[migrations.length - 1]?.version).toBe(37);
       expect(columnNames(db, "instance_entitlements")).toEqual([
         "id",
         "plan_id",
@@ -1808,6 +1819,7 @@ describe("migration runner", () => {
       const upgraded = runMigrations(db, migrations);
       expect(upgraded.applied).toEqual([
         10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        33, 34, 35, 36, 37,
       ]);
       expect(
         db
@@ -2768,7 +2780,7 @@ describe("migration runner", () => {
 
       const upgraded = runMigrations(db, migrations);
       expect(upgraded.applied).toEqual([
-        18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
       ]);
 
       const backfilled = db.prepare("SELECT project_id FROM comments WHERE id = 'c1'").get() as {
@@ -2964,7 +2976,7 @@ describe("migration runner", () => {
 
       // Step 2: Upgrade v18 -> v21 repairs all transferred-task comments and sets activity source_project_id.
       expect(runMigrations(db, migrations).applied).toEqual([
-        19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
       ]);
       const getCommentOrigin = (id: string) =>
         db.prepare("SELECT project_id, content_project_id FROM comments WHERE id = ?").get(id) as {
@@ -3129,7 +3141,7 @@ describe("migration runner", () => {
 
       // Step 2: Upgrade v19 -> v21 repairs both field-level comment provenance and transferred-task activity sources
       expect(runMigrations(db, migrations).applied).toEqual([
-        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
       ]);
 
       const getComment = (id: string) =>
@@ -3318,7 +3330,7 @@ describe("migration runner", () => {
       );
       seedTransferredWsEditedComments(dbV16, {});
       expect(runMigrations(dbV16, migrations).applied).toEqual([
-        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
       ]);
       assertRepaired(dbV16, null);
     } finally {
@@ -3334,7 +3346,7 @@ describe("migration runner", () => {
       );
       seedTransferredWsEditedComments(dbV19, { withV19ProjectIds: true });
       expect(runMigrations(dbV19, migrations).applied).toEqual([
-        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
       ]);
       assertRepaired(dbV19, "p2");
     } finally {
@@ -3350,7 +3362,7 @@ describe("migration runner", () => {
       );
       seedTransferredWsEditedComments(dbV20, { withPollutedV20: true });
       expect(runMigrations(dbV20, migrations).applied).toEqual([
-        21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
       ]);
       assertRepaired(dbV20, "p2");
 
@@ -3387,7 +3399,9 @@ describe("migration runner", () => {
         "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
       );
       run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
-      expect(runMigrations(db, migrations).applied).toEqual([27, 28, 29, 30, 31, 32]);
+      expect(runMigrations(db, migrations).applied).toEqual([
+        27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+      ]);
       expect(columnNames(db, "workspaces")).toContain("background");
       expect(db.prepare("SELECT background FROM workspaces WHERE id = 'w1'").get()).toEqual({
         background: null,
@@ -3421,7 +3435,9 @@ describe("migration runner", () => {
         "INSERT INTO sticker_definitions (id, workspace_id, name, type, created_by) " +
           "VALUES ('f1', 'w1', 'Sticker', 'checkbox', 'u1')",
       );
-      expect(runMigrations(db, migrations).applied).toEqual([28, 29, 30, 31, 32]);
+      expect(runMigrations(db, migrations).applied).toEqual([
+        28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+      ]);
       expect(
         db.prepare("SELECT id, color, icon FROM sticker_definitions WHERE id = 'f1'").get(),
       ).toEqual({ id: "f1", color: null, icon: null });
@@ -3447,7 +3463,7 @@ describe("migration runner", () => {
         "INSERT INTO invites (id, workspace_id, token_hash, role, expires_at, created_by) " +
           "VALUES ('i1', 'w1', 'hash-1', 'member', '2027-01-01T00:00:00.000Z', 'u1')",
       );
-      expect(runMigrations(db, migrations).applied).toEqual([29, 30, 31, 32]);
+      expect(runMigrations(db, migrations).applied).toEqual([29, 30, 31, 32, 33, 34, 35, 36, 37]);
       expect(
         db.prepare("SELECT project_id, project_role_id FROM invites WHERE id = 'i1'").get(),
       ).toEqual({ project_id: null, project_role_id: null });
@@ -3503,7 +3519,7 @@ describe("migration runner", () => {
           ('c13', 'w1', 'p3', 'Готово', 5, 1)`,
       );
 
-      expect(runMigrations(db, migrations).applied).toEqual([30, 31, 32]);
+      expect(runMigrations(db, migrations).applied).toEqual([30, 31, 32, 33, 34, 35, 36, 37]);
       const names = (projectId: string) => {
         const rows = db
           .prepare("SELECT id, name FROM columns WHERE project_id = ? ORDER BY position ASC")
@@ -3546,7 +3562,7 @@ describe("migration runner", () => {
         db,
         "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
       );
-      expect(runMigrations(db, migrations).applied).toEqual([31, 32]);
+      expect(runMigrations(db, migrations).applied).toEqual([31, 32, 33, 34, 35, 36, 37]);
       expect(columnNames(db, "users")).toContain("background");
       expect(db.prepare("SELECT background FROM users WHERE id = 'u1'").get()).toEqual({
         background: null,
@@ -3591,7 +3607,7 @@ describe("migration runner", () => {
         "INSERT INTO group_members (group_id, workspace_id, user_id) VALUES ('g1', 'w1', 'u1')",
       );
 
-      expect(runMigrations(db, migrations).applied).toEqual([32]);
+      expect(runMigrations(db, migrations).applied).toEqual([32, 33, 34, 35, 36, 37]);
       expect(db.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
 
       run(
@@ -3638,6 +3654,124 @@ describe("migration runner", () => {
     }
   });
 
+  it("upgrades v32 to v33 adding nullable task color column", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 32),
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'Proj', 'PRJ')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t1', 'w1', 'p1', 'PRJ-1', 'Existing task', 'u1')",
+      );
+
+      expect(runMigrations(db, migrations).applied).toEqual([33, 34, 35, 36, 37]);
+      expect(columnNames(db, "tasks")).toContain("color");
+      expect(db.prepare("SELECT color FROM tasks WHERE id = 't1'").get()).toEqual({ color: null });
+      run(db, "UPDATE tasks SET color = '#30a46c' WHERE id = 't1'");
+      expect(db.prepare("SELECT color FROM tasks WHERE id = 't1'").get()).toEqual({
+        color: "#30a46c",
+      });
+      run(db, "UPDATE tasks SET color = NULL WHERE id = 't1'");
+      expect(db.prepare("SELECT color FROM tasks WHERE id = 't1'").get()).toEqual({ color: null });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("upgrades v33 to v34 adding task pinned column with default 0 and boolean check", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 33),
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'Proj', 'PRJ')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t1', 'w1', 'p1', 'PRJ-1', 'Existing task', 'u1')",
+      );
+
+      expect(runMigrations(db, migrations).applied).toEqual([34, 35, 36, 37]);
+      expect(columnNames(db, "tasks")).toContain("pinned");
+      expect(db.prepare("SELECT pinned FROM tasks WHERE id = 't1'").get()).toEqual({ pinned: 0 });
+      run(db, "UPDATE tasks SET pinned = 1 WHERE id = 't1'");
+      expect(db.prepare("SELECT pinned FROM tasks WHERE id = 't1'").get()).toEqual({ pinned: 1 });
+      expect(() => run(db, "UPDATE tasks SET pinned = 2 WHERE id = 't1'")).toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("upgrades v34 to v35 creating task_covers table and cascading on task delete", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 34),
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'Proj', 'PRJ')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t1', 'w1', 'p1', 'PRJ-1', 'Existing task', 'u1')",
+      );
+
+      expect(runMigrations(db, migrations).applied).toEqual([35, 36, 37]);
+      expect(tableNames(db)).toContain("task_covers");
+      expect(columnNames(db, "task_covers")).toEqual([
+        "task_id",
+        "storage_key",
+        "filename",
+        "mime",
+        "size_bytes",
+        "checksum",
+        "uploaded_by",
+        "created_at",
+        "updated_at",
+      ]);
+      run(
+        db,
+        "INSERT INTO task_covers " +
+          "(task_id, storage_key, filename, mime, size_bytes, checksum, uploaded_by) " +
+          "VALUES ('t1', 'cover-1.png', 'cover.png', 'image/png', 42, 'chk-1', 'u1')",
+      );
+      expect(count(db, "SELECT COUNT(*) AS count FROM task_covers")).toBe(1);
+      run(db, "DELETE FROM tasks WHERE id = 't1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM task_covers")).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
   it("rolls back a failing migration without recording it", () => {
     const db = openDatabase(createTempDatabasePath());
     try {
@@ -3656,6 +3790,120 @@ describe("migration runner", () => {
       expect(count(db, "SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 999")).toBe(
         0,
       );
+    } finally {
+      db.close();
+    }
+  });
+
+  it("upgrades v35 to v36 adding task mirror reference with ON DELETE SET NULL", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 35),
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'Proj', 'PRJ')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t1', 'w1', 'p1', 'PRJ-1', 'Original', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t2', 'w1', 'p1', 'PRJ-2', 'Mirror', 'u1')",
+      );
+
+      expect(runMigrations(db, migrations).applied).toEqual([36, 37]);
+      expect(columnNames(db, "tasks")).toContain("mirror_of_task_id");
+      run(db, "UPDATE tasks SET mirror_of_task_id = 't1' WHERE id = 't2'");
+      run(db, "DELETE FROM tasks WHERE id = 't1'");
+      expect(db.prepare("SELECT mirror_of_task_id FROM tasks WHERE id = 't2'").get()).toEqual({
+        mirror_of_task_id: null,
+      });
+      expect(count(db, "SELECT COUNT(*) AS count FROM tasks")).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("upgrades v36 to v37 with shared task cover references and refcounts", () => {
+    const db = openDatabase(createTempDatabasePath());
+    try {
+      runMigrations(
+        db,
+        migrations.filter((m) => m.version <= 36),
+      );
+      run(
+        db,
+        "INSERT INTO users (id, email, password_hash, display_name) VALUES ('u1', 'a@example.com', 'h', 'Alice')",
+      );
+      run(db, "INSERT INTO workspaces (id, name, kind, owner_id) VALUES ('w1', 'W', 'team', 'u1')");
+      run(
+        db,
+        "INSERT INTO projects (id, workspace_id, name, prefix) VALUES ('p1', 'w1', 'Proj', 'PRJ')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t1', 'w1', 'p1', 'PRJ-1', 'Original', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, created_by) " +
+          "VALUES ('t2', 'w1', 'p1', 'PRJ-2', 'Mirror', 'u1')",
+      );
+      run(
+        db,
+        "INSERT INTO task_covers " +
+          "(task_id, storage_key, filename, mime, size_bytes, checksum, uploaded_by) " +
+          "VALUES ('t1', 'cover-1.png', 'cover.png', 'image/png', 42, 'chk-1', 'u1')",
+      );
+
+      expect(runMigrations(db, migrations).applied).toEqual([37]);
+      expect(tableNames(db)).toContain("task_covers");
+      expect(tableNames(db)).toContain("task_cover_assets");
+      expect(db.prepare("SELECT task_id, storage_key FROM task_covers").all()).toEqual([
+        { task_id: "t1", storage_key: "cover-1.png" },
+      ]);
+      expect(db.prepare("SELECT storage_key, ref_count FROM task_cover_refs").all()).toEqual([
+        { storage_key: "cover-1.png", ref_count: 1 },
+      ]);
+      run(
+        db,
+        "INSERT INTO task_cover_assets " +
+          "(task_id, storage_key, filename, mime, size_bytes, checksum, uploaded_by) " +
+          "VALUES ('t2', 'cover-1.png', 'cover.png', 'image/png', 42, 'chk-1', 'u1')",
+      );
+      expect(db.prepare("SELECT storage_key, ref_count FROM task_cover_refs").all()).toEqual([
+        { storage_key: "cover-1.png", ref_count: 2 },
+      ]);
+      run(db, "DELETE FROM task_cover_assets WHERE task_id = 't1'");
+      expect(db.prepare("SELECT storage_key, ref_count FROM task_cover_refs").all()).toEqual([
+        { storage_key: "cover-1.png", ref_count: 1 },
+      ]);
+      run(db, "DELETE FROM task_cover_assets WHERE task_id = 't2'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM task_cover_refs")).toBe(0);
+      run(
+        db,
+        "INSERT INTO task_cover_assets " +
+          "(task_id, storage_key, filename, mime, size_bytes, checksum, uploaded_by) " +
+          "VALUES ('t1', 'cover-2.png', 'cover.png', 'image/png', 42, 'chk-2', 'u1')",
+      );
+      run(db, "UPDATE task_cover_assets SET storage_key = 'cover-3.png' WHERE task_id = 't1'");
+      expect(db.prepare("SELECT storage_key, ref_count FROM task_cover_refs").all()).toEqual([
+        { storage_key: "cover-3.png", ref_count: 1 },
+      ]);
+      run(db, "DELETE FROM task_cover_assets WHERE task_id = 't1'");
+      expect(count(db, "SELECT COUNT(*) AS count FROM task_cover_refs")).toBe(0);
     } finally {
       db.close();
     }

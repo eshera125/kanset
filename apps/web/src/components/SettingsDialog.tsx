@@ -8,6 +8,7 @@ import {
 } from "@kanset/shared";
 import { api } from "../api";
 import { PANEL_APPEARANCES, type PanelAppearance } from "../lib/appearance";
+import { COLUMN_COLOR_PRESETS } from "../lib/columns";
 import { describeApiError, errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerEscapeLayer } from "../lib/escape-stack";
 import { attachFocusTrap } from "../lib/focus-trap";
@@ -60,6 +61,10 @@ interface SettingsDialogProps {
   onPanelAppearanceChange?: (mode: PanelAppearance) => void;
   columnColorsEnabled?: boolean;
   onColumnColorsChange?: (enabled: boolean) => void;
+  defaultColumnColor?: string | null;
+  onDefaultColumnColorChange?: (color: string | null) => void;
+  defaultCardColor?: string | null;
+  onDefaultCardColorChange?: (color: string | null) => void;
   cardCodeVisible?: boolean;
   cardProjectVisible?: boolean;
   onCardCodeChange?: (visible: boolean) => void;
@@ -89,6 +94,10 @@ export function SettingsDialog({
   onPanelAppearanceChange,
   columnColorsEnabled = true,
   onColumnColorsChange,
+  defaultColumnColor = null,
+  onDefaultColumnColorChange,
+  defaultCardColor = null,
+  onDefaultCardColorChange,
   cardCodeVisible = true,
   cardProjectVisible = true,
   onCardCodeChange,
@@ -449,6 +458,42 @@ export function SettingsDialog({
                   <p className="muted small">
                     Если выключено, цветовые метки колонок скрываются на всех досках и в Сводной.
                   </p>
+                  <div className="appearance-color-setting">
+                    <span className="muted small">Цвет колонок по умолчанию</span>
+                    <div
+                      className="column-color-row appearance-color-row"
+                      role="group"
+                      aria-label="Цвет колонок по умолчанию"
+                    >
+                      {COLUMN_COLOR_PRESETS.map((preset) => {
+                        const active = defaultColumnColor === preset.value;
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            className={`column-color-swatch ${active ? "active" : ""}`.trim()}
+                            style={{ background: preset.value }}
+                            aria-label={`Цвет колонок по умолчанию: ${preset.label}`}
+                            aria-pressed={active}
+                            title={preset.label}
+                            disabled={!onDefaultColumnColorChange}
+                            onClick={() => onDefaultColumnColorChange?.(preset.value)}
+                          />
+                        );
+                      })}
+                      <button
+                        type="button"
+                        className={`column-color-clear ${
+                          defaultColumnColor === null ? "active" : ""
+                        }`.trim()}
+                        aria-pressed={defaultColumnColor === null}
+                        disabled={!onDefaultColumnColorChange}
+                        onClick={() => onDefaultColumnColorChange?.(null)}
+                      >
+                        Как в теме
+                      </button>
+                    </div>
+                  </div>
                 </section>
 
                 <section className="settings-section-block">
@@ -471,6 +516,45 @@ export function SettingsDialog({
                     />
                     <span>Показывать проект</span>
                   </label>
+                  <div className="appearance-color-setting">
+                    <span className="muted small">Цвет карточек по умолчанию</span>
+                    <div
+                      className="column-color-row appearance-color-row"
+                      role="group"
+                      aria-label="Цвет карточек по умолчанию"
+                    >
+                      {COLUMN_COLOR_PRESETS.map((preset) => {
+                        const active = defaultCardColor === preset.value;
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            className={`column-color-swatch ${active ? "active" : ""}`.trim()}
+                            style={{ background: preset.value }}
+                            aria-label={`Цвет карточек по умолчанию: ${preset.label}`}
+                            aria-pressed={active}
+                            title={preset.label}
+                            disabled={!onDefaultCardColorChange}
+                            onClick={() => onDefaultCardColorChange?.(preset.value)}
+                          />
+                        );
+                      })}
+                      <button
+                        type="button"
+                        className={`column-color-clear ${
+                          defaultCardColor === null ? "active" : ""
+                        }`.trim()}
+                        aria-pressed={defaultCardColor === null}
+                        disabled={!onDefaultCardColorChange}
+                        onClick={() => onDefaultCardColorChange?.(null)}
+                      >
+                        Как в теме
+                      </button>
+                    </div>
+                    <p className="muted small">
+                      Индивидуальный цвет задачи перекрывает цвет по умолчанию.
+                    </p>
+                  </div>
                 </section>
 
                 <section className="settings-section-block">

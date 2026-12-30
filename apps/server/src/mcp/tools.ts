@@ -9,6 +9,7 @@ import {
   type McpAuditOutcome,
   type NoteDto,
   type ProjectDto,
+  type TaskDto,
   type WorkspaceDto,
 } from "@kanset/shared";
 import { HttpError } from "../errors";
@@ -607,6 +608,15 @@ const maskParentReferenceForToken = (
   return canTokenAccessProject(service, token, parent.project_id, assignedToParent) ? value : null;
 };
 
+const maskTaskForToken = (
+  service: McpService,
+  token: AuthenticatedMcpToken,
+  task: TaskDto,
+): TaskDto => ({
+  ...task,
+  mirrorOfTaskId: maskParentReferenceForToken(service, token, task.mirrorOfTaskId) as string | null,
+});
+
 const filterAndRedactTaskActivityForToken = (
   service: McpService,
   token: AuthenticatedMcpToken,
@@ -712,6 +722,16 @@ const filterAndRedactTaskActivityForToken = (
       changes.parentId = {
         from: maskParentReferenceForToken(service, token, changes.parentId.from),
         to: maskParentReferenceForToken(service, token, changes.parentId.to),
+      };
+    }
+    if (
+      changes.mirrorOfTaskId !== undefined &&
+      changes.mirrorOfTaskId !== null &&
+      typeof changes.mirrorOfTaskId === "object"
+    ) {
+      changes.mirrorOfTaskId = {
+        from: maskParentReferenceForToken(service, token, changes.mirrorOfTaskId.from),
+        to: maskParentReferenceForToken(service, token, changes.mirrorOfTaskId.to),
       };
     }
     result.push({
@@ -1088,7 +1108,7 @@ export const executeMcpTool = (
           },
         });
         return makeToolResult({
-          tasks: response.tasks,
+          tasks: response.tasks.map((task) => maskTaskForToken(service, token, task)),
           total: response.total,
           limit: response.limit,
           offset: response.offset,
@@ -1109,7 +1129,7 @@ export const executeMcpTool = (
         const task = service.taskService.getTask(token.userId, taskId);
         const isAssignedToUser =
           task.responsible === token.userId || task.assignees.includes(token.userId);
-        const payload: Record<string, unknown> = { task };
+        const payload: Record<string, unknown> = { task: maskTaskForToken(service, token, task) };
         if (includeComments) {
           payload.comments = filterTaskCommentsForToken(service, token, taskId, isAssignedToUser);
         }
@@ -1290,7 +1310,10 @@ export const executeMcpTool = (
             operationId,
           }),
         );
-        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
+        return makeToolResult({
+          task: maskTaskForToken(service, token, task),
+          attribution: attributionForToken(token, operationId),
+        });
       }
 
       case "update_task": {
@@ -1346,7 +1369,10 @@ export const executeMcpTool = (
             extraMetadata: { changedFields },
           }),
         );
-        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
+        return makeToolResult({
+          task: maskTaskForToken(service, token, task),
+          attribution: attributionForToken(token, operationId),
+        });
       }
 
       case "complete_task": {
@@ -1370,7 +1396,10 @@ export const executeMcpTool = (
             idempotencyKey: args.idempotencyKey,
           }),
         );
-        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
+        return makeToolResult({
+          task: maskTaskForToken(service, token, task),
+          attribution: attributionForToken(token, operationId),
+        });
       }
 
       case "uncomplete_task": {
@@ -1394,7 +1423,10 @@ export const executeMcpTool = (
             idempotencyKey: args.idempotencyKey,
           }),
         );
-        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
+        return makeToolResult({
+          task: maskTaskForToken(service, token, task),
+          attribution: attributionForToken(token, operationId),
+        });
       }
 
       case "archive_task": {
@@ -1417,7 +1449,10 @@ export const executeMcpTool = (
             operationId,
           }),
         );
-        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
+        return makeToolResult({
+          task: maskTaskForToken(service, token, task),
+          attribution: attributionForToken(token, operationId),
+        });
       }
 
       case "unarchive_task": {
@@ -1440,7 +1475,10 @@ export const executeMcpTool = (
             operationId,
           }),
         );
-        return makeToolResult({ task, attribution: attributionForToken(token, operationId) });
+        return makeToolResult({
+          task: maskTaskForToken(service, token, task),
+          attribution: attributionForToken(token, operationId),
+        });
       }
 
       case "add_comment": {

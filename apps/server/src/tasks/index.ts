@@ -7,6 +7,7 @@ export {
   type CreateCommentInput,
   type CreateTagInput,
   type CreateTaskInput,
+  type CreateTaskMirrorInput,
   type DeleteColumnInput,
   type DeleteTaskOptions,
   type ReorderColumnsInput,

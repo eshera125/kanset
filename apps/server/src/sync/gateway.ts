@@ -111,6 +111,8 @@ interface AfterUnloadDocumentPayload {
 interface SyncConnectionLike {
   readOnly?: boolean;
   close?: (event?: { code: number; reason: string }) => void;
+  send?: (message: Uint8Array) => void;
+  document?: Y.Doc;
   webSocket?: { close?: (code?: number, reason?: string) => void; readyState?: number };
   socket?: { close?: (code?: number, reason?: string) => void; readyState?: number };
 }
@@ -290,6 +292,7 @@ class SyncMaterializationError extends Error {
 
 const HOCUSPOCUS_MESSAGE_SYNC = 0;
 const HOCUSPOCUS_MESSAGE_SYNC_REPLY = 4;
+const YJS_SYNC_STEP_1 = 0;
 const YJS_SYNC_STEP_2 = 1;
 const YJS_UPDATE = 2;
 const EMPTY_PROJECT_BOARD_SNAPSHOT = JSON.stringify({ columns: null, board: null, meta: {} });
@@ -359,6 +362,39 @@ const extractIncomingYjsUpdate = (
   return readVarUint8Array(rawMessage, state);
 };
 
+const encodeVarUintBytes = (value: number): Uint8Array => {
+  const bytes: number[] = [];
+  let current = value;
+  while (current >= 0x80) {
+    bytes.push((current & 0x7f) | 0x80);
+    current = Math.floor(current / 128);
+  }
+  bytes.push(current);
+  return Uint8Array.from(bytes);
+};
+
+const encodeVarUint8Array = (value: Uint8Array): Uint8Array => {
+  const prefix = encodeVarUintBytes(value.length);
+  const result = new Uint8Array(prefix.length + value.length);
+  result.set(prefix, 0);
+  result.set(value, prefix.length);
+  return result;
+};
+
+const encodeVarString = (value: string): Uint8Array =>
+  encodeVarUint8Array(new TextEncoder().encode(value));
+
+const concatUint8Arrays = (chunks: readonly Uint8Array[]): Uint8Array => {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return result;
+};
+
 const snapshotProjectDoc = (doc: Y.Doc): ProjectSnapshots => {
   const state = Y.encodeStateAsUpdate(doc);
   const copy = new Y.Doc();
@@ -379,6 +415,7 @@ const snapshotProjectDoc = (doc: Y.Doc): ProjectSnapshots => {
 
 interface PendingWrite {
   readonly context: SyncConnectionContext;
+  readonly taskWriters?: readonly SyncConnectionContext[];
   readonly metaWriter?: SyncConnectionContext;
   readonly roleWriter?: SyncConnectionContext;
   readonly boardWriter?: SyncConnectionContext;
@@ -390,6 +427,14 @@ interface PendingWrite {
 interface TaskAutomationWriters {
   columnWriter?: SyncConnectionContext;
   completedWriter?: SyncConnectionContext;
+}
+
+interface ViewerFilterState {
+  readonly viewDoc: Y.Doc;
+  rawVector: Uint8Array;
+  sentVector: Uint8Array;
+  readonly taskId: string;
+  readonly userId: string;
 }
 
 export class SyncGateway {
@@ -414,6 +459,8 @@ export class SyncGateway {
   private readonly acceptedProjectRoles = new Map<string, string | null>();
   private readonly acceptedProjectBoard = new Map<string, string>();
   private readonly acceptedProjectFields = new Map<string, string | null>();
+  private readonly viewerFilters = new Map<string, ViewerFilterState>();
+  private readonly filteredConnections = new WeakSet<object>();
   private destroyed = false;
 
   constructor(options: SyncGatewayOptions) {
@@ -483,6 +530,10 @@ export class SyncGateway {
     this.acceptedProjectRoles.clear();
     this.acceptedProjectBoard.clear();
     this.acceptedProjectFields.clear();
+    for (const filter of this.viewerFilters.values()) {
+      filter.viewDoc.destroy();
+    }
+    this.viewerFilters.clear();
     this.registry.revokeAll();
     this.hocuspocus.closeConnections();
     for (const client of this.wss.clients) {
@@ -500,12 +551,15 @@ export class SyncGateway {
     await this.hocuspocus.hooks("onDestroy", { instance: this.hocuspocus });
   }
 
-  rebuildAll(): RebuildResult {
-    return this.materializer.rebuildAll();
+  rebuildAll(options?: { readonly mirrorActorUserId?: string }): RebuildResult {
+    return this.materializer.rebuildAll(options);
   }
 
-  rebuildDocument(documentName: string): MaterializeDocumentResult {
-    return this.materializer.rebuildDocument(documentName);
+  rebuildDocument(
+    documentName: string,
+    mirrorOptions?: { readonly mirrorActorUserId?: string } | string,
+  ): MaterializeDocumentResult {
+    return this.materializer.rebuildDocument(documentName, undefined, mirrorOptions);
   }
 
   materializeDocument(
@@ -865,7 +919,13 @@ export class SyncGateway {
       }
       return;
     }
-    this.pendingWrites.set(payload.documentName, { context });
+    const existing = this.pendingWrites.get(payload.documentName);
+    this.pendingWrites.set(payload.documentName, {
+      context,
+      ...(access.kind === "task"
+        ? { taskWriters: [...(existing?.taskWriters ?? []), context] }
+        : {}),
+    });
   }
 
   private getAuthorizedWriterAccess(
@@ -940,6 +1000,50 @@ export class SyncGateway {
     }
   }
 
+  private async propagateMirrorPeerDocuments(
+    peerTaskIds: readonly string[] | undefined,
+  ): Promise<void> {
+    if (!peerTaskIds || peerTaskIds.length === 0 || this.destroyed) {
+      return;
+    }
+    for (const peerTaskId of peerTaskIds) {
+      if (this.destroyed) {
+        return;
+      }
+      const peerDocName = `task:${peerTaskId}`;
+      const peerDoc = this.hocuspocus.documents.get(peerDocName);
+      if (!peerDoc) {
+        continue;
+      }
+      if (!this.pendingWrites.has(peerDocName)) {
+        const hydrated = this.materializer.hydrateDocument(peerDocName, peerDoc, {
+          syncFromReadModel: true,
+        });
+        if (!hydrated) {
+          continue;
+        }
+        const nextState = Y.encodeStateAsUpdate(peerDoc);
+        this.acceptedDocumentStates.set(peerDocName, nextState);
+        await this.persistence.save(peerDocName, nextState);
+        continue;
+      }
+      const savedState = await this.persistence.load(peerDocName);
+      if (this.destroyed) {
+        return;
+      }
+      const livePeerDoc = this.hocuspocus.documents.get(peerDocName);
+      if (!livePeerDoc || !savedState || savedState.length === 0) {
+        continue;
+      }
+      try {
+        Y.applyUpdate(livePeerDoc, savedState, "hydrate");
+        this.acceptedDocumentStates.set(peerDocName, savedState);
+      } catch {
+        // ignore corrupted snapshot; next storeDocument will reconcile
+      }
+    }
+  }
+
   private async getBaselineDoc(documentName: string): Promise<Y.Doc | null> {
     let state: Uint8Array | null = this.acceptedDocumentStates.get(documentName) ?? null;
     if (!state) {
@@ -971,6 +1075,17 @@ export class SyncGateway {
     if (!access) {
       this.clearPendingWrite(documentName, pending);
       return;
+    }
+    const taskWriterIds: string[] = [];
+    if (access.kind === "task") {
+      for (const writer of pending.taskWriters ?? [pending.context]) {
+        const writerAccess = this.getAuthorizedWriterAccess(documentName, writer);
+        if (!writerAccess) {
+          this.clearPendingWrite(documentName, pending);
+          return;
+        }
+        taskWriterIds.push(writerAccess.userId);
+      }
     }
     let allowMetaChanges: boolean | undefined;
     let allowRoleChanges: boolean | undefined;
@@ -1109,7 +1224,24 @@ export class SyncGateway {
           access.documentId,
           mergedDoc,
         ).changed;
-        taskFieldsNormalized = normalized.changed || locationNormalized;
+        const colorNormalized = this.materializer.normalizeTaskColor(
+          access.documentId,
+          mergedDoc,
+        ).changed;
+        const pinnedNormalized = this.materializer.normalizeTaskPinned(
+          access.documentId,
+          mergedDoc,
+        ).changed;
+        const mirrorNormalized = this.materializer.normalizeTaskMirrorOfTaskId(
+          access.documentId,
+          mergedDoc,
+        ).changed;
+        taskFieldsNormalized =
+          normalized.changed ||
+          locationNormalized ||
+          colorNormalized ||
+          pinnedNormalized ||
+          mirrorNormalized;
         taskFieldValuesNormalized = this.materializer.normalizeTaskFieldValues(
           access.documentId,
           mergedDoc,
@@ -1239,6 +1371,8 @@ export class SyncGateway {
                 assignmentWriters,
                 deletableCommentIds,
                 automationActorId,
+                mirrorActorUserId: access.userId,
+                mirrorActorUserIds: taskWriterIds,
                 automationTransitionId: `yjs:${syncStateChecksum(update)}`,
               }
             : access.kind === "note"
@@ -1351,6 +1485,7 @@ export class SyncGateway {
         this.acceptedProjectBoard.set(documentName, mergedSnapshots.board);
         this.acceptedProjectFields.set(documentName, mergedSnapshots.fields);
       }
+      await this.propagateMirrorPeerDocuments(materialized.result?.syncedMirrorTaskIds);
     } finally {
       baselineDoc?.destroy();
       mergedDoc.destroy();
@@ -1653,6 +1788,61 @@ export class SyncGateway {
     }
   }
 
+  private enforceMirrorContentPermissions(
+    payload: BeforeHandleMessagePayload,
+    access: SyncDocumentAccessAllowed,
+  ): void {
+    if (
+      access.kind !== "task" ||
+      access.readOnly ||
+      !payload.document ||
+      !(payload.update instanceof Uint8Array) ||
+      this.materializer.canEditMirrorGroup(access.documentId, access.userId)
+    ) {
+      return;
+    }
+    const update = extractIncomingYjsUpdate(payload.update, payload.documentName);
+    if (update === null) {
+      return;
+    }
+    const after = new Y.Doc();
+    try {
+      Y.applyUpdate(after, Y.encodeStateAsUpdate(payload.document));
+      Y.applyUpdate(after, update);
+      const snapshot = (doc: Y.Doc): string => {
+        const fields = doc.share.has("fields") ? doc.getMap("fields") : null;
+        const keys = [
+          "title",
+          "description",
+          "priority",
+          "dueDate",
+          "due_date",
+          "dueTime",
+          "due_time",
+          "color",
+          "responsible",
+          "responsibleUserId",
+          "responsible_user_id",
+        ];
+        return JSON.stringify([
+          keys.map((key) => fields?.get(key)),
+          doc.share.has("assignees") ? doc.getArray("assignees").toJSON() : undefined,
+          doc.share.has("tagIds") ? doc.getArray("tagIds").toJSON() : undefined,
+          doc.share.has("tags") ? doc.getArray("tags").toJSON() : undefined,
+          doc.share.has("fieldValues") ? doc.getMap("fieldValues").toJSON() : undefined,
+        ]);
+      };
+      if (snapshot(payload.document) !== snapshot(after)) {
+        if (payload.connection) {
+          this.closeConnection(payload.connection);
+        }
+        throw new SyncAuthError("forbidden");
+      }
+    } finally {
+      after.destroy();
+    }
+  }
+
   private enforceNoteImmutableFields(
     payload: BeforeHandleMessagePayload,
     access: SyncDocumentAccessAllowed,
@@ -1796,6 +1986,7 @@ export class SyncGateway {
       }
       this.enforceProjectWritePermissions(payload, access);
       this.enforceTaskImmutableFields(payload, access);
+      this.enforceMirrorContentPermissions(payload, access);
       this.enforceTaskCommentPermissions(payload, access);
       this.recordTaskAssignmentWriters(payload, access);
       this.enforceNoteImmutableFields(payload, access);
@@ -1837,6 +2028,7 @@ export class SyncGateway {
     }
     this.enforceProjectWritePermissions(payload, access);
     this.enforceTaskImmutableFields(payload, access);
+    this.enforceMirrorContentPermissions(payload, access);
     this.enforceTaskCommentPermissions(payload, access);
     this.recordTaskAssignmentWriters(payload, access);
     this.enforceNoteImmutableFields(payload, access);
@@ -1872,6 +2064,11 @@ export class SyncGateway {
       return;
     }
     this.clearExpiryTimer(connectionId);
+    const filter = this.viewerFilters.get(connectionId);
+    if (filter) {
+      filter.viewDoc.destroy();
+      this.viewerFilters.delete(connectionId);
+    }
     this.registry.unregister(connectionId);
   }
 
@@ -1887,6 +2084,7 @@ export class SyncGateway {
     }
     context.syncConnectionId = connectionId;
     context.syncRegistered = true;
+    this.installTaskViewerFilter(connectionId, connection, context, access.documentName);
     this.registry.register({
       connectionId,
       userId: access.userId,
@@ -1904,6 +2102,125 @@ export class SyncGateway {
       },
     });
     return true;
+  }
+
+  private installTaskViewerFilter(
+    connectionId: string,
+    connection: SyncConnectionLike,
+    context: SyncConnectionContext,
+    documentName: string,
+  ): void {
+    const parsed = parseDocumentName(documentName);
+    const send = connection.send;
+    if (
+      !parsed ||
+      parsed.kind !== "task" ||
+      !context.userId ||
+      typeof send !== "function" ||
+      !connection.document ||
+      this.filteredConnections.has(connection)
+    ) {
+      return;
+    }
+    this.filteredConnections.add(connection);
+    const viewDoc = new Y.Doc();
+    const emptyVector = Y.encodeStateVector(viewDoc);
+    const filter: ViewerFilterState = {
+      viewDoc,
+      rawVector: emptyVector,
+      sentVector: emptyVector,
+      taskId: parsed.id,
+      userId: context.userId,
+    };
+    this.viewerFilters.set(connectionId, filter);
+    const originalSend = send.bind(connection);
+    connection.send = (message: Uint8Array) => {
+      const transformed = this.transformTaskSyncMessage(connection, filter, message);
+      if (transformed !== null) {
+        originalSend(transformed);
+      }
+    };
+  }
+
+  private syncViewerDoc(connection: SyncConnectionLike, filter: ViewerFilterState): void {
+    const sharedDocument = connection.document;
+    if (!sharedDocument) {
+      return;
+    }
+    const diff = Y.encodeStateAsUpdate(sharedDocument, filter.rawVector);
+    if (diff.byteLength > 0) {
+      Y.applyUpdate(filter.viewDoc, diff, "viewer_filter");
+    }
+    filter.rawVector = Y.encodeStateVector(sharedDocument);
+  }
+
+  private prepareViewerDoc(connection: SyncConnectionLike, filter: ViewerFilterState): void {
+    this.syncViewerDoc(connection, filter);
+    const fields = filter.viewDoc.getMap("fields");
+    const hasCamel = fields.has("mirrorOfTaskId");
+    const hasSnake = fields.has("mirror_of_task_id");
+    if ((hasCamel && fields.get("mirrorOfTaskId") !== null) || hasSnake) {
+      filter.viewDoc.transact(() => {
+        if (hasCamel) {
+          fields.set("mirrorOfTaskId", null);
+        }
+        if (hasSnake) {
+          fields.delete("mirror_of_task_id");
+        }
+      }, "viewer_filter");
+    }
+  }
+
+  private transformTaskSyncMessage(
+    connection: SyncConnectionLike,
+    filter: ViewerFilterState,
+    message: Uint8Array,
+  ): Uint8Array | null {
+    const header = { pos: 0 };
+    const documentName = readVarString(message, header);
+    const messageType = readVarUint(message, header);
+    if (messageType !== HOCUSPOCUS_MESSAGE_SYNC && messageType !== HOCUSPOCUS_MESSAGE_SYNC_REPLY) {
+      return message;
+    }
+    if (!this.materializer.shouldRedactTaskMirror(filter.taskId, filter.userId)) {
+      return message;
+    }
+    const chunks: Uint8Array[] = [];
+    let cursor = header.pos;
+    let transformed = false;
+    while (cursor < message.length) {
+      const sub = { pos: cursor };
+      const subType = readVarUint(message, sub);
+      if (subType === YJS_SYNC_STEP_1) {
+        readVarUint8Array(message, sub);
+        chunks.push(message.subarray(cursor, sub.pos));
+        cursor = sub.pos;
+        continue;
+      }
+      if (subType === YJS_SYNC_STEP_2 || subType === YJS_UPDATE) {
+        readVarUint8Array(message, sub);
+        this.prepareViewerDoc(connection, filter);
+        const update =
+          subType === YJS_SYNC_STEP_2
+            ? Y.encodeStateAsUpdate(filter.viewDoc)
+            : Y.encodeStateAsUpdate(filter.viewDoc, filter.sentVector);
+        filter.sentVector = Y.encodeStateVector(filter.viewDoc);
+        chunks.push(encodeVarUintBytes(subType), encodeVarUint8Array(update));
+        transformed = true;
+        cursor = sub.pos;
+        continue;
+      }
+      chunks.push(message.subarray(cursor));
+      cursor = message.length;
+    }
+    if (!transformed) {
+      return message;
+    }
+    return concatUint8Arrays([
+      encodeVarString(documentName),
+      encodeVarUintBytes(messageType),
+      ...chunks,
+    ]);
   }
 
   private clearExpiryTimer(connectionId: string): void {

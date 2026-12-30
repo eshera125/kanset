@@ -92,6 +92,22 @@ describe("column preferences", () => {
     expect(
       sortColumnTasks(tasks, { mode: "project", projectOrder: ["p-2"] }).map((task) => task.id),
     ).toEqual(["t-2", "t-5", "t-1", "t-3", "t-4"]);
+
+    const withPinned = [
+      { id: "t-1", projectId: "p-1", pinned: false },
+      { id: "t-2", projectId: "p-2", pinned: true },
+      { id: "t-3", projectId: "p-1", pinned: true },
+      { id: "t-4", projectId: "p-2", pinned: false },
+    ];
+    expect(
+      sortColumnTasks(withPinned, { mode: "default", projectOrder: [] }).map((t) => t.id),
+    ).toEqual(["t-2", "t-3", "t-1", "t-4"]);
+    expect(sortColumnTasks(withPinned, preference).map((t) => t.id)).toEqual([
+      "t-2",
+      "t-3",
+      "t-4",
+      "t-1",
+    ]);
   });
 
   it("resolves color overrides including explicit no-color and stores them persistently", () => {

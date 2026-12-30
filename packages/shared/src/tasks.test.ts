@@ -1,8 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  TASK_COVER_MAX_SIZE_BYTES,
+  TASK_LABEL_COLOR_MAX_LENGTH,
   TASK_TITLE_MAX_LENGTH,
+  taskCoverUrl,
   validateDueDate,
+  validateMirrorOf,
   validateParent,
+  validateTaskColor,
+  validateTaskPinned,
   validateTaskTitle,
   type Checklist,
   type ChecklistItem,
@@ -19,6 +25,10 @@ describe("task domain types", () => {
       description: "",
       status: "column-todo",
       priority: "medium",
+      color: null,
+      pinned: false,
+      coverVersion: null,
+      coverUrl: null,
       dueDate: "2026-12-26",
       dueTime: null,
       completedAt: null,
@@ -27,11 +37,15 @@ describe("task domain types", () => {
       assignees: ["user-2"],
       responsible: "user-2",
       parentId: null,
+      mirrorOfTaskId: null,
       position: 0,
       createdAt: "2026-12-26T00:00:00.000Z",
       updatedAt: "2026-12-26T00:00:00.000Z",
     };
     expect(task.humanId).toBe("KAN-42");
+    expect(TASK_COVER_MAX_SIZE_BYTES).toBe(5 * 1024 * 1024);
+    expect(taskCoverUrl("t 1")).toBe("/api/tasks/t%201/cover");
+    expect(taskCoverUrl("t1", "abc")).toBe("/api/tasks/t1/cover?v=abc");
   });
 
   it("models checklists and checklist items", () => {
@@ -114,6 +128,35 @@ describe("validateDueDate", () => {
   });
 });
 
+describe("validateTaskColor", () => {
+  it("accepts nullish, empty, and trimmed color strings up to max length", () => {
+    expect(validateTaskColor(undefined)).toEqual({ ok: true, value: null });
+    expect(validateTaskColor(null)).toEqual({ ok: true, value: null });
+    expect(validateTaskColor("   ")).toEqual({ ok: true, value: null });
+    expect(validateTaskColor("  #3e63dd  ")).toEqual({ ok: true, value: "#3e63dd" });
+    const max = "a".repeat(TASK_LABEL_COLOR_MAX_LENGTH);
+    expect(validateTaskColor(max)).toEqual({ ok: true, value: max });
+  });
+
+  it("rejects non-strings and strings over max length", () => {
+    expect(validateTaskColor(123)).toEqual({ ok: false, error: "color_invalid" });
+    expect(validateTaskColor("a".repeat(TASK_LABEL_COLOR_MAX_LENGTH + 1))).toEqual({
+      ok: false,
+      error: "color_too_long",
+    });
+  });
+});
+
+describe("validateTaskPinned", () => {
+  it("accepts booleans and rejects non-booleans", () => {
+    expect(validateTaskPinned(true)).toEqual({ ok: true, value: true });
+    expect(validateTaskPinned(false)).toEqual({ ok: true, value: false });
+    expect(validateTaskPinned("true")).toEqual({ ok: false, error: "pinned_invalid" });
+    expect(validateTaskPinned(1)).toEqual({ ok: false, error: "pinned_invalid" });
+    expect(validateTaskPinned(null)).toEqual({ ok: false, error: "pinned_invalid" });
+  });
+});
+
 describe("validateParent", () => {
   const noParents = () => null;
 
@@ -181,5 +224,44 @@ describe("validateParent", () => {
       getParentId: (id) => parents[id],
     });
     expect(result).toEqual({ ok: false, error: "parent_cycle" });
+  });
+});
+
+describe("validateMirrorOf", () => {
+  it("accepts null and a root original reference", () => {
+    expect(
+      validateMirrorOf({ taskId: "m1", mirrorOfTaskId: null, getMirrorOfTaskId: () => null }),
+    ).toEqual({ ok: true });
+    expect(
+      validateMirrorOf({ taskId: "m1", mirrorOfTaskId: "root", getMirrorOfTaskId: () => null }),
+    ).toEqual({ ok: true });
+  });
+
+  it("rejects self, cycles and chains of mirrors", () => {
+    expect(
+      validateMirrorOf({
+        taskId: "root",
+        mirrorOfTaskId: "other",
+        getMirrorOfTaskId: () => null,
+        hasMirrors: (id) => id === "root",
+      }),
+    ).toEqual({ ok: false, error: "mirror_not_root" });
+    expect(
+      validateMirrorOf({ taskId: "m1", mirrorOfTaskId: "m1", getMirrorOfTaskId: () => null }),
+    ).toEqual({ ok: false, error: "self_mirror" });
+    expect(
+      validateMirrorOf({
+        taskId: "m1",
+        mirrorOfTaskId: "m2",
+        getMirrorOfTaskId: (id) => (id === "m2" ? "m1" : null),
+      }),
+    ).toEqual({ ok: false, error: "mirror_cycle" });
+    expect(
+      validateMirrorOf({
+        taskId: "m1",
+        mirrorOfTaskId: "m2",
+        getMirrorOfTaskId: (id) => (id === "m2" ? "root" : null),
+      }),
+    ).toEqual({ ok: false, error: "mirror_not_root" });
   });
 });

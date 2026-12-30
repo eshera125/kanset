@@ -29,6 +29,7 @@ import {
   pruneHiddenColumns,
   resolveTableColumns,
   resolveDialogHiddenColumns,
+  resolveMirrorTargetProjects,
   resolveTaskFlags,
   resolveTaskFlagsByProject,
   sanitizeViewFilters,
@@ -44,6 +45,10 @@ const makeTask = (overrides: Partial<TaskDto> = {}): TaskDto => ({
   status: "todo",
   columnId: "col-todo",
   priority: "medium",
+  color: null,
+  pinned: false,
+  coverVersion: null,
+  coverUrl: null,
   dueDate: "2026-12-20",
   dueTime: null,
   completedAt: null,
@@ -52,6 +57,7 @@ const makeTask = (overrides: Partial<TaskDto> = {}): TaskDto => ({
   assignees: ["u-1"],
   responsible: "u-2",
   parentId: null,
+  mirrorOfTaskId: null,
   position: 1,
   createdAt: "2026-12-01T10:00:00.000Z",
   updatedAt: "2026-12-02T10:00:00.000Z",
@@ -342,6 +348,26 @@ describe("view utils", () => {
       resolveTaskFlagsByProject({ "p-1": permissions, "p-2": permissions }, p2Task, "u-1")
         .edit_tasks,
     ).toBe(false);
+
+    const mirrorOptions = resolveMirrorTargetProjects(
+      [{ id: "p-1" }, { id: "p-2" }, { id: "p-3" }, { id: "p-4" }],
+      {
+        "p-1": permissions,
+        "p-2": p2Permissions,
+        "p-3": { ...permissions, projectId: "p-3", workspaceId: "ws-other" },
+        "p-4": {
+          ...permissions,
+          projectId: "p-4",
+          taskFlags: {
+            assigned: makeProjectPermissionFlags(["view_project"]),
+            unassigned: makeProjectPermissionFlags(["view_project"]),
+          },
+        },
+      },
+      mine,
+      "u-1",
+    );
+    expect(mirrorOptions.map((project) => project.id)).toEqual(["p-1", "p-2"]);
   });
 
   it("recalculates board hidden column options per grouping and prunes incompatible keys", () => {

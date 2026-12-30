@@ -950,6 +950,25 @@ export const resolveTaskFlagsByProject = (
   return resolveTaskFlags(taskPermissions, task, taskPermissions?.userId ?? userId);
 };
 
+export const resolveMirrorTargetProjects = <T extends { readonly id: string }>(
+  projects: readonly T[],
+  permissionsByProject: Readonly<Record<string, ProjectPermissionsDto | undefined>>,
+  task: TaskDto,
+  userId: string,
+): T[] => {
+  const sourceWorkspaceId = permissionsByProject[task.projectId]?.workspaceId;
+  if (sourceWorkspaceId === undefined) {
+    return [];
+  }
+  return projects.filter((project) => {
+    const permissions = permissionsByProject[project.id];
+    if (!permissions || permissions.workspaceId !== sourceWorkspaceId) {
+      return false;
+    }
+    return resolveTaskFlags(permissions, { ...task, projectId: project.id }, userId).edit_tasks;
+  });
+};
+
 export const buildBoardMoveRequest = (
   task: TaskDto,
   groupBy: BoardGroupingField,

@@ -42,6 +42,7 @@ import type {
   CreateProjectRequest,
   CreateProjectRoleRequest,
   CreateSavedViewRequest,
+  CreateTaskMirrorRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
   DuplicateFieldRequest,
@@ -109,6 +110,7 @@ import type {
   TagDto,
   TagListResponse,
   TaskActivityResponse,
+  TaskCoverResponse,
   TaskDto,
   TaskFieldValuesDto,
   TaskFieldValuesRequest,
@@ -151,7 +153,12 @@ import type {
   WorkspaceSummaryBoardResponse,
   WorkspaceWallpaperResponse,
 } from "@kanset/shared";
-import { projectWallpaperUrl, userWallpaperUrl, workspaceWallpaperUrl } from "@kanset/shared";
+import {
+  projectWallpaperUrl,
+  taskCoverUrl,
+  userWallpaperUrl,
+  workspaceWallpaperUrl,
+} from "@kanset/shared";
 import { ApiError } from "./lib/errors";
 
 interface RequestOptions {
@@ -524,6 +531,20 @@ export const api = {
     ok<TaskResponse>(`/api/tasks/${segment(taskId)}/archive`, {}).then((res) => res.task),
   unarchiveTask: (taskId: string): Promise<TaskDto> =>
     ok<TaskResponse>(`/api/tasks/${segment(taskId)}/unarchive`, {}).then((res) => res.task),
+  duplicateTask: (taskId: string): Promise<TaskDto> =>
+    ok<TaskResponse>(`/api/tasks/${segment(taskId)}/duplicate`, {}).then((res) => res.task),
+  createTaskMirror: (taskId: string, input: CreateTaskMirrorRequest): Promise<TaskDto> =>
+    ok<TaskResponse>(`/api/tasks/${segment(taskId)}/mirror`, input).then((res) => res.task),
+  uploadTaskCover: (taskId: string, file: Blob, mime?: string): Promise<TaskCoverResponse> =>
+    uploadBinary<TaskCoverResponse>(
+      `/api/tasks/${segment(taskId)}/cover`,
+      file,
+      mime ?? (file.type || "application/octet-stream"),
+      "PUT",
+    ),
+  deleteTaskCover: (taskId: string): Promise<TaskDto> =>
+    remove<TaskResponse>(`/api/tasks/${segment(taskId)}/cover`).then((res) => res.task),
+  taskCoverUrl: (taskId: string, version?: string | null): string => taskCoverUrl(taskId, version),
 
   createChecklist: (taskId: string, input: CreateChecklistRequest): Promise<ChecklistDto> =>
     ok<{ checklist: ChecklistDto }>(`/api/tasks/${segment(taskId)}/checklists`, input).then(

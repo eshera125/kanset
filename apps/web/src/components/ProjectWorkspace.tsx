@@ -21,6 +21,7 @@ import {
   type ProjectPermissionsDto,
   type SortDirection,
   type TagDto,
+  type TaskCoverMimeType,
   type TaskDto,
   type TaskListResponse,
   type TaskSortField,
@@ -44,7 +45,6 @@ import {
   columnPreferencesStorageKey,
   emptyColumnPreferences,
   readStoredColumnPreferences,
-  setColumnColorPreference,
   writeStoredColumnPreferences,
   type ColumnPreferences,
 } from "../lib/column-preferences";
@@ -58,7 +58,14 @@ import {
   loadTaskFieldValuesBatch,
 } from "../lib/fields";
 import { activeFilterCount, resetTaskFilters } from "../lib/filters";
+import { type SelectedTaskEntry } from "../lib/board-selection";
 import { decideNoteNavigationGuard } from "../lib/notes";
+import type { SubtaskTemplate } from "../lib/subtask-templates";
+import {
+  createSubtaskFromTemplateApi,
+  patchBoardTask,
+  runWorkspaceBulkBatch,
+} from "../lib/task-actions";
 import {
   buildBoardParams,
   buildTaskListParams,
@@ -131,6 +138,8 @@ interface ProjectWorkspaceProps {
   onRequestDeleteProject?: (project: ProjectDto) => void;
   cardCodeVisible?: boolean;
   cardProjectVisible?: boolean;
+  defaultCardColor?: string | null;
+  defaultColumnColor?: string | null;
 }
 
 const defaultFilters = (): ViewFiltersDto => ({ archived: "active" });
@@ -153,6 +162,8 @@ export function ProjectWorkspace({
   onRequestDeleteProject,
   cardCodeVisible = true,
   cardProjectVisible = true,
+  defaultCardColor = null,
+  defaultColumnColor = null,
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
   const defaultGroupField = defaultBoardGroupField(project.boardSettings.defaultGroupField);
@@ -160,6 +171,12 @@ export function ProjectWorkspace({
   const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
   const [tags, setTags] = useState<TagDto[]>([]);
   const [columns, setColumns] = useState<ColumnDto[]>([]);
+  const [mirrorColumnsByProject, setMirrorColumnsByProject] = useState<
+    Record<string, readonly { readonly id: string; readonly name: string }[]>
+  >({});
+  const [mirrorPermissionsByProject, setMirrorPermissionsByProject] = useState<
+    Record<string, ProjectPermissionsDto>
+  >({});
   const [permissions, setPermissions] = useState<ProjectPermissionsDto | null>(null);
   const [metaLoading, setMetaLoading] = useState(true);
   const [metaError, setMetaError] = useState<string | null>(null);
@@ -204,6 +221,7 @@ export function ProjectWorkspace({
     [onNotesDirtyChange],
   );
   const [localRefresh, setLocalRefresh] = useState(0);
+  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
   const [columnBusy, setColumnBusy] = useState(false);
@@ -564,25 +582,101 @@ export function ProjectWorkspace({
   ]);
 
   const permissionsByProject = useMemo<Record<string, ProjectPermissionsDto>>(() => {
-    if (!permissions) {
-      return {};
+    const merged: Record<string, ProjectPermissionsDto> = { ...mirrorPermissionsByProject };
+    if (permissions) {
+      merged[permissions.projectId] = permissions;
     }
-    return { [permissions.projectId]: permissions };
-  }, [permissions]);
+    return merged;
+  }, [permissions, mirrorPermissionsByProject]);
 
-  const columnsByProject = useMemo<Record<string, readonly Pick<ColumnDto, "id">[]>>(() => {
+  const columnsByProject = useMemo<
+    Record<string, readonly { readonly id: string; readonly name?: string }[]>
+  >(() => {
     if (columns.length > 0) {
-      return { [project.id]: columns };
+      return {
+        [project.id]: columns.map((column) => ({ id: column.id, name: column.name })),
+      };
     }
     if (board && board.projectId === project.id && board.groupBy === "status") {
       return {
         [project.id]: board.columns
           .filter((group) => group.kind === "column")
-          .map((group) => ({ id: group.id })),
+          .map((group) => ({ id: group.id, name: group.title })),
       };
     }
     return {};
   }, [project.id, columns, board]);
+
+  const projectListKey = projectList.map((item) => item.id).join("|");
+  useEffect(() => {
+    let cancelled = false;
+    const activeProjects = projectList.filter((item) => item.archivedAt === null);
+    type MirrorProjectEntry = {
+      readonly id: string;
+      readonly columns: readonly { readonly id: string; readonly name: string }[];
+      readonly permissions: ProjectPermissionsDto | null;
+    };
+    Promise.all(
+      activeProjects.map(async (item): Promise<MirrorProjectEntry> => {
+        if (item.id === project.id) {
+          return {
+            id: item.id,
+            columns: columns
+              .filter((column) => !column.hidden)
+              .map((column) => ({ id: column.id, name: column.name })),
+            permissions: null,
+          };
+        }
+        try {
+          const [list, projectPermissions] = await Promise.all([
+            api.listColumns(item.id),
+            api.getPermissions(item.id),
+          ]);
+          return {
+            id: item.id,
+            columns: list
+              .filter((column) => !column.hidden)
+              .map((column) => ({ id: column.id, name: column.name })),
+            permissions: projectPermissions,
+          };
+        } catch {
+          return {
+            id: item.id,
+            columns: [],
+            permissions: null,
+          };
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const nextColumns: Record<string, readonly { readonly id: string; readonly name: string }[]> =
+        {};
+      for (const entry of entries) {
+        nextColumns[entry.id] = entry.columns;
+      }
+      setMirrorColumnsByProject(nextColumns);
+      const nextPermissions: Record<string, ProjectPermissionsDto> = {};
+      for (const entry of entries) {
+        if (entry.permissions !== null) {
+          nextPermissions[entry.id] = entry.permissions;
+        }
+      }
+      setMirrorPermissionsByProject(nextPermissions);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // projectListKey captures the ids of the available project list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id, projectListKey, columns, refreshToken]);
+
+  useEffect(() => {
+    if (!highlightedTaskId) {
+      return;
+    }
+    const timer = window.setTimeout(() => setHighlightedTaskId(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [highlightedTaskId]);
 
   const currentUserId = permissions?.userId ?? "";
   const columnPreferencesKey = currentUserId
@@ -744,6 +838,596 @@ export function ProjectWorkspace({
     }
   };
 
+  const handleSetTaskColor = async (
+    task: TaskDto,
+    color: string | null,
+  ): Promise<string | void> => {
+    if (!board) {
+      return;
+    }
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для изменения цвета задачи.";
+    }
+    setActionError(null);
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((group) => ({
+              ...group,
+              tasks: group.tasks.map((item) => (item.id === task.id ? { ...item, color } : item)),
+            })),
+          }
+        : current,
+    );
+    try {
+      const updated = await api.updateTask(task.id, { color });
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => ({
+                ...group,
+                tasks: group.tasks.map((item) =>
+                  item.id === updated.id && item.color === color
+                    ? { ...item, color: updated.color }
+                    : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => ({
+                ...group,
+                tasks: group.tasks.map((item) =>
+                  item.id === task.id && item.color === color
+                    ? { ...item, color: task.color }
+                    : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      return `Не удалось изменить цвет задачи: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleToggleCompleteTask = async (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target?: BoardGroupDto,
+  ): Promise<string | void> => {
+    if (!board) {
+      return;
+    }
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для изменения статуса задачи.";
+    }
+    if (movingTaskId !== null) {
+      return "Дождитесь завершения предыдущего действия.";
+    }
+    if (task.completedAt !== null) {
+      setActionError(null);
+      setMovingTaskId(task.id);
+      const previousBoard = board;
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => ({
+                ...group,
+                tasks: group.tasks.map((item) =>
+                  item.id === task.id ? { ...item, completedAt: null } : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      try {
+        await api.uncompleteTask(task.id);
+        setLocalRefresh((value) => value + 1);
+      } catch (caught) {
+        setBoard(previousBoard);
+        setLocalRefresh((value) => value + 1);
+        return `Не удалось вернуть задачу в работу: ${errorMessage(caught)}`;
+      } finally {
+        setMovingTaskId(null);
+      }
+      return;
+    }
+    const moveTarget =
+      target &&
+      target.kind === "column" &&
+      target.key !== source.key &&
+      buildBoardMoveRequest(task, board.groupBy, source.key, target, columnsByProject) !== null
+        ? target
+        : undefined;
+    if (moveTarget) {
+      return handleCompleteTask(task, source, moveTarget);
+    }
+    setActionError(null);
+    setMovingTaskId(task.id);
+    const previousBoard = board;
+    const optimisticCompletedAt = new Date().toISOString();
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((group) => ({
+              ...group,
+              tasks: group.tasks.map((item) =>
+                item.id === task.id ? { ...item, completedAt: optimisticCompletedAt } : item,
+              ),
+            })),
+          }
+        : current,
+    );
+    try {
+      await api.completeTask(task.id);
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      setBoard(previousBoard);
+      setLocalRefresh((value) => value + 1);
+      return `Не удалось выполнить задачу: ${errorMessage(caught)}`;
+    } finally {
+      setMovingTaskId(null);
+    }
+  };
+
+  const handleRenameTask = async (task: TaskDto, title: string): Promise<void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      throw new Error("Недостаточно прав для переименования задачи.");
+    }
+    const updated = await api.updateTask(task.id, { title });
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((group) => ({
+              ...group,
+              tasks: group.tasks.map((item) =>
+                item.id === updated.id ? { ...item, title: updated.title } : item,
+              ),
+            })),
+          }
+        : current,
+    );
+    setLocalRefresh((value) => value + 1);
+  };
+
+  const handleTogglePinTask = async (task: TaskDto): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для закрепления задачи.";
+    }
+    const nextPinned = !task.pinned;
+    setActionError(null);
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((group) => ({
+              ...group,
+              tasks: group.tasks.map((item) =>
+                item.id === task.id ? { ...item, pinned: nextPinned } : item,
+              ),
+            })),
+          }
+        : current,
+    );
+    try {
+      const updated = await api.updateTask(task.id, { pinned: nextPinned });
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => ({
+                ...group,
+                tasks: group.tasks.map((item) =>
+                  item.id === updated.id ? { ...item, pinned: updated.pinned } : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => ({
+                ...group,
+                tasks: group.tasks.map((item) =>
+                  item.id === task.id ? { ...item, pinned: task.pinned } : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      return `Не удалось обновить закрепление задачи: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleArchiveTask = async (task: TaskDto): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для архивации задачи.";
+    }
+    setActionError(null);
+    try {
+      const updated = task.archivedAt
+        ? await api.unarchiveTask(task.id)
+        : await api.archiveTask(task.id);
+      setBoard((current) => {
+        if (!current) return current;
+        const hideArchived = (boardFilters.archived ?? "active") === "active";
+        return {
+          ...current,
+          columns: current.columns.map((group) => ({
+            ...group,
+            tasks:
+              hideArchived && updated.archivedAt
+                ? group.tasks.filter((item) => item.id !== updated.id)
+                : group.tasks.map((item) => (item.id === updated.id ? updated : item)),
+          })),
+        };
+      });
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      return `Не удалось изменить архивный статус: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleDuplicateTask = async (task: TaskDto): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для дублирования задачи.";
+    }
+    setActionError(null);
+    try {
+      const duplicated = await api.duplicateTask(task.id);
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => {
+                const matches =
+                  current.groupBy === "status"
+                    ? group.kind === "column" && group.id === duplicated.columnId
+                    : group.tasks.some((item) => item.id === task.id);
+                if (!matches || group.tasks.some((item) => item.id === duplicated.id)) {
+                  return group;
+                }
+                return { ...group, tasks: [...group.tasks, duplicated] };
+              }),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      return `Не удалось дублировать задачу: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleCreateMirrorTask = async (
+    task: TaskDto,
+    projectId: string,
+    columnId: string,
+  ): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для создания зеркала задачи.";
+    }
+    setActionError(null);
+    try {
+      const created = await api.createTaskMirror(task.id, { projectId, columnId });
+      if (created.projectId === project.id) {
+        setBoard((current) =>
+          current
+            ? {
+                ...current,
+                columns: current.columns.map((group) => {
+                  const matches =
+                    current.groupBy === "status"
+                      ? group.kind === "column" && group.id === created.columnId
+                      : group.tasks.some((item) => item.id === task.id);
+                  if (!matches || group.tasks.some((item) => item.id === created.id)) {
+                    return group;
+                  }
+                  return { ...group, tasks: [...group.tasks, created] };
+                }),
+              }
+            : current,
+        );
+        setHighlightedTaskId(created.id);
+      } else {
+        onOpenProject?.(created.projectId);
+      }
+      setLocalRefresh((value) => value + 1);
+      onOpenTask(created.id);
+    } catch (caught) {
+      return `Не удалось создать зеркало задачи: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleDeleteTask = async (task: TaskDto, hard: boolean): Promise<void> => {
+    const flags = resolveTaskFlagsByProject(permissionsByProject, task, currentUserId);
+    if (hard ? !flags.manage_board : !flags.edit_tasks) {
+      throw new Error("Недостаточно прав для удаления задачи.");
+    }
+    await api.deleteTask(task.id, hard);
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((group) => ({
+              ...group,
+              tasks: group.tasks
+                .filter((item) => item.id !== task.id)
+                .map((item) =>
+                  hard && item.parentId === task.id ? { ...item, parentId: null } : item,
+                ),
+            })),
+          }
+        : current,
+    );
+    setLocalRefresh((value) => value + 1);
+  };
+
+  const handleCreateSubtask = async (parentTask: TaskDto, title: string): Promise<void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, parentTask, currentUserId).edit_tasks) {
+      throw new Error("Недостаточно прав для создания подзадачи.");
+    }
+    setActionError(null);
+    const created = await api.createTask(parentTask.projectId, {
+      title,
+      parentId: parentTask.id,
+      columnId: parentTask.columnId || undefined,
+    });
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((group) => {
+              const matches =
+                current.groupBy === "status"
+                  ? group.kind === "column" && group.id === created.columnId
+                  : group.tasks.some((item) => item.id === parentTask.id);
+              if (!matches || group.tasks.some((item) => item.id === created.id)) {
+                return group;
+              }
+              return { ...group, tasks: [...group.tasks, created] };
+            }),
+          }
+        : current,
+    );
+    setLocalRefresh((value) => value + 1);
+  };
+
+  const handleCreateSubtaskFromTemplate = async (
+    parentTask: TaskDto,
+    template: SubtaskTemplate,
+  ): Promise<void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, parentTask, currentUserId).edit_tasks) {
+      throw new Error("Недостаточно прав для создания подзадачи.");
+    }
+    setActionError(null);
+    const created = await createSubtaskFromTemplateApi(parentTask, template);
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((group) => {
+              const matches =
+                current.groupBy === "status"
+                  ? group.kind === "column" && group.id === created.columnId
+                  : group.tasks.some((item) => item.id === parentTask.id);
+              if (!matches || group.tasks.some((item) => item.id === created.id)) {
+                return group;
+              }
+              return { ...group, tasks: [...group.tasks, created] };
+            }),
+          }
+        : current,
+    );
+    setLocalRefresh((value) => value + 1);
+  };
+
+  const handleUploadTaskCover = async (
+    task: TaskDto,
+    file: Blob,
+    mime: TaskCoverMimeType,
+  ): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для загрузки обложки.";
+    }
+    setActionError(null);
+    try {
+      const result = await api.uploadTaskCover(task.id, file, mime);
+      setBoard((current) => patchBoardTask(current, result.task));
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      return `Не удалось загрузить обложку: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleDeleteTaskCover = async (task: TaskDto): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для удаления обложки.";
+    }
+    setActionError(null);
+    try {
+      const updated = await api.deleteTaskCover(task.id);
+      setBoard((current) => patchBoardTask(current, updated));
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      return `Не удалось удалить обложку: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleBulkCompleteTasks = async (
+    entries: readonly SelectedTaskEntry[],
+  ): Promise<string | void> => {
+    setActionError(null);
+    const completedById = new Map<string, TaskDto>();
+    const err = await runWorkspaceBulkBatch(
+      entries,
+      async ({ task }) => {
+        const updated = await api.completeTask(task.id);
+        completedById.set(updated.id, updated);
+      },
+      "Не удалось завершить задачи",
+    );
+    if (completedById.size > 0) {
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => ({
+                ...group,
+                tasks: group.tasks.map((item) => completedById.get(item.id) ?? item),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    }
+    return err;
+  };
+
+  const handleBulkMoveTasks = async (
+    entries: readonly SelectedTaskEntry[],
+    target: BoardGroupDto,
+  ): Promise<string | void> => {
+    if (!board) {
+      return;
+    }
+    setActionError(null);
+    const err = await runWorkspaceBulkBatch(
+      entries,
+      async ({ task, sourceGroup }) => {
+        const request = buildBoardMoveRequest(
+          task,
+          board.groupBy,
+          sourceGroup.key,
+          target,
+          columnsByProject,
+        );
+        if (!request) {
+          throw new Error("Перемещение в выбранную колонку недоступно.");
+        }
+        await api.moveBoardTask(task.projectId, request);
+      },
+      "Не удалось переместить задачи",
+    );
+    setLocalRefresh((value) => value + 1);
+    return err;
+  };
+
+  const handleBulkArchiveTasks = async (
+    entries: readonly SelectedTaskEntry[],
+  ): Promise<string | void> => {
+    setActionError(null);
+    const updatedById = new Map<string, TaskDto>();
+    const err = await runWorkspaceBulkBatch(
+      entries,
+      async ({ task }) => {
+        const updated = await api.archiveTask(task.id);
+        updatedById.set(updated.id, updated);
+      },
+      "Не удалось архивировать задачи",
+    );
+    if (updatedById.size > 0) {
+      const hideArchived = (boardFilters.archived ?? "active") === "active";
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => ({
+                ...group,
+                tasks: hideArchived
+                  ? group.tasks.filter((item) => !updatedById.has(item.id))
+                  : group.tasks.map((item) => updatedById.get(item.id) ?? item),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    }
+    return err;
+  };
+
+  const handleBulkSetTaskColor = async (
+    entries: readonly SelectedTaskEntry[],
+    color: string | null,
+  ): Promise<string | void> => {
+    setActionError(null);
+    const updatedById = new Map<string, TaskDto>();
+    const err = await runWorkspaceBulkBatch(
+      entries,
+      async ({ task }) => {
+        const updated = await api.updateTask(task.id, { color });
+        updatedById.set(updated.id, updated);
+      },
+      "Не удалось изменить цвет задач",
+    );
+    if (updatedById.size > 0) {
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => ({
+                ...group,
+                tasks: group.tasks.map((item) => updatedById.get(item.id) ?? item),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    }
+    return err;
+  };
+
+  const handleBulkDeleteTasks = async (
+    entries: readonly SelectedTaskEntry[],
+    hard: boolean,
+  ): Promise<string | void> => {
+    setActionError(null);
+    const deletedIds = new Set<string>();
+    const err = await runWorkspaceBulkBatch(
+      entries,
+      async ({ task }) => {
+        await api.deleteTask(task.id, hard);
+        deletedIds.add(task.id);
+      },
+      "Не удалось удалить задачи",
+    );
+    if (deletedIds.size > 0) {
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => ({
+                ...group,
+                tasks: group.tasks
+                  .filter((item) => !deletedIds.has(item.id))
+                  .map((item) =>
+                    hard && item.parentId && deletedIds.has(item.parentId)
+                      ? { ...item, parentId: null }
+                      : item,
+                  ),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    }
+    return err;
+  };
+
   const refreshAfterColumnChange = useCallback(async () => {
     const freshColumns = await api.listColumns(project.id);
     setColumns(freshColumns);
@@ -777,10 +1461,76 @@ export function ProjectWorkspace({
     }
     setActionError(null);
     setColumnBusy(true);
+    const hasColorChange = input.color !== undefined;
+    const optimisticColor = input.color ?? null;
+    const previousColumnColor = hasColorChange
+      ? columns.find((item) => item.id === columnId)?.color
+      : undefined;
+    const previousGroupColor = hasColorChange
+      ? board?.columns.find((group) => group.kind === "column" && group.id === columnId)?.color
+      : undefined;
+    const patchColumnColor = (nextColor: string | null, expectedColor?: string | null) => {
+      setColumns((current) =>
+        current.map((item) =>
+          item.id === columnId && (expectedColor === undefined || item.color === expectedColor)
+            ? { ...item, color: nextColor }
+            : item,
+        ),
+      );
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) =>
+                group.kind === "column" &&
+                group.id === columnId &&
+                (expectedColor === undefined || group.color === expectedColor)
+                  ? { ...group, color: nextColor }
+                  : group,
+              ),
+            }
+          : current,
+      );
+    };
+    if (hasColorChange) {
+      patchColumnColor(optimisticColor);
+    }
+    let patched = false;
     try {
-      await api.updateColumn(project.id, columnId, input);
+      const updated = await api.updateColumn(project.id, columnId, input);
+      patched = true;
+      if (hasColorChange) {
+        patchColumnColor(updated.color, optimisticColor);
+      }
       await refreshAfterColumnChange();
     } catch (caught) {
+      if (hasColorChange && !patched) {
+        if (previousColumnColor !== undefined) {
+          setColumns((current) =>
+            current.map((item) =>
+              item.id === columnId && item.color === optimisticColor
+                ? { ...item, color: previousColumnColor }
+                : item,
+            ),
+          );
+        }
+        if (previousGroupColor !== undefined) {
+          setBoard((current) =>
+            current
+              ? {
+                  ...current,
+                  columns: current.columns.map((group) =>
+                    group.kind === "column" &&
+                    group.id === columnId &&
+                    group.color === optimisticColor
+                      ? { ...group, color: previousGroupColor }
+                      : group,
+                  ),
+                }
+              : current,
+          );
+        }
+      }
       setActionError(errorMessage(caught));
       throw caught;
     } finally {
@@ -1253,22 +2003,44 @@ export function ProjectWorkspace({
       ) : board ? (
         <BoardView
           positionKey={`project:${project.id}`}
+          columnColorSource="server"
           projectName={project.name}
           cardProjects={[{ id: project.id, name: project.name, color: project.color }]}
           cardCodeVisible={cardCodeVisible}
           cardProjectVisible={cardProjectVisible}
+          defaultCardColor={defaultCardColor}
+          defaultColumnColor={defaultColumnColor}
+          highlightedTaskId={highlightedTaskId}
+          onSetTaskColor={handleSetTaskColor}
           groups={displayedGroups}
           groupBy={board.groupBy}
           members={members}
           permissionsByProject={permissionsByProject}
           columnsByProject={columnsByProject}
+          mirrorColumnsByProject={mirrorColumnsByProject}
+          projectOptions={projectList
+            .filter((item) => item.archivedAt === null)
+            .map((item) => ({ id: item.id, name: item.name, color: item.color }))}
           sortProjects={sortProjects}
           columnPreferences={columnPreferences}
           onColumnPreferencesChange={updateColumnPreferences}
-          onSetGroupColor={(group, color) =>
-            updateColumnPreferences(setColumnColorPreference(columnPreferences, group.key, color))
-          }
           onCompleteTask={handleCompleteTask}
+          onToggleComplete={handleToggleCompleteTask}
+          onRenameTask={handleRenameTask}
+          onTogglePinTask={handleTogglePinTask}
+          onArchiveTask={handleArchiveTask}
+          onDuplicateTask={handleDuplicateTask}
+          onCreateMirror={handleCreateMirrorTask}
+          onDeleteTask={handleDeleteTask}
+          onCreateSubtask={handleCreateSubtask}
+          onCreateSubtaskFromTemplate={handleCreateSubtaskFromTemplate}
+          onUploadTaskCover={handleUploadTaskCover}
+          onDeleteTaskCover={handleDeleteTaskCover}
+          onBulkCompleteTasks={handleBulkCompleteTasks}
+          onBulkMoveTasks={handleBulkMoveTasks}
+          onBulkArchiveTasks={handleBulkArchiveTasks}
+          onBulkSetTaskColor={handleBulkSetTaskColor}
+          onBulkDeleteTasks={handleBulkDeleteTasks}
           userId={permissions?.userId ?? ""}
           movingTaskId={movingTaskId}
           fieldSettings={fieldSettings}

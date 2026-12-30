@@ -148,6 +148,20 @@ describe("encrypted remote backups", () => {
           storage_key: string;
         }
       ).storage_key;
+      const taskCover = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0f,
+      ]);
+      const taskCoverResponse = await app.request(`/api/tasks/${task.id}/cover`, {
+        method: "PUT",
+        headers: { ...headers, "content-type": "image/png" },
+        body: taskCover,
+      });
+      expect(taskCoverResponse.status).toBe(200);
+      const taskCoverKey = (
+        db.prepare("SELECT storage_key FROM task_cover_assets WHERE task_id = ?").get(task.id) as {
+          storage_key: string;
+        }
+      ).storage_key;
       const drive = new MockDrive();
       await new BackupService({
         db,
@@ -175,6 +189,9 @@ describe("encrypted remote backups", () => {
         expect(readFileSync(join(wallpapers, wallpaperKey))).toEqual(Buffer.from(wallpaper));
         expect(readFileSync(join(wallpapers, userWallpaperKey))).toEqual(
           Buffer.from(userWallpaper),
+        );
+        expect(readFileSync(join(wallpapers, "task-covers", taskCoverKey))).toEqual(
+          Buffer.from(taskCover),
         );
       };
       const wrong = join(dir, "wrong");
@@ -205,6 +222,9 @@ describe("encrypted remote backups", () => {
       );
       expect(readFileSync(join(destination, "wallpapers", userWallpaperKey))).toEqual(
         Buffer.from(userWallpaper),
+      );
+      expect(readFileSync(join(destination, "wallpapers", "task-covers", taskCoverKey))).toEqual(
+        Buffer.from(taskCover),
       );
       restored = openDatabase(join(destination, "database.sqlite"));
       expect(restored.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
@@ -238,6 +258,11 @@ describe("encrypted remote backups", () => {
       });
       const recoveredTask = await recoveredApp.request(`/api/tasks/${task.id}`, { headers });
       expect(recoveredTask.status).toBe(200);
+      const recoveredCover = await recoveredApp.request(`/api/tasks/${task.id}/cover`, {
+        headers,
+      });
+      expect(recoveredCover.status).toBe(200);
+      expect(new Uint8Array(await recoveredCover.arrayBuffer())).toEqual(taskCover);
       expect(await recoveredTask.json()).toMatchObject({
         task: { id: task.id, title: task.title },
       });

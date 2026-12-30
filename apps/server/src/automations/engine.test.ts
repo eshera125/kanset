@@ -2674,4 +2674,97 @@ describe("automation engine execution", () => {
         .all(task.id) as { field_id: string; value: string }[],
     ).toEqual([{ field_id: reqField.id, value: '"filled"' }]);
   });
+
+  it("syncs mirror content after on-drop automation changes", async () => {
+    const { app } = setup();
+    const owner = await register(app, "mirror-owner@example.com");
+    const member = await register(app, "mirror-member@example.com");
+    const team = await createTeam(app, owner.token);
+    await addWorkspaceMember(app, owner.token, team.id, member.id);
+    const source = await createProject(app, owner.token, team.id, {
+      name: "Mirror Source",
+      prefix: "MS",
+    });
+    const target = await createProject(app, owner.token, team.id, {
+      name: "Mirror Target",
+      prefix: "MT",
+    });
+    const inbox = await createColumn(app, owner.token, source.id, { name: "Inbox" });
+    const drop = await createColumn(app, owner.token, source.id, { name: "Drop" });
+    const targetInbox = await createColumn(app, owner.token, target.id, { name: "Target Inbox" });
+    const targetDrop = await createColumn(app, owner.token, target.id, { name: "Target Drop" });
+    const field = await createField(app, owner.token, team.id, { name: "Stage", type: "text" });
+    await putProjectFields(app, owner.token, source.id, [field.id]);
+    await putProjectFields(app, owner.token, target.id, [field.id]);
+    await apiJson(
+      app,
+      "POST",
+      `/api/projects/${source.id}/automations/on-drop-rules`,
+      owner.token,
+      {
+        columnId: drop.id,
+        dueDate: "2026-07-01",
+        dueTime: "10:15",
+        assigneeUserId: member.id,
+        fieldValues: { [field.id]: "dropped" },
+      },
+      201,
+    );
+    await apiJson(
+      app,
+      "POST",
+      `/api/projects/${target.id}/automations/on-drop-rules`,
+      owner.token,
+      {
+        columnId: targetDrop.id,
+        dueDate: "2026-08-02",
+        dueTime: "11:30",
+        assigneeUserId: member.id,
+        fieldValues: { [field.id]: "from-mirror" },
+      },
+      201,
+    );
+    const original = await createTask(app, owner.token, source.id, {
+      title: "Original",
+      status: inbox.id,
+    });
+    const mirror = (
+      await apiJson<{ task: TaskDto }>(
+        app,
+        "POST",
+        `/api/tasks/${original.id}/mirror`,
+        owner.token,
+        { projectId: target.id, columnId: targetInbox.id },
+        201,
+      )
+    ).task;
+    expect(mirror.mirrorOfTaskId).toBe(original.id);
+
+    await patchTask(app, owner.token, original.id, { status: drop.id });
+    const updatedOriginal = await getTask(app, owner.token, original.id);
+    const updatedMirror = await getTask(app, owner.token, mirror.id);
+    expect(updatedOriginal.dueDate).toBe("2026-07-01");
+    expect(updatedMirror.dueDate).toBe("2026-07-01");
+    expect(updatedMirror.dueTime).toBe("10:15");
+    expect(updatedMirror.assignees).toEqual([owner.id, member.id].sort());
+    const mirrorFields = await apiJson<{ fieldValues: Record<string, unknown> }>(
+      app,
+      "GET",
+      `/api/tasks/${mirror.id}/fields`,
+      owner.token,
+    );
+    expect(mirrorFields.fieldValues).toEqual({ [field.id]: "dropped" });
+
+    await patchTask(app, owner.token, mirror.id, { status: targetDrop.id });
+    const originalAfterMirrorDrop = await getTask(app, owner.token, original.id);
+    expect(originalAfterMirrorDrop.dueDate).toBe("2026-08-02");
+    expect(originalAfterMirrorDrop.dueTime).toBe("11:30");
+    const originalFields = await apiJson<{ fieldValues: Record<string, unknown> }>(
+      app,
+      "GET",
+      `/api/tasks/${original.id}/fields`,
+      owner.token,
+    );
+    expect(originalFields.fieldValues).toEqual({ [field.id]: "from-mirror" });
+  });
 });
