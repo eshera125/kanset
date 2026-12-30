@@ -5222,6 +5222,266 @@ async function run() {
   root.render(null);
   await settle();
 
+  const savedMenuTemplates = localStorage.getItem(SUBTASK_TEMPLATES_STORAGE_KEY);
+  localStorage.setItem(
+    SUBTASK_TEMPLATES_STORAGE_KEY,
+    JSON.stringify(
+      Array.from({ length: 40 }, (_, index) => ({
+        id: `menu-template-${index}`,
+        title: `Шаблон ${index + 1}`,
+        description: "",
+        checklistTitle: null,
+        checklistItems: [],
+      })),
+    ),
+  );
+  const menuBoard = (
+    <BoardView
+      groups={[
+        makeGroup({ tasks: [{ ...task, coverUrl: "/cover" }] }),
+        makeGroup({ id: "done", key: "done", title: "Готово", isDone: true, tasks: [] }),
+      ]}
+      groupBy="status"
+      members={[]}
+      permissionsByProject={{ [task.projectId]: permissions }}
+      columnsByProject={{ [task.projectId]: [{ id: task.columnId }, { id: "done" }] }}
+      userId="u"
+      movingTaskId={null}
+      onOpenTask={() => {}}
+      onMove={async () => {}}
+      onCreateSubtask={async () => {}}
+      onCreateMirror={async () => {}}
+      onToggleComplete={async () => {}}
+      onRenameTask={async () => {}}
+      onTogglePinTask={async () => {}}
+      onArchiveTask={async () => {}}
+      onDuplicateTask={async () => {}}
+      onUploadTaskCover={async () => {}}
+      onDeleteTaskCover={async () => {}}
+      onSetTaskColor={async () => {}}
+      onDeleteTask={async () => {}}
+    />
+  );
+  root.render(menuBoard);
+  await settle();
+  const fullMenuTrigger = find('[aria-label="Действия с задачей P-1"]');
+  if (!mobile) {
+    const viewportDescriptor = Object.getOwnPropertyDescriptor(window, "visualViewport");
+    const originalTriggerRect = fullMenuTrigger.getBoundingClientRect;
+    try {
+      for (const [viewportWidth, viewportHeight, left, top, edge] of [
+        [1000, 768, 0, 0, "top"],
+        [1000, 768, 0, 0, "bottom"],
+        [1000, 768, 0, 0, "middle"],
+        [1000, 1080, 0, 0, "top"],
+        [1000, 1080, 0, 0, "bottom"],
+        [220, 768, 100, 40, "bottom"],
+      ] as const) {
+        const mockViewport = Object.assign(new EventTarget(), {
+          width: viewportWidth,
+          height: viewportHeight,
+          offsetLeft: left,
+          offsetTop: top,
+          scale: 1,
+        });
+        Object.defineProperty(window, "visualViewport", {
+          configurable: true,
+          value: mockViewport,
+        });
+        const x = edge === "middle" ? left + 40 : left + viewportWidth - 16;
+        const y =
+          edge === "top"
+            ? top + 10
+            : edge === "middle"
+              ? top + viewportHeight / 2
+              : top + viewportHeight - 36;
+        fullMenuTrigger.getBoundingClientRect = () => new DOMRect(x - 24, y, 24, 24);
+        const scrollBefore = window.scrollY;
+        fullMenuTrigger.click();
+        await settle();
+        const menu = find(".card-menu");
+        const bounds = menu.getBoundingClientRect();
+        assert(
+          bounds.left >= left &&
+            bounds.right <= left + viewportWidth &&
+            bounds.top >= top &&
+            bounds.bottom <= top + viewportHeight,
+          "card menu exceeds viewport",
+        );
+        if (viewportWidth >= 1000) {
+          assert(menu.scrollHeight <= menu.clientHeight, "card menu scrolls internally");
+        }
+        for (const label of [
+          "Создать подзадачу",
+          "Создать подзадачу по шаблону",
+          "Создать зеркало",
+          "Сохранить как шаблон",
+          "Отметить выполненной",
+          "Переименовать",
+          "Переместить",
+          "Закрепить в колонке",
+          "Поместить в архив",
+          "Дублировать",
+          "Копировать ссылку",
+          "Выделить несколько",
+          "Заменить обложку",
+          "Удалить обложку",
+          "Цвет задачи",
+        ]) {
+          assert(menu.textContent?.includes(label) === true, `card menu action missing: ${label}`);
+        }
+        assert(
+          Array.from(menu.querySelectorAll(".card-menu-item.danger")).some(
+            (item) => item.textContent?.trim() === "Удалить",
+          ),
+          "delete action missing",
+        );
+        for (const item of viewportWidth >= 1000
+          ? menu.querySelectorAll<HTMLElement>("button, .card-menu-section-title")
+          : []) {
+          const rect = item.getBoundingClientRect();
+          const style = getComputedStyle(item);
+          assert(
+            rect.width > 0 &&
+              rect.height > 0 &&
+              style.visibility === "visible" &&
+              style.display !== "none" &&
+              Number(style.opacity) > 0 &&
+              rect.top >= top &&
+              rect.bottom <= top + viewportHeight &&
+              rect.left >= left &&
+              rect.right <= left + viewportWidth,
+            "card menu item is hidden or exceeds viewport",
+          );
+        }
+        assert(window.scrollY === scrollBefore, "opening card menu moved the page");
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+        await settle();
+      }
+    } finally {
+      fullMenuTrigger.getBoundingClientRect = originalTriggerRect;
+      if (viewportDescriptor) Object.defineProperty(window, "visualViewport", viewportDescriptor);
+      else delete (window as { visualViewport?: unknown }).visualViewport;
+    }
+    fullMenuTrigger.click();
+    await settle();
+    const rootElement = document.documentElement;
+    const originalTheme = rootElement.getAttribute("data-theme");
+    const originalAppearance = rootElement.getAttribute("data-panel-appearance");
+    const themeBackgrounds = new Set<string>();
+    for (const theme of ["light", "dark"]) {
+      rootElement.setAttribute("data-theme", theme);
+      const backgrounds = new Set<string>();
+      for (const appearance of ["solid", "translucent", "transparent"]) {
+        rootElement.setAttribute("data-panel-appearance", appearance);
+        const style = getComputedStyle(find(".card-menu"));
+        const alpha = Number(
+          style.backgroundColor.match(/^rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\s*\)$/)?.[1] ?? "1",
+        );
+        assert(
+          appearance === "solid" ? alpha === 1 : alpha > 0 && alpha < 1,
+          `${theme} ${appearance} panel has incorrect alpha`,
+        );
+        backgrounds.add(style.backgroundColor);
+        themeBackgrounds.add(style.backgroundColor);
+        assert(
+          appearance === "solid"
+            ? style.backdropFilter === "none"
+            : style.backdropFilter !== "none",
+          "card menu blur does not match panel appearance",
+        );
+      }
+      assert(backgrounds.size === 3, `${theme} panel backgrounds do not differ`);
+    }
+    assert(themeBackgrounds.size === 6, "light and dark panel backgrounds do not differ");
+    if (originalTheme === null) rootElement.removeAttribute("data-theme");
+    else rootElement.setAttribute("data-theme", originalTheme);
+    if (originalAppearance === null) rootElement.removeAttribute("data-panel-appearance");
+    else rootElement.setAttribute("data-panel-appearance", originalAppearance);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+  }
+  fullMenuTrigger.click();
+  await settle();
+  assert(!mobile || Boolean(find(".card-menu").closest(".bottom-sheet")), "card sheet missing");
+  find("[data-card-menu-templates-trigger]").click();
+  await settle();
+  assert(Boolean(find(".card-menu-back")), "templates submenu missing back action");
+  assert(find("[data-card-template-item]").textContent?.includes("Шаблон 1"), "template missing");
+  if (!mobile) {
+    const menu = find(".card-menu");
+    const bounds = menu.getBoundingClientRect();
+    assert(bounds.top >= 0 && bounds.bottom <= innerHeight, "templates submenu exceeds viewport");
+    assert(menu.scrollHeight > menu.clientHeight, "long templates submenu does not overflow");
+    assert(getComputedStyle(menu).overflowY === "auto", "templates submenu cannot scroll");
+    menu.scrollTop = menu.scrollHeight;
+    const lastTemplate = Array.from(
+      menu.querySelectorAll<HTMLElement>("[data-card-template-item]"),
+    ).at(-1);
+    assert(Boolean(lastTemplate), "last template missing");
+    const lastBounds = lastTemplate!.getBoundingClientRect();
+    assert(
+      lastBounds.height > 0 && lastBounds.top >= bounds.top && lastBounds.bottom <= bounds.bottom,
+      "last template is inaccessible after scrolling",
+    );
+  }
+  find(".card-menu-back").click();
+  await settle();
+  find("[data-card-menu-move-trigger]").click();
+  await settle();
+  assert(Boolean(find("[data-card-move-item]")), "move submenu missing target");
+  if (!mobile) {
+    const menu = find(".card-menu");
+    const bounds = menu.getBoundingClientRect();
+    assert(bounds.top >= 0 && bounds.bottom <= innerHeight, "move submenu exceeds viewport");
+    assert(menu.scrollHeight <= menu.clientHeight, "move submenu scrolls internally");
+  }
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await settle();
+  root.render(null);
+  await settle();
+  localStorage.setItem(
+    SUBTASK_TEMPLATES_STORAGE_KEY,
+    JSON.stringify(
+      Array.from({ length: 3 }, (_, index) => ({
+        id: `short-menu-template-${index}`,
+        title: `Короткий шаблон ${index + 1}`,
+        description: "",
+        checklistTitle: null,
+        checklistItems: [],
+      })),
+    ),
+  );
+  root.render(menuBoard);
+  await settle();
+  find('[aria-label="Действия с задачей P-1"]').click();
+  await settle();
+  find("[data-card-menu-templates-trigger]").click();
+  await settle();
+  const shortMenu = find(".card-menu");
+  const shortTemplates = shortMenu.querySelectorAll<HTMLElement>("[data-card-template-item]");
+  assert(shortTemplates.length === 3, "short templates list is incomplete");
+  for (const [index, item] of Array.from(shortTemplates).entries()) {
+    const bounds = item.getBoundingClientRect();
+    const menuBounds = shortMenu.getBoundingClientRect();
+    assert(item.textContent?.includes(`Короткий шаблон ${index + 1}`), "short template missing");
+    assert(
+      bounds.width > 0 &&
+        bounds.height > 0 &&
+        bounds.top >= menuBounds.top &&
+        bounds.bottom <= menuBounds.bottom &&
+        bounds.top >= 0 &&
+        bounds.bottom <= innerHeight &&
+        getComputedStyle(item).visibility === "visible",
+      "short template is not visible",
+    );
+  }
+  assert(shortMenu.scrollHeight <= shortMenu.clientHeight, "short templates submenu scrolls");
+  root.render(null);
+  await settle();
+  if (savedMenuTemplates === null) localStorage.removeItem(SUBTASK_TEMPLATES_STORAGE_KEY);
+  else localStorage.setItem(SUBTASK_TEMPLATES_STORAGE_KEY, savedMenuTemplates);
+
   const pendingColors = new Map<string, () => void>();
   const colorRequests: string[] = [];
   root.render(
