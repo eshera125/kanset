@@ -156,6 +156,13 @@ describe("BoardView hidden columns", () => {
     expect(html).toContain("Скрытая задача");
   });
 
+  it("keeps the complete long title in the accessible button and tooltip", () => {
+    const title = "Длинный заголовок https://example.test/verylongunbrokenpath";
+    const html = renderBoard([makeGroup({ tasks: [{ ...task, title }] })]);
+    expect(html).toContain(`title="${title}"`);
+    expect(html).toContain(`<span>${title}</span>`);
+  });
+
   it("shows four stickers and a +N overflow chip for six checkbox fields", () => {
     const fields = stickerFields(6);
     const values = Object.fromEntries(fields.map((field) => [field.fieldId, true]));

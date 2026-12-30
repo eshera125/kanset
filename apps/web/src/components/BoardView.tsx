@@ -53,7 +53,7 @@ import {
 import { errorMessage } from "../lib/errors";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
 import { buildCardFieldChips } from "../lib/fields";
-import { cardChipLimits, estimateFieldChipWidth, fitChipsByWidth } from "../lib/filters";
+import { cardChipLimits } from "../lib/filters";
 import { formatDueDate, isDueDateOverdue } from "../lib/format";
 import { applyQuickMoveKey, buildQuickMoveTargets, type QuickMoveTarget } from "../lib/quick-move";
 import {
@@ -63,7 +63,7 @@ import {
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
 import { DeleteColumnDialog, RenameColumnDialog } from "./ColumnDialog";
-import { FieldChips } from "./FieldChips";
+import { CardFieldChips } from "./FieldChips";
 import { NavIcon } from "./NavIcons";
 
 export interface BoardViewProjectOption {
@@ -390,28 +390,8 @@ export function BoardView({
   const suppressClickRef = useRef(0);
   const mobile = useMobileLayout();
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [cardContentWidth, setCardContentWidth] = useState(278);
   const positionId =
     groups.length > 0 && positionKey && JSON.stringify([userId, positionKey, groupBy]);
-
-  useLayoutEffect(() => {
-    const scrollEl = scrollRef.current;
-    if (!scrollEl) return;
-    const measure = () => {
-      const cardsEl = scrollEl.querySelector<HTMLElement>(".column-cards");
-      if (!cardsEl) return;
-      const width = Math.max(160, cardsEl.clientWidth - (mobile ? 18 : 22));
-      setCardContentWidth((current) => (Math.abs(current - width) > 2 ? width : current));
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", measure);
-      return () => window.removeEventListener("resize", measure);
-    }
-    const observer = new ResizeObserver(measure);
-    observer.observe(scrollEl);
-    return () => observer.disconnect();
-  }, [mobile, groups.length]);
 
   useEffect(() => {
     if (manageColumnsEnabled) return;
@@ -2034,14 +2014,6 @@ export function BoardView({
                       { members },
                     );
                     const chipLimits = cardChipLimits();
-                    const cardFieldChips = fitChipsByWidth(fieldChips, {
-                      maxWidth: cardContentWidth,
-                      maxRows: 2,
-                      maxCount: chipLimits.fields,
-                      gap: 4,
-                      overflowWidth: 40,
-                      measureItem: estimateFieldChipWidth,
-                    });
                     const visibleTags = task.tags.slice(0, chipLimits.tags);
                     const hiddenTags = task.tags.slice(chipLimits.tags);
                     const cardProject = cardProjectById.get(task.projectId);
@@ -2129,7 +2101,7 @@ export function BoardView({
                             title={task.title}
                             onClick={() => onOpenTask(task.id)}
                           >
-                            {task.title}
+                            <span>{task.title}</span>
                           </button>
                           {canEdit && moveTargets.length > 0 ? (
                             <div className="quick-move">
@@ -2310,12 +2282,7 @@ export function BoardView({
                                 +{hiddenTags.length}
                               </span>
                             ) : null}
-                            <FieldChips
-                              chips={cardFieldChips.visible}
-                              overflowChips={cardFieldChips.hidden}
-                              allChips={fieldChips}
-                              overflowLabel="Стикеры задачи"
-                            />
+                            <CardFieldChips chips={fieldChips} maxCount={chipLimits.fields} />
                           </div>
                         ) : null}
                       </article>

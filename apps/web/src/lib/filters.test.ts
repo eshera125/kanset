@@ -1,26 +1,13 @@
 import { describe, expect, it } from "vitest";
-import type { FieldChip } from "./fields";
 import {
   activeFilterCount,
   activeFilterKeys,
   cardChipLimits,
-  estimateFieldChipWidth,
   fitChipsByWidth,
   isCustomSort,
   resetTaskFilters,
   toggleFilterOption,
 } from "./filters";
-
-const makeChip = (index: number, text = "Да", hideFieldLabel = false): FieldChip => ({
-  key: `f-${index}:value`,
-  fieldId: `f-${index}`,
-  fieldLabel: `Sticker ${index}`,
-  text,
-  color: null,
-  icon: null,
-  href: null,
-  ...(hideFieldLabel ? { hideFieldLabel: true } : {}),
-});
 
 describe("activeFilterKeys", () => {
   it("ignores defaults and empty arrays but includes saved-view filters", () => {
@@ -64,27 +51,24 @@ describe("cardChipLimits and width fitting", () => {
     expect(cardChipLimits()).toEqual({ tags: 3, fields: 4 });
   });
 
-  it("caps short stickers at 4 and fits long stickers within card width", () => {
-    const shortChips = Array.from({ length: 6 }, (_, index) => makeChip(index));
-    const fittedShort = fitChipsByWidth(shortChips, {
-      maxWidth: 280,
-      maxRows: 2,
+  it("fits measured widths at the boundary and reserves the actual overflow width", () => {
+    const widths = [30, 40, 50, 60];
+    const options = {
+      maxRows: 1,
       maxCount: 4,
-      measureItem: estimateFieldChipWidth,
+      gap: 4,
+      measureItem: (width: number) => width,
+      overflowWidth: (count: number) => (count === 1 ? 25 : 30),
+    };
+    expect(fitChipsByWidth(widths, { ...options, maxWidth: 192 }).hidden).toEqual([]);
+    expect(fitChipsByWidth(widths, { ...options, maxWidth: 191 })).toEqual({
+      visible: [30, 40, 50],
+      hidden: [60],
     });
-    expect(fittedShort.visible).toHaveLength(4);
-    expect(fittedShort.hidden).toHaveLength(2);
-
-    const longChips = Array.from({ length: 4 }, (_, index) =>
-      makeChip(index, "Очень длинное значение пользовательского поля для карточки", true),
-    );
-    const fittedLong = fitChipsByWidth(longChips, {
-      maxWidth: 280,
-      maxRows: 2,
-      maxCount: 4,
-      measureItem: estimateFieldChipWidth,
+    expect(fitChipsByWidth(widths, { ...options, maxWidth: 75 })).toEqual({
+      visible: [30],
+      hidden: [40, 50, 60],
     });
-    expect(fittedLong.visible).toHaveLength(1);
-    expect(fittedLong.hidden).toHaveLength(3);
+    expect(fitChipsByWidth(widths, { ...options, maxWidth: 0 }).visible).toEqual([]);
   });
 });

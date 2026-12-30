@@ -48,6 +48,48 @@ const find = (selector: string) => {
   return element;
 };
 
+const assertCardStickerFit = (card: HTMLElement, total: number) => {
+  const container = card.querySelector<HTMLElement>(".card-field-chips");
+  assert(Boolean(container), "sticker container missing");
+  const row = container!.querySelector<HTMLElement>(":scope > .field-chips")!;
+  const items = Array.from(container!.querySelectorAll<HTMLElement>("[data-chip-measure]"));
+  const overflows = Array.from(container!.querySelectorAll<HTMLElement>("[data-overflow-measure]"));
+  assert(items.length === total && overflows.length === total, "sticker measurements missing");
+  const width = container!.getBoundingClientRect().width;
+  const gap = Number.parseFloat(getComputedStyle(row).columnGap);
+  const widths = items.map((item) => item.getBoundingClientRect().width);
+  const fits = (parts: number[]) =>
+    parts.reduce((sum, part) => sum + Math.min(part, width), 0) +
+      Math.max(0, parts.length - 1) * gap <=
+    width;
+  let expected = 0;
+  for (let count = Math.min(total, 4); count >= 0; count -= 1) {
+    const hidden = total - count;
+    const parts = widths.slice(0, count);
+    if (hidden) parts.push(overflows[hidden - 1]!.getBoundingClientRect().width);
+    if (fits(parts)) {
+      expected = count;
+      break;
+    }
+  }
+  const visible = row.querySelectorAll(":scope > .sticker-chip:not(.sticker-overflow-chip)");
+  const overflow = row.querySelector<HTMLElement>(":scope > .sticker-overflow-chip");
+  assert(
+    visible.length === expected,
+    `expected ${expected} visible stickers, got ${visible.length}`,
+  );
+  assert(
+    (overflow?.textContent?.trim() ?? "") === (expected < total ? `+${total - expected}` : ""),
+    "incorrect sticker overflow",
+  );
+  const rects = Array.from(visible, (chip) => chip.getBoundingClientRect());
+  if (overflow) rects.push(overflow.getBoundingClientRect());
+  assert(
+    rects.every((rect) => rect.top === rects[0]!.top),
+    "stickers wrapped",
+  );
+};
+
 const SIDEBAR_TOOL_LABELS = [
   "Сводная",
   "Мои задачи",
@@ -1256,15 +1298,7 @@ async function run() {
             .offsetWidth > 0,
           "missing unified header actions",
         );
-        assert(
-          document.querySelectorAll(`${selector} .sticker-chip:not(.sticker-overflow-chip)`)
-            .length === 4,
-          "card sticker limit",
-        );
-        assert(
-          find(`${selector} .sticker-overflow-chip`).textContent?.trim() === "+2",
-          "card sticker overflow",
-        );
+        assertCardStickerFit(find(`${selector} .task-card`), 6);
         if (isSummary) {
           const summaryColTrigger = find(`${selector} .column-menu-trigger`);
           summaryColTrigger.focus();
@@ -4040,6 +4074,14 @@ async function run() {
   }
   const titleRect = find(".task-card .card-title").getBoundingClientRect();
   const moveRect = find(".task-card .quick-move-trigger").getBoundingClientRect();
+  if (mobile) {
+    assert(moveRect.width >= 44 && moveRect.height >= 44, "move hit area too small");
+    assert(
+      find(".card-complete svg").getBoundingClientRect().width === 14 &&
+        find(".quick-move-trigger svg").getBoundingClientRect().width === 16,
+      "card action icon size changed",
+    );
+  }
   assert(completeRect.right <= titleRect.left, "completion is not left of title");
   assert(titleRect.right <= moveRect.left, "move is not right of title");
   find('[aria-label="Выполнить задачу P-20"]').click();
@@ -4056,6 +4098,150 @@ async function run() {
   assert(completionCalls.length === 2, "completion retry failed");
   assert(!document.querySelector('[aria-label="Выполнить задачу P-20"]'), "completed button kept");
   assert(!document.querySelector(".task-card"), "completed card not removed");
+  root.render(null);
+  await settle();
+
+  const longTitle =
+    "Длинный заголовок задачи https://example.test/averylongunbrokenpath повторяется несколько раз";
+  const previousTheme = document.documentElement.dataset.theme;
+  for (const theme of ["light", "dark"]) {
+    document.documentElement.dataset.theme = theme;
+    for (const isSummary of [false, true]) {
+      for (const count of [2, 3, 4]) {
+        const stickerFields = fields.slice(0, count).map((field, index) => ({
+          ...field,
+          projectId: task.projectId,
+          label: ["A", "Средний", "Long label", "B"][index]!,
+        }));
+        root.render(
+          <BoardView
+            groups={[
+              makeGroup({ tasks: [{ ...task, title: longTitle }] }),
+              makeGroup({ id: "done", key: "done", title: "Выполнено", isDone: true, tasks: [] }),
+            ]}
+            groupBy="status"
+            members={[]}
+            permissionsByProject={{ [task.projectId]: permissions }}
+            columnsByProject={{ [task.projectId]: [{ id: task.columnId }, { id: "done" }] }}
+            userId="u"
+            movingTaskId={null}
+            onOpenTask={() => {}}
+            onMove={() => {}}
+            onCompleteTask={() => {}}
+            fieldSettings={isSummary ? undefined : stickerFields}
+            fieldSettingsByProject={isSummary ? { [task.projectId]: stickerFields } : undefined}
+            cardProjects={isSummary ? [{ id: task.projectId, name: "Project" }] : undefined}
+            fieldValuesByTask={{
+              [task.id]: Object.fromEntries(stickerFields.map((field) => [field.fieldId, true])),
+            }}
+          />,
+        );
+        await settle();
+        const card = find(".task-card");
+        const meta = find(".card-meta");
+        const title = find(".card-title");
+        const text = find(".card-title > span");
+        const textStyle = getComputedStyle(text);
+        const lineHeight = Number.parseFloat(textStyle.lineHeight);
+        const cardRect = card.getBoundingClientRect();
+        const titleRect = title.getBoundingClientRect();
+        const complete = find(".card-complete").getBoundingClientRect();
+        const move = find(".quick-move-trigger").getBoundingClientRect();
+        assert(complete.right <= titleRect.left, "completion overlaps title");
+        assert(titleRect.right <= move.left, "move overlaps title");
+        if (mobile) {
+          assert(complete.width >= 44 && complete.height >= 44, "completion target too small");
+          assert(move.width >= 44 && move.height >= 44, "move target too small");
+          assert(
+            complete.left - cardRect.left >= 0 && complete.left - cardRect.left <= 2,
+            "completion is not flush with card left edge",
+          );
+          assert(
+            cardRect.right - move.right >= 0 && cardRect.right - move.right <= 2,
+            "move is not flush with card right edge",
+          );
+          assert(titleRect.width >= cardRect.width - 92, "card title width too small on mobile");
+        }
+        assert(title.title === longTitle, "long title tooltip missing");
+        assert(textStyle.overflow === "hidden", "title overflow is not hidden");
+        assert(textStyle.webkitLineClamp === "2", "title line clamp is not 2");
+        assert(textStyle.overflowWrap === "anywhere", "title overflow-wrap is not anywhere");
+        assert(
+          Math.abs(text.getBoundingClientRect().height - lineHeight * 2) <= 1,
+          "title height is not two lines",
+        );
+        assert(titleRect.bottom <= meta.getBoundingClientRect().top, "title overlaps metadata");
+        assertCardStickerFit(card, count);
+        await document.fonts.ready;
+        await settle();
+        assertCardStickerFit(card, count);
+
+        // Simulate a font metric change followed by the browser's font-loading notification.
+        const measuredChip = card.querySelector<HTMLElement>("[data-chip-measure]")!;
+        const originalChipWidth = measuredChip.getBoundingClientRect().width;
+        for (const chip of card.querySelectorAll<HTMLElement>(".sticker-chip")) {
+          chip.style.fontSize = "24px";
+        }
+        assert(
+          measuredChip.getBoundingClientRect().width > originalChipWidth,
+          "font did not change",
+        );
+        document.fonts.dispatchEvent(new Event("loadingdone"));
+        await settle();
+        assertCardStickerFit(card, count);
+        for (const chip of card.querySelectorAll<HTMLElement>(".sticker-chip")) {
+          chip.style.removeProperty("font-size");
+        }
+        document.fonts.dispatchEvent(new Event("loadingdone"));
+        await settle();
+        assertCardStickerFit(card, count);
+
+        const stickerContainer = find(".card-field-chips");
+        const countVisibleStickers = () =>
+          stickerContainer.querySelectorAll(
+            ":scope > .field-chips > .sticker-chip:not(.sticker-overflow-chip)",
+          ).length;
+        const originalContainerWidth = stickerContainer.getBoundingClientRect().width;
+        const originalVisibleCount = countVisibleStickers();
+
+        const column = find(".board-column");
+        column.style.flex = "0 0 160px";
+        column.style.width = "160px";
+        await settle();
+        assertCardStickerFit(card, count);
+        const narrowedContainerWidth = stickerContainer.getBoundingClientRect().width;
+        const narrowedVisibleCount = countVisibleStickers();
+        if (count === 4) {
+          assert(
+            narrowedContainerWidth < originalContainerWidth,
+            "sticker container width did not shrink",
+          );
+          assert(
+            narrowedVisibleCount < originalVisibleCount,
+            "visible sticker count did not shrink",
+          );
+        }
+        column.style.removeProperty("flex");
+        column.style.removeProperty("width");
+        await settle();
+        assertCardStickerFit(card, count);
+        const restoredContainerWidth = stickerContainer.getBoundingClientRect().width;
+        const restoredVisibleCount = countVisibleStickers();
+        if (count === 4) {
+          assert(
+            Math.abs(restoredContainerWidth - originalContainerWidth) <= 1,
+            "sticker container width did not restore",
+          );
+          assert(
+            restoredVisibleCount === originalVisibleCount,
+            "visible sticker count did not restore",
+          );
+        }
+      }
+    }
+  }
+  if (previousTheme === undefined) delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = previousTheme;
   root.render(null);
   await settle();
 

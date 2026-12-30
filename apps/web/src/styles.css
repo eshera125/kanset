@@ -2022,10 +2022,17 @@ ul {
   text-align: left;
   font-size: 13px;
   font-weight: 600;
+  line-height: 18px;
+}
+
+.card-title > span {
   overflow: hidden;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
+  max-height: 2lh;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .card-meta {
@@ -2124,6 +2131,35 @@ ul {
   gap: 4px;
   max-width: 100%;
   min-width: 0;
+}
+
+.card-field-chips {
+  position: relative;
+  flex: 0 0 100%;
+  min-width: 0;
+}
+
+.card-field-chips > .field-chips {
+  display: flex;
+  flex-wrap: nowrap;
+}
+
+.card-chip-measure {
+  position: absolute;
+  display: flex;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.card-chip-measure > * {
+  flex: none;
+}
+
+.card-chip-measure .chip.sticker-chip {
+  max-width: none;
 }
 
 .chip.sticker-chip {
@@ -5901,6 +5937,18 @@ summary:focus-visible,
   .quick-move-trigger {
     min-width: 44px;
     min-height: 44px;
+  }
+
+  .card-header {
+    gap: 0;
+  }
+
+  .card-header .card-complete {
+    margin-left: -8px;
+  }
+
+  .card-header .quick-move {
+    margin-right: -8px;
   }
 
   .card-complete {
