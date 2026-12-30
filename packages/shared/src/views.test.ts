@@ -275,6 +275,7 @@ const summaryTask = (id: string, projectId: string, columnId: string | null): Ta
   columnId: columnId ?? "",
   priority: "none",
   color: null,
+  pinned: false,
   dueDate: null,
   dueTime: null,
   completedAt: null,

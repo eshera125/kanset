@@ -3924,6 +3924,67 @@ describe("sync custom fields materialization and ACL", () => {
     nullClient.socket.destroy();
     await waitFor(() => context.registry.count() === 0);
   });
+
+  it("normalizes task pinned in Yjs snapshot, syncs toggle, and survives rebuild", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "pin-owner@example.com", "Pin Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Task pins",
+      prefix: "PIN",
+    });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial pin",
+      pinned: true,
+    });
+    const documentName = `task:${task.id}`;
+    const readPinned = () =>
+      (
+        context.db.prepare("SELECT pinned FROM tasks WHERE id = ?").get(task.id) as {
+          pinned: number;
+        }
+      ).pinned === 1;
+
+    const client = await connect(context, owner.token, documentName);
+    await waitFor(() => client.doc.getMap("fields").get("pinned") === true);
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("pinned", "nope");
+      client.doc.getMap("fields").set("title", "After invalid pinned");
+    });
+    await waitFor(() => client.doc.getMap("fields").get("title") === "After invalid pinned");
+    await waitFor(() => client.doc.getMap("fields").get("pinned") === true);
+    expect(readPinned()).toBe(true);
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("pinned", false);
+    });
+    await waitFor(() => !readPinned());
+
+    const patchRes = await context.app.request(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ pinned: true }),
+    });
+    expect(patchRes.status).toBe(200);
+    expect(readPinned()).toBe(true);
+    const saved = context.db
+      .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+      .get(documentName) as { state: Uint8Array };
+    const snapshot = new Y.Doc();
+    Y.applyUpdate(snapshot, new Uint8Array(saved.state));
+    expect(snapshot.getMap("fields").get("pinned")).toBe(true);
+    snapshot.destroy();
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    context.db.prepare("UPDATE tasks SET pinned = 0 WHERE id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(readPinned()).toBe(true);
+  });
 });
 
 describe("sync notes ACL, materialization and backlinks", () => {

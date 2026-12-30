@@ -13,6 +13,7 @@ import {
   validateTaskAddress,
   validateTaskColor,
   validateTaskCoordinates,
+  validateTaskPinned,
 } from "@kanset/shared";
 import * as Y from "yjs";
 import { AutomationEngine, type AutomationExecutionResult } from "../automations/engine";
@@ -445,6 +446,7 @@ interface TaskRow {
   column_id: string | null;
   priority: string;
   color: string | null;
+  pinned: number;
   due_date: string | null;
   due_time: string | null;
   completed_at: string | null;
@@ -1493,7 +1495,7 @@ export class SyncMaterializer {
     return this.db
       .prepare(
         "SELECT id, project_id, workspace_id, human_id, title, description, column_id, " +
-          "priority, color, due_date, due_time, completed_at, archived_at, created_by, " +
+          "priority, color, pinned, due_date, due_time, completed_at, archived_at, created_by, " +
           "responsible_user_id, due_email_origin, due_email_origin_known, responsible_origin, " +
           "responsible_origin_known, parent_id, place_id, address, latitude, longitude, " +
           "position, created_at, updated_at FROM tasks WHERE id = ?",
@@ -1856,6 +1858,27 @@ export class SyncMaterializer {
     }
     doc.transact(() => {
       fields.set("color", targetColor);
+    }, "hydrate");
+    return { changed: true };
+  }
+
+  normalizeTaskPinned(taskId: string, doc: Y.Doc): { readonly changed: boolean } {
+    const task = this.getTask(taskId);
+    if (!task) {
+      return { changed: false };
+    }
+    const fields = sharedMap(doc, "fields");
+    if (!fields || !fields.has("pinned")) {
+      return { changed: false };
+    }
+    const raw = fields.get("pinned");
+    const pinnedResult = validateTaskPinned(raw);
+    const targetPinned = pinnedResult.ok ? pinnedResult.value : Number(task.pinned) === 1;
+    if (raw === targetPinned) {
+      return { changed: false };
+    }
+    doc.transact(() => {
+      fields.set("pinned", targetPinned);
     }, "hydrate");
     return { changed: true };
   }
@@ -2867,6 +2890,7 @@ export class SyncMaterializer {
         setField("columnId", task.column_id, "status", "column_id");
         setField("priority", task.priority);
         setField("color", task.color);
+        setField("pinned", Number(task.pinned) === 1);
         setField("dueDate", task.due_date, "due_date");
         setField("dueTime", task.due_time, "due_time");
         setField("completedAt", task.completed_at, "completed_at");
@@ -3587,6 +3611,7 @@ export class SyncMaterializer {
           ["columnId", task.column_id, ["status", "column_id"]],
           ["priority", task.priority, []],
           ["color", task.color, []],
+          ["pinned", Number(task.pinned) === 1, []],
           ["dueDate", task.due_date, ["due_date"]],
           ["dueTime", task.due_time, ["due_time"]],
           ["completedAt", task.completed_at, ["completed_at"]],
@@ -4832,6 +4857,8 @@ export class SyncMaterializer {
       const dueDate = dueDateResult.ok ? dueDateResult.value : null;
       const colorResult = validateTaskColor(fields.color);
       const color = colorResult.ok ? colorResult.value : null;
+      const pinnedResult = validateTaskPinned(fields.pinned);
+      const pinned = pinnedResult.ok ? pinnedResult.value : false;
       const latitude = coordinateResult.ok ? coordinateResult.value.latitude : null;
       const longitude = coordinateResult.ok ? coordinateResult.value.longitude : null;
       const createdAt = timestampValue(pick(fields, "createdAt", "created_at")) ?? timestamp;
@@ -4854,12 +4881,12 @@ export class SyncMaterializer {
       this.db
         .prepare(
           "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
-            "column_id, priority, color, due_date, due_time, completed_at, archived_at, " +
+            "column_id, priority, color, pinned, due_date, due_time, completed_at, archived_at, " +
             "created_by, responsible_user_id, due_email_origin, due_email_origin_known, " +
             "responsible_origin, responsible_origin_known, parent_id, place_id, address, " +
             "latitude, longitude, position, created_at, updated_at) " +
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, " +
-            "?, ?, ?)",
+            "?, ?, ?, ?)",
         )
         .run(
           taskId,
@@ -4871,6 +4898,7 @@ export class SyncMaterializer {
           columnId,
           priority,
           color,
+          pinned ? 1 : 0,
           dueDate,
           nullableString(pick(fields, "dueTime", "due_time")) ?? null,
           nullableString(pick(fields, "completedAt", "completed_at")) ?? null,
@@ -5001,6 +5029,13 @@ export class SyncMaterializer {
         if (colorResult.ok) {
           sets.push("color = ?");
           values.push(colorResult.value);
+        }
+      }
+      if (has(fields, "pinned")) {
+        const pinnedResult = validateTaskPinned(fields.pinned);
+        if (pinnedResult.ok) {
+          sets.push("pinned = ?");
+          values.push(pinnedResult.value ? 1 : 0);
         }
       }
       let nextDueDate = task.due_date;

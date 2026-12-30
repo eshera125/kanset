@@ -108,6 +108,7 @@ export {
   validateTaskColor,
   validateTaskCoordinates,
   validateTaskDescription,
+  validateTaskPinned,
   validateTaskPlaceId,
   validateTaskPriority,
   validateTaskTitle,

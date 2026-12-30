@@ -119,6 +119,7 @@ const task: TaskDto = {
   columnId: "p1-todo",
   priority: "none",
   color: null,
+  pinned: false,
   dueDate: null,
   dueTime: null,
   completedAt: null,

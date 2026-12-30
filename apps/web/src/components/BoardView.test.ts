@@ -656,7 +656,7 @@ describe("BoardView hidden columns", () => {
     expect(html).not.toContain("invalid-color");
   });
 
-  it("applies task color over default card color and renders card color trigger", () => {
+  it("applies task color over default card color and renders card action menu trigger", () => {
     const groupWithDefault = makeGroup({
       tasks: [{ ...task, color: null }],
     });
@@ -667,7 +667,7 @@ describe("BoardView hidden columns", () => {
     });
     expect(defaultHtml).toContain("--card-tint:#f76b15");
     expect(defaultHtml).toContain('data-task-color="default"');
-    expect(defaultHtml).toContain(`aria-label="Цвет задачи ${task.humanId}"`);
+    expect(defaultHtml).toContain(`aria-label="Действия с задачей ${task.humanId}"`);
 
     const groupWithCustom = makeGroup({
       tasks: [{ ...task, color: "#30a46c" }],
@@ -680,6 +680,71 @@ describe("BoardView hidden columns", () => {
     expect(customHtml).toContain("--card-tint:#30a46c");
     expect(customHtml).toContain('data-task-color="custom"');
     expect(customHtml).not.toContain("--card-tint:#f76b15");
+  });
+
+  it("renders nested subtasks inside parent, counts top-level tasks, and shows progress", () => {
+    const parent: TaskDto = { ...task, id: "p-1", humanId: "P-1", title: "Родитель" };
+    const sub1: TaskDto = {
+      ...task,
+      id: "s-1",
+      humanId: "P-2",
+      title: "Подзадача 1",
+      parentId: "p-1",
+    };
+    const subDone: TaskDto = {
+      ...task,
+      id: "s-2",
+      humanId: "P-3",
+      title: "Подзадача 2",
+      parentId: "p-1",
+      columnId: "col-done",
+      status: "col-done",
+      completedAt: "2026-12-03T10:00:00.000Z",
+    };
+    const orphan: TaskDto = {
+      ...task,
+      id: "s-orphan",
+      humanId: "P-4",
+      title: "Сиротская подзадача",
+      parentId: "missing-parent",
+    };
+    const html = renderBoard([
+      makeGroup({ id: "col-1", key: "col-1", title: "В работе", tasks: [parent, sub1, orphan] }),
+      makeGroup({
+        id: "col-done",
+        key: "col-done",
+        title: "Готово",
+        isDone: true,
+        tasks: [subDone],
+      }),
+    ]);
+
+    expect(html).toContain('aria-label="Подзадачи P-1: 1 из 2"');
+    expect(html).toContain(">1/2<");
+    expect(html).toContain("Сиротская подзадача");
+    expect(html).toContain('<span class="count">2</span>');
+    expect(html).toContain('<span class="count">0</span>');
+  });
+
+  it("renders pin marker and sorts pinned tasks above unpinned in column", () => {
+    const regular: TaskDto = {
+      ...task,
+      id: "t-reg",
+      humanId: "P-1",
+      title: "Обычная",
+      pinned: false,
+    };
+    const pinned: TaskDto = {
+      ...task,
+      id: "t-pin",
+      humanId: "P-2",
+      title: "Закреплённая",
+      pinned: true,
+    };
+    const html = renderBoard([makeGroup({ tasks: [regular, pinned] })]);
+    expect(html).toContain('data-task-pinned="true"');
+    expect(html).toContain('aria-label="Закреплено в колонке"');
+    expect(html.indexOf("Закреплённая")).toBeLessThan(html.indexOf("Обычная"));
   });
 
   it("ignores stale task color responses after switching or closing the picker", async () => {

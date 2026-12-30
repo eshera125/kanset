@@ -4436,21 +4436,21 @@ async function run() {
     />,
   );
   await settle();
-  find('[aria-label="Цвет задачи P-1"]').click();
+  find('[aria-label="Действия с задачей P-1"]').click();
   await settle();
-  find(".card-color-popover .column-color-swatch").click();
-  await settle();
-  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-  await settle();
-  find('[aria-label="Цвет задачи P-2"]').click();
-  await settle();
-  find(".card-color-popover .column-color-swatch").click();
+  find(".card-menu .column-color-swatch").click();
   await settle();
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
   await settle();
-  find('[aria-label="Цвет задачи P-1"]').click();
+  find('[aria-label="Действия с задачей P-2"]').click();
   await settle();
-  const busyColor = find(".card-color-popover .column-color-swatch") as HTMLButtonElement;
+  find(".card-menu .column-color-swatch").click();
+  await settle();
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await settle();
+  find('[aria-label="Действия с задачей P-1"]').click();
+  await settle();
+  const busyColor = find(".card-menu .column-color-swatch") as HTMLButtonElement;
   assert(busyColor.disabled, "first task lost its color request lock");
   busyColor.click();
   assert(colorRequests.join(",") === "t-1,t-2", "duplicate task color request started");
@@ -4484,54 +4484,47 @@ async function run() {
     />,
   );
   await settle();
-  const triggerDefault = find('[aria-label="Цвет задачи P-1"]') as HTMLButtonElement;
+  const triggerDefault = find('[aria-label="Действия с задачей P-1"]') as HTMLButtonElement;
   assert(
-    triggerDefault.getAttribute("aria-haspopup") === "dialog",
-    "color trigger missing aria-haspopup=dialog",
+    triggerDefault.getAttribute("aria-haspopup") === "menu",
+    "card menu trigger missing aria-haspopup=menu",
   );
   triggerDefault.focus();
   triggerDefault.click();
   await settle();
-  const defaultPopover = find(".card-color-popover");
+  const defaultCardMenu = find(".card-menu");
   if (!mobile) {
-    assert(
-      defaultPopover.getAttribute("role") === "dialog",
-      "desktop color popover must be dialog",
-    );
-    const firstPreset = find(".card-color-popover .column-color-swatch");
-    assert(document.activeElement === firstPreset, "keyboard open did not focus first preset");
+    assert(defaultCardMenu.getAttribute("role") === "menu", "desktop card menu must be role=menu");
+    const firstMenuItem = defaultCardMenu.querySelector('[role="menuitem"]');
+    assert(document.activeElement === firstMenuItem, "keyboard open did not focus first menu item");
   } else {
-    assert(
-      Boolean(defaultPopover.closest('[role="dialog"]')),
-      "mobile color popover missing dialog sheet",
-    );
+    assert(Boolean(defaultCardMenu.closest('[role="dialog"]')), "mobile card menu missing sheet");
   }
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
   await settle();
-  assert(document.activeElement === triggerDefault, "Escape did not restore color trigger focus");
+  assert(
+    document.activeElement === triggerDefault,
+    "Escape did not restore card menu trigger focus",
+  );
   if (!mobile) {
-    const triggerColored = find('[aria-label="Цвет задачи P-2"]') as HTMLButtonElement;
+    const triggerColored = find('[aria-label="Действия с задачей P-2"]') as HTMLButtonElement;
     triggerColored.focus();
     triggerColored.click();
     await settle();
-    const activePreset = find('.card-color-popover [aria-label="Цвет задачи: Зелёный"]');
-    assert(
-      document.activeElement === activePreset &&
-        activePreset.getAttribute("aria-pressed") === "true",
-      "keyboard open did not focus active preset",
-    );
+    const activePreset = find('.card-menu [aria-label="Цвет задачи: Зелёный"]');
+    assert(activePreset.getAttribute("aria-pressed") === "true", "active task color not pressed");
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await settle();
     assert(
       document.activeElement === triggerColored,
-      "Escape did not restore colored trigger focus",
+      "Escape did not restore colored menu trigger focus",
     );
     triggerColored.focus();
     triggerColored.dispatchEvent(
       new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }),
     );
     await settle();
-    assert(document.activeElement === triggerColored, "mouse click stole focus from color trigger");
+    assert(document.activeElement === triggerColored, "mouse click stole focus from menu trigger");
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await settle();
   }
@@ -4650,20 +4643,23 @@ async function run() {
         const titleRect = title.getBoundingClientRect();
         const complete = find(".card-complete").getBoundingClientRect();
         const move = find(".quick-move-trigger").getBoundingClientRect();
+        const menu = find(".card-menu-trigger").getBoundingClientRect();
         assert(complete.right <= titleRect.left, "completion overlaps title");
         assert(titleRect.right <= move.left, "move overlaps title");
+        assert(move.right <= menu.left, "move overlaps card menu");
         if (mobile) {
           assert(complete.width >= 44 && complete.height >= 44, "completion target too small");
           assert(move.width >= 44 && move.height >= 44, "move target too small");
+          assert(menu.width >= 44 && menu.height >= 44, "card menu target too small");
           assert(
             complete.left - cardRect.left >= 0 && complete.left - cardRect.left <= 2,
             "completion is not flush with card left edge",
           );
           assert(
-            cardRect.right - move.right >= 0 && cardRect.right - move.right <= 2,
-            "move is not flush with card right edge",
+            cardRect.right - menu.right >= 0 && cardRect.right - menu.right <= 2,
+            "card menu is not flush with card right edge",
           );
-          assert(titleRect.width >= cardRect.width - 92, "card title width too small on mobile");
+          assert(titleRect.width >= cardRect.width - 136, "card title width too small on mobile");
         }
         assert(title.title === longTitle, "long title tooltip missing");
         assert(textStyle.overflow === "hidden", "title overflow is not hidden");
@@ -4899,6 +4895,458 @@ async function run() {
   } finally {
     root.render(null);
     await settle();
+  }
+
+  // Sprint 8 stage 3: card actions menu, pin, rename, duplicate, copy link, delete, nested subtasks, progress
+  {
+    const stage3Parent: TaskDto = {
+      ...task,
+      id: "s3-parent",
+      humanId: "S3-1",
+      title: "Родительская задача",
+      columnId: "col-1",
+      status: "col-1",
+      position: 0,
+    };
+    const stage3Subtasks: TaskDto[] = [0, 1, 2, 3].map((idx) => ({
+      ...task,
+      id: `s3-sub-${idx}`,
+      humanId: `S3-${idx + 2}`,
+      title: `Подзадача ${idx + 1}`,
+      parentId: stage3Parent.id,
+      columnId: idx === 3 ? "col-2" : "col-1",
+      status: idx === 3 ? "col-2" : "col-1",
+      position: idx,
+    }));
+    const stage3Orphan: TaskDto = {
+      ...task,
+      id: "s3-orphan",
+      humanId: "S3-9",
+      title: "Одинокая подзадача",
+      parentId: "missing-parent",
+      columnId: "col-1",
+      status: "col-1",
+      position: 5,
+    };
+    const copiedTexts: string[] = [];
+    const originalClipboard = navigator.clipboard;
+    try {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            copiedTexts.push(text);
+          },
+        },
+      });
+    } catch {
+      // ignore if non-configurable
+    }
+    let nextId = 100;
+    const Stage3Harness = () => {
+      const [tasks, setTasks] = useState<TaskDto[]>([
+        stage3Parent,
+        ...stage3Subtasks,
+        stage3Orphan,
+      ]);
+      const g1 = makeGroup({
+        id: "col-1",
+        key: "col-1",
+        title: "В работе",
+        tasks: tasks.filter((item) => item.columnId === "col-1"),
+      });
+      const g2 = makeGroup({
+        id: "col-2",
+        key: "col-2",
+        title: "Готово",
+        isDone: true,
+        tasks: tasks.filter((item) => item.columnId === "col-2"),
+      });
+      return (
+        <BoardView
+          groups={[g1, g2]}
+          groupBy="status"
+          members={[]}
+          permissionsByProject={{ [task.projectId]: permissions }}
+          columnsByProject={{ [task.projectId]: [{ id: "col-1" }, { id: "col-2" }] }}
+          userId="u"
+          movingTaskId={null}
+          onOpenTask={() => {}}
+          onMove={(moved, _src, target) => {
+            setTasks((prev) =>
+              prev.map((item) =>
+                item.id === moved.id ? { ...item, columnId: target.id, status: target.id } : item,
+              ),
+            );
+          }}
+          onToggleComplete={async (toggled) => {
+            const nextCompleted = toggled.completedAt ? null : "2026-12-30T10:00:00.000Z";
+            setTasks((prev) =>
+              prev.map((item) =>
+                item.id === toggled.id ? { ...item, completedAt: nextCompleted } : item,
+              ),
+            );
+          }}
+          onRenameTask={async (target, nextTitle) => {
+            setTasks((prev) =>
+              prev.map((item) => (item.id === target.id ? { ...item, title: nextTitle } : item)),
+            );
+          }}
+          onTogglePinTask={async (target) => {
+            setTasks((prev) =>
+              prev.map((item) =>
+                item.id === target.id ? { ...item, pinned: !item.pinned } : item,
+              ),
+            );
+          }}
+          onDuplicateTask={async (target) => {
+            nextId += 1;
+            const copy: TaskDto = {
+              ...target,
+              id: `s3-copy-${nextId}`,
+              humanId: `S3-${nextId}`,
+              title: `${target.title} (копия)`,
+              pinned: false,
+            };
+            setTasks((prev) => [...prev, copy]);
+          }}
+          onDeleteTask={async (target) => {
+            setTasks((prev) => prev.filter((item) => item.id !== target.id));
+          }}
+          onCreateSubtask={async (parent, title) => {
+            nextId += 1;
+            const created: TaskDto = {
+              ...task,
+              id: `s3-created-${nextId}`,
+              humanId: `S3-${nextId}`,
+              title,
+              parentId: parent.id,
+              columnId: parent.columnId,
+              status: parent.status,
+            };
+            setTasks((prev) => [...prev, created]);
+          }}
+        />
+      );
+    };
+    try {
+      root.render(<Stage3Harness />);
+      await settle();
+
+      // Verify no duplicate subtasks on board and column count counts only top-level tasks
+      assert(
+        document.querySelectorAll('[data-task-id="s3-sub-0"]').length === 0,
+        "collapsed subtask should not appear as top-level card",
+      );
+      assert(
+        document.querySelectorAll('[data-task-id="s3-sub-3"]').length === 0,
+        "cross-column subtask should not duplicate in Done column",
+      );
+      assert(
+        Boolean(document.querySelector('[data-task-id="s3-orphan"]')),
+        "orphan subtask must remain visible as regular card",
+      );
+      const colCounts = Array.from(document.querySelectorAll(".board-column .count")).map((el) =>
+        el.textContent?.trim(),
+      );
+      assert(colCounts.join(",") === "2,0", `unexpected top-level column counts: ${colCounts}`);
+
+      // Progress 0/4 -> expand -> complete subtask -> 1/4
+      const progressBtn = find('[aria-label="Подзадачи S3-1: 0 из 4"]');
+      assert(progressBtn.textContent?.includes("0/4") === true, "initial subtask progress not 0/4");
+      progressBtn.click();
+      await settle();
+      assert(
+        document.querySelectorAll('[data-task-id="s3-sub-0"]').length === 1 &&
+          document.querySelectorAll('[data-task-id="s3-sub-3"]').length === 1,
+        "expanded subtasks missing inside parent",
+      );
+      find('[aria-label="Выполнить задачу S3-2"]').click();
+      await settle();
+      assert(
+        find('[aria-label="Подзадачи S3-1: 1 из 4"]').textContent?.includes("1/4") === true,
+        "subtask progress did not update to 1/4",
+      );
+
+      // Inline subtask creation (Escape cancel then Enter submit)
+      find(".subtask-add-trigger").click();
+      await settle();
+      const subInput = find('[aria-label="Название подзадачи для S3-1"]') as HTMLInputElement;
+      assert(document.activeElement === subInput, "inline subtask input not focused");
+      subInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await settle();
+      assert(
+        !document.querySelector(".subtask-inline-form"),
+        "Escape did not cancel subtask input",
+      );
+
+      find(".subtask-add-trigger").click();
+      await settle();
+      setInput(find('[aria-label="Название подзадачи для S3-1"]'), "Новая подзадача 5");
+      await settle();
+      find(".subtask-inline-form").dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await settle();
+      assert(
+        find('[aria-label="Подзадачи S3-1: 1 из 5"]').textContent?.includes("1/5") === true,
+        "inline subtask creation did not update progress to 1/5",
+      );
+
+      // Pin orphan card -> moves above parent in column
+      find('[aria-label="Действия с задачей S3-9"]').click();
+      await settle();
+      const menuButtons = () =>
+        Array.from(document.querySelectorAll<HTMLButtonElement>(".card-menu .card-menu-item"));
+      menuButtons()
+        .find((btn) => btn.textContent?.includes("Закрепить в колонке"))!
+        .click();
+      await settle();
+      const topCards = Array.from(
+        document.querySelectorAll(".board-column:first-child .column-cards > .task-card"),
+      ).map((el) => el.getAttribute("data-task-id"));
+      assert(
+        topCards[0] === "s3-orphan" && topCards[1] === "s3-parent",
+        `pinned card did not sort above unpinned: ${topCards}`,
+      );
+
+      // Copy link -> clipboard + toast
+      find('[aria-label="Действия с задачей S3-9"]').click();
+      await settle();
+      menuButtons()
+        .find((btn) => btn.textContent?.includes("Копировать ссылку"))!
+        .click();
+      await settle();
+      if (copiedTexts.length > 0) {
+        assert(copiedTexts[0]?.includes("?task=s3-orphan") === true, "copied task link malformed");
+      }
+      assert(
+        find(".board-toast").textContent?.includes("Ссылка на задачу скопирована") === true,
+        "copy link toast missing",
+      );
+
+      // Duplicate + Rename + Delete confirm
+      find('[aria-label="Действия с задачей S3-9"]').click();
+      await settle();
+      menuButtons()
+        .find((btn) => btn.textContent?.includes("Дублировать"))!
+        .click();
+      await settle();
+      assert(
+        Boolean(
+          Array.from(document.querySelectorAll(".card-title")).find((el) =>
+            el.textContent?.includes("Одинокая подзадача (копия)"),
+          ),
+        ),
+        "duplicated card missing (копия) title",
+      );
+
+      find('[aria-label="Действия с задачей S3-9"]').click();
+      await settle();
+      menuButtons()
+        .find((btn) => btn.textContent?.includes("Переименовать"))!
+        .click();
+      await settle();
+      setInput(find('.modal.column-dialog input[type="text"]'), "Переименованная S3-9");
+      await settle();
+      find(".modal form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await settle();
+      assert(
+        find('[data-task-id="s3-orphan"] .card-title').textContent?.includes(
+          "Переименованная S3-9",
+        ) === true,
+        "rename dialog did not update card title",
+      );
+
+      find('[aria-label="Действия с задачей S3-9"]').click();
+      await settle();
+      menuButtons()
+        .find((btn) => btn.textContent?.includes("Удалить"))!
+        .click();
+      await settle();
+      find('.modal[role="alertdialog"] .danger').click();
+      await settle();
+      assert(!document.querySelector('[data-task-id="s3-orphan"]'), "deleted task still on board");
+    } finally {
+      if (originalClipboard) {
+        try {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: originalClipboard,
+          });
+        } catch {
+          // ignore
+        }
+      }
+      root.render(null);
+      await settle();
+    }
+  }
+
+  // Sprint 8 stage 3: deep link ?task=<id>, Escape/close without popstate reopen, logout cleanup
+  {
+    const baseHref = window.location.href;
+    const deepLinkTask: TaskDto = {
+      ...task,
+      id: "deep-link-task",
+      humanId: "DL-1",
+      title: "Deep Link Task",
+    };
+    window.history.replaceState(null, "", `${location.pathname}?task=${deepLinkTask.id}`);
+    window.fetch = async (url, init) => {
+      const fullUrl = String(url);
+      const path = new URL(fullUrl, location.origin).pathname;
+      const method = init?.method ?? "GET";
+      if (path === "/api/auth/me") {
+        return Response.json({
+          user: {
+            id: "u",
+            email: "u@example.test",
+            displayName: "User",
+            background: null,
+            createdAt: task.createdAt,
+          },
+        });
+      }
+      if (path === "/api/auth/logout" && method === "POST") {
+        return Response.json({ ok: true });
+      }
+      if (path === "/api/workspaces") {
+        return Response.json({
+          workspaces: [
+            {
+              id: "ws",
+              name: "Команда",
+              kind: "team",
+              role: "owner",
+              ownerId: "u",
+              createdAt: task.createdAt,
+              color: null,
+              icon: null,
+              background: null,
+            },
+          ],
+        });
+      }
+      if (path === "/api/workspaces/ws/projects") return Response.json({ projects: [project] });
+      if (path === "/api/workspaces/ws/summary-board") {
+        return Response.json({
+          board: {
+            workspaceId: "ws",
+            columns: [],
+            projects: [],
+            tags: [],
+            fieldSettingsByProject: {},
+            fieldValuesByTask: {},
+          },
+        });
+      }
+      if (path === `/api/tasks/${deepLinkTask.id}`) {
+        return Response.json({ task: deepLinkTask });
+      }
+      if (path === `/api/projects/${deepLinkTask.projectId}/permissions`) {
+        return Response.json({ permissions });
+      }
+      if (path === `/api/projects/${deepLinkTask.projectId}/columns`) {
+        return Response.json({ columns });
+      }
+      if (path === `/api/projects/${deepLinkTask.projectId}/tasks`) {
+        return Response.json({ tasks: [deepLinkTask], total: 1, limit: 200, offset: 0 });
+      }
+      if (path === `/api/tasks/${deepLinkTask.id}/fields`) {
+        return Response.json({ fieldValues: {} });
+      }
+      if (path === `/api/tasks/${deepLinkTask.id}/comments`) {
+        return Response.json({ comments: [] });
+      }
+      if (path === `/api/tasks/${deepLinkTask.id}/activity`) {
+        return Response.json({ activity: [], events: [] });
+      }
+      if (path === `/api/tasks/${deepLinkTask.id}/notes/backlinks`) {
+        return Response.json({ notes: [] });
+      }
+      if (path === `/api/projects/${deepLinkTask.projectId}/fields`) {
+        return Response.json({ fields: [] });
+      }
+      if (path === "/api/workspaces/ws/tags") return Response.json({ tags: [] });
+      if (path === "/api/workspaces/ws/members") return Response.json({ members: [] });
+      if (path === "/api/workspaces/ws/places") {
+        return Response.json({ places: [], total: 0, limit: 20, offset: 0 });
+      }
+      if (path === "/api/notifications/unread-count") return Response.json({ count: 0 });
+      if (path === "/api/notifications") return Response.json({ notifications: [], total: 0 });
+      return Response.json({});
+    };
+    try {
+      root.render(<App />);
+      for (
+        let i = 0;
+        i < 80 &&
+        !document.querySelector(".task-panel-header")?.textContent?.includes("Deep Link Task");
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        find(".task-panel-header").textContent?.includes("Deep Link Task") === true,
+        "deep link ?task= did not open TaskPanel",
+      );
+      find('.task-panel-header [aria-label="Закрыть"]').click();
+      for (let i = 0; i < 40; i++) {
+        await frame();
+      }
+      await settle();
+      assert(!document.querySelector(".task-panel"), "TaskPanel reopened after close/history.back");
+      assert(
+        !new URLSearchParams(window.location.search).has("task"),
+        "?task= remained in URL after closing TaskPanel",
+      );
+
+      // Reopen via ?task= and test logout clears ?task=
+      window.history.replaceState(null, "", `${location.pathname}?task=${deepLinkTask.id}`);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+      for (
+        let i = 0;
+        i < 80 &&
+        !document.querySelector(".task-panel-header")?.textContent?.includes("Deep Link Task");
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(Boolean(document.querySelector(".task-panel")), "popstate ?task= did not open panel");
+      find('.task-panel-header [aria-label="Закрыть"]').click();
+      for (let i = 0; i < 40; i++) {
+        await frame();
+      }
+      await settle();
+      if (mobile && !find(".sidebar").classList.contains("open")) {
+        find('[aria-label="Открыть боковую панель"]').click();
+        await settle();
+      }
+      window.history.replaceState(null, "", `${location.pathname}?task=${deepLinkTask.id}`);
+      find(".sidebar-profile-trigger").click();
+      await settle();
+      const logoutBtn = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
+        (btn) => btn.textContent?.trim() === "Выйти из аккаунта",
+      );
+      assert(Boolean(logoutBtn), "logout button not found in settings");
+      logoutBtn!.click();
+      for (let i = 0; i < 40; i++) {
+        await frame();
+      }
+      await settle();
+      assert(
+        !new URLSearchParams(window.location.search).has("task"),
+        "?task= remained in URL after logout",
+      );
+    } finally {
+      root.render(null);
+      await settle();
+      window.history.replaceState(null, "", baseHref);
+      window.fetch = originalFetch;
+    }
   }
 
   if (!mobile) {
@@ -5438,9 +5886,9 @@ async function run() {
         defaultTaskCard.dataset.taskColor === "default",
       "default card color not applied",
     );
-    find('[aria-label="Цвет задачи P-30"]').click();
+    find('[aria-label="Действия с задачей P-30"]').click();
     await settle();
-    find('[aria-label="Цвет задачи: Синий"]').click();
+    find('.card-menu [aria-label="Цвет задачи: Синий"]').click();
     for (let i = 0; i < 60 && taskColorUpdates.length === 0; i++) {
       await frame();
     }
@@ -5480,9 +5928,9 @@ async function run() {
       find("#workspace-tabpanel .task-card").style.getPropertyValue("--card-tint") === "#3e63dd",
       "task color lost after remount",
     );
-    find('[aria-label="Цвет задачи P-30"]').click();
+    find('[aria-label="Действия с задачей P-30"]').click();
     await settle();
-    find(".card-color-popover .column-color-clear").click();
+    find(".card-menu .column-color-clear").click();
     for (let i = 0; i < 60 && taskColorUpdates.length < 2; i++) {
       await frame();
     }

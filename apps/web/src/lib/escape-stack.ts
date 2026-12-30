@@ -95,6 +95,16 @@ export const registerEscapeLayer = (onClose: () => void, priority = 0): (() => v
 let backLayers = 0;
 let armed = false;
 let unwinding = false;
+let lastOverlayPopStateEvent: Event | null = null;
+const idleListeners = new Set<() => void>();
+
+const notifyIdleIfReady = () => {
+  if (!backLayers && !armed && !unwinding) {
+    for (const listener of [...idleListeners]) {
+      listener();
+    }
+  }
+};
 
 const syncBackEntry = () => {
   if (typeof window === "undefined" || unwinding) return;
@@ -105,16 +115,36 @@ const syncBackEntry = () => {
   } else if (!backLayers && armed) {
     unwinding = true;
     window.history.back();
+  } else {
+    notifyIdleIfReady();
   }
 };
 
-function handleBack() {
+function handleBack(event: PopStateEvent) {
   window.removeEventListener("popstate", handleBack);
+  lastOverlayPopStateEvent = event;
+  queueMicrotask(() => {
+    if (lastOverlayPopStateEvent === event) {
+      lastOverlayPopStateEvent = null;
+    }
+  });
   armed = false;
   if (!unwinding) defaultEscapeStack.handleEscape();
   unwinding = false;
   queueMicrotask(syncBackEntry);
 }
+
+export const isOverlayPopState = (event: Event): boolean =>
+  armed || event === lastOverlayPopStateEvent;
+
+export const isOverlayHistoryBusy = (): boolean => backLayers > 0 || armed || unwinding;
+
+export const onBackOverlayIdle = (listener: () => void): (() => void) => {
+  idleListeners.add(listener);
+  return () => {
+    idleListeners.delete(listener);
+  };
+};
 
 export const registerBackLayer = (onClose: () => void, priority = 0): (() => void) => {
   const remove = registerEscapeLayer(onClose, priority);

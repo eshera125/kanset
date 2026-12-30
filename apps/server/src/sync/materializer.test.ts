@@ -1702,4 +1702,61 @@ describe("task parent cycles and createdAt protection", () => {
     clearDoc.destroy();
     hydrated.destroy();
   });
+
+  it("materializes, preserves on omit, normalizes, hydrates, and rebuilds task pinned", () => {
+    const db = createDb();
+    seedTeam(db);
+    const persistence = new SqliteSyncPersistence({ db, now: () => FIXED_TIME });
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+
+    const createDoc = buildTaskDoc({ withChildren: false });
+    createDoc.getMap("fields").set("pinned", true);
+    expect(materializer.materializeDocument("task:t1", createDoc).applied).toBe(true);
+    expect(getRow<{ pinned: number }>(db, "SELECT pinned FROM tasks WHERE id = 't1'")).toEqual({
+      pinned: 1,
+    });
+
+    const omitDoc = buildTaskDoc({ withChildren: false, title: "Renamed" });
+    expect(materializer.materializeDocument("task:t1", omitDoc).applied).toBe(true);
+    expect(
+      getRow<{ title: string; pinned: number }>(
+        db,
+        "SELECT title, pinned FROM tasks WHERE id = 't1'",
+      ),
+    ).toEqual({ title: "Renamed", pinned: 1 });
+
+    const invalidDoc = buildTaskDoc({ withChildren: false, title: "Invalid pinned" });
+    invalidDoc.getMap("fields").set("pinned", "yes");
+    expect(materializer.materializeDocument("task:t1", invalidDoc).applied).toBe(true);
+    expect(getRow<{ pinned: number }>(db, "SELECT pinned FROM tasks WHERE id = 't1'")).toEqual({
+      pinned: 1,
+    });
+    expect(materializer.normalizeTaskPinned("t1", invalidDoc)).toEqual({ changed: true });
+    expect(invalidDoc.getMap("fields").get("pinned")).toBe(true);
+    expect(materializer.normalizeTaskPinned("t1", invalidDoc)).toEqual({ changed: false });
+
+    const hydrated = new Y.Doc();
+    materializer.hydrateDocument("task:t1", hydrated, { syncFromReadModel: true });
+    expect(hydrated.getMap("fields").get("pinned")).toBe(true);
+
+    persistence.save("task:t1", Y.encodeStateAsUpdate(hydrated));
+    db.exec("UPDATE tasks SET pinned = 0 WHERE id = 't1'");
+    expect(materializer.rebuildDocument("task:t1").applied).toBe(true);
+    expect(getRow<{ pinned: number }>(db, "SELECT pinned FROM tasks WHERE id = 't1'")).toEqual({
+      pinned: 1,
+    });
+
+    const unpinDoc = buildTaskDoc({ withChildren: false, title: "Unpinned" });
+    unpinDoc.getMap("fields").set("pinned", false);
+    expect(materializer.materializeDocument("task:t1", unpinDoc).applied).toBe(true);
+    expect(getRow<{ pinned: number }>(db, "SELECT pinned FROM tasks WHERE id = 't1'")).toEqual({
+      pinned: 0,
+    });
+
+    createDoc.destroy();
+    omitDoc.destroy();
+    invalidDoc.destroy();
+    unpinDoc.destroy();
+    hydrated.destroy();
+  });
 });

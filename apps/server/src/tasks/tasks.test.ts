@@ -58,7 +58,7 @@ const jsonRequest = (body: unknown, token?: string): RequestInit => ({
 });
 
 const methodRequest = (
-  method: "POST" | "PATCH" | "DELETE",
+  method: "POST" | "PUT" | "PATCH" | "DELETE",
   token?: string,
   body?: unknown,
 ): RequestInit => ({
@@ -1975,5 +1975,155 @@ describe("permissions and own_only visibility", () => {
           event.changes.color?.to === null,
       ),
     ).toBe(true);
+  });
+
+  it("persists pinned state, sorts pinned first, and duplicates tasks", async () => {
+    const { app } = setup();
+    const owner = await register(app, "dup-owner@example.com", "Owner");
+    const reader = await register(app, "dup-reader@example.com", "Reader");
+    const team = await createTeam(app, owner.token);
+    await ensureWorkspaceMember(app, owner.token, team.id, reader.id, "member");
+    const project = await createProject(app, owner.token, team.id, {
+      name: "Duplicate & Pin",
+      prefix: "DP",
+    });
+    const rolesRes = await app.request(`/api/projects/${project.id}/roles`, {
+      headers: authHeaders(owner.token),
+    });
+    const rolesBody = (await rolesRes.json()) as { roles: { id: string; preset: string }[] };
+    const viewerRole = rolesBody.roles.find((role) => role.preset === "viewer")!;
+    await app.request(
+      `/api/projects/${project.id}/members`,
+      jsonRequest({ userId: reader.id, roleId: viewerRole.id }, owner.token),
+    );
+
+    const tagRes = await app.request(
+      `/api/workspaces/${team.id}/tags`,
+      jsonRequest({ name: "Urgent", color: "#e5484d" }, owner.token),
+    );
+    const tag = ((await tagRes.json()) as { tag: { id: string } }).tag;
+
+    const fieldRes = await app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest({ name: "Category", type: "text" }, owner.token),
+    );
+    const field = ((await fieldRes.json()) as { field: { id: string } }).field;
+    await app.request(
+      `/api/projects/${project.id}/fields`,
+      methodRequest("PUT", owner.token, {
+        fields: [{ fieldId: field.id, visible: true, showOnCard: true, position: 0 }],
+      }),
+    );
+
+    const first = await createTask(app, owner.token, project.id, { title: "First task" });
+    const second = await createTask(app, owner.token, project.id, {
+      title: "Second task",
+      description: "Detailed notes",
+      priority: "high",
+      color: "#3e63dd",
+      dueDate: "2026-12-30",
+      dueTime: "15:00",
+      assignees: [owner.id, reader.id],
+      responsible: owner.id,
+      tagIds: [tag.id],
+      pinned: false,
+    });
+    expect(first.pinned).toBe(false);
+    expect(second.pinned).toBe(false);
+
+    const invalidPin = await app.request(
+      `/api/tasks/${second.id}`,
+      methodRequest("PATCH", owner.token, { pinned: "yes" }),
+    );
+    expect(invalidPin.status).toBe(400);
+
+    const pinnedSecond = await updateTask(app, owner.token, second.id, { pinned: true });
+    expect(pinnedSecond.pinned).toBe(true);
+
+    const boardRes = await app.request(`/api/projects/${project.id}/board`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(boardRes.status).toBe(200);
+    const boardJson = (await boardRes.json()) as {
+      board: { columns: { tasks: TaskDto[] }[] };
+    };
+    expect(boardJson.board.columns[0]?.tasks.map((item) => item.id)).toEqual([second.id, first.id]);
+
+    const pinEvents = await listActivity(app, owner.token, second.id);
+    expect(
+      pinEvents.some(
+        (event) =>
+          event.type === "task_updated" &&
+          event.changes.pinned?.from === false &&
+          event.changes.pinned?.to === true,
+      ),
+    ).toBe(true);
+
+    await app.request(
+      `/api/tasks/${second.id}/fields`,
+      methodRequest("PATCH", owner.token, { values: { [field.id]: "Backend" } }),
+    );
+    const clRes = await app.request(
+      `/api/tasks/${second.id}/checklists`,
+      jsonRequest({ title: "Release steps" }, owner.token),
+    );
+    const checklist = ((await clRes.json()) as { checklist: { id: string } }).checklist;
+    await app.request(
+      `/api/tasks/${second.id}/checklists/${checklist.id}/items`,
+      jsonRequest({ title: "Run tests", done: true }, owner.token),
+    );
+    await app.request(
+      `/api/tasks/${second.id}/comments`,
+      jsonRequest({ body: "Should not be copied" }, owner.token),
+    );
+
+    const readerDup = await app.request(
+      `/api/tasks/${second.id}/duplicate`,
+      methodRequest("POST", reader.token, {}),
+    );
+    expect(readerDup.status).toBe(403);
+
+    const dupRes = await app.request(
+      `/api/tasks/${second.id}/duplicate`,
+      methodRequest("POST", owner.token, {}),
+    );
+    expect(dupRes.status).toBe(201);
+    const duplicated = ((await dupRes.json()) as { task: TaskDto }).task;
+    expect(duplicated.id).not.toBe(second.id);
+    expect(duplicated.humanId).not.toBe(second.humanId);
+    expect(duplicated.title).toBe("Second task (копия)");
+    expect(duplicated.description).toBe("Detailed notes");
+    expect(duplicated.priority).toBe("high");
+    expect(duplicated.color).toBe("#3e63dd");
+    expect(duplicated.pinned).toBe(false);
+    expect(duplicated.completedAt).toBeNull();
+    expect(duplicated.archivedAt).toBeNull();
+    expect(duplicated.columnId).toBe(second.columnId);
+    expect(duplicated.dueDate).toBe("2026-12-30");
+    expect(duplicated.dueTime).toBe("15:00");
+    expect(duplicated.assignees).toEqual([owner.id, reader.id].sort());
+    expect(duplicated.responsible).toBe(owner.id);
+    expect(duplicated.tagIds).toEqual([tag.id]);
+    expect(duplicated.checklists).toHaveLength(1);
+    expect(duplicated.checklists[0]?.title).toBe("Release steps");
+    expect(
+      duplicated.checklists[0]?.items.map((item) => ({ title: item.title, done: item.done })),
+    ).toEqual([{ title: "Run tests", done: true }]);
+
+    const dupFieldsRes = await app.request(`/api/tasks/${duplicated.id}/fields`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(await dupFieldsRes.json()).toMatchObject({
+      fieldValues: { [field.id]: "Backend" },
+    });
+
+    const dupCommentsRes = await app.request(`/api/tasks/${duplicated.id}/comments`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(await dupCommentsRes.json()).toEqual({ comments: [] });
+
+    const dupActivity = await listActivity(app, owner.token, duplicated.id);
+    expect(dupActivity).toHaveLength(1);
+    expect(dupActivity[0]?.type).toBe("task_created");
   });
 });

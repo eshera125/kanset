@@ -2588,4 +2588,12 @@ export const migrations: readonly Migration[] = [
       ALTER TABLE tasks ADD COLUMN color TEXT;
     `,
   },
+  {
+    version: 34,
+    name: "task_pinned",
+    sql: `
+      ALTER TABLE tasks
+        ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1));
+    `,
+  },
 ];

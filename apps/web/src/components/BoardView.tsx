@@ -17,6 +17,7 @@ import {
   COLUMN_NAME_MAX_LENGTH,
   TASK_TITLE_MAX_LENGTH,
   isCustomFieldGroupField,
+  validateTaskTitle,
   type BoardGroupDto,
   type BoardGroupingField,
   type BoardMoveRequest,
@@ -29,6 +30,7 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { resolveTaskColor } from "../lib/appearance";
+import { buildBoardTaskHierarchy } from "../lib/board-subtasks";
 import {
   COLUMN_COLOR_PRESETS,
   canMoveColumn,
@@ -58,6 +60,7 @@ import { buildCardFieldChips } from "../lib/fields";
 import { cardChipLimits } from "../lib/filters";
 import { formatDueDate, isDueDateOverdue } from "../lib/format";
 import { applyQuickMoveKey, buildQuickMoveTargets, type QuickMoveTarget } from "../lib/quick-move";
+import { copyTextToClipboard, taskShareUrl } from "../lib/task-link";
 import {
   buildBoardMoveRequest,
   localizeBoardGroupTitle,
@@ -67,6 +70,7 @@ import {
 import { DeleteColumnDialog, RenameColumnDialog } from "./ColumnDialog";
 import { CardFieldChips } from "./FieldChips";
 import { NavIcon } from "./NavIcons";
+import { DeleteTaskDialog, RenameTaskDialog } from "./TaskDialogs";
 
 export interface BoardViewProjectOption {
   readonly id: string;
@@ -137,6 +141,17 @@ interface BoardViewProps {
     source: BoardGroupDto,
     target: BoardGroupDto,
   ) => Promise<string | void> | string | void;
+  onToggleComplete?: (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target?: BoardGroupDto,
+  ) => Promise<string | void> | string | void;
+  onRenameTask?: (task: TaskDto, title: string) => Promise<void>;
+  onTogglePinTask?: (task: TaskDto) => Promise<string | void> | string | void;
+  onArchiveTask?: (task: TaskDto) => Promise<string | void> | string | void;
+  onDuplicateTask?: (task: TaskDto) => Promise<string | void> | string | void;
+  onDeleteTask?: (task: TaskDto, hard: boolean) => Promise<void>;
+  onCreateSubtask?: (parentTask: TaskDto, title: string) => Promise<void>;
   resolveMoveRequest?: (
     task: TaskDto,
     source: BoardGroupDto,
@@ -273,6 +288,13 @@ export function BoardView({
   onColumnPreferencesChange,
   onSetGroupColor,
   onCompleteTask,
+  onToggleComplete,
+  onRenameTask,
+  onTogglePinTask,
+  onArchiveTask,
+  onDuplicateTask,
+  onDeleteTask,
+  onCreateSubtask,
   resolveMoveRequest,
   onMoveBlocked,
   openComposerRequest = null,
@@ -409,17 +431,39 @@ export function BoardView({
     setComposerError(null);
   }, [composerReset, composer, composerTitle]);
   const [quickMove, setQuickMove] = useState<{ taskId: string; sourceKey: string } | null>(null);
-  const [taskColorPicker, setTaskColorPicker] = useState<{
+  const [cardMenu, setCardMenu] = useState<{
     taskId: string;
     sourceKey: string;
+    submenu: "main" | "move";
     focusOnOpen: boolean;
   } | null>(null);
+  const [cardMenuBusyTaskId, setCardMenuBusyTaskId] = useState<string | null>(null);
+  const [cardMenuError, setCardMenuError] = useState<string | null>(null);
   const [taskColorBusy, setTaskColorBusy] = useState<ReadonlySet<string>>(() => new Set());
   const taskColorBusyRef = useRef(new Set<string>());
   const [taskColorError, setTaskColorError] = useState<string | null>(null);
   const taskColorSessionRef = useRef(0);
   const taskColorRequestRef = useRef(0);
   const taskColorMountedRef = useRef(true);
+  const [renameTaskTarget, setRenameTaskTarget] = useState<TaskDto | null>(null);
+  const [deleteTaskTarget, setDeleteTaskTarget] = useState<{
+    task: TaskDto;
+    hard: boolean;
+  } | null>(null);
+  const [taskDialogBusy, setTaskDialogBusy] = useState(false);
+  const [toastNotice, setToastNotice] = useState<{
+    id: number;
+    message: string;
+    kind: "success" | "error";
+  } | null>(null);
+  const [expandedSubtaskIds, setExpandedSubtaskIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [subtaskComposerParentId, setSubtaskComposerParentId] = useState<string | null>(null);
+  const [subtaskComposerTitle, setSubtaskComposerTitle] = useState("");
+  const [subtaskComposerSubmitting, setSubtaskComposerSubmitting] = useState(false);
+  const subtaskComposerSubmittingRef = useRef(false);
+  const [subtaskComposerError, setSubtaskComposerError] = useState<string | null>(null);
   const [moveError, setMoveError] = useState<string | null>(null);
   const [completingTaskId, setCompletingTaskId] = useState<string | null>(null);
   const [completeError, setCompleteError] = useState<string | null>(null);
@@ -437,9 +481,12 @@ export function BoardView({
   const summaryMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const quickMoveMenuRef = useRef<HTMLDivElement | null>(null);
   const quickMoveTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const taskColorPopoverRef = useRef<HTMLDivElement | null>(null);
-  const taskColorTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const focusedTaskColorSessionRef = useRef<number | null>(null);
+  const cardMenuRef = useRef<HTMLDivElement | null>(null);
+  const cardMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const focusedCardMenuSessionRef = useRef<number | null>(null);
+  const subtaskInputRef = useRef<HTMLInputElement | null>(null);
+  const subtaskRestoreFocusRef = useRef<HTMLElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const newColumnInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
   const composerSelectionRef = useRef<{
@@ -510,29 +557,26 @@ export function BoardView({
   }, [mobile, quickMove]);
 
   useLayoutEffect(() => {
-    const popover = taskColorPopoverRef.current;
-    const trigger = taskColorTriggerRef.current;
-    if (!popover || !trigger || mobile || !taskColorPicker) return;
+    const menu = cardMenuRef.current;
+    const trigger = cardMenuTriggerRef.current;
+    if (!menu || !trigger || mobile || !cardMenu) return;
     const place = () => {
       const rect = trigger.getBoundingClientRect();
       const below = window.innerHeight - rect.bottom;
       const above = rect.top;
-      const flip = below < popover.scrollHeight + 14 && above > below;
-      popover.style.top = flip ? "auto" : `${rect.bottom + 6}px`;
-      popover.style.bottom = flip ? `${window.innerHeight - rect.top + 6}px` : "auto";
+      const flip = below < menu.scrollHeight + 14 && above > below;
+      menu.style.maxHeight = `${Math.min(520, Math.max(120, (flip ? above : below) - 14))}px`;
+      menu.style.top = flip ? "auto" : `${rect.bottom + 6}px`;
+      menu.style.bottom = flip ? `${window.innerHeight - rect.top + 6}px` : "auto";
       const right = Math.min(rect.right, window.innerWidth - 8);
-      popover.style.left = `${Math.max(8, right - popover.offsetWidth)}px`;
+      menu.style.left = `${Math.max(8, right - menu.offsetWidth)}px`;
     };
     place();
-    if (
-      taskColorPicker.focusOnOpen &&
-      focusedTaskColorSessionRef.current !== taskColorSessionRef.current
-    ) {
-      focusedTaskColorSessionRef.current = taskColorSessionRef.current;
+    if (cardMenu.focusOnOpen && focusedCardMenuSessionRef.current !== taskColorSessionRef.current) {
+      focusedCardMenuSessionRef.current = taskColorSessionRef.current;
       const target =
-        popover.querySelector<HTMLButtonElement>(".column-color-swatch.active:not(:disabled)") ??
-        popover.querySelector<HTMLButtonElement>(".column-color-swatch:not(:disabled)") ??
-        popover.querySelector<HTMLButtonElement>(".column-color-clear:not(:disabled)");
+        menu.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ??
+        menu.querySelector<HTMLButtonElement>("button:not(:disabled)");
       target?.focus({ preventScroll: true });
     }
     window.addEventListener("resize", place);
@@ -541,7 +585,7 @@ export function BoardView({
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [mobile, taskColorPicker]);
+  }, [mobile, cardMenu]);
 
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
   const cardProjectById = new Map((cardProjects ?? []).map((project) => [project.id, project]));
@@ -564,6 +608,7 @@ export function BoardView({
     () => new Map(orderedColumns.map((column) => [column.id, column])),
     [orderedColumns],
   );
+  const hierarchy = useMemo(() => buildBoardTaskHierarchy(groups), [groups]);
 
   useEffect(() => {
     if (!openMenuColumnId) {
@@ -759,15 +804,32 @@ export function BoardView({
       taskColorMountedRef.current = false;
       taskColorSessionRef.current += 1;
       taskColorRequestRef.current += 1;
+      if (toastTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(toastTimerRef.current);
+      }
     };
   }, []);
 
-  const closeTaskColorPicker = (restoreFocus = false) => {
+  const showToast = (message: string, kind: "success" | "error" = "success") => {
+    if (toastTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    const id = Date.now();
+    setToastNotice({ id, message, kind });
+    if (typeof window !== "undefined") {
+      toastTimerRef.current = window.setTimeout(() => {
+        setToastNotice((current) => (current?.id === id ? null : current));
+      }, 3000);
+    }
+  };
+
+  const closeCardMenu = (restoreFocus = false) => {
     taskColorSessionRef.current += 1;
-    setTaskColorPicker(null);
+    setCardMenu(null);
+    setCardMenuError(null);
     setTaskColorError(null);
     if (restoreFocus) {
-      taskColorTriggerRef.current?.focus();
+      cardMenuTriggerRef.current?.focus();
     }
   };
 
@@ -789,7 +851,7 @@ export function BoardView({
       isActive,
       isMounted: () => taskColorMountedRef.current,
       onError: (message) => setTaskColorError(message),
-      onSuccess: () => closeTaskColorPicker(true),
+      onSuccess: () => closeCardMenu(true),
       onSettled: () => {
         taskColorBusyRef.current.delete(task.id);
         setTaskColorBusy(new Set(taskColorBusyRef.current));
@@ -797,41 +859,165 @@ export function BoardView({
     });
   };
 
+  const runCardMenuAction = async (
+    task: TaskDto,
+    action: () => Promise<string | void> | string | void,
+    options?: { readonly closeOnSuccess?: boolean },
+  ) => {
+    if (cardMenuBusyTaskId !== null) {
+      return;
+    }
+    setCardMenuBusyTaskId(task.id);
+    setCardMenuError(null);
+    try {
+      const error = await Promise.resolve(action());
+      if (typeof error === "string" && error) {
+        setCardMenuError(error);
+        return;
+      }
+      if (options?.closeOnSuccess !== false) {
+        closeCardMenu(true);
+      }
+    } catch (caught) {
+      setCardMenuError(errorMessage(caught));
+    } finally {
+      setCardMenuBusyTaskId((current) => (current === task.id ? null : current));
+    }
+  };
+
+  const toggleSubtasksExpanded = (taskId: string) => {
+    setExpandedSubtaskIds((current) => {
+      const next = new Set(current);
+      if (next.has(taskId)) {
+        next.delete(taskId);
+      } else {
+        next.add(taskId);
+      }
+      return next;
+    });
+  };
+
+  const openSubtaskComposer = (taskId: string, restoreEl?: HTMLElement | null) => {
+    subtaskRestoreFocusRef.current = restoreEl ?? null;
+    setExpandedSubtaskIds((current) => {
+      if (current.has(taskId)) return current;
+      const next = new Set(current);
+      next.add(taskId);
+      return next;
+    });
+    setSubtaskComposerParentId(taskId);
+    setSubtaskComposerTitle("");
+    setSubtaskComposerError(null);
+  };
+
+  const cancelSubtaskComposer = (hasChildren?: boolean) => {
+    if (subtaskComposerSubmitting || subtaskComposerSubmittingRef.current) {
+      return;
+    }
+    const parentId = subtaskComposerParentId;
+    setSubtaskComposerParentId(null);
+    setSubtaskComposerTitle("");
+    setSubtaskComposerError(null);
+    if (parentId && hasChildren === false) {
+      setExpandedSubtaskIds((current) => {
+        if (!current.has(parentId)) return current;
+        const next = new Set(current);
+        next.delete(parentId);
+        return next;
+      });
+    }
+    subtaskRestoreFocusRef.current?.focus();
+    subtaskRestoreFocusRef.current = null;
+  };
+  const cancelSubtaskComposerRef = useRef(cancelSubtaskComposer);
+  cancelSubtaskComposerRef.current = cancelSubtaskComposer;
+
   useEffect(() => {
-    if (mobile || taskColorPicker === null) {
+    if (subtaskComposerParentId === null) {
+      return;
+    }
+    subtaskInputRef.current?.focus({ preventScroll: true });
+    return registerBackLayer(() => cancelSubtaskComposerRef.current(), ESCAPE_LAYER_PRIORITY.panel);
+  }, [subtaskComposerParentId]);
+
+  const handleCreateSubtaskSubmit = async (event: FormEvent, parentTask: TaskDto) => {
+    event.preventDefault();
+    if (!onCreateSubtask || subtaskComposerSubmittingRef.current) {
+      return;
+    }
+    const validation = validateTaskTitle(subtaskComposerTitle);
+    if (!validation.ok) {
+      setSubtaskComposerError(
+        validation.error === "title_too_long"
+          ? `Название не длиннее ${TASK_TITLE_MAX_LENGTH} символов.`
+          : "Укажите название подзадачи.",
+      );
+      subtaskInputRef.current?.focus();
+      return;
+    }
+    subtaskComposerSubmittingRef.current = true;
+    setSubtaskComposerSubmitting(true);
+    setSubtaskComposerError(null);
+    try {
+      await onCreateSubtask(parentTask, validation.value);
+      setSubtaskComposerParentId(null);
+      setSubtaskComposerTitle("");
+      setSubtaskComposerError(null);
+    } catch (caught) {
+      setSubtaskComposerError(errorMessage(caught));
+      subtaskInputRef.current?.focus();
+    } finally {
+      subtaskComposerSubmittingRef.current = false;
+      setSubtaskComposerSubmitting(false);
+    }
+  };
+
+  useEffect(() => {
+    if (mobile || cardMenu === null) {
       return;
     }
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (
         target &&
-        (taskColorPopoverRef.current?.contains(target) ||
-          taskColorTriggerRef.current?.contains(target))
+        (cardMenuRef.current?.contains(target) || cardMenuTriggerRef.current?.contains(target))
       ) {
         return;
       }
       taskColorSessionRef.current += 1;
-      setTaskColorPicker(null);
+      setCardMenu(null);
+      setCardMenuError(null);
       setTaskColorError(null);
     };
     const unregisterEscape = registerBackLayer(() => {
+      if (cardMenu.submenu === "move") {
+        setCardMenu((current) => (current ? { ...current, submenu: "main" } : null));
+        queueMicrotask(() => {
+          cardMenuRef.current
+            ?.querySelector<HTMLButtonElement>("[data-card-menu-move-trigger]")
+            ?.focus();
+        });
+        return;
+      }
       taskColorSessionRef.current += 1;
-      setTaskColorPicker(null);
+      setCardMenu(null);
+      setCardMenuError(null);
       setTaskColorError(null);
-      taskColorTriggerRef.current?.focus();
+      cardMenuTriggerRef.current?.focus();
     }, ESCAPE_LAYER_PRIORITY.modal + 6);
     document.addEventListener("pointerdown", handlePointerDown);
     return () => {
       document.removeEventListener("pointerdown", handlePointerDown);
       unregisterEscape();
     };
-  }, [mobile, taskColorPicker]);
+  }, [mobile, cardMenu]);
 
   useEffect(() => {
     setQuickMove(null);
     setQuickMoveIndex(0);
     taskColorSessionRef.current += 1;
-    setTaskColorPicker(null);
+    setCardMenu(null);
+    setCardMenuError(null);
     setTaskColorError(null);
   }, [groupBy]);
 
@@ -1387,6 +1573,831 @@ export function BoardView({
 
   const completedColumn = groups.find((group) => group.kind === "column" && group.isDone);
 
+  const renderTaskCard = (task: TaskDto, group: BoardGroupDto, depth = 0): ReactNode => {
+    const isSubcard = depth > 0;
+    const canEdit = canEditTask(task);
+    const canManageBoard = resolveTaskFlagsByProject(
+      permissionsByProject,
+      task,
+      userId,
+    ).manage_board;
+    const moveTargets = canEdit
+      ? buildQuickMoveTargets({
+          groups: groups.filter((target) => !(target.kind === "column" && target.hidden)),
+          sourceKey: group.key,
+          labelFor: (target) => localizeBoardGroupTitle(target, groupBy, members),
+          canMove: (target) => resolveMove(task, group, target) !== null,
+        })
+      : [];
+    const completeHandler = onToggleComplete ?? onCompleteTask;
+    const completeTarget = completedColumn;
+    const canComplete =
+      task.completedAt === null &&
+      canEdit &&
+      (onToggleComplete !== undefined ||
+        (onCompleteTask !== undefined &&
+          completeTarget !== undefined &&
+          completeTarget.key !== group.key &&
+          resolveMove(task, group, completeTarget) !== null));
+    const canUncomplete = task.completedAt !== null && canEdit && onToggleComplete !== undefined;
+    const showCompleteButton = canComplete || canUncomplete;
+    const quickMoveOpen =
+      canEdit &&
+      moveTargets.length > 0 &&
+      quickMove?.taskId === task.id &&
+      quickMove.sourceKey === group.key;
+    const activeQuickMoveIndex = Math.min(quickMoveIndex, Math.max(moveTargets.length - 1, 0));
+    const cardMenuOpen = cardMenu?.taskId === task.id && cardMenu.sourceKey === group.key;
+    const cardMenuBusy = cardMenuBusyTaskId === task.id;
+    const dueText = task.dueDate ? formatDueDate(task.dueDate, task.dueTime) : null;
+    const dueLabel = dueText ? `Срок: ${dueText}` : null;
+    const dueOverdue =
+      task.dueDate !== null && !task.completedAt && isDueDateOverdue(task.dueDate, task.dueTime);
+    const priorityLabel = `Приоритет: ${PRIORITY_LABELS[task.priority]}`;
+    const taskFieldSettings = fieldSettingsByProject?.[task.projectId] ?? fieldSettings;
+    const fieldChips = buildCardFieldChips(taskFieldSettings, fieldValuesByTask[task.id], {
+      members,
+    });
+    const chipLimits = cardChipLimits();
+    const visibleTags = task.tags.slice(0, chipLimits.tags);
+    const hiddenTags = task.tags.slice(chipLimits.tags);
+    const cardProject = cardProjectById.get(task.projectId);
+    const visibleCardProject = cardProjectVisible ? cardProject : undefined;
+    const hasCardTop =
+      cardCodeVisible ||
+      Boolean(visibleCardProject) ||
+      task.priority !== "none" ||
+      Boolean(task.completedAt) ||
+      Boolean(task.archivedAt);
+    const effectiveTaskColor = resolveTaskColor(task.color, defaultCardColor);
+    const taskColorStyle = effectiveTaskColor
+      ? ({ "--card-tint": effectiveTaskColor } as CSSProperties)
+      : undefined;
+    const children = hierarchy.childrenByParentId.get(task.id) ?? [];
+    const progress = hierarchy.progressByTaskId.get(task.id);
+    const hasSubtasks = children.length > 0;
+    const isSubtasksExpanded = expandedSubtaskIds.has(task.id);
+    const isSubtaskComposing = subtaskComposerParentId === task.id;
+    const showSubtaskSection = (hasSubtasks && isSubtasksExpanded) || isSubtaskComposing;
+    const cardClass = [
+      "task-card",
+      isSubcard ? "task-subcard" : "",
+      movingTaskId === task.id ? "moving" : "",
+      fieldGrouping ? "field-grouping" : "",
+      effectiveTaskColor ? "has-task-color" : "",
+      task.completedAt ? "is-completed" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    const triggerCompleteToggle = () => {
+      if (completingTaskId !== null || !completeHandler) {
+        return;
+      }
+      if (!onToggleComplete && !completeTarget) {
+        return;
+      }
+      setCompleteError(null);
+      setCompletingTaskId(task.id);
+      const promise = onToggleComplete
+        ? onToggleComplete(task, group, completeTarget)
+        : onCompleteTask!(task, group, completeTarget!);
+      void Promise.resolve(promise)
+        .then((error) => {
+          if (typeof error === "string" && error) {
+            setCompleteError(error);
+          }
+        })
+        .catch((caught: unknown) => {
+          setCompleteError(errorMessage(caught));
+        })
+        .finally(() => {
+          setCompletingTaskId((current) => (current === task.id ? null : current));
+        });
+    };
+
+    const handleCardMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (event.key === "Tab" && !mobile) {
+        closeCardMenu(true);
+        return;
+      }
+      const container = cardMenuRef.current;
+      if (!container) return;
+      if (event.key === "ArrowLeft" && cardMenu?.submenu === "move") {
+        event.preventDefault();
+        event.stopPropagation();
+        setCardMenu((current) => (current ? { ...current, submenu: "main" } : null));
+        queueMicrotask(() => {
+          cardMenuRef.current
+            ?.querySelector<HTMLButtonElement>("[data-card-menu-move-trigger]")
+            ?.focus();
+        });
+        return;
+      }
+      if (
+        event.key === "ArrowRight" &&
+        cardMenu?.submenu === "main" &&
+        document.activeElement instanceof HTMLElement &&
+        document.activeElement.hasAttribute("data-card-menu-move-trigger")
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        setCardMenu((current) => (current ? { ...current, submenu: "move" } : null));
+        queueMicrotask(() => {
+          cardMenuRef.current
+            ?.querySelector<HTMLButtonElement>("[data-card-move-item]:not(:disabled)")
+            ?.focus();
+        });
+        return;
+      }
+      const items = Array.from(
+        container.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"),
+      );
+      if (items.length === 0) return;
+      const activeIndex =
+        document.activeElement instanceof HTMLButtonElement
+          ? items.indexOf(document.activeElement)
+          : -1;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        event.stopPropagation();
+        const next = activeIndex < 0 ? 0 : (activeIndex + 1) % items.length;
+        items[next]?.focus();
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        event.stopPropagation();
+        const prev =
+          activeIndex < 0 ? items.length - 1 : (activeIndex - 1 + items.length) % items.length;
+        items[prev]?.focus();
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        event.stopPropagation();
+        items[0]?.focus();
+      } else if (event.key === "End") {
+        event.preventDefault();
+        event.stopPropagation();
+        items[items.length - 1]?.focus();
+      }
+    };
+
+    const handleCopyTaskLink = async () => {
+      const url =
+        typeof window !== "undefined"
+          ? taskShareUrl(window.location.href, task.id)
+          : `?task=${task.id}`;
+      const copied = await copyTextToClipboard(url);
+      closeCardMenu(true);
+      showToast(
+        copied ? "Ссылка на задачу скопирована" : "Не удалось скопировать ссылку",
+        copied ? "success" : "error",
+      );
+    };
+
+    const progressPercent =
+      progress && progress.total > 0 ? Math.round((progress.completed / progress.total) * 100) : 0;
+
+    return (
+      <article
+        key={task.id}
+        className={cardClass}
+        style={taskColorStyle}
+        data-task-id={task.id}
+        data-task-pinned={task.pinned ? "true" : undefined}
+        data-task-color={
+          effectiveTaskColor
+            ? effectiveTaskColor === resolveTaskColor(task.color, null)
+              ? "custom"
+              : "default"
+            : undefined
+        }
+        draggable={canEdit && !mobile}
+        onDragStart={(event) => {
+          event.stopPropagation();
+          if (!canEdit) {
+            event.preventDefault();
+            return;
+          }
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("text/plain", task.id);
+          closeQuickMove();
+          closeCardMenu();
+          setDrag({ task, sourceKey: group.key });
+        }}
+        onDragEnd={(event) => {
+          event.stopPropagation();
+          setDrag(null);
+          setDropTargetKey(null);
+        }}
+      >
+        <div className="card-header">
+          {showCompleteButton ? (
+            <button
+              type="button"
+              className={`card-complete ${task.completedAt ? "is-completed" : ""} ${
+                completingTaskId === task.id ? "is-busy" : ""
+              }`.trim()}
+              aria-label={
+                task.completedAt
+                  ? `Вернуть задачу ${task.humanId} в работу`
+                  : `Выполнить задачу ${task.humanId}`
+              }
+              aria-pressed={task.completedAt !== null}
+              title={task.completedAt ? "Вернуть в работу" : "Выполнить задачу"}
+              aria-busy={completingTaskId === task.id}
+              disabled={completingTaskId !== null}
+              draggable={false}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                triggerCompleteToggle();
+              }}
+            >
+              <span className="card-complete-ring" aria-hidden="true">
+                <NavIcon name="check" size={14} />
+              </span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="card-title"
+            title={task.title}
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenTask(task.id);
+            }}
+          >
+            <span>{task.title}</span>
+          </button>
+          {task.pinned ? (
+            <span
+              className="card-pin-marker"
+              title="Закреплено в колонке"
+              aria-label="Закреплено в колонке"
+              role="img"
+            >
+              <NavIcon name="pin" size={14} />
+            </span>
+          ) : null}
+          {canEdit && moveTargets.length > 0 ? (
+            <div className="quick-move">
+              <button
+                type="button"
+                className={`icon-button quick-move-trigger ${
+                  quickMoveOpen ? "is-open" : ""
+                }`.trim()}
+                aria-label={`Переместить задачу ${task.humanId} в другую колонку`}
+                aria-haspopup="menu"
+                aria-expanded={quickMoveOpen}
+                aria-controls={quickMoveOpen ? `quick-move-menu-${task.id}` : undefined}
+                title="Переместить"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (quickMoveOpen) {
+                    closeQuickMove();
+                    return;
+                  }
+                  closeMenu();
+                  closeCardMenu();
+                  quickMoveTriggerRef.current = event.currentTarget;
+                  setQuickMoveIndex(0);
+                  setMoveError(null);
+                  setQuickMove({ taskId: task.id, sourceKey: group.key });
+                }}
+              >
+                <NavIcon name="arrow-right" size={16} />
+              </button>
+              {quickMoveOpen ? (
+                <MoveMenu
+                  mobile={mobile}
+                  onClose={() => closeQuickMove(true)}
+                  restoreFocusRef={quickMoveTriggerRef}
+                >
+                  <div
+                    ref={quickMoveMenuRef}
+                    id={`quick-move-menu-${task.id}`}
+                    className="quick-move-menu"
+                    role="menu"
+                    aria-label={`Колонки для задачи ${task.humanId}`}
+                    onKeyDown={(event) => handleQuickMoveKeyDown(event, task, group, moveTargets)}
+                  >
+                    <span className="quick-move-heading">Переместить в…</span>
+                    {cardProject ? (
+                      <span className="quick-move-project" title={`Проект: ${cardProject.name}`}>
+                        <span
+                          className="project-dot"
+                          style={{ background: cardProject.color ?? undefined }}
+                          aria-hidden="true"
+                        />
+                        <span>{cardProject.name}</span>
+                      </span>
+                    ) : projectName ? (
+                      <span className="quick-move-project">{projectName}</span>
+                    ) : null}
+                    {moveError && (
+                      <p className="field-error" role="alert">
+                        {moveError} Выберите колонку повторно.
+                      </p>
+                    )}
+                    <div className="quick-move-options">
+                      {moveTargets.map((option, index) => (
+                        <button
+                          key={option.key}
+                          type="button"
+                          role="menuitem"
+                          data-quick-move-item=""
+                          tabIndex={index === activeQuickMoveIndex ? 0 : -1}
+                          className={`quick-move-option ${
+                            index === activeQuickMoveIndex ? "active" : ""
+                          }`.trim()}
+                          disabled={movingTaskId !== null}
+                          onClick={() => void submitMove(task, group, option.group)}
+                        >
+                          {option.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </MoveMenu>
+              ) : null}
+            </div>
+          ) : null}
+          <div className="card-menu-wrap">
+            <button
+              type="button"
+              className={`icon-button card-menu-trigger ${cardMenuOpen ? "is-open" : ""}`.trim()}
+              aria-label={`Действия с задачей ${task.humanId}`}
+              aria-haspopup="menu"
+              aria-expanded={cardMenuOpen}
+              aria-controls={cardMenuOpen ? `card-menu-${task.id}` : undefined}
+              title="Действия"
+              onClick={(event) => {
+                event.stopPropagation();
+                if (cardMenuOpen) {
+                  closeCardMenu();
+                  return;
+                }
+                closeMenu();
+                closeQuickMove();
+                taskColorSessionRef.current += 1;
+                cardMenuTriggerRef.current = event.currentTarget;
+                setCardMenuError(null);
+                setTaskColorError(null);
+                setCardMenu({
+                  taskId: task.id,
+                  sourceKey: group.key,
+                  submenu: "main",
+                  focusOnOpen: event.detail === 0,
+                });
+              }}
+            >
+              <NavIcon name="more" size={16} />
+            </button>
+            {cardMenuOpen && cardMenu ? (
+              <MoveMenu
+                mobile={mobile}
+                label={`Действия с задачей ${task.humanId}`}
+                onClose={() => closeCardMenu(true)}
+                restoreFocusRef={cardMenuTriggerRef}
+              >
+                <div
+                  ref={cardMenuRef}
+                  id={`card-menu-${task.id}`}
+                  className="card-menu"
+                  role="menu"
+                  aria-label={`Действия с задачей ${task.humanId}`}
+                  onClick={(event) => event.stopPropagation()}
+                  onKeyDown={handleCardMenuKeyDown}
+                >
+                  {cardMenu.submenu === "move" ? (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="card-menu-item card-menu-back"
+                        onClick={() => {
+                          setCardMenuError(null);
+                          setCardMenu((current) =>
+                            current ? { ...current, submenu: "main" } : null,
+                          );
+                          queueMicrotask(() => {
+                            cardMenuRef.current
+                              ?.querySelector<HTMLButtonElement>("[data-card-menu-move-trigger]")
+                              ?.focus();
+                          });
+                        }}
+                      >
+                        <NavIcon name="chevron-left" size={16} />
+                        <span>Переместить в…</span>
+                      </button>
+                      <div className="column-menu-divider" role="separator" />
+                      {cardMenuError ? (
+                        <p className="field-error" role="alert">
+                          {cardMenuError}
+                        </p>
+                      ) : null}
+                      {moveTargets.map((option) => (
+                        <button
+                          key={option.key}
+                          type="button"
+                          role="menuitem"
+                          data-card-move-item=""
+                          className="card-menu-item"
+                          disabled={movingTaskId !== null || cardMenuBusy}
+                          onClick={() => {
+                            void runCardMenuAction(task, () =>
+                              onMove(task, group, option.group, true),
+                            );
+                          }}
+                        >
+                          <span>{option.label}</span>
+                        </button>
+                      ))}
+                    </>
+                  ) : (
+                    <>
+                      {cardMenuError ? (
+                        <p className="field-error" role="alert">
+                          {cardMenuError}
+                        </p>
+                      ) : null}
+                      {canEdit && onCreateSubtask ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="card-menu-item"
+                          disabled={cardMenuBusy}
+                          onClick={() => {
+                            closeCardMenu(false);
+                            openSubtaskComposer(task.id, cardMenuTriggerRef.current);
+                          }}
+                        >
+                          <NavIcon name="subtask" size={16} />
+                          <span>Создать подзадачу</span>
+                        </button>
+                      ) : null}
+                      {showCompleteButton ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="card-menu-item"
+                          disabled={cardMenuBusy || completingTaskId !== null}
+                          onClick={() => {
+                            closeCardMenu(true);
+                            triggerCompleteToggle();
+                          }}
+                        >
+                          <NavIcon name={task.completedAt ? "undo" : "check"} size={16} />
+                          <span>
+                            {task.completedAt ? "Вернуть в работу" : "Отметить выполненной"}
+                          </span>
+                        </button>
+                      ) : null}
+                      {canEdit && onRenameTask ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="card-menu-item"
+                          disabled={cardMenuBusy}
+                          onClick={() => {
+                            closeCardMenu(false);
+                            setRenameTaskTarget(task);
+                          }}
+                        >
+                          <NavIcon name="edit" size={16} />
+                          <span>Переименовать</span>
+                        </button>
+                      ) : null}
+                      {canEdit && moveTargets.length > 0 ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          aria-haspopup="menu"
+                          data-card-menu-move-trigger=""
+                          className="card-menu-item card-menu-submenu-trigger"
+                          disabled={cardMenuBusy}
+                          onClick={() => {
+                            setCardMenuError(null);
+                            setCardMenu((current) =>
+                              current ? { ...current, submenu: "move" } : null,
+                            );
+                            queueMicrotask(() => {
+                              cardMenuRef.current
+                                ?.querySelector<HTMLButtonElement>(
+                                  "[data-card-move-item]:not(:disabled)",
+                                )
+                                ?.focus();
+                            });
+                          }}
+                        >
+                          <NavIcon name="arrow-right" size={16} />
+                          <span>Переместить</span>
+                          <NavIcon name="chevron-right" size={14} className="card-menu-chevron" />
+                        </button>
+                      ) : null}
+                      {canEdit && onTogglePinTask ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="card-menu-item"
+                          disabled={cardMenuBusy}
+                          onClick={() => void runCardMenuAction(task, () => onTogglePinTask(task))}
+                        >
+                          <NavIcon name="pin" size={16} />
+                          <span>{task.pinned ? "Открепить в колонке" : "Закрепить в колонке"}</span>
+                        </button>
+                      ) : null}
+                      {canEdit && onArchiveTask ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="card-menu-item"
+                          disabled={cardMenuBusy}
+                          onClick={() => void runCardMenuAction(task, () => onArchiveTask(task))}
+                        >
+                          <NavIcon name="archive" size={16} />
+                          <span>{task.archivedAt ? "Разархивировать" : "Поместить в архив"}</span>
+                        </button>
+                      ) : null}
+                      {canEdit && onDuplicateTask ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="card-menu-item"
+                          disabled={cardMenuBusy}
+                          onClick={() => void runCardMenuAction(task, () => onDuplicateTask(task))}
+                        >
+                          <NavIcon name="copy" size={16} />
+                          <span>Дублировать</span>
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="card-menu-item"
+                        disabled={cardMenuBusy}
+                        onClick={() => void handleCopyTaskLink()}
+                      >
+                        <NavIcon name="link" size={16} />
+                        <span>Копировать ссылку</span>
+                      </button>
+                      {canEdit && onSetTaskColor ? (
+                        <>
+                          <div className="column-menu-divider" role="separator" />
+                          <div className="card-menu-color-section">
+                            <span className="card-menu-section-title">Цвет задачи</span>
+                            {taskColorError ? (
+                              <p className="field-error" role="alert">
+                                {taskColorError}
+                              </p>
+                            ) : null}
+                            <div className="column-color-row" role="group" aria-label="Цвет задачи">
+                              <button
+                                type="button"
+                                className={`column-color-clear ${
+                                  task.color === null ? "active" : ""
+                                }`.trim()}
+                                aria-pressed={task.color === null}
+                                disabled={taskColorBusy.has(task.id) || cardMenuBusy}
+                                title="Сбросить цвет задачи к умолчанию"
+                                onClick={() => submitTaskColor(task, null)}
+                              >
+                                Без цвета
+                              </button>
+                              {COLUMN_COLOR_PRESETS.map((preset) => {
+                                const active = task.color === preset.value;
+                                return (
+                                  <button
+                                    key={preset.value}
+                                    type="button"
+                                    className={`column-color-swatch ${
+                                      active ? "active" : ""
+                                    }`.trim()}
+                                    style={{ background: preset.value }}
+                                    aria-label={`Цвет задачи: ${preset.label}`}
+                                    aria-pressed={active}
+                                    title={preset.label}
+                                    disabled={taskColorBusy.has(task.id) || cardMenuBusy}
+                                    onClick={() => submitTaskColor(task, preset.value)}
+                                  />
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </>
+                      ) : null}
+                      {(canManageBoard || canEdit) && onDeleteTask ? (
+                        <>
+                          <div className="column-menu-divider" role="separator" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="card-menu-item danger"
+                            disabled={cardMenuBusy}
+                            onClick={() => {
+                              closeCardMenu(false);
+                              setDeleteTaskTarget({ task, hard: canManageBoard });
+                            }}
+                          >
+                            <NavIcon name="trash" size={16} />
+                            <span>Удалить</span>
+                          </button>
+                        </>
+                      ) : null}
+                    </>
+                  )}
+                </div>
+              </MoveMenu>
+            ) : null}
+          </div>
+        </div>
+        {hasCardTop ||
+        task.dueDate ||
+        task.assignees.length > 0 ||
+        task.tags.length > 0 ||
+        fieldChips.length > 0 ? (
+          <div className={hasCardTop ? "card-meta card-top" : "card-meta"}>
+            {cardCodeVisible ? <span className="human-id">{task.humanId}</span> : null}
+            {visibleCardProject ? (
+              <span className="chip project-chip" title={`Проект: ${visibleCardProject.name}`}>
+                <span
+                  className="project-dot"
+                  style={{ background: visibleCardProject.color ?? undefined }}
+                  aria-hidden="true"
+                />
+                <span>{visibleCardProject.name}</span>
+              </span>
+            ) : null}
+            {task.priority !== "none" ? (
+              <span
+                className={`chip priority-chip priority-${task.priority}`}
+                title={priorityLabel}
+                aria-label={priorityLabel}
+                role="img"
+              >
+                <NavIcon name="priority" size={16} />
+              </span>
+            ) : null}
+            {task.completedAt ? (
+              <span
+                className="chip status-chip done"
+                title="Выполнено"
+                aria-label="Выполнено"
+                role="img"
+              >
+                <NavIcon name="check" size={16} />
+              </span>
+            ) : null}
+            {task.archivedAt ? (
+              <span
+                className="chip status-chip archived"
+                title="В архиве"
+                aria-label="В архиве"
+                role="img"
+              >
+                <NavIcon name="archive" size={16} />
+              </span>
+            ) : null}
+            {dueText && dueLabel ? (
+              <span
+                className={`chip due ${dueOverdue ? "due-overdue" : ""}`.trim()}
+                title={dueLabel}
+                aria-label={dueLabel}
+              >
+                <NavIcon className="chip-icon" name="calendar" size={16} />
+                <span>{dueText}</span>
+              </span>
+            ) : null}
+            {task.assignees.length > 0 ? (
+              <span className="chip assignee">{task.assignees.map(nameFor).join(", ")}</span>
+            ) : null}
+            {visibleTags.map((tag) => (
+              <span
+                key={tag.id}
+                className="chip tag"
+                style={{ borderColor: tag.color ?? undefined }}
+              >
+                {tag.name}
+              </span>
+            ))}
+            {hiddenTags.length > 0 ? (
+              <span
+                className="chip tag tag-overflow-chip"
+                title={`Ещё теги: ${hiddenTags.map((tag) => tag.name).join(", ")}`}
+                aria-label={`Ещё теги: ${hiddenTags.map((tag) => tag.name).join(", ")}`}
+              >
+                +{hiddenTags.length}
+              </span>
+            ) : null}
+            <CardFieldChips chips={fieldChips} maxCount={chipLimits.fields} />
+          </div>
+        ) : null}
+        {hasSubtasks && progress ? (
+          <button
+            type="button"
+            className="card-subtasks-progress"
+            aria-expanded={isSubtasksExpanded}
+            aria-controls={`card-subtasks-${task.id}`}
+            aria-label={`Подзадачи ${task.humanId}: ${progress.completed} из ${progress.total}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleSubtasksExpanded(task.id);
+            }}
+          >
+            <span className="card-subtasks-bar" aria-hidden="true">
+              <span className="card-subtasks-bar-fill" style={{ width: `${progressPercent}%` }} />
+            </span>
+            <span className="card-subtasks-count">
+              {progress.completed}/{progress.total}
+            </span>
+            <NavIcon
+              name="chevron-down"
+              size={14}
+              className={`card-subtasks-chevron ${isSubtasksExpanded ? "is-expanded" : ""}`.trim()}
+            />
+          </button>
+        ) : null}
+        {showSubtaskSection ? (
+          <div
+            id={`card-subtasks-${task.id}`}
+            className={`card-subtasks ${depth >= 3 ? "is-depth-capped" : ""}`.trim()}
+            onClick={(event) => event.stopPropagation()}
+          >
+            {children.map((child) => {
+              const childGroup =
+                groups.find((candidate) => candidate.tasks.some((item) => item.id === child.id)) ??
+                group;
+              return renderTaskCard(child, childGroup, depth + 1);
+            })}
+            {canEdit && onCreateSubtask ? (
+              isSubtaskComposing ? (
+                <form
+                  className="subtask-inline-form"
+                  onSubmit={(event) => void handleCreateSubtaskSubmit(event, task)}
+                >
+                  <input
+                    ref={subtaskInputRef}
+                    type="text"
+                    value={subtaskComposerTitle}
+                    maxLength={TASK_TITLE_MAX_LENGTH}
+                    disabled={subtaskComposerSubmitting}
+                    aria-busy={subtaskComposerSubmitting}
+                    placeholder="Название подзадачи"
+                    aria-label={`Название подзадачи для ${task.humanId}`}
+                    onChange={(event) => {
+                      setSubtaskComposerTitle(event.target.value);
+                      setSubtaskComposerError(null);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        cancelSubtaskComposer(hasSubtasks);
+                      }
+                    }}
+                  />
+                  {subtaskComposerError ? (
+                    <p className="field-error subtask-inline-error" role="alert">
+                      {subtaskComposerError}
+                    </p>
+                  ) : null}
+                  <div className="subtask-inline-actions">
+                    <button
+                      type="submit"
+                      className="primary small"
+                      disabled={subtaskComposerSubmitting}
+                    >
+                      {subtaskComposerSubmitting ? "Создание…" : "Добавить"}
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost small"
+                      disabled={subtaskComposerSubmitting}
+                      onClick={() => cancelSubtaskComposer(hasSubtasks)}
+                    >
+                      Отмена
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  className="subtask-add-trigger"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    openSubtaskComposer(task.id, event.currentTarget);
+                  }}
+                >
+                  <NavIcon name="plus" size={14} />
+                  <span>Создать подзадачу</span>
+                </button>
+              )
+            ) : null}
+          </div>
+        ) : null}
+      </article>
+    );
+  };
+
   if (groups.length === 0) {
     return (
       <div className="board-empty state-card">
@@ -1523,6 +2534,9 @@ export function BoardView({
               sortProjectIds,
             );
             const sortedTasks = sortColumnTasks(group.tasks, sortPreference);
+            const topLevelTasks = sortedTasks.filter(
+              (task) => !hierarchy.nestedTaskIds.has(task.id),
+            );
             const menuOpen = managedColumn !== undefined && openMenuColumnId === managedColumn.id;
             const colorPickerOpen =
               managedColumn !== undefined && colorPickerColumnId === managedColumn.id;
@@ -1636,7 +2650,7 @@ export function BoardView({
                       aria-hidden="true"
                     />
                     <span className="collapsed-column-title">{groupTitle}</span>
-                    <span className="count">{group.tasks.length}</span>
+                    <span className="count">{topLevelTasks.length}</span>
                     <NavIcon name="chevron-right" size={16} />
                   </button>
                 </section>
@@ -1720,7 +2734,7 @@ export function BoardView({
                     aria-hidden="true"
                   />
                   <h3>{groupTitle}</h3>
-                  <span className="count">{group.tasks.length}</span>
+                  <span className="count">{topLevelTasks.length}</span>
                   {canCreateTasks && onCreateTask && composerGroupKey !== group.key ? (
                     <button
                       type="button"
@@ -2159,434 +3173,8 @@ export function BoardView({
                   </form>
                 ) : null}
                 <div className="column-cards">
-                  {sortedTasks.map((task) => {
-                    const canEdit = canEditTask(task);
-                    const moveTargets = canEdit
-                      ? buildQuickMoveTargets({
-                          groups: groups.filter(
-                            (target) => !(target.kind === "column" && target.hidden),
-                          ),
-                          sourceKey: group.key,
-                          labelFor: (target) => localizeBoardGroupTitle(target, groupBy, members),
-                          canMove: (target) => resolveMove(task, group, target) !== null,
-                        })
-                      : [];
-                    const completeHandler = onCompleteTask;
-                    const completeTarget = completedColumn;
-                    const canComplete =
-                      completeHandler !== undefined &&
-                      completeTarget !== undefined &&
-                      completeTarget.key !== group.key &&
-                      !task.completedAt &&
-                      canEdit &&
-                      resolveMove(task, group, completeTarget) !== null;
-                    const quickMoveOpen =
-                      canEdit &&
-                      moveTargets.length > 0 &&
-                      quickMove?.taskId === task.id &&
-                      quickMove.sourceKey === group.key;
-                    const activeQuickMoveIndex = Math.min(
-                      quickMoveIndex,
-                      Math.max(moveTargets.length - 1, 0),
-                    );
-                    const dueText = task.dueDate ? formatDueDate(task.dueDate, task.dueTime) : null;
-                    const dueLabel = dueText ? `Срок: ${dueText}` : null;
-                    const dueOverdue =
-                      task.dueDate !== null &&
-                      !task.completedAt &&
-                      isDueDateOverdue(task.dueDate, task.dueTime);
-                    const priorityLabel = `Приоритет: ${PRIORITY_LABELS[task.priority]}`;
-                    const taskFieldSettings =
-                      fieldSettingsByProject?.[task.projectId] ?? fieldSettings;
-                    const fieldChips = buildCardFieldChips(
-                      taskFieldSettings,
-                      fieldValuesByTask[task.id],
-                      { members },
-                    );
-                    const chipLimits = cardChipLimits();
-                    const visibleTags = task.tags.slice(0, chipLimits.tags);
-                    const hiddenTags = task.tags.slice(chipLimits.tags);
-                    const cardProject = cardProjectById.get(task.projectId);
-                    const visibleCardProject = cardProjectVisible ? cardProject : undefined;
-                    const hasCardTop =
-                      cardCodeVisible ||
-                      Boolean(visibleCardProject) ||
-                      task.priority !== "none" ||
-                      Boolean(task.completedAt) ||
-                      Boolean(task.archivedAt);
-                    const effectiveTaskColor = resolveTaskColor(task.color, defaultCardColor);
-                    const taskColorStyle = effectiveTaskColor
-                      ? ({ "--card-tint": effectiveTaskColor } as CSSProperties)
-                      : undefined;
-                    const taskColorOpen =
-                      canEdit &&
-                      onSetTaskColor !== undefined &&
-                      taskColorPicker?.taskId === task.id &&
-                      taskColorPicker.sourceKey === group.key;
-                    const cardClass = [
-                      "task-card",
-                      movingTaskId === task.id ? "moving" : "",
-                      fieldGrouping ? "field-grouping" : "",
-                      effectiveTaskColor ? "has-task-color" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ");
-                    return (
-                      <article
-                        key={task.id}
-                        className={cardClass}
-                        style={taskColorStyle}
-                        data-task-color={
-                          effectiveTaskColor
-                            ? effectiveTaskColor === resolveTaskColor(task.color, null)
-                              ? "custom"
-                              : "default"
-                            : undefined
-                        }
-                        draggable={canEdit && !mobile}
-                        onDragStart={(event) => {
-                          if (!canEdit) {
-                            event.preventDefault();
-                            return;
-                          }
-                          event.dataTransfer.effectAllowed = "move";
-                          event.dataTransfer.setData("text/plain", task.id);
-                          closeQuickMove();
-                          closeTaskColorPicker();
-                          setDrag({ task, sourceKey: group.key });
-                        }}
-                        onDragEnd={() => {
-                          setDrag(null);
-                          setDropTargetKey(null);
-                        }}
-                      >
-                        <div className="card-header">
-                          {canComplete && completeTarget && completeHandler ? (
-                            <button
-                              type="button"
-                              className={`card-complete ${
-                                completingTaskId === task.id ? "is-busy" : ""
-                              }`.trim()}
-                              aria-label={`Выполнить задачу ${task.humanId}`}
-                              title="Выполнить задачу"
-                              aria-busy={completingTaskId === task.id}
-                              disabled={completingTaskId !== null}
-                              draggable={false}
-                              onClick={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                if (completingTaskId !== null) {
-                                  return;
-                                }
-                                const complete = completeHandler;
-                                const target = completeTarget;
-                                if (!complete || !target) {
-                                  return;
-                                }
-                                setCompleteError(null);
-                                setCompletingTaskId(task.id);
-                                void Promise.resolve(complete(task, group, target))
-                                  .then((error) => {
-                                    if (typeof error === "string" && error) {
-                                      setCompleteError(error);
-                                    }
-                                  })
-                                  .catch((caught: unknown) => {
-                                    setCompleteError(errorMessage(caught));
-                                  })
-                                  .finally(() => {
-                                    setCompletingTaskId((current) =>
-                                      current === task.id ? null : current,
-                                    );
-                                  });
-                              }}
-                            >
-                              <NavIcon name="check" size={14} />
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            className="card-title"
-                            title={task.title}
-                            onClick={() => onOpenTask(task.id)}
-                          >
-                            <span>{task.title}</span>
-                          </button>
-                          {canEdit && onSetTaskColor ? (
-                            <div className="card-color-wrap">
-                              <button
-                                type="button"
-                                className={`icon-button card-color-trigger ${
-                                  taskColorOpen ? "is-open" : ""
-                                }`.trim()}
-                                aria-label={`Цвет задачи ${task.humanId}`}
-                                aria-haspopup="dialog"
-                                aria-expanded={taskColorOpen}
-                                aria-controls={
-                                  taskColorOpen ? `card-color-popover-${task.id}` : undefined
-                                }
-                                title="Цвет задачи"
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  if (taskColorOpen) {
-                                    closeTaskColorPicker();
-                                    return;
-                                  }
-                                  closeMenu();
-                                  closeQuickMove();
-                                  taskColorSessionRef.current += 1;
-                                  taskColorTriggerRef.current = event.currentTarget;
-                                  setTaskColorError(null);
-                                  setTaskColorPicker({
-                                    taskId: task.id,
-                                    sourceKey: group.key,
-                                    focusOnOpen: event.detail === 0,
-                                  });
-                                }}
-                              >
-                                <NavIcon name="palette" size={16} />
-                              </button>
-                              {taskColorOpen ? (
-                                <MoveMenu
-                                  mobile={mobile}
-                                  label={`Цвет задачи ${task.humanId}`}
-                                  onClose={() => closeTaskColorPicker(true)}
-                                  restoreFocusRef={taskColorTriggerRef}
-                                >
-                                  <div
-                                    ref={taskColorPopoverRef}
-                                    id={`card-color-popover-${task.id}`}
-                                    className="card-color-popover"
-                                    role={mobile ? "group" : "dialog"}
-                                    aria-label={`Цвет задачи ${task.humanId}`}
-                                  >
-                                    <span className="quick-move-heading">Цвет задачи</span>
-                                    {taskColorError ? (
-                                      <p className="field-error" role="alert">
-                                        {taskColorError}
-                                      </p>
-                                    ) : null}
-                                    <div className="column-color-row">
-                                      {COLUMN_COLOR_PRESETS.map((preset) => {
-                                        const active = task.color === preset.value;
-                                        return (
-                                          <button
-                                            key={preset.value}
-                                            type="button"
-                                            className={`column-color-swatch ${
-                                              active ? "active" : ""
-                                            }`.trim()}
-                                            style={{ background: preset.value }}
-                                            aria-label={`Цвет задачи: ${preset.label}`}
-                                            aria-pressed={active}
-                                            title={preset.label}
-                                            disabled={taskColorBusy.has(task.id)}
-                                            onClick={() => submitTaskColor(task, preset.value)}
-                                          />
-                                        );
-                                      })}
-                                      <button
-                                        type="button"
-                                        className={`column-color-clear ${
-                                          task.color === null ? "active" : ""
-                                        }`.trim()}
-                                        aria-pressed={task.color === null}
-                                        disabled={taskColorBusy.has(task.id)}
-                                        title="Сбросить цвет задачи к умолчанию"
-                                        onClick={() => submitTaskColor(task, null)}
-                                      >
-                                        Без цвета
-                                      </button>
-                                    </div>
-                                  </div>
-                                </MoveMenu>
-                              ) : null}
-                            </div>
-                          ) : null}
-                          {canEdit && moveTargets.length > 0 ? (
-                            <div className="quick-move">
-                              <button
-                                type="button"
-                                className={`icon-button quick-move-trigger ${
-                                  quickMoveOpen ? "is-open" : ""
-                                }`.trim()}
-                                aria-label={`Переместить задачу ${task.humanId} в другую колонку`}
-                                aria-haspopup="menu"
-                                aria-expanded={quickMoveOpen}
-                                aria-controls={
-                                  quickMoveOpen ? `quick-move-menu-${task.id}` : undefined
-                                }
-                                title="Переместить"
-                                onClick={(event) => {
-                                  if (quickMoveOpen) {
-                                    closeQuickMove();
-                                    return;
-                                  }
-                                  closeMenu();
-                                  closeTaskColorPicker();
-                                  quickMoveTriggerRef.current = event.currentTarget;
-                                  setQuickMoveIndex(0);
-                                  setMoveError(null);
-                                  setQuickMove({ taskId: task.id, sourceKey: group.key });
-                                }}
-                              >
-                                <NavIcon name="arrow-right" size={16} />
-                              </button>
-                              {quickMoveOpen ? (
-                                <MoveMenu
-                                  mobile={mobile}
-                                  onClose={() => closeQuickMove(true)}
-                                  restoreFocusRef={quickMoveTriggerRef}
-                                >
-                                  <div
-                                    ref={quickMoveMenuRef}
-                                    id={`quick-move-menu-${task.id}`}
-                                    className="quick-move-menu"
-                                    role="menu"
-                                    aria-label={`Колонки для задачи ${task.humanId}`}
-                                    onKeyDown={(event) =>
-                                      handleQuickMoveKeyDown(event, task, group, moveTargets)
-                                    }
-                                  >
-                                    <span className="quick-move-heading">Переместить в…</span>
-                                    {cardProject ? (
-                                      <span
-                                        className="quick-move-project"
-                                        title={`Проект: ${cardProject.name}`}
-                                      >
-                                        <span
-                                          className="project-dot"
-                                          style={{ background: cardProject.color ?? undefined }}
-                                          aria-hidden="true"
-                                        />
-                                        <span>{cardProject.name}</span>
-                                      </span>
-                                    ) : projectName ? (
-                                      <span className="quick-move-project">{projectName}</span>
-                                    ) : null}
-                                    {moveError && (
-                                      <p className="field-error" role="alert">
-                                        {moveError} Выберите колонку повторно.
-                                      </p>
-                                    )}
-                                    <div className="quick-move-options">
-                                      {moveTargets.map((option, index) => (
-                                        <button
-                                          key={option.key}
-                                          type="button"
-                                          role="menuitem"
-                                          data-quick-move-item=""
-                                          tabIndex={index === activeQuickMoveIndex ? 0 : -1}
-                                          className={`quick-move-option ${
-                                            index === activeQuickMoveIndex ? "active" : ""
-                                          }`.trim()}
-                                          disabled={movingTaskId !== null}
-                                          onClick={() => void submitMove(task, group, option.group)}
-                                        >
-                                          {option.label}
-                                        </button>
-                                      ))}
-                                    </div>
-                                  </div>
-                                </MoveMenu>
-                              ) : null}
-                            </div>
-                          ) : null}
-                        </div>
-                        {hasCardTop ||
-                        task.dueDate ||
-                        task.assignees.length > 0 ||
-                        task.tags.length > 0 ||
-                        fieldChips.length > 0 ? (
-                          <div className={hasCardTop ? "card-meta card-top" : "card-meta"}>
-                            {cardCodeVisible ? (
-                              <span className="human-id">{task.humanId}</span>
-                            ) : null}
-                            {visibleCardProject ? (
-                              <span
-                                className="chip project-chip"
-                                title={`Проект: ${visibleCardProject.name}`}
-                              >
-                                <span
-                                  className="project-dot"
-                                  style={{ background: visibleCardProject.color ?? undefined }}
-                                  aria-hidden="true"
-                                />
-                                <span>{visibleCardProject.name}</span>
-                              </span>
-                            ) : null}
-                            {task.priority !== "none" ? (
-                              <span
-                                className={`chip priority-chip priority-${task.priority}`}
-                                title={priorityLabel}
-                                aria-label={priorityLabel}
-                                role="img"
-                              >
-                                <NavIcon name="priority" size={16} />
-                              </span>
-                            ) : null}
-                            {task.completedAt ? (
-                              <span
-                                className="chip status-chip done"
-                                title="Выполнено"
-                                aria-label="Выполнено"
-                                role="img"
-                              >
-                                <NavIcon name="check" size={16} />
-                              </span>
-                            ) : null}
-                            {task.archivedAt ? (
-                              <span
-                                className="chip status-chip archived"
-                                title="В архиве"
-                                aria-label="В архиве"
-                                role="img"
-                              >
-                                <NavIcon name="archive" size={16} />
-                              </span>
-                            ) : null}
-                            {dueText && dueLabel ? (
-                              <span
-                                className={`chip due ${dueOverdue ? "due-overdue" : ""}`.trim()}
-                                title={dueLabel}
-                                aria-label={dueLabel}
-                              >
-                                <NavIcon className="chip-icon" name="calendar" size={16} />
-                                <span>{dueText}</span>
-                              </span>
-                            ) : null}
-                            {task.assignees.length > 0 ? (
-                              <span className="chip assignee">
-                                {task.assignees.map(nameFor).join(", ")}
-                              </span>
-                            ) : null}
-                            {visibleTags.map((tag) => (
-                              <span
-                                key={tag.id}
-                                className="chip tag"
-                                style={{ borderColor: tag.color ?? undefined }}
-                              >
-                                {tag.name}
-                              </span>
-                            ))}
-                            {hiddenTags.length > 0 ? (
-                              <span
-                                className="chip tag tag-overflow-chip"
-                                title={`Ещё теги: ${hiddenTags.map((tag) => tag.name).join(", ")}`}
-                                aria-label={`Ещё теги: ${hiddenTags
-                                  .map((tag) => tag.name)
-                                  .join(", ")}`}
-                              >
-                                +{hiddenTags.length}
-                              </span>
-                            ) : null}
-                            <CardFieldChips chips={fieldChips} maxCount={chipLimits.fields} />
-                          </div>
-                        ) : null}
-                      </article>
-                    );
-                  })}
-                  {group.tasks.length === 0 ? <p className="column-empty">Нет задач</p> : null}
+                  {topLevelTasks.map((task) => renderTaskCard(task, group, 0))}
+                  {topLevelTasks.length === 0 ? <p className="column-empty">Нет задач</p> : null}
                 </div>
               </section>
             );
@@ -2594,6 +3182,47 @@ export function BoardView({
           {renderAddColumn()}
         </div>
       </div>
+
+      {toastNotice ? (
+        <div className={`board-toast ${toastNotice.kind}`} role="status" aria-live="polite">
+          {toastNotice.message}
+        </div>
+      ) : null}
+
+      {renameTaskTarget && onRenameTask ? (
+        <RenameTaskDialog
+          task={renameTaskTarget}
+          restoreFocusElement={cardMenuTriggerRef.current}
+          busy={taskDialogBusy}
+          onSubmit={async (title) => {
+            setTaskDialogBusy(true);
+            try {
+              await onRenameTask(renameTaskTarget, title);
+            } finally {
+              setTaskDialogBusy(false);
+            }
+          }}
+          onClose={() => setRenameTaskTarget(null)}
+        />
+      ) : null}
+
+      {deleteTaskTarget && onDeleteTask ? (
+        <DeleteTaskDialog
+          task={deleteTaskTarget.task}
+          hard={deleteTaskTarget.hard}
+          restoreFocusElement={cardMenuTriggerRef.current}
+          busy={taskDialogBusy}
+          onConfirm={async () => {
+            setTaskDialogBusy(true);
+            try {
+              await onDeleteTask(deleteTaskTarget.task, deleteTaskTarget.hard);
+            } finally {
+              setTaskDialogBusy(false);
+            }
+          }}
+          onClose={() => setDeleteTaskTarget(null)}
+        />
+      ) : null}
 
       {manageColumnsEnabled && renameTarget && onUpdateColumn ? (
         <RenameColumnDialog

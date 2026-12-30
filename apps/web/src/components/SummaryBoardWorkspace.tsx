@@ -1025,6 +1025,272 @@ export function SummaryBoardWorkspace({
     }
   };
 
+  const handleToggleCompleteTask = async (
+    task: TaskDto,
+    source: BoardGroupDto,
+    target?: BoardGroupDto,
+  ): Promise<string | void> => {
+    if (!board) {
+      return;
+    }
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для изменения статуса задачи.";
+    }
+    if (movingTaskId !== null) {
+      return "Дождитесь завершения предыдущего действия.";
+    }
+    if (task.completedAt !== null) {
+      setActionError(null);
+      setMovingTaskId(task.id);
+      const previousBoard = board;
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((column) => ({
+                ...column,
+                tasks: column.tasks.map((item) =>
+                  item.id === task.id ? { ...item, completedAt: null } : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      try {
+        await api.uncompleteTask(task.id);
+        setLocalRefresh((value) => value + 1);
+      } catch (caught) {
+        setBoard(previousBoard);
+        setLocalRefresh((value) => value + 1);
+        return `Не удалось вернуть задачу в работу: ${errorMessage(caught)}`;
+      } finally {
+        setMovingTaskId(null);
+      }
+      return;
+    }
+    const moveTarget =
+      target &&
+      target.key !== source.key &&
+      resolveSummaryMoveRequest(board.projects, task, target.key) !== null
+        ? target
+        : undefined;
+    if (moveTarget) {
+      return handleCompleteTask(task, source, moveTarget);
+    }
+    setActionError(null);
+    setMovingTaskId(task.id);
+    const previousBoard = board;
+    const optimisticCompletedAt = new Date().toISOString();
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((column) => ({
+              ...column,
+              tasks: column.tasks.map((item) =>
+                item.id === task.id ? { ...item, completedAt: optimisticCompletedAt } : item,
+              ),
+            })),
+          }
+        : current,
+    );
+    try {
+      await api.completeTask(task.id);
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      setBoard(previousBoard);
+      setLocalRefresh((value) => value + 1);
+      return `Не удалось выполнить задачу: ${errorMessage(caught)}`;
+    } finally {
+      setMovingTaskId(null);
+    }
+  };
+
+  const handleRenameTask = async (task: TaskDto, title: string): Promise<void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      throw new Error("Недостаточно прав для переименования задачи.");
+    }
+    const updated = await api.updateTask(task.id, { title });
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((column) => ({
+              ...column,
+              tasks: column.tasks.map((item) =>
+                item.id === updated.id ? { ...item, title: updated.title } : item,
+              ),
+            })),
+          }
+        : current,
+    );
+    setLocalRefresh((value) => value + 1);
+  };
+
+  const handleTogglePinTask = async (task: TaskDto): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для закрепления задачи.";
+    }
+    const nextPinned = !task.pinned;
+    setActionError(null);
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((column) => ({
+              ...column,
+              tasks: column.tasks.map((item) =>
+                item.id === task.id ? { ...item, pinned: nextPinned } : item,
+              ),
+            })),
+          }
+        : current,
+    );
+    try {
+      const updated = await api.updateTask(task.id, { pinned: nextPinned });
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((column) => ({
+                ...column,
+                tasks: column.tasks.map((item) =>
+                  item.id === updated.id ? { ...item, pinned: updated.pinned } : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((column) => ({
+                ...column,
+                tasks: column.tasks.map((item) =>
+                  item.id === task.id ? { ...item, pinned: task.pinned } : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      return `Не удалось обновить закрепление задачи: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleArchiveTask = async (task: TaskDto): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для архивации задачи.";
+    }
+    setActionError(null);
+    try {
+      const updated = task.archivedAt
+        ? await api.unarchiveTask(task.id)
+        : await api.archiveTask(task.id);
+      setBoard((current) => {
+        if (!current) return current;
+        const hideArchived = (filters.archived ?? "active") === "active";
+        return {
+          ...current,
+          columns: current.columns.map((column) => ({
+            ...column,
+            tasks:
+              hideArchived && updated.archivedAt
+                ? column.tasks.filter((item) => item.id !== updated.id)
+                : column.tasks.map((item) => (item.id === updated.id ? updated : item)),
+          })),
+        };
+      });
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      return `Не удалось изменить архивный статус: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleDuplicateTask = async (task: TaskDto): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для дублирования задачи.";
+    }
+    setActionError(null);
+    try {
+      const duplicated = await api.duplicateTask(task.id);
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((column) => {
+                if (!column.tasks.some((item) => item.id === task.id)) {
+                  return column;
+                }
+                if (column.tasks.some((item) => item.id === duplicated.id)) {
+                  return column;
+                }
+                return { ...column, tasks: [...column.tasks, duplicated] };
+              }),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      return `Не удалось дублировать задачу: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleDeleteTask = async (task: TaskDto, hard: boolean): Promise<void> => {
+    const flags = resolveTaskFlagsByProject(permissionsByProject, task, currentUserId);
+    if (hard ? !flags.manage_board : !flags.edit_tasks) {
+      throw new Error("Недостаточно прав для удаления задачи.");
+    }
+    await api.deleteTask(task.id, hard);
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((column) => ({
+              ...column,
+              tasks: column.tasks
+                .filter((item) => item.id !== task.id)
+                .map((item) =>
+                  hard && item.parentId === task.id ? { ...item, parentId: null } : item,
+                ),
+            })),
+          }
+        : current,
+    );
+    setLocalRefresh((value) => value + 1);
+  };
+
+  const handleCreateSubtask = async (parentTask: TaskDto, title: string): Promise<void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, parentTask, currentUserId).edit_tasks) {
+      throw new Error("Недостаточно прав для создания подзадачи.");
+    }
+    setActionError(null);
+    const created = await api.createTask(parentTask.projectId, {
+      title,
+      parentId: parentTask.id,
+      columnId: parentTask.columnId || undefined,
+    });
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((column) => {
+              if (!column.tasks.some((item) => item.id === parentTask.id)) {
+                return column;
+              }
+              if (column.tasks.some((item) => item.id === created.id)) {
+                return column;
+              }
+              return { ...column, tasks: [...column.tasks, created] };
+            }),
+          }
+        : current,
+    );
+    setLocalRefresh((value) => value + 1);
+  };
+
   const handleMoveBlocked = (task: TaskDto, target: BoardGroupDto): void => {
     const projectName = summaryBoardProjectName(board?.projects ?? [], task.projectId);
     setActionError(
@@ -1451,6 +1717,13 @@ export function SummaryBoardWorkspace({
                 )
               }
               onCompleteTask={handleCompleteTask}
+              onToggleComplete={handleToggleCompleteTask}
+              onRenameTask={handleRenameTask}
+              onTogglePinTask={handleTogglePinTask}
+              onArchiveTask={handleArchiveTask}
+              onDuplicateTask={handleDuplicateTask}
+              onDeleteTask={handleDeleteTask}
+              onCreateSubtask={handleCreateSubtask}
               resolveMoveRequest={handleResolveMove}
               onMoveBlocked={handleMoveBlocked}
               onCreateTask={handleInlineCreateTask}

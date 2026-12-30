@@ -524,6 +524,8 @@ export const api = {
     ok<TaskResponse>(`/api/tasks/${segment(taskId)}/archive`, {}).then((res) => res.task),
   unarchiveTask: (taskId: string): Promise<TaskDto> =>
     ok<TaskResponse>(`/api/tasks/${segment(taskId)}/unarchive`, {}).then((res) => res.task),
+  duplicateTask: (taskId: string): Promise<TaskDto> =>
+    ok<TaskResponse>(`/api/tasks/${segment(taskId)}/duplicate`, {}).then((res) => res.task),
 
   createChecklist: (taskId: string, input: CreateChecklistRequest): Promise<ChecklistDto> =>
     ok<{ checklist: ChecklistDto }>(`/api/tasks/${segment(taskId)}/checklists`, input).then(

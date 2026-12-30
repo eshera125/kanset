@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  TASK_TITLE_MAX_LENGTH,
   validateBoolean,
   validateChecklistTitle,
   validateColumnColor,
@@ -18,6 +19,7 @@ import {
   validateTaskColor,
   validateTaskCoordinates,
   validateTaskDescription,
+  validateTaskPinned,
   validateTaskPlaceId,
   validateTaskPriority,
   validateTaskTitle,
@@ -179,6 +181,7 @@ export interface CreateTaskInput {
   readonly columnId?: unknown;
   readonly priority?: unknown;
   readonly color?: unknown;
+  readonly pinned?: unknown;
   readonly dueDate?: unknown;
   readonly dueTime?: unknown;
   readonly assignees?: unknown;
@@ -203,6 +206,7 @@ export interface UpdateTaskInput {
   readonly columnId?: unknown;
   readonly priority?: unknown;
   readonly color?: unknown;
+  readonly pinned?: unknown;
   readonly dueDate?: unknown;
   readonly dueTime?: unknown;
   readonly assignees?: unknown;
@@ -316,6 +320,7 @@ interface TaskRow {
   column_id: string | null;
   priority: string;
   color: string | null;
+  pinned: number;
   due_date: string | null;
   due_time: string | null;
   completed_at: string | null;
@@ -416,7 +421,7 @@ const COLUMN_SELECT =
 
 const TASK_SELECT =
   "SELECT t.id, t.workspace_id, t.project_id, t.human_id, t.title, t.description, t.column_id, " +
-  "t.priority, t.color, t.due_date, t.due_time, t.completed_at, t.archived_at, t.created_by, " +
+  "t.priority, t.color, t.pinned, t.due_date, t.due_time, t.completed_at, t.archived_at, t.created_by, " +
   "t.responsible_user_id, t.parent_id, t.place_id, t.address, t.latitude, t.longitude, " +
   "t.position, t.created_at, t.updated_at FROM tasks t ";
 
@@ -1110,6 +1115,7 @@ export class TaskService {
       columnId: status,
       priority: row.priority as TaskPriority,
       color: row.color,
+      pinned: Number(row.pinned) === 1,
       dueDate: row.due_date,
       dueTime: row.due_time,
       completedAt: row.completed_at,
@@ -2169,6 +2175,7 @@ export class TaskService {
     const priority =
       input.priority === undefined ? "none" : unwrap(validateTaskPriority(input.priority));
     const color = input.color === undefined ? null : unwrap(validateTaskColor(input.color));
+    const pinned = input.pinned === undefined ? false : unwrap(validateTaskPinned(input.pinned));
     const dueDate = unwrap(validateDueDate(input.dueDate));
     const dueTime = unwrap(validateDueTime(input.dueTime));
     if (dueTime !== null && dueDate === null) {
@@ -2244,10 +2251,10 @@ export class TaskService {
       this.db
         .prepare(
           "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
-            "column_id, priority, color, due_date, due_time, completed_at, archived_at, " +
+            "column_id, priority, color, pinned, due_date, due_time, completed_at, archived_at, " +
             "created_by, responsible_user_id, parent_id, place_id, address, latitude, longitude, " +
             "position, due_email_origin, responsible_origin, created_at, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, " +
             "?, ?)",
         )
         .run(
@@ -2260,6 +2267,7 @@ export class TaskService {
           column.id,
           priority,
           color,
+          pinned ? 1 : 0,
           dueDate,
           dueTime,
           userId,
@@ -2296,6 +2304,7 @@ export class TaskService {
         status: { from: null, to: column.id },
         priority: { from: null, to: priority },
         color: { from: null, to: color },
+        pinned: { from: false, to: pinned },
         dueDate: { from: null, to: dueDate },
         dueTime: { from: null, to: dueTime },
         assignees: { from: [], to: onCreate.finalAssigneeIds },
@@ -2388,6 +2397,7 @@ export class TaskService {
       let nextColumnId = task.column_id;
       let nextPriority = task.priority;
       let nextColor = task.color;
+      let nextPinned = Number(task.pinned) === 1;
       let nextDueDate = task.due_date;
       let nextDueTime = task.due_time;
       let nextResponsible = task.responsible_user_id;
@@ -2438,6 +2448,14 @@ export class TaskService {
         nextColor = unwrap(validateTaskColor(input.color));
         if (nextColor !== task.color) {
           changes.color = { from: task.color, to: nextColor };
+          hasChanges = true;
+        }
+      }
+      if (input.pinned !== undefined) {
+        const pinned = unwrap(validateTaskPinned(input.pinned));
+        if (pinned !== nextPinned) {
+          changes.pinned = { from: nextPinned, to: pinned };
+          nextPinned = pinned;
           hasChanges = true;
         }
       }
@@ -2600,6 +2618,7 @@ export class TaskService {
         "column_id = ?",
         "priority = ?",
         "color = ?",
+        "pinned = ?",
         "due_date = ?",
         "due_time = ?",
         "responsible_user_id = ?",
@@ -2617,6 +2636,7 @@ export class TaskService {
         nextColumnId,
         nextPriority,
         nextColor,
+        nextPinned ? 1 : 0,
         nextDueDate,
         nextDueTime,
         nextResponsible,
@@ -2986,6 +3006,200 @@ export class TaskService {
       });
       this.syncSnapshotNow(`task:${taskId}`, { createIfMissing: true });
       const finalRow = this.getTaskRow(taskId);
+      if (!finalRow) {
+        throw new TaskError("task_not_found", 404);
+      }
+      options?.beforeCommit?.({
+        workspaceId: finalRow.workspace_id,
+        projectId: finalRow.project_id,
+        targetId: finalRow.id,
+        humanId: finalRow.human_id,
+      });
+      return this.toTaskDto(userId, finalRow);
+    });
+  }
+
+  duplicateTask(userId: string, taskId: string, options?: TaskMutationOptions): TaskDto {
+    const originSource: "user" | "mcp" = options?.origin?.source === "mcp" ? "mcp" : "user";
+    return this.transaction(() => {
+      options?.assertBeforeMutation?.();
+      const { task, project, permissions } = this.requireTaskEdit(userId, taskId);
+      options?.assertTargetScope?.({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        reason: "task",
+      });
+      const columns = this.ensureDefaultColumns(project.id);
+      const targetColumn =
+        (task.column_id ? this.getColumnRow(project.id, task.column_id) : undefined) ?? columns[0];
+      if (!targetColumn) {
+        throw new TaskError("column_not_found", 404);
+      }
+      const suffix = " (копия)";
+      const maxBaseLength = TASK_TITLE_MAX_LENGTH - suffix.length;
+      const baseTitle =
+        task.title.length > maxBaseLength
+          ? task.title.slice(0, maxBaseLength).trimEnd()
+          : task.title;
+      const duplicateTitle = `${baseTitle}${suffix}`;
+      const isOwnOnlyCreator =
+        permissions.can("edit_tasks", true) && !permissions.can("view_project", false);
+      const assignees = [...this.loadTaskAssignees(taskId)];
+      if (isOwnOnlyCreator && task.responsible_user_id !== userId && !assignees.includes(userId)) {
+        assignees.unshift(userId);
+      }
+      const tagIds = this.loadTaskTags(taskId).map((tag) => tag.id);
+      const parentRow = task.parent_id !== null ? this.getTaskRow(task.parent_id) : undefined;
+      const parentId =
+        parentRow &&
+        parentRow.project_id === project.id &&
+        this.taskVisibleToUser(userId, parentRow)
+          ? parentRow.id
+          : null;
+      const newTaskId = randomUUID();
+      const humanId = this.nextHumanId(project);
+      const position = this.nextTaskPosition(project.id, targetColumn.id);
+      const now = this.nowIso();
+      this.db
+        .prepare(
+          "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
+            "column_id, priority, color, pinned, due_date, due_time, completed_at, archived_at, " +
+            "created_by, responsible_user_id, parent_id, place_id, address, latitude, longitude, " +
+            "position, due_email_origin, responsible_origin, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, " +
+            "?, ?)",
+        )
+        .run(
+          newTaskId,
+          project.workspace_id,
+          project.id,
+          humanId,
+          duplicateTitle,
+          task.description,
+          targetColumn.id,
+          task.priority,
+          task.color,
+          task.due_date,
+          task.due_time,
+          userId,
+          task.responsible_user_id,
+          parentId,
+          task.place_id,
+          task.address,
+          task.latitude === null ? null : Number(task.latitude),
+          task.longitude === null ? null : Number(task.longitude),
+          position,
+          originSource,
+          originSource,
+          now,
+          now,
+        );
+      this.syncTaskAssignees(newTaskId, assignees, originSource);
+      this.syncTaskTags(newTaskId, tagIds);
+      const fieldRows = this.db
+        .prepare(
+          "SELECT field_id, value FROM task_field_values " +
+            "WHERE workspace_id = ? AND task_id = ? ORDER BY field_id ASC",
+        )
+        .all(project.workspace_id, taskId) as unknown as { field_id: string; value: string }[];
+      const copiedFieldValues: Record<string, unknown> = {};
+      if (fieldRows.length > 0) {
+        const insertFieldValue = this.db.prepare(
+          "INSERT INTO task_field_values (workspace_id, task_id, field_id, value, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?)",
+        );
+        for (const fieldRow of fieldRows) {
+          insertFieldValue.run(
+            project.workspace_id,
+            newTaskId,
+            fieldRow.field_id,
+            fieldRow.value,
+            now,
+          );
+          try {
+            copiedFieldValues[fieldRow.field_id] = JSON.parse(fieldRow.value) as unknown;
+          } catch {
+            // ignore non-JSON fallback
+          }
+        }
+      }
+      const sourceChecklists = this.loadChecklists(taskId);
+      if (sourceChecklists.length > 0) {
+        const insertChecklist = this.db.prepare(
+          "INSERT INTO checklists (id, task_id, title, position, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?)",
+        );
+        const insertChecklistItem = this.db.prepare(
+          "INSERT INTO checklist_items (id, checklist_id, task_id, title, done, position, " +
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        );
+        for (const checklist of sourceChecklists) {
+          const newChecklistId = randomUUID();
+          insertChecklist.run(
+            newChecklistId,
+            newTaskId,
+            checklist.title,
+            checklist.position,
+            now,
+            now,
+          );
+          for (const item of checklist.items) {
+            insertChecklistItem.run(
+              randomUUID(),
+              newChecklistId,
+              newTaskId,
+              item.title,
+              item.done ? 1 : 0,
+              item.position,
+              now,
+              now,
+            );
+          }
+        }
+      }
+      const createdChanges: ActivityChanges = {
+        humanId: { from: null, to: humanId },
+        title: { from: null, to: duplicateTitle },
+        description: { from: null, to: task.description },
+        status: { from: null, to: targetColumn.id },
+        priority: { from: null, to: task.priority },
+        color: { from: null, to: task.color },
+        pinned: { from: false, to: false },
+        dueDate: { from: null, to: task.due_date },
+        dueTime: { from: null, to: task.due_time },
+        assignees: { from: [], to: assignees },
+        responsible: { from: null, to: task.responsible_user_id },
+        parentId: { from: null, to: parentId },
+        placeId: { from: null, to: task.place_id },
+        address: { from: null, to: task.address },
+        latitude: { from: null, to: task.latitude === null ? null : Number(task.latitude) },
+        longitude: { from: null, to: task.longitude === null ? null : Number(task.longitude) },
+        tags: { from: [], to: tagIds },
+      };
+      if (Object.keys(copiedFieldValues).length > 0) {
+        createdChanges.fieldValues = { from: {}, to: copiedFieldValues };
+      }
+      this.recordActivity({
+        workspaceId: project.workspace_id,
+        projectId: project.id,
+        taskId: newTaskId,
+        actorId: userId,
+        type: "task_created",
+        changes: createdChanges,
+        origin: options?.origin,
+      });
+      const assignedUserIds = new Set<string>(assignees);
+      if (task.responsible_user_id !== null) {
+        assignedUserIds.add(task.responsible_user_id);
+      }
+      this.notifications.notifyTaskAssignment({
+        taskId: newTaskId,
+        actorId: userId,
+        recipientUserIds: [...assignedUserIds],
+        occurrence: "create",
+      });
+      this.syncSnapshotNow(`task:${newTaskId}`, { createIfMissing: true });
+      const finalRow = this.getTaskRow(newTaskId);
       if (!finalRow) {
         throw new TaskError("task_not_found", 404);
       }

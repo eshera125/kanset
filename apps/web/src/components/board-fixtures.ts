@@ -10,6 +10,7 @@ export const task: TaskDto = {
   columnId: "col-1",
   priority: "none",
   color: null,
+  pinned: false,
   dueDate: null,
   dueTime: null,
   completedAt: null,

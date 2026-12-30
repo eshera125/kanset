@@ -1113,7 +1113,12 @@ export class SyncGateway {
           access.documentId,
           mergedDoc,
         ).changed;
-        taskFieldsNormalized = normalized.changed || locationNormalized || colorNormalized;
+        const pinnedNormalized = this.materializer.normalizeTaskPinned(
+          access.documentId,
+          mergedDoc,
+        ).changed;
+        taskFieldsNormalized =
+          normalized.changed || locationNormalized || colorNormalized || pinnedNormalized;
         taskFieldValuesNormalized = this.materializer.normalizeTaskFieldValues(
           access.documentId,
           mergedDoc,

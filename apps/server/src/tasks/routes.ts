@@ -170,6 +170,7 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
         columnId: body.columnId,
         priority: body.priority,
         color: body.color,
+        pinned: body.pinned,
         dueDate: body.dueDate,
         dueTime: body.dueTime,
         assignees: body.assignees,
@@ -216,6 +217,7 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
           columnId: body.columnId,
           priority: body.priority,
           color: body.color,
+          pinned: body.pinned,
           dueDate: body.dueDate,
           dueTime: body.dueTime,
           assignees: body.assignees,
@@ -292,6 +294,16 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
       const { user } = requireUser(c, authService);
       const task = requireService().unarchiveTask(user.id, c.req.param("id"));
       return c.json({ task }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/tasks/:id/duplicate", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const task = requireService().duplicateTask(user.id, c.req.param("id"));
+      return c.json({ task }, 201);
     } catch (error) {
       return handleApiError(c, error);
     }

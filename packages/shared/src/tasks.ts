@@ -11,6 +11,7 @@ export interface Task {
   status: string;
   priority: TaskPriority;
   color: string | null;
+  pinned: boolean;
   dueDate: string | null;
   dueTime: string | null;
   completedAt: string | null;
@@ -136,6 +137,7 @@ export interface CreateTaskRequest {
   columnId?: string;
   priority?: TaskPriority;
   color?: string | null;
+  pinned?: boolean;
   dueDate?: string | null;
   dueTime?: string | null;
   assignees?: string[];
@@ -162,6 +164,7 @@ export interface UpdateTaskRequest {
   columnId?: string;
   priority?: TaskPriority;
   color?: string | null;
+  pinned?: boolean;
   dueDate?: string | null;
   dueTime?: string | null;
   assignees?: string[];
@@ -557,6 +560,13 @@ export function validateTagColor(color: unknown): ValidationResult<string | null
 
 export function validateTaskColor(color: unknown): ValidationResult<string | null> {
   return validateLabelColor(color);
+}
+
+export function validateTaskPinned(pinned: unknown): ValidationResult<boolean> {
+  if (typeof pinned !== "boolean") {
+    return { ok: false, error: "pinned_invalid" };
+  }
+  return { ok: true, value: pinned };
 }
 
 export function validateChecklistTitle(title: unknown): TaskTitleValidationResult {

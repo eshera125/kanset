@@ -146,26 +146,38 @@ export const resolveColumnColor = (
   return fallback;
 };
 
-export const sortColumnTasks = <T extends Pick<TaskDto, "projectId">>(
+export const sortColumnTasks = <
+  T extends Pick<TaskDto, "projectId"> & { readonly pinned?: boolean },
+>(
   tasks: readonly T[],
   preference: ColumnSortPreference | undefined,
 ): T[] => {
-  if (preference?.mode !== "project") {
-    return [...tasks];
-  }
-  const rank = new Map<string, number>();
-  preference.projectOrder.forEach((projectId, index) => {
-    if (!rank.has(projectId)) {
-      rank.set(projectId, index);
-    }
-  });
+  const rank =
+    preference?.mode === "project"
+      ? (() => {
+          const map = new Map<string, number>();
+          preference.projectOrder.forEach((projectId, index) => {
+            if (!map.has(projectId)) {
+              map.set(projectId, index);
+            }
+          });
+          return map;
+        })()
+      : null;
   return tasks
     .map((task, index) => ({ task, index }))
     .sort((left, right) => {
-      const leftRank = rank.get(left.task.projectId) ?? Number.MAX_SAFE_INTEGER;
-      const rightRank = rank.get(right.task.projectId) ?? Number.MAX_SAFE_INTEGER;
-      if (leftRank !== rightRank) {
-        return leftRank - rightRank;
+      const leftPinned = Boolean(left.task.pinned);
+      const rightPinned = Boolean(right.task.pinned);
+      if (leftPinned !== rightPinned) {
+        return leftPinned ? -1 : 1;
+      }
+      if (rank) {
+        const leftRank = rank.get(left.task.projectId) ?? Number.MAX_SAFE_INTEGER;
+        const rightRank = rank.get(right.task.projectId) ?? Number.MAX_SAFE_INTEGER;
+        if (leftRank !== rightRank) {
+          return leftRank - rightRank;
+        }
       }
       return left.index - right.index;
     })

@@ -5,6 +5,7 @@ import {
   validateDueDate,
   validateParent,
   validateTaskColor,
+  validateTaskPinned,
   validateTaskTitle,
   type Checklist,
   type ChecklistItem,
@@ -22,6 +23,7 @@ describe("task domain types", () => {
       status: "column-todo",
       priority: "medium",
       color: null,
+      pinned: false,
       dueDate: "2026-12-26",
       dueTime: null,
       completedAt: null,
@@ -133,6 +135,16 @@ describe("validateTaskColor", () => {
       ok: false,
       error: "color_too_long",
     });
+  });
+});
+
+describe("validateTaskPinned", () => {
+  it("accepts booleans and rejects non-booleans", () => {
+    expect(validateTaskPinned(true)).toEqual({ ok: true, value: true });
+    expect(validateTaskPinned(false)).toEqual({ ok: true, value: false });
+    expect(validateTaskPinned("true")).toEqual({ ok: false, error: "pinned_invalid" });
+    expect(validateTaskPinned(1)).toEqual({ ok: false, error: "pinned_invalid" });
+    expect(validateTaskPinned(null)).toEqual({ ok: false, error: "pinned_invalid" });
   });
 });
 
