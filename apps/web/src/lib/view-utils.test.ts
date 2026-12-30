@@ -46,6 +46,8 @@ const makeTask = (overrides: Partial<TaskDto> = {}): TaskDto => ({
   priority: "medium",
   color: null,
   pinned: false,
+  coverVersion: null,
+  coverUrl: null,
   dueDate: "2026-12-20",
   dueTime: null,
   completedAt: null,

@@ -44,6 +44,9 @@ export const NAV_ICON_NAMES = [
   "link",
   "trash",
   "undo",
+  "image",
+  "check-square",
+  "template",
 ] as const;
 
 export type NavIconName = (typeof NAV_ICON_NAMES)[number];
@@ -364,6 +367,28 @@ export function NavIcon({ name, size = 20, ...props }: NavIconProps) {
         <svg {...common}>
           <path d="M9 8H4.5V3.5" />
           <path d="M4.5 8A7.5 7.5 0 1 1 6 17" />
+        </svg>
+      );
+    case "image":
+      return (
+        <svg {...common}>
+          <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+          <circle cx="8.5" cy="9.5" r="1.4" fill="currentColor" stroke="none" />
+          <path d="m4.5 17 5-5 3.5 3.5 2.5-2.5 4 4" />
+        </svg>
+      );
+    case "check-square":
+      return (
+        <svg {...common}>
+          <rect x="3.5" y="4" width="17" height="16" rx="2.5" />
+          <path d="m8 12 2.7 2.7L16 9.3" />
+        </svg>
+      );
+    case "template":
+      return (
+        <svg {...common}>
+          <rect x="4" y="4" width="16" height="16" rx="2.5" />
+          <path d="M4 9.5h16M9.5 9.5V20" />
         </svg>
       );
   }

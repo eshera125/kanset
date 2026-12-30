@@ -120,7 +120,8 @@ export class EntitlementsService {
         "SELECT (" +
           "(SELECT COALESCE(SUM(size_bytes), 0) FROM project_wallpapers) + " +
           "(SELECT COALESCE(SUM(size_bytes), 0) FROM workspace_wallpapers) + " +
-          "(SELECT COALESCE(SUM(size_bytes), 0) FROM user_wallpapers)" +
+          "(SELECT COALESCE(SUM(size_bytes), 0) FROM user_wallpapers) + " +
+          "(SELECT COALESCE(SUM(size_bytes), 0) FROM task_covers)" +
           ") AS count",
       )
       .get();

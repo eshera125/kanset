@@ -1080,3 +1080,21 @@ describe("NewTaskModal", () => {
     ).toBe(false);
   });
 });
+
+describe("BoardView cover banner", () => {
+  it("renders cover image banner when coverUrl is present and omits it otherwise", () => {
+    const plainHtml = renderBoard([makeGroup({ tasks: [task] })]);
+    expect(plainHtml).not.toContain("card-cover");
+
+    const covered: TaskDto = {
+      ...task,
+      id: "t-cover",
+      humanId: "P-99",
+      coverVersion: "chk-1",
+      coverUrl: "/api/tasks/t-cover/cover?v=chk-1",
+    };
+    const coveredHtml = renderBoard([makeGroup({ tasks: [covered] })]);
+    expect(coveredHtml).toContain('class="card-cover"');
+    expect(coveredHtml).toContain('src="/api/tasks/t-cover/cover?v=chk-1"');
+  });
+});

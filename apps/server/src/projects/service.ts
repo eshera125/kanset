@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   isProjectWallpaperMime,
@@ -415,6 +416,7 @@ export class ProjectService {
   private readonly revoker?: SyncAccessRevoker;
   private readonly syncMaterializer: SyncMaterializer;
   private readonly wallpaperStore: ProjectWallpaperStore;
+  private readonly taskCoverStore: ProjectWallpaperStore;
   private readonly entitlements?: import("../entitlements/service").EntitlementsService;
 
   constructor({ db, now, revoker, wallpapersDir, entitlements }: ProjectServiceOptions) {
@@ -423,7 +425,9 @@ export class ProjectService {
     this.revoker = revoker;
     this.entitlements = entitlements;
     this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
-    this.wallpaperStore = new ProjectWallpaperStore(wallpapersDir ?? loadWallpapersDir());
+    const resolvedWallpapersDir = wallpapersDir ?? loadWallpapersDir();
+    this.wallpaperStore = new ProjectWallpaperStore(resolvedWallpapersDir);
+    this.taskCoverStore = new ProjectWallpaperStore(join(resolvedWallpapersDir, "task-covers"));
   }
 
   private syncSnapshot(documentName: string, options?: SyncDocumentFromReadModelOptions): void {
@@ -1031,12 +1035,20 @@ export class ProjectService {
   deleteProject(userId: string, projectId: string): void {
     const { project } = this.requireProjectFlag(userId, projectId, "manage_members");
     const now = this.nowIso();
-    const { taskIds, noteIds, wallpaperKey } = this.transaction(() => {
+    const { taskIds, noteIds, wallpaperKey, taskCoverKeys } = this.transaction(() => {
       const ids = (
         this.db.prepare("SELECT id FROM tasks WHERE project_id = ?").all(projectId) as unknown as {
           id: string;
         }[]
       ).map((item) => item.id);
+      const coverKeys = (
+        this.db
+          .prepare(
+            "SELECT tc.storage_key FROM task_covers tc " +
+              "JOIN tasks t ON t.id = tc.task_id WHERE t.project_id = ?",
+          )
+          .all(projectId) as unknown as { storage_key: string }[]
+      ).map((item) => item.storage_key);
       const keptNoteIds = (
         this.db.prepare("SELECT id FROM notes WHERE project_id = ?").all(projectId) as unknown as {
           id: string;
@@ -1054,9 +1066,13 @@ export class ProjectService {
         taskIds: ids,
         noteIds: keptNoteIds,
         wallpaperKey: wallpaper?.storage_key ?? null,
+        taskCoverKeys: coverKeys,
       };
     });
     this.wallpaperStore.remove(wallpaperKey);
+    for (const coverKey of taskCoverKeys) {
+      this.taskCoverStore.remove(coverKey);
+    }
     this.syncSnapshot(`project:${projectId}`);
     for (const taskId of taskIds) {
       this.syncSnapshot(`task:${taskId}`);

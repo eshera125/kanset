@@ -8,6 +8,7 @@ import {
   type ColumnDto,
   type ProjectDto,
   type ProjectPermissionsDto,
+  type TaskCoverMimeType,
   type TaskDto,
   type ViewFiltersDto,
   type ViewSortDto,
@@ -32,7 +33,14 @@ import {
   type ColumnPreferences,
 } from "../lib/column-preferences";
 import { activeFilterCount, isCustomSort, resetTaskFilters } from "../lib/filters";
+import { type SelectedTaskEntry } from "../lib/board-selection";
 import { canManageWorkspaceFields } from "../lib/fields";
+import type { SubtaskTemplate } from "../lib/subtask-templates";
+import {
+  createSubtaskFromTemplateApi,
+  patchBoardTask,
+  runWorkspaceBulkBatch,
+} from "../lib/task-actions";
 import { displayWorkspaceName, TASK_SORT_LABELS } from "../lib/format";
 import { buildSummaryBoardParams } from "../lib/query";
 import {
@@ -1291,6 +1299,220 @@ export function SummaryBoardWorkspace({
     setLocalRefresh((value) => value + 1);
   };
 
+  const handleCreateSubtaskFromTemplate = async (
+    parentTask: TaskDto,
+    template: SubtaskTemplate,
+  ): Promise<void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, parentTask, currentUserId).edit_tasks) {
+      throw new Error("Недостаточно прав для создания подзадачи.");
+    }
+    setActionError(null);
+    const created = await createSubtaskFromTemplateApi(parentTask, template);
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((column) => {
+              if (!column.tasks.some((item) => item.id === parentTask.id)) {
+                return column;
+              }
+              if (column.tasks.some((item) => item.id === created.id)) {
+                return column;
+              }
+              return { ...column, tasks: [...column.tasks, created] };
+            }),
+          }
+        : current,
+    );
+    setLocalRefresh((value) => value + 1);
+  };
+
+  const handleUploadTaskCover = async (
+    task: TaskDto,
+    file: Blob,
+    mime: TaskCoverMimeType,
+  ): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для загрузки обложки.";
+    }
+    setActionError(null);
+    try {
+      const result = await api.uploadTaskCover(task.id, file, mime);
+      setBoard((current) => patchBoardTask(current, result.task));
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      return `Не удалось загрузить обложку: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleDeleteTaskCover = async (task: TaskDto): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для удаления обложки.";
+    }
+    setActionError(null);
+    try {
+      const updated = await api.deleteTaskCover(task.id);
+      setBoard((current) => patchBoardTask(current, updated));
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      return `Не удалось удалить обложку: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleBulkCompleteTasks = async (
+    entries: readonly SelectedTaskEntry[],
+  ): Promise<string | void> => {
+    setActionError(null);
+    const completedById = new Map<string, TaskDto>();
+    const err = await runWorkspaceBulkBatch(
+      entries,
+      async ({ task }) => {
+        const updated = await api.completeTask(task.id);
+        completedById.set(updated.id, updated);
+      },
+      "Не удалось завершить задачи",
+    );
+    if (completedById.size > 0) {
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((column) => ({
+                ...column,
+                tasks: column.tasks.map((item) => completedById.get(item.id) ?? item),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    }
+    return err;
+  };
+
+  const handleBulkMoveTasks = async (
+    entries: readonly SelectedTaskEntry[],
+    target: BoardGroupDto,
+  ): Promise<string | void> => {
+    if (!board) {
+      return;
+    }
+    setActionError(null);
+    const err = await runWorkspaceBulkBatch(
+      entries,
+      async ({ task }) => {
+        const request = resolveSummaryMoveRequest(board.projects, task, target.key);
+        if (!request) {
+          throw new Error("Колонка недоступна в проекте задачи.");
+        }
+        await api.moveBoardTask(task.projectId, request);
+      },
+      "Не удалось переместить задачи",
+    );
+    setLocalRefresh((value) => value + 1);
+    return err;
+  };
+
+  const handleBulkArchiveTasks = async (
+    entries: readonly SelectedTaskEntry[],
+  ): Promise<string | void> => {
+    setActionError(null);
+    const updatedById = new Map<string, TaskDto>();
+    const err = await runWorkspaceBulkBatch(
+      entries,
+      async ({ task }) => {
+        const updated = await api.archiveTask(task.id);
+        updatedById.set(updated.id, updated);
+      },
+      "Не удалось архивировать задачи",
+    );
+    if (updatedById.size > 0) {
+      const hideArchived = (filters.archived ?? "active") === "active";
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((column) => ({
+                ...column,
+                tasks: hideArchived
+                  ? column.tasks.filter((item) => !updatedById.has(item.id))
+                  : column.tasks.map((item) => updatedById.get(item.id) ?? item),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    }
+    return err;
+  };
+
+  const handleBulkSetTaskColor = async (
+    entries: readonly SelectedTaskEntry[],
+    color: string | null,
+  ): Promise<string | void> => {
+    setActionError(null);
+    const updatedById = new Map<string, TaskDto>();
+    const err = await runWorkspaceBulkBatch(
+      entries,
+      async ({ task }) => {
+        const updated = await api.updateTask(task.id, { color });
+        updatedById.set(updated.id, updated);
+      },
+      "Не удалось изменить цвет задач",
+    );
+    if (updatedById.size > 0) {
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((column) => ({
+                ...column,
+                tasks: column.tasks.map((item) => updatedById.get(item.id) ?? item),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    }
+    return err;
+  };
+
+  const handleBulkDeleteTasks = async (
+    entries: readonly SelectedTaskEntry[],
+    hard: boolean,
+  ): Promise<string | void> => {
+    setActionError(null);
+    const deletedIds = new Set<string>();
+    const err = await runWorkspaceBulkBatch(
+      entries,
+      async ({ task }) => {
+        await api.deleteTask(task.id, hard);
+        deletedIds.add(task.id);
+      },
+      "Не удалось удалить задачи",
+    );
+    if (deletedIds.size > 0) {
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((column) => ({
+                ...column,
+                tasks: column.tasks
+                  .filter((item) => !deletedIds.has(item.id))
+                  .map((item) =>
+                    hard && item.parentId && deletedIds.has(item.parentId)
+                      ? { ...item, parentId: null }
+                      : item,
+                  ),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    }
+    return err;
+  };
+
   const handleMoveBlocked = (task: TaskDto, target: BoardGroupDto): void => {
     const projectName = summaryBoardProjectName(board?.projects ?? [], task.projectId);
     setActionError(
@@ -1724,6 +1946,14 @@ export function SummaryBoardWorkspace({
               onDuplicateTask={handleDuplicateTask}
               onDeleteTask={handleDeleteTask}
               onCreateSubtask={handleCreateSubtask}
+              onCreateSubtaskFromTemplate={handleCreateSubtaskFromTemplate}
+              onUploadTaskCover={handleUploadTaskCover}
+              onDeleteTaskCover={handleDeleteTaskCover}
+              onBulkCompleteTasks={handleBulkCompleteTasks}
+              onBulkMoveTasks={handleBulkMoveTasks}
+              onBulkArchiveTasks={handleBulkArchiveTasks}
+              onBulkSetTaskColor={handleBulkSetTaskColor}
+              onBulkDeleteTasks={handleBulkDeleteTasks}
               resolveMoveRequest={handleResolveMove}
               onMoveBlocked={handleMoveBlocked}
               onCreateTask={handleInlineCreateTask}

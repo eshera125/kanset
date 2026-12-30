@@ -21,6 +21,8 @@ const makeTask = (id: string): TaskDto => ({
   priority: "none",
   color: null,
   pinned: false,
+  coverVersion: null,
+  coverUrl: null,
   dueDate: null,
   dueTime: null,
   completedAt: null,

@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  isTaskCoverMime,
+  TASK_COVER_MAX_SIZE_BYTES,
   TASK_TITLE_MAX_LENGTH,
+  taskCoverUrl,
   validateBoolean,
   validateChecklistTitle,
   validateColumnColor,
@@ -33,6 +37,9 @@ import {
   type ColumnDto,
   type CommentDto,
   type TagDto,
+  type TaskCoverDto,
+  type TaskCoverMimeType,
+  type TaskCoverResponse,
   type TaskDto,
   type TaskListResponse,
   type TaskPriority,
@@ -40,6 +47,8 @@ import {
   type ViewFiltersDto,
   type ViewSortDto,
 } from "@kanset/shared";
+import { loadWallpapersDir } from "../config";
+import type { EntitlementsService } from "../entitlements/service";
 import { HttpError } from "../errors";
 import {
   AutomationEngine,
@@ -49,6 +58,12 @@ import {
 } from "../automations/engine";
 import { NotificationService } from "../notifications/service";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
+import {
+  detectProjectWallpaperMime,
+  projectWallpaperChecksum,
+  ProjectWallpaperStore,
+  sanitizeProjectWallpaperFilename,
+} from "../projects/wallpaper-store";
 import { SyncMaterializer, type SyncDocumentFromReadModelOptions } from "../sync/materializer";
 import type { SyncAccessRevoker } from "../sync/registry";
 
@@ -70,6 +85,9 @@ export type TaskErrorCode =
   | "forbidden"
   | "self_parent"
   | "parent_cycle"
+  | "cover_type_invalid"
+  | "cover_too_large"
+  | "cover_not_found"
   | "service_unavailable";
 
 export class TaskError extends HttpError {
@@ -87,6 +105,22 @@ export interface TaskServiceOptions {
   readonly now?: () => Date;
   readonly revoker?: SyncAccessRevoker;
   readonly notifications?: NotificationService;
+  readonly wallpapersDir?: string;
+  readonly entitlements?: EntitlementsService;
+}
+
+export interface UploadTaskCoverInput {
+  readonly contentType?: string | null;
+  readonly bytes?: Uint8Array;
+  readonly filename?: string | null;
+}
+
+export interface TaskCoverFile {
+  readonly bytes: Buffer;
+  readonly mime: TaskCoverMimeType;
+  readonly checksum: string;
+  readonly updatedAt: string;
+  readonly size: number;
 }
 
 export interface CreateColumnInput {
@@ -333,6 +367,19 @@ interface TaskRow {
   latitude: number | null;
   longitude: number | null;
   position: number;
+  cover_version: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface TaskCoverRow {
+  task_id: string;
+  storage_key: string;
+  filename: string;
+  mime: TaskCoverMimeType;
+  size_bytes: number;
+  checksum: string;
+  uploaded_by: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -423,7 +470,8 @@ const TASK_SELECT =
   "SELECT t.id, t.workspace_id, t.project_id, t.human_id, t.title, t.description, t.column_id, " +
   "t.priority, t.color, t.pinned, t.due_date, t.due_time, t.completed_at, t.archived_at, t.created_by, " +
   "t.responsible_user_id, t.parent_id, t.place_id, t.address, t.latitude, t.longitude, " +
-  "t.position, t.created_at, t.updated_at FROM tasks t ";
+  "t.position, tc.checksum AS cover_version, t.created_at, t.updated_at " +
+  "FROM tasks t LEFT JOIN task_covers tc ON tc.task_id = t.id ";
 
 const TAG_SELECT = "SELECT id, workspace_id, name, color, created_at, updated_at FROM tags ";
 
@@ -579,12 +627,25 @@ export class TaskService {
   private readonly syncMaterializer: SyncMaterializer;
   private readonly automations: AutomationEngine;
   private readonly notifications: NotificationService;
+  private readonly coverStore: ProjectWallpaperStore;
+  private readonly entitlements?: EntitlementsService;
   private transactionDepth = 0;
 
-  constructor({ db, now, revoker, notifications }: TaskServiceOptions) {
+  constructor({
+    db,
+    now,
+    revoker,
+    notifications,
+    wallpapersDir,
+    entitlements,
+  }: TaskServiceOptions) {
     this.db = db;
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
+    this.entitlements = entitlements;
+    this.coverStore = new ProjectWallpaperStore(
+      join(wallpapersDir ?? loadWallpapersDir(), "task-covers"),
+    );
     this.notifications = notifications ?? new NotificationService({ db, now: this.now });
     this.syncMaterializer = new SyncMaterializer({
       db,
@@ -740,6 +801,15 @@ export class TaskService {
       return true;
     }
     return this.visibleParentId(userId, filters.parentId) !== null;
+  }
+
+  private getCoverRow(taskId: string): TaskCoverRow | undefined {
+    return this.db
+      .prepare(
+        "SELECT task_id, storage_key, filename, mime, size_bytes, checksum, uploaded_by, " +
+          "created_at, updated_at FROM task_covers WHERE task_id = ?",
+      )
+      .get(taskId) as unknown as TaskCoverRow | undefined;
   }
 
   private getTaskRow(taskId: string): TaskRow | undefined {
@@ -1105,6 +1175,7 @@ export class TaskService {
     const tags = this.loadTaskTags(row.id);
     const checklists = this.loadChecklists(row.id);
     const status = row.column_id ?? "";
+    const coverVersion = row.cover_version ?? null;
     return {
       id: row.id,
       projectId: row.project_id,
@@ -1116,6 +1187,8 @@ export class TaskService {
       priority: row.priority as TaskPriority,
       color: row.color,
       pinned: Number(row.pinned) === 1,
+      coverVersion,
+      coverUrl: coverVersion ? taskCoverUrl(row.id, coverVersion) : null,
       dueDate: row.due_date,
       dueTime: row.due_time,
       completedAt: row.completed_at,
@@ -3019,203 +3092,375 @@ export class TaskService {
     });
   }
 
-  duplicateTask(userId: string, taskId: string, options?: TaskMutationOptions): TaskDto {
-    const originSource: "user" | "mcp" = options?.origin?.source === "mcp" ? "mcp" : "user";
-    return this.transaction(() => {
-      options?.assertBeforeMutation?.();
-      const { task, project, permissions } = this.requireTaskEdit(userId, taskId);
-      options?.assertTargetScope?.({
-        workspaceId: project.workspace_id,
-        projectId: project.id,
-        reason: "task",
+  assertCanEditTask(userId: string, taskId: string): void {
+    this.requireTaskEdit(userId, taskId);
+  }
+
+  uploadCover(userId: string, taskId: string, input: UploadTaskCoverInput): TaskCoverResponse {
+    this.requireTaskEdit(userId, taskId);
+    const rawContentType = (input.contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!isTaskCoverMime(rawContentType)) {
+      throw new TaskError("cover_type_invalid", 400);
+    }
+    const mime = rawContentType;
+    const bytes = input.bytes ?? new Uint8Array();
+    if (bytes.length === 0 || bytes.length > TASK_COVER_MAX_SIZE_BYTES) {
+      throw new TaskError(
+        bytes.length > TASK_COVER_MAX_SIZE_BYTES ? "cover_too_large" : "cover_type_invalid",
+        bytes.length > TASK_COVER_MAX_SIZE_BYTES ? 413 : 400,
+      );
+    }
+    if (detectProjectWallpaperMime(bytes) !== mime) {
+      throw new TaskError("cover_type_invalid", 400);
+    }
+    const checksum = projectWallpaperChecksum(bytes);
+    let storageKey: string | null = null;
+    let committed: { result: TaskCoverResponse; previousStorageKey: string | null };
+    try {
+      committed = this.transaction(() => {
+        const { project } = this.requireTaskEdit(userId, taskId);
+        const existing = this.getCoverRow(taskId);
+        this.entitlements?.assertCanUseStorage(bytes.length - (existing?.size_bytes ?? 0));
+        storageKey = this.coverStore.write(bytes, mime);
+        const now = this.nowIso();
+        this.db
+          .prepare(
+            "INSERT INTO task_covers (task_id, storage_key, filename, mime, size_bytes, " +
+              "checksum, uploaded_by, created_at, updated_at) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+              "ON CONFLICT(task_id) DO UPDATE SET storage_key = excluded.storage_key, " +
+              "filename = excluded.filename, mime = excluded.mime, " +
+              "size_bytes = excluded.size_bytes, checksum = excluded.checksum, " +
+              "uploaded_by = excluded.uploaded_by, updated_at = excluded.updated_at",
+          )
+          .run(
+            taskId,
+            storageKey,
+            sanitizeProjectWallpaperFilename(input.filename, mime),
+            mime,
+            bytes.length,
+            checksum,
+            userId,
+            now,
+            now,
+          );
+        this.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(now, taskId);
+        this.recordActivity({
+          workspaceId: project.workspace_id,
+          projectId: project.id,
+          taskId,
+          actorId: userId,
+          type: "task_updated",
+          changes: { cover: { from: existing?.checksum ?? null, to: checksum } },
+        });
+        const task = this.getTaskDtoOrThrow(userId, taskId);
+        const cover: TaskCoverDto = {
+          url: taskCoverUrl(taskId, checksum),
+          mime,
+          size: bytes.length,
+          checksum,
+          updatedAt: now,
+        };
+        return {
+          result: { task, cover },
+          previousStorageKey: existing?.storage_key ?? null,
+        };
       });
-      const columns = this.ensureDefaultColumns(project.id);
-      const targetColumn =
-        (task.column_id ? this.getColumnRow(project.id, task.column_id) : undefined) ?? columns[0];
-      if (!targetColumn) {
-        throw new TaskError("column_not_found", 404);
+    } catch (error) {
+      if (storageKey !== null) {
+        this.coverStore.remove(storageKey);
       }
-      const suffix = " (копия)";
-      const maxBaseLength = TASK_TITLE_MAX_LENGTH - suffix.length;
-      const baseTitle =
-        task.title.length > maxBaseLength
-          ? task.title.slice(0, maxBaseLength).trimEnd()
-          : task.title;
-      const duplicateTitle = `${baseTitle}${suffix}`;
-      const isOwnOnlyCreator =
-        permissions.can("edit_tasks", true) && !permissions.can("view_project", false);
-      const assignees = [...this.loadTaskAssignees(taskId)];
-      if (isOwnOnlyCreator && task.responsible_user_id !== userId && !assignees.includes(userId)) {
-        assignees.unshift(userId);
+      throw error;
+    }
+    if (committed.previousStorageKey && committed.previousStorageKey !== storageKey) {
+      this.coverStore.remove(committed.previousStorageKey);
+    }
+    return committed.result;
+  }
+
+  getCover(userId: string, taskId: string): TaskCoverFile {
+    this.requireTaskContext(userId, taskId);
+    const row = this.getCoverRow(taskId);
+    if (!row) {
+      throw new TaskError("cover_not_found", 404);
+    }
+    const bytes = this.coverStore.read(row.storage_key);
+    if (!bytes) {
+      throw new TaskError("cover_not_found", 404);
+    }
+    return {
+      bytes,
+      mime: row.mime,
+      checksum: row.checksum,
+      updatedAt: row.updated_at,
+      size: Number(row.size_bytes),
+    };
+  }
+
+  deleteCover(userId: string, taskId: string): TaskDto {
+    const committed = this.transaction(() => {
+      const { project } = this.requireTaskEdit(userId, taskId);
+      const row = this.getCoverRow(taskId);
+      if (!row) {
+        throw new TaskError("cover_not_found", 404);
       }
-      const tagIds = this.loadTaskTags(taskId).map((tag) => tag.id);
-      const parentRow = task.parent_id !== null ? this.getTaskRow(task.parent_id) : undefined;
-      const parentId =
-        parentRow &&
-        parentRow.project_id === project.id &&
-        this.taskVisibleToUser(userId, parentRow)
-          ? parentRow.id
-          : null;
-      const newTaskId = randomUUID();
-      const humanId = this.nextHumanId(project);
-      const position = this.nextTaskPosition(project.id, targetColumn.id);
+      this.db.prepare("DELETE FROM task_covers WHERE task_id = ?").run(taskId);
       const now = this.nowIso();
-      this.db
-        .prepare(
-          "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
-            "column_id, priority, color, pinned, due_date, due_time, completed_at, archived_at, " +
-            "created_by, responsible_user_id, parent_id, place_id, address, latitude, longitude, " +
-            "position, due_email_origin, responsible_origin, created_at, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, " +
-            "?, ?)",
-        )
-        .run(
-          newTaskId,
-          project.workspace_id,
-          project.id,
-          humanId,
-          duplicateTitle,
-          task.description,
-          targetColumn.id,
-          task.priority,
-          task.color,
-          task.due_date,
-          task.due_time,
-          userId,
-          task.responsible_user_id,
-          parentId,
-          task.place_id,
-          task.address,
-          task.latitude === null ? null : Number(task.latitude),
-          task.longitude === null ? null : Number(task.longitude),
-          position,
-          originSource,
-          originSource,
-          now,
-          now,
-        );
-      this.syncTaskAssignees(newTaskId, assignees, originSource);
-      this.syncTaskTags(newTaskId, tagIds);
-      const fieldRows = this.db
-        .prepare(
-          "SELECT field_id, value FROM task_field_values " +
-            "WHERE workspace_id = ? AND task_id = ? ORDER BY field_id ASC",
-        )
-        .all(project.workspace_id, taskId) as unknown as { field_id: string; value: string }[];
-      const copiedFieldValues: Record<string, unknown> = {};
-      if (fieldRows.length > 0) {
-        const insertFieldValue = this.db.prepare(
-          "INSERT INTO task_field_values (workspace_id, task_id, field_id, value, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?)",
-        );
-        for (const fieldRow of fieldRows) {
-          insertFieldValue.run(
-            project.workspace_id,
-            newTaskId,
-            fieldRow.field_id,
-            fieldRow.value,
-            now,
-          );
-          try {
-            copiedFieldValues[fieldRow.field_id] = JSON.parse(fieldRow.value) as unknown;
-          } catch {
-            // ignore non-JSON fallback
-          }
-        }
-      }
-      const sourceChecklists = this.loadChecklists(taskId);
-      if (sourceChecklists.length > 0) {
-        const insertChecklist = this.db.prepare(
-          "INSERT INTO checklists (id, task_id, title, position, created_at, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?)",
-        );
-        const insertChecklistItem = this.db.prepare(
-          "INSERT INTO checklist_items (id, checklist_id, task_id, title, done, position, " +
-            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        );
-        for (const checklist of sourceChecklists) {
-          const newChecklistId = randomUUID();
-          insertChecklist.run(
-            newChecklistId,
-            newTaskId,
-            checklist.title,
-            checklist.position,
-            now,
-            now,
-          );
-          for (const item of checklist.items) {
-            insertChecklistItem.run(
-              randomUUID(),
-              newChecklistId,
-              newTaskId,
-              item.title,
-              item.done ? 1 : 0,
-              item.position,
-              now,
-              now,
-            );
-          }
-        }
-      }
-      const createdChanges: ActivityChanges = {
-        humanId: { from: null, to: humanId },
-        title: { from: null, to: duplicateTitle },
-        description: { from: null, to: task.description },
-        status: { from: null, to: targetColumn.id },
-        priority: { from: null, to: task.priority },
-        color: { from: null, to: task.color },
-        pinned: { from: false, to: false },
-        dueDate: { from: null, to: task.due_date },
-        dueTime: { from: null, to: task.due_time },
-        assignees: { from: [], to: assignees },
-        responsible: { from: null, to: task.responsible_user_id },
-        parentId: { from: null, to: parentId },
-        placeId: { from: null, to: task.place_id },
-        address: { from: null, to: task.address },
-        latitude: { from: null, to: task.latitude === null ? null : Number(task.latitude) },
-        longitude: { from: null, to: task.longitude === null ? null : Number(task.longitude) },
-        tags: { from: [], to: tagIds },
-      };
-      if (Object.keys(copiedFieldValues).length > 0) {
-        createdChanges.fieldValues = { from: {}, to: copiedFieldValues };
-      }
+      this.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(now, taskId);
       this.recordActivity({
         workspaceId: project.workspace_id,
         projectId: project.id,
-        taskId: newTaskId,
+        taskId,
         actorId: userId,
-        type: "task_created",
-        changes: createdChanges,
-        origin: options?.origin,
+        type: "task_updated",
+        changes: { cover: { from: row.checksum, to: null } },
       });
-      const assignedUserIds = new Set<string>(assignees);
-      if (task.responsible_user_id !== null) {
-        assignedUserIds.add(task.responsible_user_id);
-      }
-      this.notifications.notifyTaskAssignment({
-        taskId: newTaskId,
-        actorId: userId,
-        recipientUserIds: [...assignedUserIds],
-        occurrence: "create",
-      });
-      this.syncSnapshotNow(`task:${newTaskId}`, { createIfMissing: true });
-      const finalRow = this.getTaskRow(newTaskId);
-      if (!finalRow) {
-        throw new TaskError("task_not_found", 404);
-      }
-      options?.beforeCommit?.({
-        workspaceId: finalRow.workspace_id,
-        projectId: finalRow.project_id,
-        targetId: finalRow.id,
-        humanId: finalRow.human_id,
-      });
-      return this.toTaskDto(userId, finalRow);
+      return {
+        task: this.getTaskDtoOrThrow(userId, taskId),
+        previousStorageKey: row.storage_key,
+      };
     });
+    this.coverStore.remove(committed.previousStorageKey);
+    return committed.task;
+  }
+
+  duplicateTask(userId: string, taskId: string, options?: TaskMutationOptions): TaskDto {
+    const originSource: "user" | "mcp" = options?.origin?.source === "mcp" ? "mcp" : "user";
+    let copiedCoverKey: string | null = null;
+    try {
+      return this.transaction(() => {
+        options?.assertBeforeMutation?.();
+        const { task, project, permissions } = this.requireTaskEdit(userId, taskId);
+        options?.assertTargetScope?.({
+          workspaceId: project.workspace_id,
+          projectId: project.id,
+          reason: "task",
+        });
+        const columns = this.ensureDefaultColumns(project.id);
+        const targetColumn =
+          (task.column_id ? this.getColumnRow(project.id, task.column_id) : undefined) ??
+          columns[0];
+        if (!targetColumn) {
+          throw new TaskError("column_not_found", 404);
+        }
+        const suffix = " (копия)";
+        const maxBaseLength = TASK_TITLE_MAX_LENGTH - suffix.length;
+        const baseTitle =
+          task.title.length > maxBaseLength
+            ? task.title.slice(0, maxBaseLength).trimEnd()
+            : task.title;
+        const duplicateTitle = `${baseTitle}${suffix}`;
+        const isOwnOnlyCreator =
+          permissions.can("edit_tasks", true) && !permissions.can("view_project", false);
+        const assignees = [...this.loadTaskAssignees(taskId)];
+        if (
+          isOwnOnlyCreator &&
+          task.responsible_user_id !== userId &&
+          !assignees.includes(userId)
+        ) {
+          assignees.unshift(userId);
+        }
+        const tagIds = this.loadTaskTags(taskId).map((tag) => tag.id);
+        const parentRow = task.parent_id !== null ? this.getTaskRow(task.parent_id) : undefined;
+        const parentId =
+          parentRow &&
+          parentRow.project_id === project.id &&
+          this.taskVisibleToUser(userId, parentRow)
+            ? parentRow.id
+            : null;
+        const newTaskId = randomUUID();
+        const humanId = this.nextHumanId(project);
+        const position = this.nextTaskPosition(project.id, targetColumn.id);
+        const now = this.nowIso();
+        this.db
+          .prepare(
+            "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
+              "column_id, priority, color, pinned, due_date, due_time, completed_at, archived_at, " +
+              "created_by, responsible_user_id, parent_id, place_id, address, latitude, longitude, " +
+              "position, due_email_origin, responsible_origin, created_at, updated_at) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, " +
+              "?, ?)",
+          )
+          .run(
+            newTaskId,
+            project.workspace_id,
+            project.id,
+            humanId,
+            duplicateTitle,
+            task.description,
+            targetColumn.id,
+            task.priority,
+            task.color,
+            task.due_date,
+            task.due_time,
+            userId,
+            task.responsible_user_id,
+            parentId,
+            task.place_id,
+            task.address,
+            task.latitude === null ? null : Number(task.latitude),
+            task.longitude === null ? null : Number(task.longitude),
+            position,
+            originSource,
+            originSource,
+            now,
+            now,
+          );
+        this.syncTaskAssignees(newTaskId, assignees, originSource);
+        this.syncTaskTags(newTaskId, tagIds);
+        const sourceCover = this.getCoverRow(taskId);
+        if (sourceCover) {
+          const coverBytes = this.coverStore.read(sourceCover.storage_key);
+          if (coverBytes) {
+            this.entitlements?.assertCanUseStorage(coverBytes.length);
+            copiedCoverKey = this.coverStore.write(coverBytes, sourceCover.mime);
+            const coverChecksum = projectWallpaperChecksum(coverBytes);
+            this.db
+              .prepare(
+                "INSERT INTO task_covers (task_id, storage_key, filename, mime, size_bytes, " +
+                  "checksum, uploaded_by, created_at, updated_at) " +
+                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              )
+              .run(
+                newTaskId,
+                copiedCoverKey,
+                sourceCover.filename,
+                sourceCover.mime,
+                coverBytes.length,
+                coverChecksum,
+                userId,
+                now,
+                now,
+              );
+          }
+        }
+        const fieldRows = this.db
+          .prepare(
+            "SELECT field_id, value FROM task_field_values " +
+              "WHERE workspace_id = ? AND task_id = ? ORDER BY field_id ASC",
+          )
+          .all(project.workspace_id, taskId) as unknown as { field_id: string; value: string }[];
+        const copiedFieldValues: Record<string, unknown> = {};
+        if (fieldRows.length > 0) {
+          const insertFieldValue = this.db.prepare(
+            "INSERT INTO task_field_values (workspace_id, task_id, field_id, value, updated_at) " +
+              "VALUES (?, ?, ?, ?, ?)",
+          );
+          for (const fieldRow of fieldRows) {
+            insertFieldValue.run(
+              project.workspace_id,
+              newTaskId,
+              fieldRow.field_id,
+              fieldRow.value,
+              now,
+            );
+            try {
+              copiedFieldValues[fieldRow.field_id] = JSON.parse(fieldRow.value) as unknown;
+            } catch {
+              // ignore non-JSON fallback
+            }
+          }
+        }
+        const sourceChecklists = this.loadChecklists(taskId);
+        if (sourceChecklists.length > 0) {
+          const insertChecklist = this.db.prepare(
+            "INSERT INTO checklists (id, task_id, title, position, created_at, updated_at) " +
+              "VALUES (?, ?, ?, ?, ?, ?)",
+          );
+          const insertChecklistItem = this.db.prepare(
+            "INSERT INTO checklist_items (id, checklist_id, task_id, title, done, position, " +
+              "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          );
+          for (const checklist of sourceChecklists) {
+            const newChecklistId = randomUUID();
+            insertChecklist.run(
+              newChecklistId,
+              newTaskId,
+              checklist.title,
+              checklist.position,
+              now,
+              now,
+            );
+            for (const item of checklist.items) {
+              insertChecklistItem.run(
+                randomUUID(),
+                newChecklistId,
+                newTaskId,
+                item.title,
+                item.done ? 1 : 0,
+                item.position,
+                now,
+                now,
+              );
+            }
+          }
+        }
+        const createdChanges: ActivityChanges = {
+          humanId: { from: null, to: humanId },
+          title: { from: null, to: duplicateTitle },
+          description: { from: null, to: task.description },
+          status: { from: null, to: targetColumn.id },
+          priority: { from: null, to: task.priority },
+          color: { from: null, to: task.color },
+          pinned: { from: false, to: false },
+          dueDate: { from: null, to: task.due_date },
+          dueTime: { from: null, to: task.due_time },
+          assignees: { from: [], to: assignees },
+          responsible: { from: null, to: task.responsible_user_id },
+          parentId: { from: null, to: parentId },
+          placeId: { from: null, to: task.place_id },
+          address: { from: null, to: task.address },
+          latitude: { from: null, to: task.latitude === null ? null : Number(task.latitude) },
+          longitude: { from: null, to: task.longitude === null ? null : Number(task.longitude) },
+          tags: { from: [], to: tagIds },
+        };
+        if (Object.keys(copiedFieldValues).length > 0) {
+          createdChanges.fieldValues = { from: {}, to: copiedFieldValues };
+        }
+        this.recordActivity({
+          workspaceId: project.workspace_id,
+          projectId: project.id,
+          taskId: newTaskId,
+          actorId: userId,
+          type: "task_created",
+          changes: createdChanges,
+          origin: options?.origin,
+        });
+        const assignedUserIds = new Set<string>(assignees);
+        if (task.responsible_user_id !== null) {
+          assignedUserIds.add(task.responsible_user_id);
+        }
+        this.notifications.notifyTaskAssignment({
+          taskId: newTaskId,
+          actorId: userId,
+          recipientUserIds: [...assignedUserIds],
+          occurrence: "create",
+        });
+        this.syncSnapshotNow(`task:${newTaskId}`, { createIfMissing: true });
+        const finalRow = this.getTaskRow(newTaskId);
+        if (!finalRow) {
+          throw new TaskError("task_not_found", 404);
+        }
+        options?.beforeCommit?.({
+          workspaceId: finalRow.workspace_id,
+          projectId: finalRow.project_id,
+          targetId: finalRow.id,
+          humanId: finalRow.human_id,
+        });
+        return this.toTaskDto(userId, finalRow);
+      });
+    } catch (error) {
+      if (copiedCoverKey !== null) {
+        this.coverStore.remove(copiedCoverKey);
+      }
+      throw error;
+    }
   }
 
   deleteTask(userId: string, taskId: string, options: DeleteTaskOptions = {}): void {
     const hard = parseBooleanOption(options.hard) ?? false;
     let hardDeleted = false;
+    let deletedCoverKey: string | null = null;
     let detachedChildIds: string[] = [];
     this.transaction(() => {
       const { task, project, permissions, isAssigned } = this.requireTaskContext(userId, taskId);
@@ -3254,6 +3499,7 @@ export class TaskService {
           }
           detachedChildIds = childRows.map((child) => child.id);
         }
+        deletedCoverKey = this.getCoverRow(taskId)?.storage_key ?? null;
         this.recordActivity({
           workspaceId: project.workspace_id,
           projectId: project.id,
@@ -3292,6 +3538,9 @@ export class TaskService {
         },
       });
     });
+    if (deletedCoverKey) {
+      this.coverStore.remove(deletedCoverKey);
+    }
     this.syncSnapshot(`task:${taskId}`);
     for (const childId of detachedChildIds) {
       this.syncSnapshot(`task:${childId}`);

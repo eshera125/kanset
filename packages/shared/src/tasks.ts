@@ -12,6 +12,8 @@ export interface Task {
   priority: TaskPriority;
   color: string | null;
   pinned: boolean;
+  coverVersion: string | null;
+  coverUrl: string | null;
   dueDate: string | null;
   dueTime: string | null;
   completedAt: string | null;
@@ -183,6 +185,32 @@ export interface UpdateTaskRequest {
 }
 
 export type UpdateTaskInput = UpdateTaskRequest;
+
+export const TASK_COVER_MIME_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+export type TaskCoverMimeType = (typeof TASK_COVER_MIME_TYPES)[number];
+export const TASK_COVER_MAX_SIZE_BYTES = 5 * 1024 * 1024;
+
+export interface TaskCoverDto {
+  url: string;
+  mime: TaskCoverMimeType;
+  size: number;
+  checksum: string;
+  updatedAt: string;
+}
+
+export interface TaskCoverResponse {
+  task: TaskDto;
+  cover: TaskCoverDto;
+}
+
+export const isTaskCoverMime = (value: unknown): value is TaskCoverMimeType =>
+  typeof value === "string" &&
+  (TASK_COVER_MIME_TYPES as readonly string[]).includes(value.toLowerCase());
+
+export const taskCoverUrl = (taskId: string, version?: string | null): string => {
+  const base = `/api/tasks/${encodeURIComponent(taskId)}/cover`;
+  return version ? `${base}?v=${encodeURIComponent(version)}` : base;
+};
 
 export interface TaskListResponse {
   tasks: TaskDto[];

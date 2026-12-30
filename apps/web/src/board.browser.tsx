@@ -29,6 +29,7 @@ import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { TaskPanel } from "./components/TaskPanel";
 import type { ColumnPreferences } from "./lib/column-preferences";
 import { DEFAULT_MAP_ZOOM } from "./lib/places";
+import { SUBTASK_TEMPLATES_STORAGE_KEY } from "./lib/subtask-templates";
 import { summaryBoardProjectOptions } from "./lib/summary-board";
 import { SyncClient } from "./sync/client";
 import "./styles.css";
@@ -5178,6 +5179,481 @@ async function run() {
           // ignore
         }
       }
+      root.render(null);
+      await settle();
+    }
+  }
+
+  // Sprint 8 stage 4: subtask templates, task cover (upload/replace/offline fallback/delete), multi-select
+  {
+    localStorage.removeItem(SUBTASK_TEMPLATES_STORAGE_KEY);
+    let stage4OpenTaskCalls = 0;
+    let stage4NextId = 1;
+    const otherProjectId = "p-readonly";
+    const readonlyFlags = makeProjectPermissionFlags(["view_project"]);
+    const readonlyPermissions: ProjectPermissionsDto = {
+      ...permissions,
+      projectId: otherProjectId,
+      projectFlags: readonlyFlags,
+      taskFlags: { assigned: readonlyFlags, unassigned: readonlyFlags },
+    };
+    const Stage4Harness = () => {
+      const [tasks, setTasks] = useState<TaskDto[]>([
+        {
+          ...task,
+          id: "s4-1",
+          humanId: "S4-1",
+          title: "Первая задача",
+          columnId: "col-1",
+          status: "col-1",
+        },
+        {
+          ...task,
+          id: "s4-2",
+          humanId: "S4-2",
+          title: "Вторая задача",
+          columnId: "col-1",
+          status: "col-1",
+        },
+        {
+          ...task,
+          id: "s4-3",
+          humanId: "S4-3",
+          title: "Третья задача",
+          columnId: "col-1",
+          status: "col-1",
+        },
+        {
+          ...task,
+          id: "s4-4",
+          humanId: "S4-4",
+          title: "Четвёртая задача",
+          columnId: "col-1",
+          status: "col-1",
+        },
+        {
+          ...task,
+          id: "s4-ro",
+          projectId: otherProjectId,
+          humanId: "RO-1",
+          title: "Только чтение",
+          columnId: "col-1",
+          status: "col-1",
+        },
+      ]);
+      const g1 = makeGroup({
+        id: "col-1",
+        key: "col-1",
+        title: "В работе",
+        tasks: tasks.filter((item) => item.columnId === "col-1" && item.archivedAt === null),
+      });
+      const g2 = makeGroup({
+        id: "col-2",
+        key: "col-2",
+        title: "Готово",
+        isDone: true,
+        tasks: tasks.filter((item) => item.columnId === "col-2" && item.archivedAt === null),
+      });
+      return (
+        <BoardView
+          groups={[g1, g2]}
+          groupBy="status"
+          members={[]}
+          permissionsByProject={{
+            [task.projectId]: permissions,
+            [otherProjectId]: readonlyPermissions,
+          }}
+          columnsByProject={{
+            [task.projectId]: [{ id: "col-1" }, { id: "col-2" }],
+            [otherProjectId]: [{ id: "col-1" }],
+          }}
+          userId="u"
+          movingTaskId={null}
+          onOpenTask={() => {
+            stage4OpenTaskCalls += 1;
+          }}
+          onMove={(moved, _src, target) => {
+            setTasks((prev) =>
+              prev.map((item) =>
+                item.id === moved.id ? { ...item, columnId: target.id, status: target.id } : item,
+              ),
+            );
+          }}
+          onSetTaskColor={async (target, color) => {
+            setTasks((prev) =>
+              prev.map((item) => (item.id === target.id ? { ...item, color } : item)),
+            );
+          }}
+          onToggleComplete={async (target) => {
+            setTasks((prev) =>
+              prev.map((item) =>
+                item.id === target.id ? { ...item, completedAt: "2026-12-30T10:00:00.000Z" } : item,
+              ),
+            );
+          }}
+          onArchiveTask={async (target) => {
+            setTasks((prev) =>
+              prev.map((item) =>
+                item.id === target.id ? { ...item, archivedAt: "2026-12-30T10:00:00.000Z" } : item,
+              ),
+            );
+          }}
+          onDeleteTask={async (target) => {
+            setTasks((prev) => prev.filter((item) => item.id !== target.id));
+          }}
+          onCreateSubtask={async (parent, title) => {
+            stage4NextId += 1;
+            const created: TaskDto = {
+              ...task,
+              id: `s4-sub-${stage4NextId}`,
+              humanId: `S4-${stage4NextId}`,
+              title,
+              parentId: parent.id,
+              columnId: parent.columnId,
+              status: parent.status,
+            };
+            setTasks((prev) => [...prev, created]);
+          }}
+          onCreateSubtaskFromTemplate={async (parent, tpl) => {
+            stage4NextId += 1;
+            const created: TaskDto = {
+              ...task,
+              id: `s4-tpl-${stage4NextId}`,
+              humanId: `S4-${stage4NextId}`,
+              title: tpl.title,
+              description: tpl.description,
+              parentId: parent.id,
+              columnId: parent.columnId,
+              status: parent.status,
+            };
+            setTasks((prev) => [...prev, created]);
+          }}
+          onUploadTaskCover={async (target) => {
+            const ver = target.coverVersion ? "v2" : "v1";
+            const url = `data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==#${ver}`;
+            setTasks((prev) =>
+              prev.map((item) =>
+                item.id === target.id ? { ...item, coverVersion: ver, coverUrl: url } : item,
+              ),
+            );
+          }}
+          onDeleteTaskCover={async (target) => {
+            setTasks((prev) =>
+              prev.map((item) =>
+                item.id === target.id ? { ...item, coverVersion: null, coverUrl: null } : item,
+              ),
+            );
+          }}
+        />
+      );
+    };
+
+    try {
+      root.render(<Stage4Harness />);
+      await settle();
+
+      const cardMenuButtons = () =>
+        Array.from(document.querySelectorAll<HTMLButtonElement>(".card-menu .card-menu-item"));
+
+      // 1. Save custom template from task menu + apply from template submenu + delete template
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Сохранить как шаблон"))!
+        .click();
+      await settle();
+      setInput(find('.subtask-template-dialog input[type="text"]'), "Шаблон ревью");
+      await settle();
+      find(".subtask-template-dialog form").dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await settle();
+
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      find("[data-card-menu-templates-trigger]").click();
+      await settle();
+      const tplBtn = cardMenuButtons().find((btn) => btn.textContent?.includes("Шаблон ревью"));
+      assert(Boolean(tplBtn), "saved subtask template not shown in submenu");
+      tplBtn!.click();
+      await settle();
+      assert(
+        Boolean(document.querySelector('[data-task-id="s4-1"] .card-subtasks')),
+        "subtask list did not expand after template creation",
+      );
+      assert(
+        find('[data-task-id="s4-1"] .card-subtasks').textContent?.includes("Шаблон ревью") === true,
+        "subtask created from template missing inside parent",
+      );
+
+      // Delete custom template
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      find("[data-card-menu-templates-trigger]").click();
+      await settle();
+      find('[aria-label="Удалить шаблон «Шаблон ревью»"]').click();
+      await settle();
+      assert(
+        !cardMenuButtons().some((btn) => btn.textContent?.includes("Шаблон ревью")),
+        "deleted template still shown in submenu",
+      );
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await settle();
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await settle();
+
+      // 2. Task cover: upload, offline fallback, replace, delete
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Загрузить обложку"))!
+        .click();
+      await settle();
+      const coverInput = find(
+        'input[type="file"][accept="image/png,image/jpeg,image/webp"]',
+      ) as HTMLInputElement;
+      const coverFile = new File(
+        [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])],
+        "cover.png",
+        { type: "image/png" },
+      );
+      const dt = new DataTransfer();
+      dt.items.add(coverFile);
+      coverInput.files = dt.files;
+      coverInput.dispatchEvent(new Event("change", { bubbles: true }));
+      await settle();
+      const coverImg = document.querySelector<HTMLImageElement>(
+        '[data-task-id="s4-1"] .card-cover-image',
+      );
+      assert(Boolean(coverImg?.src.includes("#v1")), "uploaded cover image not rendered on card");
+
+      // Offline / image error fallback
+      coverImg!.dispatchEvent(new Event("error"));
+      await settle();
+      assert(
+        Boolean(document.querySelector('[data-task-id="s4-1"] .card-cover-fallback')),
+        "cover offline fallback did not render on image error",
+      );
+
+      // Replace cover restores image with new version URL, then delete cover removes banner
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Заменить обложку"))!
+        .click();
+      await settle();
+      const dt2 = new DataTransfer();
+      dt2.items.add(coverFile);
+      coverInput.files = dt2.files;
+      coverInput.dispatchEvent(new Event("change", { bubbles: true }));
+      await settle();
+      assert(
+        Boolean(
+          document
+            .querySelector<HTMLImageElement>('[data-task-id="s4-1"] .card-cover-image')
+            ?.src.includes("#v2"),
+        ),
+        "replaced cover did not render new version",
+      );
+
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Удалить обложку"))!
+        .click();
+      await settle();
+      assert(
+        !document.querySelector('[data-task-id="s4-1"] .card-cover'),
+        "deleted cover still rendered on card",
+      );
+
+      // 3. Multi-select mode: select 2 cards, verify no panel open & no drag, bulk color/complete/archive/delete, permissions, Esc/outside exit
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Выделить несколько"))!
+        .click();
+      await settle();
+      assert(
+        find(".bulk-actions-count").textContent?.includes("1") === true,
+        "selection count should start at 1",
+      );
+      const card1 = find('[data-task-id="s4-1"]');
+      const card2 = find('[data-task-id="s4-2"]');
+      assert(
+        card1.draggable === false && card2.draggable === false,
+        "cards must not be draggable in selection mode",
+      );
+      find('[data-task-id="s4-2"] .card-title').click();
+      await settle();
+      assert(stage4OpenTaskCalls === 0, "clicking card in selection mode must not open task panel");
+      assert(
+        find(".bulk-actions-count").textContent?.includes("2") === true,
+        "selection count did not increment to 2",
+      );
+
+      // Selecting read-only card disables bulk edit actions
+      find('[data-task-id="s4-ro"]').click();
+      await settle();
+      const bulkBtn = (label: string) =>
+        Array.from(
+          document.querySelectorAll<HTMLButtonElement>(".bulk-actions-buttons button"),
+        ).find((btn) => btn.textContent?.includes(label))!;
+      assert(bulkBtn("Завершить").disabled, "bulk complete should be disabled with read-only task");
+      assert(bulkBtn("В архив").disabled, "bulk archive should be disabled with read-only task");
+      assert(bulkBtn("Удалить").disabled, "bulk delete should be disabled with read-only task");
+      find('[data-task-id="s4-ro"]').click();
+      await settle();
+
+      // Bulk color applies and exits selection mode
+      bulkBtn("Цвет").click();
+      await settle();
+      find('.bulk-color-popover button[aria-label="Цвет: Зелёный"]').click();
+      await settle();
+      assert(
+        !document.querySelector(".bulk-actions-bar"),
+        "bulk color did not exit selection mode",
+      );
+      assert(
+        find('[data-task-id="s4-1"]').getAttribute("data-task-color") === "custom" &&
+          find('[data-task-id="s4-2"]').getAttribute("data-task-color") === "custom",
+        "bulk color did not update both cards",
+      );
+
+      // Bulk complete marks selected tasks done and exits selection mode
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Выделить несколько"))!
+        .click();
+      await settle();
+      find('[data-task-id="s4-2"]').click();
+      await settle();
+      bulkBtn("Завершить").click();
+      await settle();
+      assert(
+        !document.querySelector(".bulk-actions-bar"),
+        "bulk complete did not exit selection mode",
+      );
+      assert(
+        Boolean(document.querySelector('[data-task-id="s4-1"] .status-chip.done')) &&
+          Boolean(document.querySelector('[data-task-id="s4-2"] .status-chip.done')),
+        "bulk complete did not mark both cards completed",
+      );
+
+      // Bulk move transfers selected tasks to target column and exits selection mode
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Выделить несколько"))!
+        .click();
+      await settle();
+      find('[data-task-id="s4-2"]').click();
+      await settle();
+      bulkBtn("Переместить").click();
+      await settle();
+      Array.from(
+        document.querySelectorAll<HTMLButtonElement>(
+          '.bulk-popover[aria-label="Массовое перемещение"] .card-menu-item',
+        ),
+      )
+        .find((btn) => btn.textContent?.includes("Готово"))!
+        .click();
+      await settle();
+      assert(!document.querySelector(".bulk-actions-bar"), "bulk move did not exit selection mode");
+      const doneColumn = document.querySelectorAll(".board-column")[1];
+      assert(
+        Boolean(doneColumn?.querySelector('[data-task-id="s4-1"]')) &&
+          Boolean(doneColumn?.querySelector('[data-task-id="s4-2"]')),
+        "bulk move did not move both cards to target column",
+      );
+
+      // Bulk cancel button exits selection mode without modifying tasks
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Выделить несколько"))!
+        .click();
+      await settle();
+      find('[data-task-id="s4-2"]').click();
+      await settle();
+      bulkBtn("Отмена").click();
+      await settle();
+      assert(
+        !document.querySelector(".bulk-actions-bar"),
+        "bulk cancel did not exit selection mode",
+      );
+      assert(
+        Boolean(document.querySelector('[data-task-id="s4-1"]')) &&
+          Boolean(document.querySelector('[data-task-id="s4-2"]')),
+        "bulk cancel modified tasks",
+      );
+
+      // Re-enter selection mode, test Escape & outside click exit
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Выделить несколько"))!
+        .click();
+      await settle();
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await settle();
+      assert(!document.querySelector(".bulk-actions-bar"), "Escape did not exit selection mode");
+
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Выделить несколько"))!
+        .click();
+      await settle();
+      find(".board-scroll").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      await settle();
+      assert(
+        !document.querySelector(".bulk-actions-bar"),
+        "outside pointerdown did not exit selection mode",
+      );
+
+      // Re-enter selection mode and bulk archive S4-3 and S4-4
+      find('[aria-label="Действия с задачей S4-3"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Выделить несколько"))!
+        .click();
+      await settle();
+      find('[data-task-id="s4-4"]').click();
+      await settle();
+      bulkBtn("В архив").click();
+      await settle();
+      assert(
+        !document.querySelector(".bulk-actions-bar"),
+        "bulk archive did not exit selection mode",
+      );
+      assert(
+        !document.querySelector('[data-task-id="s4-3"]') &&
+          !document.querySelector('[data-task-id="s4-4"]'),
+        "bulk archive did not remove archived tasks from active board",
+      );
+
+      // Re-enter selection mode and bulk delete both tasks with confirm dialog
+      find('[aria-label="Действия с задачей S4-1"]').click();
+      await settle();
+      cardMenuButtons()
+        .find((btn) => btn.textContent?.includes("Выделить несколько"))!
+        .click();
+      await settle();
+      find('[data-task-id="s4-2"]').click();
+      await settle();
+      bulkBtn("Удалить").click();
+      await settle();
+      find('.modal[role="alertdialog"] .danger').click();
+      await settle();
+      assert(
+        !document.querySelector('[data-task-id="s4-1"]') &&
+          !document.querySelector('[data-task-id="s4-2"]'),
+        "bulk delete did not remove selected tasks",
+      );
+    } finally {
+      localStorage.removeItem(SUBTASK_TEMPLATES_STORAGE_KEY);
       root.render(null);
       await settle();
     }

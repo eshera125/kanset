@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   isProjectWallpaperMime,
@@ -256,6 +257,7 @@ export class WorkspaceService {
   private readonly revoker?: SyncAccessRevoker;
   private readonly syncMaterializer: SyncMaterializer;
   private readonly wallpaperStore: ProjectWallpaperStore;
+  private readonly taskCoverStore: ProjectWallpaperStore;
   private readonly entitlements?: EntitlementsService;
 
   constructor({ db, now, revoker, wallpapersDir, entitlements }: WorkspaceServiceOptions) {
@@ -263,7 +265,9 @@ export class WorkspaceService {
     this.now = now ?? (() => new Date());
     this.revoker = revoker;
     this.syncMaterializer = new SyncMaterializer({ db, now: this.now });
-    this.wallpaperStore = new ProjectWallpaperStore(wallpapersDir ?? loadWallpapersDir());
+    const resolvedWallpapersDir = wallpapersDir ?? loadWallpapersDir();
+    this.wallpaperStore = new ProjectWallpaperStore(resolvedWallpapersDir);
+    this.taskCoverStore = new ProjectWallpaperStore(join(resolvedWallpapersDir, "task-covers"));
     this.entitlements = entitlements;
   }
 
@@ -797,6 +801,14 @@ export class WorkspaceService {
         )
         .all(workspaceId, workspaceId) as unknown as { storage_key: string }[]
     ).map((item) => item.storage_key);
+    const taskCoverKeys = (
+      this.db
+        .prepare(
+          "SELECT tc.storage_key FROM task_covers tc " +
+            "JOIN tasks t ON t.id = tc.task_id WHERE t.workspace_id = ?",
+        )
+        .all(workspaceId) as unknown as { storage_key: string }[]
+    ).map((item) => item.storage_key);
     const taskIds = (
       this.db
         .prepare("SELECT id FROM tasks WHERE workspace_id = ?")
@@ -810,6 +822,9 @@ export class WorkspaceService {
     this.db.prepare("DELETE FROM workspaces WHERE id = ?").run(workspaceId);
     for (const storageKey of wallpaperKeys) {
       this.wallpaperStore.remove(storageKey);
+    }
+    for (const coverKey of taskCoverKeys) {
+      this.taskCoverStore.remove(coverKey);
     }
     this.syncSnapshot(`workspace:${workspaceId}`);
     for (const projectId of projectIds) {

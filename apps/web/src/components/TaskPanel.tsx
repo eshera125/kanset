@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   PLACE_ADDRESS_MAX_LENGTH,
@@ -78,6 +86,7 @@ import {
 } from "../lib/task-panel";
 import { buildPaginationParams, fetchAllPaginatedTasks } from "../lib/query";
 import { PRIORITY_LABELS, collectDescendantIds, resolveTaskFlags } from "../lib/view-utils";
+import { validateWallpaperFile } from "../lib/wallpapers";
 import { FieldChips } from "./FieldChips";
 import { MultiSelectPicker } from "./MultiSelectPicker";
 import { NavIcon } from "./NavIcons";
@@ -182,6 +191,9 @@ export function TaskPanel({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [dirtyGuardOpen, setDirtyGuardOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [coverBusy, setCoverBusy] = useState(false);
+  const [coverFailedUrl, setCoverFailedUrl] = useState<string | null>(null);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
   const [activityExpanded, setActivityExpanded] = useState(false);
   const [openSections, setOpenSections] = useState<TaskPanelSectionsState>(DEFAULT_OPEN_SECTIONS);
   const [loadLoading, setLoadLoading] = useState(true);
@@ -440,6 +452,8 @@ export function TaskPanel({
     setFieldErrors({});
     setFlushingFields(false);
     setStickerModalOpen(false);
+    setCoverBusy(false);
+    setCoverFailedUrl(null);
     setActionError(null);
     setChecklistTitle("");
     setItemDrafts({});
@@ -1653,6 +1667,71 @@ export function TaskPanel({
     }
   };
 
+  const handleCoverUploadChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !task || !canEdit || coverBusy) {
+      return;
+    }
+    const validation = validateWallpaperFile(file);
+    if (!validation.ok) {
+      setActionError(
+        validation.error === "wallpaper_too_large"
+          ? "Файл обложки слишком большой (максимум 5 МБ)."
+          : validation.error === "wallpaper_empty"
+            ? "Файл обложки пустой."
+            : "Для обложки поддерживаются только PNG, JPEG и WebP.",
+      );
+      return;
+    }
+    const currentTaskId = task.id;
+    setCoverBusy(true);
+    setActionError(null);
+    try {
+      const result = await api.uploadTaskCover(currentTaskId, file, validation.mime);
+      if (isCurrent(currentTaskId)) {
+        setCoverFailedUrl(null);
+        setTask(result.task);
+        setActivityVersion((value) => value + 1);
+      }
+      onChanged();
+    } catch (caught) {
+      if (isCurrent(currentTaskId)) {
+        setActionError(errorMessage(caught));
+      }
+    } finally {
+      if (isCurrent(currentTaskId)) {
+        setCoverBusy(false);
+      }
+    }
+  };
+
+  const handleDeleteCover = async () => {
+    if (!task || !canEdit || coverBusy) {
+      return;
+    }
+    const currentTaskId = task.id;
+    setCoverBusy(true);
+    setActionError(null);
+    try {
+      const updated = await api.deleteTaskCover(currentTaskId);
+      if (isCurrent(currentTaskId)) {
+        setCoverFailedUrl(null);
+        setTask(updated);
+        setActivityVersion((value) => value + 1);
+      }
+      onChanged();
+    } catch (caught) {
+      if (isCurrent(currentTaskId)) {
+        setActionError(errorMessage(caught));
+      }
+    } finally {
+      if (isCurrent(currentTaskId)) {
+        setCoverBusy(false);
+      }
+    }
+  };
+
   const handleAddSubtask = async () => {
     if (!task || !canEdit || !subtaskTitle.trim()) {
       return;
@@ -2290,6 +2369,69 @@ export function TaskPanel({
             ) : null}
             {task.archivedAt ? (
               <p className="muted small">В архиве: {formatDateTime(task.archivedAt)}</p>
+            ) : null}
+
+            <input
+              ref={coverInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="sr-only"
+              aria-hidden="true"
+              tabIndex={-1}
+              onChange={(event) => void handleCoverUploadChange(event)}
+            />
+            {task.coverUrl ? (
+              <div className="task-panel-cover">
+                {coverFailedUrl === task.coverUrl ? (
+                  <div
+                    className="card-cover card-cover-fallback"
+                    role="img"
+                    aria-label="Обложка недоступна"
+                  >
+                    <NavIcon name="image" size={16} />
+                    <span>Обложка недоступна</span>
+                  </div>
+                ) : (
+                  <img
+                    src={task.coverUrl}
+                    alt={`Обложка задачи ${task.humanId}`}
+                    className="task-panel-cover-image"
+                    onError={() => setCoverFailedUrl(task.coverUrl)}
+                  />
+                )}
+                {canEdit ? (
+                  <div className="button-row">
+                    <button
+                      type="button"
+                      className="ghost small"
+                      disabled={busy || coverBusy}
+                      onClick={() => coverInputRef.current?.click()}
+                    >
+                      Заменить обложку
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost small"
+                      disabled={busy || coverBusy}
+                      onClick={() => void handleDeleteCover()}
+                    >
+                      Удалить обложку
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : canEdit ? (
+              <div className="task-panel-cover-actions">
+                <button
+                  type="button"
+                  className="ghost small"
+                  disabled={busy || coverBusy}
+                  onClick={() => coverInputRef.current?.click()}
+                >
+                  <NavIcon name="image" size={15} />
+                  <span>Загрузить обложку…</span>
+                </button>
+              </div>
             ) : null}
 
             <fieldset className="task-form" disabled={!canEdit || busy}>

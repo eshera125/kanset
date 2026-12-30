@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  TASK_COVER_MAX_SIZE_BYTES,
   TASK_LABEL_COLOR_MAX_LENGTH,
   TASK_TITLE_MAX_LENGTH,
+  taskCoverUrl,
   validateDueDate,
   validateParent,
   validateTaskColor,
@@ -24,6 +26,8 @@ describe("task domain types", () => {
       priority: "medium",
       color: null,
       pinned: false,
+      coverVersion: null,
+      coverUrl: null,
       dueDate: "2026-12-26",
       dueTime: null,
       completedAt: null,
@@ -37,6 +41,9 @@ describe("task domain types", () => {
       updatedAt: "2026-12-26T00:00:00.000Z",
     };
     expect(task.humanId).toBe("KAN-42");
+    expect(TASK_COVER_MAX_SIZE_BYTES).toBe(5 * 1024 * 1024);
+    expect(taskCoverUrl("t 1")).toBe("/api/tasks/t%201/cover");
+    expect(taskCoverUrl("t1", "abc")).toBe("/api/tasks/t1/cover?v=abc");
   });
 
   it("models checklists and checklist items", () => {

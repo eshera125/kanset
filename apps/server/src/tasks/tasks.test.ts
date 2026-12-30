@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  TASK_COVER_MAX_SIZE_BYTES,
   type ActivityEventDto,
   type ChecklistDto,
   type ChecklistItem,
@@ -11,6 +12,7 @@ import {
   type ProjectDto,
   type ProjectRoleDto,
   type TagDto,
+  type TaskCoverResponse,
   type TaskDto,
   type TaskListResponse,
   type WorkspaceDto,
@@ -24,14 +26,20 @@ type App = ReturnType<typeof createApp>;
 
 const openDatabases: { db: DatabaseSync; dir: string }[] = [];
 
-const setup = (): { app: App; db: DatabaseSync; clock: { current: Date } } => {
+const setup = (): {
+  app: App;
+  db: DatabaseSync;
+  clock: { current: Date };
+  wallpapersDir: string;
+} => {
   const dir = mkdtempSync(join(tmpdir(), "kanset-tasks-"));
   const db = openDatabase(join(dir, "kanset.db"));
   openDatabases.push({ db, dir });
   runMigrations(db);
   const clock = { current: new Date("2026-02-01T00:00:00.000Z") };
-  const app = createApp({ db, now: () => clock.current });
-  return { app, db, clock };
+  const wallpapersDir = join(dir, "wallpapers");
+  const app = createApp({ db, now: () => clock.current, wallpapersDir });
+  return { app, db, clock, wallpapersDir };
 };
 
 afterEach(() => {
@@ -2125,5 +2133,224 @@ describe("permissions and own_only visibility", () => {
     const dupActivity = await listActivity(app, owner.token, duplicated.id);
     expect(dupActivity).toHaveLength(1);
     expect(dupActivity[0]?.type).toBe("task_created");
+  });
+
+  it("uploads, serves with ETag, replaces, duplicates and cleans up task covers", async () => {
+    const { app, db, wallpapersDir } = setup();
+    const owner = await register(app, "cover-owner@example.com", "Owner");
+    const reader = await register(app, "cover-reader@example.com", "Reader");
+    const outsider = await register(app, "cover-outsider@example.com", "Outsider");
+    const team = await createTeam(app, owner.token, "Cover Team");
+    await ensureWorkspaceMember(app, owner.token, team.id, reader.id);
+    const project = await createProject(app, owner.token, team.id, {
+      name: "Cover Proj",
+      prefix: "CVR",
+    });
+    const roles = await listRoles(app, owner.token, project.id);
+    const viewerRole = roleByPreset(roles, "viewer");
+    await addProjectMember(app, owner.token, project.id, reader.id, viewerRole.id);
+    const task = await createTask(app, owner.token, project.id, { title: "Covered task" });
+    expect(task.coverVersion).toBeNull();
+    expect(task.coverUrl).toBeNull();
+
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46]);
+    const webp = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x04, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+    ]);
+
+    // Missing cover returns 404 on GET and DELETE
+    const missingRes = await app.request(`/api/tasks/${task.id}/cover`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(missingRes.status).toBe(404);
+    const missingDel = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(missingDel.status).toBe(404);
+
+    // Permission checks: reader cannot upload, outsider gets 404
+    const readerPut = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(reader.token), "content-type": "image/png" },
+      body: png,
+    });
+    expect(readerPut.status).toBe(403);
+    const outsiderGet = await app.request(`/api/tasks/${task.id}/cover`, {
+      headers: authHeaders(outsider.token),
+    });
+    expect(outsiderGet.status).toBe(404);
+
+    // Invalid MIME / spoofed signature / oversized
+    const badMime = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(owner.token), "content-type": "image/gif" },
+      body: png,
+    });
+    expect(badMime.status).toBe(400);
+    const spoofed = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(owner.token), "content-type": "image/png" },
+      body: jpeg,
+    });
+    expect(spoofed.status).toBe(400);
+    const emptyBody = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(owner.token), "content-type": "image/png" },
+      body: new Uint8Array(),
+    });
+    expect(emptyBody.status).toBe(400);
+    const oversized = new Uint8Array(TASK_COVER_MAX_SIZE_BYTES + 1);
+    oversized.set(png, 0);
+    const tooLarge = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(owner.token), "content-type": "image/png" },
+      body: oversized,
+    });
+    expect(tooLarge.status).toBe(413);
+
+    // Upload valid PNG cover
+    const putPng = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(owner.token), "content-type": "image/png" },
+      body: png,
+    });
+    expect(putPng.status).toBe(200);
+    const putPngJson = (await putPng.json()) as TaskCoverResponse;
+    expect(putPngJson.cover.mime).toBe("image/png");
+    expect(putPngJson.cover.size).toBe(png.length);
+    expect(putPngJson.task.coverVersion).toBe(putPngJson.cover.checksum);
+    expect(putPngJson.task.coverUrl).toBe(
+      `/api/tasks/${task.id}/cover?v=${putPngJson.cover.checksum}`,
+    );
+
+    const coversDir = join(wallpapersDir, "task-covers");
+    const pngKey = (
+      db.prepare("SELECT storage_key FROM task_covers WHERE task_id = ?").get(task.id) as {
+        storage_key: string;
+      }
+    ).storage_key;
+    expect(existsSync(join(coversDir, pngKey))).toBe(true);
+    expect(readdirSync(coversDir)).toHaveLength(1);
+
+    // Reader can GET cover + ETag 304
+    const getCover = await app.request(`/api/tasks/${task.id}/cover`, {
+      headers: authHeaders(reader.token),
+    });
+    expect(getCover.status).toBe(200);
+    expect(getCover.headers.get("content-type")).toBe("image/png");
+    expect(getCover.headers.get("x-content-type-options")).toBe("nosniff");
+    const etag = getCover.headers.get("etag");
+    expect(etag).toBe(`"${putPngJson.cover.checksum}"`);
+    expect(new Uint8Array(await getCover.arrayBuffer())).toEqual(png);
+
+    const notModified = await app.request(`/api/tasks/${task.id}/cover`, {
+      headers: { ...authHeaders(reader.token), "if-none-match": etag! },
+    });
+    expect(notModified.status).toBe(304);
+
+    // Replace cover with JPEG removes old file
+    const putJpeg = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(owner.token), "content-type": "image/jpeg" },
+      body: jpeg,
+    });
+    expect(putJpeg.status).toBe(200);
+    const putJpegJson = (await putJpeg.json()) as TaskCoverResponse;
+    const jpegKey = (
+      db.prepare("SELECT storage_key FROM task_covers WHERE task_id = ?").get(task.id) as {
+        storage_key: string;
+      }
+    ).storage_key;
+    expect(jpegKey).not.toBe(pngKey);
+    expect(existsSync(join(coversDir, pngKey))).toBe(false);
+    expect(existsSync(join(coversDir, jpegKey))).toBe(true);
+    expect(readdirSync(coversDir)).toHaveLength(1);
+
+    // Duplicate task copies cover independently
+    const dupRes = await app.request(
+      `/api/tasks/${task.id}/duplicate`,
+      methodRequest("POST", owner.token, {}),
+    );
+    expect(dupRes.status).toBe(201);
+    const duplicated = ((await dupRes.json()) as { task: TaskDto }).task;
+    expect(duplicated.coverVersion).toBe(putJpegJson.cover.checksum);
+    expect(duplicated.coverUrl).toBe(
+      `/api/tasks/${duplicated.id}/cover?v=${duplicated.coverVersion}`,
+    );
+    expect(readdirSync(coversDir)).toHaveLength(2);
+
+    // Delete cover on original keeps duplicate cover intact
+    const readerDelete = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "DELETE",
+      headers: authHeaders(reader.token),
+    });
+    expect(readerDelete.status).toBe(403);
+    const delCover = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(delCover.status).toBe(200);
+    expect(((await delCover.json()) as { task: TaskDto }).task.coverUrl).toBeNull();
+    expect(existsSync(join(coversDir, jpegKey))).toBe(false);
+    expect(readdirSync(coversDir)).toHaveLength(1);
+
+    // Upload valid WebP cover
+    const putWebp = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(owner.token), "content-type": "image/webp" },
+      body: webp,
+    });
+    expect(putWebp.status).toBe(200);
+    expect(((await putWebp.json()) as TaskCoverResponse).cover.mime).toBe("image/webp");
+    expect(readdirSync(coversDir)).toHaveLength(2);
+    const delWebp = await app.request(`/api/tasks/${task.id}/cover`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(delWebp.status).toBe(200);
+    expect(readdirSync(coversDir)).toHaveLength(1);
+
+    // Hard delete duplicate removes its cover file
+    const hardDel = await app.request(`/api/tasks/${duplicated.id}?hard=true`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(hardDel.status).toBe(200);
+    expect(readdirSync(coversDir)).toHaveLength(0);
+
+    // Delete project and workspace clean up remaining task cover files
+    const projectTask = await createTask(app, owner.token, project.id, { title: "Proj cleanup" });
+    await app.request(`/api/tasks/${projectTask.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(owner.token), "content-type": "image/png" },
+      body: png,
+    });
+    expect(readdirSync(coversDir)).toHaveLength(1);
+    const delProj = await app.request(`/api/projects/${project.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(delProj.status).toBe(200);
+    expect(readdirSync(coversDir)).toHaveLength(0);
+
+    const project2 = await createProject(app, owner.token, team.id, {
+      name: "Cover Proj 2",
+      prefix: "CV2",
+    });
+    const wsTask = await createTask(app, owner.token, project2.id, { title: "WS cleanup" });
+    await app.request(`/api/tasks/${wsTask.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(owner.token), "content-type": "image/png" },
+      body: png,
+    });
+    expect(readdirSync(coversDir)).toHaveLength(1);
+    const delWs = await app.request(`/api/workspaces/${team.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(delWs.status).toBe(200);
+    expect(readdirSync(coversDir)).toHaveLength(0);
   });
 });

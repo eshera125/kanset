@@ -156,6 +156,14 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
     if (c.req.method === "POST") await initializeEntitlements();
     await next();
   });
+  app.use("/api/tasks/:id/cover", async (c, next) => {
+    if (c.req.method === "PUT") await initializeEntitlements();
+    await next();
+  });
+  app.use("/api/tasks/:id/duplicate", async (c, next) => {
+    if (c.req.method === "POST") await initializeEntitlements();
+    await next();
+  });
   const service = options.db
     ? new AuthService({
         db: options.db,
@@ -197,6 +205,8 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         now: options.now,
         revoker: options.syncAccessRevoker,
         notifications: notificationsService ?? undefined,
+        wallpapersDir: options.wallpapersDir ?? loadWallpapersDir(process.env),
+        entitlements: entitlements ?? undefined,
       })
     : null;
   const fieldsService = options.db
@@ -276,6 +286,7 @@ export const createApp = (options: CreateAppOptions = {}): Hono => {
         now: options.now,
         revoker: options.syncAccessRevoker,
         notifications: mcpNotificationsService ?? undefined,
+        wallpapersDir: options.wallpapersDir ?? loadWallpapersDir(process.env),
       })
     : null;
   const mcpService =

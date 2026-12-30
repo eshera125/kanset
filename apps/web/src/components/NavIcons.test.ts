@@ -24,7 +24,7 @@ const collectTsxFiles = (dir: string): string[] => {
 
 describe("NavIcons unified SVG system", () => {
   it("renders every icon with unified stroke metrics and accessible hidden semantics", () => {
-    expect(NAV_ICON_NAMES).toHaveLength(43);
+    expect(NAV_ICON_NAMES).toHaveLength(46);
     for (const name of NAV_ICON_NAMES) {
       const html = renderToStaticMarkup(createElement(NavIcon, { name, size: 16 }));
       expect(html).toContain('viewBox="0 0 24 24"');
