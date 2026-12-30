@@ -17,6 +17,7 @@ import {
 import {
   BoardView,
   canSwitchComposer,
+  executeTaskColorRequest,
   isBoardComposerDirty,
   type BoardHiddenGroupOption,
   type BoardViewProjectOption,
@@ -57,6 +58,8 @@ const stickerFields = (count: number): ProjectFieldSettingDto[] =>
 const renderBoard = (
   groups: BoardGroupDto[],
   options: {
+    readonly positionKey?: string;
+    readonly columnColorSource?: "server" | "local";
     readonly onSetGroupCollapsed?: (group: BoardGroupDto, collapsed: boolean) => void;
     readonly onHideGroup?: (group: BoardGroupDto) => void;
     readonly canCreateTasks?: boolean;
@@ -87,6 +90,12 @@ const renderBoard = (
     readonly cardProjects?: readonly BoardViewProjectOption[];
     readonly cardCodeVisible?: boolean;
     readonly cardProjectVisible?: boolean;
+    readonly defaultCardColor?: string | null;
+    readonly defaultColumnColor?: string | null;
+    readonly onSetTaskColor?: (
+      task: TaskDto,
+      color: string | null,
+    ) => Promise<string | void> | string | void;
     readonly sortProjects?: readonly BoardViewProjectOption[];
     readonly columnPreferences?: ColumnPreferences;
     readonly onColumnPreferencesChange?: (preferences: ColumnPreferences) => void;
@@ -585,6 +594,160 @@ describe("BoardView hidden columns", () => {
     });
     expect(html.indexOf("Задача B")).toBeLessThan(html.indexOf("Задача A"));
     expect(html).toContain("#30a46c");
+  });
+
+  it("uses the server color for project columns despite stale local preferences", () => {
+    const column: ColumnDto = {
+      id: "col-1",
+      workspaceId: "ws-1",
+      projectId: task.projectId,
+      name: "Колонка",
+      color: "#3e63dd",
+      position: 0,
+      isDoneColumn: false,
+      hidden: false,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    };
+    const html = renderBoard([makeGroup({ id: column.id, key: column.id })], {
+      columnColorSource: "server",
+      columns: [column],
+      columnPreferences: { sort: {}, colors: { "col-1": "#30a46c" } },
+    });
+    expect(html).toContain("--column-tint:#3e63dd");
+    expect(html).not.toContain("#30a46c");
+  });
+
+  it("retains the local color on a collapsed summary column", () => {
+    const html = renderBoard([makeGroup({ id: "col-1", key: "col-1", hidden: true })], {
+      columnColorSource: "local",
+      columnPreferences: { sort: {}, colors: { "col-1": "#30a46c" } },
+    });
+    expect(html).toContain("column-collapsed");
+    expect(html).toContain("--column-tint:#30a46c");
+  });
+
+  it("applies default column color only when column has no own color", () => {
+    const withoutColor = renderBoard([makeGroup({ id: "col-1", key: "col-1", color: null })], {
+      columnColorSource: "local",
+      defaultColumnColor: "#8b5cf6",
+    });
+    expect(withoutColor).toContain("--column-tint:#8b5cf6");
+
+    const withOwnColor = renderBoard([makeGroup({ id: "col-1", key: "col-1", color: "#3e63dd" })], {
+      columnColorSource: "local",
+      defaultColumnColor: "#8b5cf6",
+    });
+    expect(withOwnColor).toContain("--column-tint:#3e63dd");
+    expect(withOwnColor).not.toContain("--column-tint:#8b5cf6");
+  });
+
+  it("falls back to defaults for invalid server colors", () => {
+    const html = renderBoard(
+      [makeGroup({ color: "invalid-color", tasks: [{ ...task, color: "#12345" }] })],
+      {
+        columnColorSource: "server",
+        defaultColumnColor: "#30a46c",
+        defaultCardColor: "#3e63dd",
+      },
+    );
+    expect(html).toContain("--column-tint:#30a46c");
+    expect(html).toContain("--card-tint:#3e63dd");
+    expect(html).not.toContain("invalid-color");
+  });
+
+  it("applies task color over default card color and renders card color trigger", () => {
+    const groupWithDefault = makeGroup({
+      tasks: [{ ...task, color: null }],
+    });
+    const defaultHtml = renderBoard([groupWithDefault], {
+      defaultCardColor: "#f76b15",
+      permissionsByProject: { [task.projectId]: makeBoardPermissions(true) },
+      onSetTaskColor: () => {},
+    });
+    expect(defaultHtml).toContain("--card-tint:#f76b15");
+    expect(defaultHtml).toContain('data-task-color="default"');
+    expect(defaultHtml).toContain(`aria-label="Цвет задачи ${task.humanId}"`);
+
+    const groupWithCustom = makeGroup({
+      tasks: [{ ...task, color: "#30a46c" }],
+    });
+    const customHtml = renderBoard([groupWithCustom], {
+      defaultCardColor: "#f76b15",
+      permissionsByProject: { [task.projectId]: makeBoardPermissions(true) },
+      onSetTaskColor: () => {},
+    });
+    expect(customHtml).toContain("--card-tint:#30a46c");
+    expect(customHtml).toContain('data-task-color="custom"');
+    expect(customHtml).not.toContain("--card-tint:#f76b15");
+  });
+
+  it("ignores stale task color responses after switching or closing the picker", async () => {
+    let activeSession = 1;
+    let mounted = true;
+    const onSuccess = vi.fn();
+    const onError = vi.fn();
+    const onSettled = vi.fn();
+
+    let resolveFirst!: (value: string | void) => void;
+    const firstPromise = new Promise<string | void>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const staleSuccess = executeTaskColorRequest(task, "#30a46c", () => firstPromise, {
+      isActive: () => activeSession === 1,
+      isMounted: () => mounted,
+      onError,
+      onSuccess,
+      onSettled,
+    });
+    activeSession = 2;
+    resolveFirst(undefined);
+    await staleSuccess;
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onSettled).toHaveBeenCalledTimes(1);
+
+    let rejectSecond!: (reason?: unknown) => void;
+    const secondPromise = new Promise<string | void>((_, reject) => {
+      rejectSecond = reject;
+    });
+    const staleError = executeTaskColorRequest(task, "#e5484d", () => secondPromise, {
+      isActive: () => activeSession === 2,
+      isMounted: () => mounted,
+      onError,
+      onSuccess,
+      onSettled,
+    });
+    activeSession = 3;
+    rejectSecond(new Error("boom"));
+    await staleError;
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onSettled).toHaveBeenCalledTimes(2);
+
+    const activeError = executeTaskColorRequest(task, null, () => "Ошибка сохранения", {
+      isActive: () => activeSession === 3,
+      isMounted: () => mounted,
+      onError,
+      onSuccess,
+      onSettled,
+    });
+    await activeError;
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith("Ошибка сохранения");
+    expect(onSettled).toHaveBeenCalledTimes(3);
+
+    mounted = false;
+    const unmountedDone = executeTaskColorRequest(task, "#3e63dd", () => undefined, {
+      isActive: () => false,
+      isMounted: () => mounted,
+      onError,
+      onSuccess,
+      onSettled,
+    });
+    await unmountedDone;
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onSettled).toHaveBeenCalledTimes(3);
   });
 });
 

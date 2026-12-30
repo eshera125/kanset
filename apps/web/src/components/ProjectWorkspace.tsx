@@ -44,7 +44,6 @@ import {
   columnPreferencesStorageKey,
   emptyColumnPreferences,
   readStoredColumnPreferences,
-  setColumnColorPreference,
   writeStoredColumnPreferences,
   type ColumnPreferences,
 } from "../lib/column-preferences";
@@ -131,6 +130,8 @@ interface ProjectWorkspaceProps {
   onRequestDeleteProject?: (project: ProjectDto) => void;
   cardCodeVisible?: boolean;
   cardProjectVisible?: boolean;
+  defaultCardColor?: string | null;
+  defaultColumnColor?: string | null;
 }
 
 const defaultFilters = (): ViewFiltersDto => ({ archived: "active" });
@@ -153,6 +154,8 @@ export function ProjectWorkspace({
   onRequestDeleteProject,
   cardCodeVisible = true,
   cardProjectVisible = true,
+  defaultCardColor = null,
+  defaultColumnColor = null,
 }: ProjectWorkspaceProps) {
   const projectList = useMemo(() => projects ?? [project], [projects, project]);
   const defaultGroupField = defaultBoardGroupField(project.boardSettings.defaultGroupField);
@@ -744,6 +747,66 @@ export function ProjectWorkspace({
     }
   };
 
+  const handleSetTaskColor = async (
+    task: TaskDto,
+    color: string | null,
+  ): Promise<string | void> => {
+    if (!board) {
+      return;
+    }
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для изменения цвета задачи.";
+    }
+    setActionError(null);
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((group) => ({
+              ...group,
+              tasks: group.tasks.map((item) => (item.id === task.id ? { ...item, color } : item)),
+            })),
+          }
+        : current,
+    );
+    try {
+      const updated = await api.updateTask(task.id, { color });
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => ({
+                ...group,
+                tasks: group.tasks.map((item) =>
+                  item.id === updated.id && item.color === color
+                    ? { ...item, color: updated.color }
+                    : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) => ({
+                ...group,
+                tasks: group.tasks.map((item) =>
+                  item.id === task.id && item.color === color
+                    ? { ...item, color: task.color }
+                    : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      return `Не удалось изменить цвет задачи: ${errorMessage(caught)}`;
+    }
+  };
+
   const refreshAfterColumnChange = useCallback(async () => {
     const freshColumns = await api.listColumns(project.id);
     setColumns(freshColumns);
@@ -777,10 +840,76 @@ export function ProjectWorkspace({
     }
     setActionError(null);
     setColumnBusy(true);
+    const hasColorChange = input.color !== undefined;
+    const optimisticColor = input.color ?? null;
+    const previousColumnColor = hasColorChange
+      ? columns.find((item) => item.id === columnId)?.color
+      : undefined;
+    const previousGroupColor = hasColorChange
+      ? board?.columns.find((group) => group.kind === "column" && group.id === columnId)?.color
+      : undefined;
+    const patchColumnColor = (nextColor: string | null, expectedColor?: string | null) => {
+      setColumns((current) =>
+        current.map((item) =>
+          item.id === columnId && (expectedColor === undefined || item.color === expectedColor)
+            ? { ...item, color: nextColor }
+            : item,
+        ),
+      );
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((group) =>
+                group.kind === "column" &&
+                group.id === columnId &&
+                (expectedColor === undefined || group.color === expectedColor)
+                  ? { ...group, color: nextColor }
+                  : group,
+              ),
+            }
+          : current,
+      );
+    };
+    if (hasColorChange) {
+      patchColumnColor(optimisticColor);
+    }
+    let patched = false;
     try {
-      await api.updateColumn(project.id, columnId, input);
+      const updated = await api.updateColumn(project.id, columnId, input);
+      patched = true;
+      if (hasColorChange) {
+        patchColumnColor(updated.color, optimisticColor);
+      }
       await refreshAfterColumnChange();
     } catch (caught) {
+      if (hasColorChange && !patched) {
+        if (previousColumnColor !== undefined) {
+          setColumns((current) =>
+            current.map((item) =>
+              item.id === columnId && item.color === optimisticColor
+                ? { ...item, color: previousColumnColor }
+                : item,
+            ),
+          );
+        }
+        if (previousGroupColor !== undefined) {
+          setBoard((current) =>
+            current
+              ? {
+                  ...current,
+                  columns: current.columns.map((group) =>
+                    group.kind === "column" &&
+                    group.id === columnId &&
+                    group.color === optimisticColor
+                      ? { ...group, color: previousGroupColor }
+                      : group,
+                  ),
+                }
+              : current,
+          );
+        }
+      }
       setActionError(errorMessage(caught));
       throw caught;
     } finally {
@@ -1253,10 +1382,14 @@ export function ProjectWorkspace({
       ) : board ? (
         <BoardView
           positionKey={`project:${project.id}`}
+          columnColorSource="server"
           projectName={project.name}
           cardProjects={[{ id: project.id, name: project.name, color: project.color }]}
           cardCodeVisible={cardCodeVisible}
           cardProjectVisible={cardProjectVisible}
+          defaultCardColor={defaultCardColor}
+          defaultColumnColor={defaultColumnColor}
+          onSetTaskColor={handleSetTaskColor}
           groups={displayedGroups}
           groupBy={board.groupBy}
           members={members}
@@ -1265,9 +1398,6 @@ export function ProjectWorkspace({
           sortProjects={sortProjects}
           columnPreferences={columnPreferences}
           onColumnPreferencesChange={updateColumnPreferences}
-          onSetGroupColor={(group, color) =>
-            updateColumnPreferences(setColumnColorPreference(columnPreferences, group.key, color))
-          }
           onCompleteTask={handleCompleteTask}
           userId={permissions?.userId ?? ""}
           movingTaskId={movingTaskId}

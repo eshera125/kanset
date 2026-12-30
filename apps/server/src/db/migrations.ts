@@ -2581,4 +2581,11 @@ export const migrations: readonly Migration[] = [
       CREATE INDEX idx_invites_project_id ON invites (project_id);
     `,
   },
+  {
+    version: 33,
+    name: "task_color",
+    sql: `
+      ALTER TABLE tasks ADD COLUMN color TEXT;
+    `,
+  },
 ];

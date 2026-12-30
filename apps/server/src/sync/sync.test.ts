@@ -2147,6 +2147,7 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
       body: JSON.stringify({
         title: "REST task title",
         priority: "urgent",
+        color: "#3e63dd",
         assignees: [bob.id],
       }),
     });
@@ -2155,25 +2156,63 @@ describe("sync SQLite persistence, materialization and rebuild", () => {
     const reconnectedTask = await connect(context, owner.token, `task:${task.id}`);
     await waitFor(() => reconnectedTask.doc.getMap("fields").get("title") === "REST task title");
     expect(reconnectedTask.doc.getMap("fields").get("priority")).toBe("urgent");
+    expect(reconnectedTask.doc.getMap("fields").get("color")).toBe("#3e63dd");
     expect(reconnectedTask.doc.getArray("assignees").toArray()).toEqual([bob.id]);
 
     reconnectedTask.doc.getMap("fields").set("description", "WS task desc");
+    reconnectedTask.doc.getMap("fields").set("color", null);
     await waitFor(
       () =>
         (
           context.db.prepare("SELECT description FROM tasks WHERE id = ?").get(task.id) as {
             description: string;
           }
-        ).description === "WS task desc",
+        ).description === "WS task desc" &&
+        (
+          context.db.prepare("SELECT color FROM tasks WHERE id = ?").get(task.id) as {
+            color: string | null;
+          }
+        ).color === null,
     );
     const taskRow = context.db
-      .prepare("SELECT title, priority, description FROM tasks WHERE id = ?")
-      .get(task.id) as { title: string; priority: string; description: string };
+      .prepare("SELECT title, priority, description, color FROM tasks WHERE id = ?")
+      .get(task.id) as {
+      title: string;
+      priority: string;
+      description: string;
+      color: string | null;
+    };
     expect(taskRow).toEqual({
       title: "REST task title",
       priority: "urgent",
       description: "WS task desc",
+      color: null,
     });
+    const getTaskRes = await context.app.request(`/api/tasks/${task.id}`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(getTaskRes.status).toBe(200);
+    expect(((await getTaskRes.json()) as { task: TaskDto }).task.color).toBeNull();
+    reconnectedTask.doc.getMap("fields").set("color", "#30a46c");
+    await waitFor(
+      () =>
+        (
+          context.db.prepare("SELECT color FROM tasks WHERE id = ?").get(task.id) as {
+            color: string | null;
+          }
+        ).color === "#30a46c",
+    );
+    reconnectedTask.provider.destroy();
+    reconnectedTask.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+    const resetTaskRes = await context.app.request(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ color: null }),
+    });
+    expect(resetTaskRes.status).toBe(200);
+    const resetTaskClient = await connect(context, owner.token, `task:${task.id}`);
+    await waitFor(() => resetTaskClient.doc.getMap("fields").get("color") === null);
     const assigneeRows = context.db
       .prepare("SELECT user_id FROM task_assignees WHERE task_id = ?")
       .all(task.id) as unknown as { user_id: string }[];
@@ -3784,6 +3823,105 @@ describe("sync custom fields materialization and ACL", () => {
 
     projectClient.provider.destroy();
     projectClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("normalizes invalid task color in Yjs snapshot, on reconnect and rebuild", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "color-owner@example.com", "Color Owner");
+    const team = await createTeam(context.app, owner.token);
+    const project = await createProject(context.app, owner.token, team.id, {
+      name: "Task colors",
+      prefix: "CLR",
+    });
+    const task = await createTask(context.app, owner.token, project.id, {
+      title: "Initial color",
+      color: "#3e63dd",
+    });
+    const documentName = `task:${task.id}`;
+    const readTaskRow = () =>
+      context.db.prepare("SELECT title, color FROM tasks WHERE id = ?").get(task.id) as {
+        title: string;
+        color: string | null;
+      };
+    const readSnapshotColor = () => {
+      const saved = context.db
+        .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+        .get(documentName) as { state: Uint8Array };
+      const decoded = new Y.Doc();
+      Y.applyUpdate(decoded, new Uint8Array(saved.state));
+      const value = decoded.getMap("fields").get("color");
+      decoded.destroy();
+      return value;
+    };
+
+    const client = await connect(context, owner.token, documentName);
+    await waitFor(() => client.doc.getMap("fields").get("color") === "#3e63dd");
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("color", "a".repeat(33));
+      client.doc.getMap("fields").set("title", "After overlong");
+    });
+    await waitFor(() => readTaskRow().title === "After overlong");
+    expect(readTaskRow()).toEqual({ title: "After overlong", color: "#3e63dd" });
+    expect(readSnapshotColor()).toBe("#3e63dd");
+    await waitFor(() => client.doc.getMap("fields").get("color") === "#3e63dd");
+
+    client.doc.transact(() => {
+      client.doc.getMap("fields").set("color", 123);
+      client.doc.getMap("fields").set("title", "After invalid type");
+    });
+    await waitFor(() => readTaskRow().title === "After invalid type");
+    expect(readTaskRow()).toEqual({ title: "After invalid type", color: "#3e63dd" });
+    expect(readSnapshotColor()).toBe("#3e63dd");
+    await waitFor(() => client.doc.getMap("fields").get("color") === "#3e63dd");
+
+    client.provider.destroy();
+    client.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    const reconnected = await connect(context, owner.token, documentName);
+    await waitFor(() => reconnected.doc.getMap("fields").get("title") === "After invalid type");
+    expect(reconnected.doc.getMap("fields").get("color")).toBe("#3e63dd");
+
+    reconnected.doc.transact(() => {
+      reconnected.doc.getMap("fields").set("color", "  #30a46c  ");
+      reconnected.doc.getMap("fields").set("title", "After padded");
+    });
+    await waitFor(() => readTaskRow().title === "After padded");
+    expect(readTaskRow()).toEqual({ title: "After padded", color: "#30a46c" });
+    expect(readSnapshotColor()).toBe("#30a46c");
+    await waitFor(() => reconnected.doc.getMap("fields").get("color") === "#30a46c");
+
+    reconnected.provider.destroy();
+    reconnected.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+
+    context.db.prepare("UPDATE tasks SET color = NULL WHERE id = ?").run(task.id);
+    const rebuilt = context.gateway.rebuildAll();
+    expect(rebuilt.skipped).toEqual([]);
+    expect(readTaskRow()).toEqual({ title: "After padded", color: "#30a46c" });
+
+    const resetRes = await context.app.request(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", ...authHeaders(owner.token) },
+      body: JSON.stringify({ color: null }),
+    });
+    expect(resetRes.status).toBe(200);
+
+    const nullClient = await connect(context, owner.token, documentName);
+    await waitFor(() => nullClient.doc.getMap("fields").get("color") === null);
+    nullClient.doc.transact(() => {
+      nullClient.doc.getMap("fields").set("color", "a".repeat(33));
+      nullClient.doc.getMap("fields").set("title", "After null invalid");
+    });
+    await waitFor(() => readTaskRow().title === "After null invalid");
+    expect(readTaskRow()).toEqual({ title: "After null invalid", color: null });
+    expect(readSnapshotColor()).toBeNull();
+    await waitFor(() => nullClient.doc.getMap("fields").get("color") === null);
+
+    nullClient.provider.destroy();
+    nullClient.socket.destroy();
     await waitFor(() => context.registry.count() === 0);
   });
 });

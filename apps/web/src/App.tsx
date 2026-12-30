@@ -92,9 +92,13 @@ import {
   CARD_PROJECT_STORAGE_KEY,
   readCardVisibility,
   readColumnColorsEnabled,
+  readDefaultCardColor,
+  readDefaultColumnColor,
   readPanelAppearance,
   writeColumnColorsEnabled,
   writeCardVisibility,
+  writeDefaultCardColor,
+  writeDefaultColumnColor,
   writePanelAppearance,
   type PanelAppearance,
 } from "./lib/appearance";
@@ -266,6 +270,12 @@ export function App() {
   const [columnColorsEnabled, setColumnColorsEnabled] = useState<boolean>(() =>
     readColumnColorsEnabled(),
   );
+  const [defaultColumnColor, setDefaultColumnColor] = useState<string | null>(() =>
+    readDefaultColumnColor(),
+  );
+  const [defaultCardColor, setDefaultCardColor] = useState<string | null>(() =>
+    readDefaultCardColor(),
+  );
   const [cardCodeVisible, setCardCodeVisible] = useState(() =>
     readCardVisibility(CARD_CODE_STORAGE_KEY),
   );
@@ -360,8 +370,22 @@ export function App() {
   }, [resolvedTheme]);
 
   useEffect(() => {
-    applyAppearance({ panelAppearance, columnColorsEnabled, cardCodeVisible, cardProjectVisible });
-  }, [panelAppearance, columnColorsEnabled, cardCodeVisible, cardProjectVisible]);
+    applyAppearance({
+      panelAppearance,
+      columnColorsEnabled,
+      cardCodeVisible,
+      cardProjectVisible,
+      defaultCardColor,
+      defaultColumnColor,
+    });
+  }, [
+    panelAppearance,
+    columnColorsEnabled,
+    cardCodeVisible,
+    cardProjectVisible,
+    defaultCardColor,
+    defaultColumnColor,
+  ]);
 
   useEffect(() => subscribeSystemTheme((prefersDark) => setSystemDark(prefersDark)), []);
 
@@ -526,6 +550,16 @@ export function App() {
   const handleColumnColorsChange = (enabled: boolean) => {
     setColumnColorsEnabled(enabled);
     writeColumnColorsEnabled(enabled);
+  };
+
+  const handleDefaultColumnColorChange = (color: string | null) => {
+    setDefaultColumnColor(color);
+    writeDefaultColumnColor(color);
+  };
+
+  const handleDefaultCardColorChange = (color: string | null) => {
+    setDefaultCardColor(color);
+    writeDefaultCardColor(color);
   };
 
   useEffect(() => {
@@ -1713,6 +1747,8 @@ export function App() {
           onCreateProject={handleCreateProject}
           cardCodeVisible={cardCodeVisible}
           cardProjectVisible={cardProjectVisible}
+          defaultCardColor={defaultCardColor}
+          defaultColumnColor={defaultColumnColor}
         />
       );
     }
@@ -1900,6 +1936,8 @@ export function App() {
         onRequestDeleteProject={setDeleteProjectTarget}
         cardCodeVisible={cardCodeVisible}
         cardProjectVisible={cardProjectVisible}
+        defaultCardColor={defaultCardColor}
+        defaultColumnColor={defaultColumnColor}
       />
     );
   };
@@ -2142,6 +2180,10 @@ export function App() {
           onPanelAppearanceChange={handlePanelAppearanceChange}
           columnColorsEnabled={columnColorsEnabled}
           onColumnColorsChange={handleColumnColorsChange}
+          defaultColumnColor={defaultColumnColor}
+          onDefaultColumnColorChange={handleDefaultColumnColorChange}
+          defaultCardColor={defaultCardColor}
+          onDefaultCardColorChange={handleDefaultCardColorChange}
           cardCodeVisible={cardCodeVisible}
           cardProjectVisible={cardProjectVisible}
           onCardCodeChange={(visible) => {

@@ -742,6 +742,14 @@ async function run() {
     await settle();
     find("#settings-nav-appearance").click();
     await settle();
+    find('[aria-label="Цвет карточек по умолчанию: Синий"]').click();
+    find('[aria-label="Цвет колонок по умолчанию: Зелёный"]').click();
+    await settle();
+    assert(localStorage.getItem("kanset.defaultCardColor") === "#3e63dd", "card color not stored");
+    assert(
+      localStorage.getItem("kanset.defaultColumnColor") === "#30a46c",
+      "column color not stored",
+    );
     for (const [label, theme] of [
       ["Светлая", "light"],
       ["Тёмная", "dark"],
@@ -1096,6 +1104,13 @@ async function run() {
     await settle();
     find("#settings-nav-appearance").click();
     await settle();
+    assert(
+      find('[aria-label="Цвет карточек по умолчанию: Синий"]').getAttribute("aria-pressed") ===
+        "true" &&
+        find('[aria-label="Цвет колонок по умолчанию: Зелёный"]').getAttribute("aria-pressed") ===
+          "true",
+      "default colors lost after remount",
+    );
     for (const [label, theme] of [
       ["Тёмная", "dark"],
       ["Светлая", "light"],
@@ -1432,6 +1447,8 @@ async function run() {
       "kanset.columnColors",
       "kanset.cardCode",
       "kanset.cardProject",
+      "kanset.defaultCardColor",
+      "kanset.defaultColumnColor",
     ]) {
       localStorage.removeItem(key);
     }
@@ -4395,6 +4412,132 @@ async function run() {
   root.render(null);
   await settle();
 
+  const pendingColors = new Map<string, () => void>();
+  const colorRequests: string[] = [];
+  root.render(
+    <BoardView
+      groups={[
+        makeGroup({
+          tasks: [task, { ...task, id: "t-2", humanId: "P-2" }],
+        }),
+      ]}
+      groupBy="status"
+      members={[]}
+      permissionsByProject={{ [task.projectId]: permissions }}
+      columnsByProject={{ [task.projectId]: [{ id: "col-1" }] }}
+      userId="u"
+      movingTaskId={null}
+      onOpenTask={() => {}}
+      onMove={async () => {}}
+      onSetTaskColor={(item) => {
+        colorRequests.push(item.id);
+        return new Promise<void>((resolve) => pendingColors.set(item.id, resolve));
+      }}
+    />,
+  );
+  await settle();
+  find('[aria-label="Цвет задачи P-1"]').click();
+  await settle();
+  find(".card-color-popover .column-color-swatch").click();
+  await settle();
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await settle();
+  find('[aria-label="Цвет задачи P-2"]').click();
+  await settle();
+  find(".card-color-popover .column-color-swatch").click();
+  await settle();
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await settle();
+  find('[aria-label="Цвет задачи P-1"]').click();
+  await settle();
+  const busyColor = find(".card-color-popover .column-color-swatch") as HTMLButtonElement;
+  assert(busyColor.disabled, "first task lost its color request lock");
+  busyColor.click();
+  assert(colorRequests.join(",") === "t-1,t-2", "duplicate task color request started");
+  pendingColors.get("t-2")?.();
+  await settle();
+  assert(busyColor.disabled, "settling the second task unlocked the first");
+  pendingColors.get("t-1")?.();
+  await settle();
+  root.render(null);
+  await settle();
+
+  root.render(
+    <BoardView
+      groups={[
+        makeGroup({
+          tasks: [
+            { ...task, color: null },
+            { ...task, id: "t-2", humanId: "P-2", color: "#30a46c" },
+          ],
+        }),
+      ]}
+      groupBy="status"
+      members={[]}
+      permissionsByProject={{ [task.projectId]: permissions }}
+      columnsByProject={{ [task.projectId]: [{ id: "col-1" }] }}
+      userId="u"
+      movingTaskId={null}
+      onOpenTask={() => {}}
+      onMove={async () => {}}
+      onSetTaskColor={async () => {}}
+    />,
+  );
+  await settle();
+  const triggerDefault = find('[aria-label="Цвет задачи P-1"]') as HTMLButtonElement;
+  assert(
+    triggerDefault.getAttribute("aria-haspopup") === "dialog",
+    "color trigger missing aria-haspopup=dialog",
+  );
+  triggerDefault.focus();
+  triggerDefault.click();
+  await settle();
+  const defaultPopover = find(".card-color-popover");
+  if (!mobile) {
+    assert(
+      defaultPopover.getAttribute("role") === "dialog",
+      "desktop color popover must be dialog",
+    );
+    const firstPreset = find(".card-color-popover .column-color-swatch");
+    assert(document.activeElement === firstPreset, "keyboard open did not focus first preset");
+  } else {
+    assert(
+      Boolean(defaultPopover.closest('[role="dialog"]')),
+      "mobile color popover missing dialog sheet",
+    );
+  }
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await settle();
+  assert(document.activeElement === triggerDefault, "Escape did not restore color trigger focus");
+  if (!mobile) {
+    const triggerColored = find('[aria-label="Цвет задачи P-2"]') as HTMLButtonElement;
+    triggerColored.focus();
+    triggerColored.click();
+    await settle();
+    const activePreset = find('.card-color-popover [aria-label="Цвет задачи: Зелёный"]');
+    assert(
+      document.activeElement === activePreset &&
+        activePreset.getAttribute("aria-pressed") === "true",
+      "keyboard open did not focus active preset",
+    );
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    assert(
+      document.activeElement === triggerColored,
+      "Escape did not restore colored trigger focus",
+    );
+    triggerColored.focus();
+    triggerColored.dispatchEvent(
+      new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }),
+    );
+    await settle();
+    assert(document.activeElement === triggerColored, "mouse click stole focus from color trigger");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+  }
+  root.render(null);
+  await settle();
+
   const completionCalls: string[] = [];
   let completionOpened = 0;
   const CompletionFixture = () => {
@@ -5044,6 +5187,12 @@ async function run() {
     ],
   };
   let completionApiAttempts = 0;
+  let columnColorUpdates = 0;
+  const columnColorPatchState: { failNext: boolean; release: (() => void) | null } = {
+    failNext: false,
+    release: null,
+  };
+  const taskColorUpdates: Array<string | null> = [];
   window.fetch = async (input, init) => {
     const path = String(input).split("?")[0];
     const method = init?.method ?? "GET";
@@ -5051,9 +5200,29 @@ async function run() {
     if (path === "/api/workspaces/ws/members") return Response.json({ members: [] });
     if (path === "/api/workspaces/ws/tags") return Response.json({ tags: [] });
     if (path === "/api/projects/9/columns") return Response.json({ columns: completionColumns });
+    if (path === "/api/projects/9/columns/col-1" && method === "PATCH") {
+      if (columnColorPatchState.failNext) {
+        columnColorPatchState.failNext = false;
+        await new Promise<void>((resolve) => {
+          columnColorPatchState.release = resolve;
+        });
+        return new Response(null, { status: 503 });
+      }
+      const body = JSON.parse(String(init?.body)) as { color?: string | null };
+      completionColumns[0]!.color = body.color ?? null;
+      columnColorUpdates += 1;
+      return Response.json({ column: completionColumns[0] });
+    }
     if (path === "/api/projects/9/fields") return Response.json({ fields: [] });
     if (path === "/api/task-fields/batch") return Response.json({ fieldValuesByTask: {} });
     if (path === "/api/projects/9/board") return Response.json({ board: completionBoard });
+    if (path === "/api/tasks/api-complete-task" && method === "PATCH") {
+      const body = JSON.parse(String(init?.body)) as { color?: string | null };
+      const targetTask = completionBoard.columns[0]!.tasks[0]!;
+      targetTask.color = body.color ?? null;
+      taskColorUpdates.push(targetTask.color);
+      return Response.json({ task: targetTask });
+    }
     if (path === "/api/tasks/api-complete-task/complete" && method === "POST") {
       completionApiAttempts += 1;
       return new Response(null, { status: 503 });
@@ -5063,6 +5232,8 @@ async function run() {
   const rolloutSlot = document.createElement("div");
   document.body.append(rolloutSlot);
   let completionApiOpened = 0;
+  let rolloutDefaultCardColor: string | null = null;
+  let rolloutDefaultColumnColor: string | null = null;
   const renderRolloutWorkspace = () => (
     <ProjectWorkspace
       columnsSlot={rolloutSlot}
@@ -5072,6 +5243,8 @@ async function run() {
       refreshToken={0}
       action={null}
       onActionHandled={() => {}}
+      defaultCardColor={rolloutDefaultCardColor}
+      defaultColumnColor={rolloutDefaultColumnColor}
       onOpenTask={() => {
         completionApiOpened += 1;
       }}
@@ -5100,11 +5273,60 @@ async function run() {
     await settle();
     find('[aria-label="Зелёный"]').click();
     await settle();
+    for (let i = 0; i < 60 && columnColorUpdates === 0; i++) {
+      await frame();
+    }
+    for (
+      let i = 0;
+      i < 60 &&
+      getComputedStyle(find("#workspace-tabpanel .column-color")).backgroundColor !==
+        "rgb(48, 164, 108)";
+      i++
+    ) {
+      await frame();
+    }
+    assert(columnColorUpdates === 1, "project column color was not saved to server");
     assert(
       getComputedStyle(find("#workspace-tabpanel .column-color")).backgroundColor ===
         "rgb(48, 164, 108)",
       "project column color not applied",
     );
+    const columnSurface = find("#workspace-tabpanel .board-column");
+    const columnHeader = find("#workspace-tabpanel .board-column .column-header");
+    const rootElement = document.documentElement;
+    const previousTheme = rootElement.getAttribute("data-theme");
+    const previousAppearance = rootElement.getAttribute("data-panel-appearance");
+    const previousColumnColors = rootElement.getAttribute("data-column-colors");
+    try {
+      for (const theme of ["light", "dark"]) {
+        rootElement.dataset.theme = theme;
+        for (const appearance of ["solid", "translucent", "transparent"]) {
+          rootElement.dataset.panelAppearance = appearance;
+          rootElement.dataset.columnColors = "on";
+          const tintedBackground = getComputedStyle(columnSurface).backgroundColor;
+          assert(getComputedStyle(columnHeader).boxShadow !== "none", "missing header accent");
+          rootElement.dataset.columnColors = "off";
+          assert(
+            getComputedStyle(columnSurface).backgroundColor !== tintedBackground,
+            `column tint not disabled for ${theme} ${appearance}`,
+          );
+          assert(getComputedStyle(columnHeader).boxShadow === "none", "header accent not disabled");
+          assert(
+            getComputedStyle(find("#workspace-tabpanel .column-color")).display === "none",
+            "column color marker not disabled",
+          );
+        }
+      }
+    } finally {
+      for (const [attribute, value] of [
+        ["data-theme", previousTheme],
+        ["data-panel-appearance", previousAppearance],
+        ["data-column-colors", previousColumnColors],
+      ] as const) {
+        if (value === null) rootElement.removeAttribute(attribute);
+        else rootElement.setAttribute(attribute, value);
+      }
+    }
     const storedPreferences = localStorage.getItem(localPreferencesKey);
     assert(Boolean(storedPreferences), "column preferences not persisted");
     const parsedPreferences = JSON.parse(storedPreferences ?? "{}") as {
@@ -5114,7 +5336,7 @@ async function run() {
     assert(
       parsedPreferences.sort?.["col-1"]?.mode === "project" &&
         parsedPreferences.sort?.["col-1"]?.projectOrder?.[0] === "1" &&
-        parsedPreferences.colors?.["col-1"] === "#30a46c",
+        parsedPreferences.colors?.["col-1"] === undefined,
       "persisted column preferences wrong",
     );
     root.render(null);
@@ -5148,6 +5370,139 @@ async function run() {
       find(".column-project-order-name").textContent?.trim() === "Project with a long title 1",
       "project order lost after reload",
     );
+    find(".column-menu-item[aria-expanded]").click();
+    await settle();
+    find(".column-color-clear").click();
+    for (let i = 0; i < 60 && columnColorUpdates < 2; i++) {
+      await frame();
+    }
+    await settle();
+    assert(columnColorUpdates === 2 && completionColumns[0]!.color === null, "color reset failed");
+    assert(
+      !find("#workspace-tabpanel .board-column").style.getPropertyValue("--column-tint"),
+      "column tint remained after reset",
+    );
+    columnColorPatchState.failNext = true;
+    find(".column-menu-trigger").click();
+    await settle();
+    find(".column-menu-item[aria-expanded]").click();
+    await settle();
+    find('[aria-label="Синий"]').click();
+    await settle();
+    assert(
+      find("#workspace-tabpanel .board-column").style.getPropertyValue("--column-tint") ===
+        "#3e63dd",
+      "column color was not applied optimistically before PATCH resolved",
+    );
+    for (let i = 0; i < 60 && !columnColorPatchState.release; i++) {
+      await frame();
+    }
+    const releaseColumnColorPatch = columnColorPatchState.release;
+    assert(releaseColumnColorPatch !== null, "column color PATCH did not start");
+    columnColorPatchState.release = null;
+    if (releaseColumnColorPatch) {
+      releaseColumnColorPatch();
+    }
+    for (
+      let i = 0;
+      i < 60 &&
+      Boolean(find("#workspace-tabpanel .board-column").style.getPropertyValue("--column-tint"));
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(
+      !find("#workspace-tabpanel .board-column").style.getPropertyValue("--column-tint") &&
+        completionColumns[0]!.color === null,
+      "optimistic column color did not roll back after PATCH failure",
+    );
+    const columnErrorClose = document.querySelector<HTMLButtonElement>(
+      ".project-workspace > .banner.error button",
+    );
+    assert(Boolean(columnErrorClose), "missing error banner after column color PATCH failure");
+    columnErrorClose!.click();
+    await settle();
+    rolloutDefaultCardColor = "#8b5cf6";
+    rolloutDefaultColumnColor = "#f76b15";
+    root.render(renderRolloutWorkspace());
+    await settle();
+    assert(
+      find("#workspace-tabpanel .board-column").style.getPropertyValue("--column-tint") ===
+        "#f76b15",
+      "default column color not applied",
+    );
+    const defaultTaskCard = find("#workspace-tabpanel .task-card");
+    assert(
+      defaultTaskCard.style.getPropertyValue("--card-tint") === "#8b5cf6" &&
+        defaultTaskCard.dataset.taskColor === "default",
+      "default card color not applied",
+    );
+    find('[aria-label="Цвет задачи P-30"]').click();
+    await settle();
+    find('[aria-label="Цвет задачи: Синий"]').click();
+    for (let i = 0; i < 60 && taskColorUpdates.length === 0; i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      taskColorUpdates[0] === "#3e63dd" &&
+        completionBoard.columns[0]!.tasks[0]!.color === "#3e63dd",
+      "task color was not saved to server",
+    );
+    const coloredCard = find("#workspace-tabpanel .task-card");
+    assert(
+      coloredCard.style.getPropertyValue("--card-tint") === "#3e63dd" &&
+        coloredCard.dataset.taskColor === "custom",
+      "custom task color did not override default",
+    );
+    const previousCardTheme = document.documentElement.getAttribute("data-theme");
+    try {
+      for (const theme of ["light", "dark"]) {
+        document.documentElement.dataset.theme = theme;
+        assert(
+          getComputedStyle(coloredCard).borderInlineStartWidth === "3px",
+          `task color accent missing in ${theme} theme`,
+        );
+      }
+    } finally {
+      if (previousCardTheme === null) document.documentElement.removeAttribute("data-theme");
+      else document.documentElement.setAttribute("data-theme", previousCardTheme);
+    }
+    root.render(null);
+    await settle();
+    root.render(renderRolloutWorkspace());
+    for (let i = 0; i < 60 && !document.querySelector("#workspace-tabpanel .task-card"); i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      find("#workspace-tabpanel .task-card").style.getPropertyValue("--card-tint") === "#3e63dd",
+      "task color lost after remount",
+    );
+    find('[aria-label="Цвет задачи P-30"]').click();
+    await settle();
+    find(".card-color-popover .column-color-clear").click();
+    for (let i = 0; i < 60 && taskColorUpdates.length < 2; i++) {
+      await frame();
+    }
+    await settle();
+    assert(
+      taskColorUpdates[1] === null && completionBoard.columns[0]!.tasks[0]!.color === null,
+      "task color reset failed",
+    );
+    const resetCard = find("#workspace-tabpanel .task-card");
+    assert(
+      resetCard.style.getPropertyValue("--card-tint") === "#8b5cf6" &&
+        resetCard.dataset.taskColor === "default",
+      "task color reset did not fall back to default",
+    );
+    rolloutDefaultCardColor = null;
+    rolloutDefaultColumnColor = null;
+    root.render(renderRolloutWorkspace());
+    await settle();
+    find(".column-menu-trigger").click();
+    await settle();
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await settle();
     assert(!document.querySelector(".column-menu"), "column menu did not close");

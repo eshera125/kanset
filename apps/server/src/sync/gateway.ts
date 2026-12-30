@@ -1109,7 +1109,11 @@ export class SyncGateway {
           access.documentId,
           mergedDoc,
         ).changed;
-        taskFieldsNormalized = normalized.changed || locationNormalized;
+        const colorNormalized = this.materializer.normalizeTaskColor(
+          access.documentId,
+          mergedDoc,
+        ).changed;
+        taskFieldsNormalized = normalized.changed || locationNormalized || colorNormalized;
         taskFieldValuesNormalized = this.materializer.normalizeTaskFieldValues(
           access.documentId,
           mergedDoc,

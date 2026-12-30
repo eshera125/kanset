@@ -91,6 +91,8 @@ interface SummaryBoardWorkspaceProps {
   readonly onActiveFilterCountChange?: (count: number) => void;
   readonly cardCodeVisible?: boolean;
   readonly cardProjectVisible?: boolean;
+  readonly defaultCardColor?: string | null;
+  readonly defaultColumnColor?: string | null;
 }
 
 const DEFAULT_SORT: ViewSortDto = { field: "position", direction: "asc" };
@@ -312,6 +314,8 @@ export function SummaryBoardWorkspace({
   onActiveFilterCountChange,
   cardCodeVisible = true,
   cardProjectVisible = true,
+  defaultCardColor = null,
+  defaultColumnColor = null,
 }: SummaryBoardWorkspaceProps) {
   const { selection, catalog, activeProjectIdsByWorkspace, localRefresh, setLocalRefresh } = scope;
   const [rawBoard, setBoard] = useState<WorkspaceSummaryBoardDto | null>(null);
@@ -961,6 +965,66 @@ export function SummaryBoardWorkspace({
     }
   };
 
+  const handleSetTaskColor = async (
+    task: TaskDto,
+    color: string | null,
+  ): Promise<string | void> => {
+    if (!board) {
+      return;
+    }
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для изменения цвета задачи.";
+    }
+    setActionError(null);
+    setBoard((current) =>
+      current
+        ? {
+            ...current,
+            columns: current.columns.map((column) => ({
+              ...column,
+              tasks: column.tasks.map((item) => (item.id === task.id ? { ...item, color } : item)),
+            })),
+          }
+        : current,
+    );
+    try {
+      const updated = await api.updateTask(task.id, { color });
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((column) => ({
+                ...column,
+                tasks: column.tasks.map((item) =>
+                  item.id === updated.id && item.color === color
+                    ? { ...item, color: updated.color }
+                    : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      setLocalRefresh((value) => value + 1);
+    } catch (caught) {
+      setBoard((current) =>
+        current
+          ? {
+              ...current,
+              columns: current.columns.map((column) => ({
+                ...column,
+                tasks: column.tasks.map((item) =>
+                  item.id === task.id && item.color === color
+                    ? { ...item, color: task.color }
+                    : item,
+                ),
+              })),
+            }
+          : current,
+      );
+      return `Не удалось изменить цвет задачи: ${errorMessage(caught)}`;
+    }
+  };
+
   const handleMoveBlocked = (task: TaskDto, target: BoardGroupDto): void => {
     const projectName = summaryBoardProjectName(board?.projects ?? [], task.projectId);
     setActionError(
@@ -1357,6 +1421,7 @@ export function SummaryBoardWorkspace({
               initialComposerDraft={restorableComposerDraft}
               onComposerDraftChange={handleComposerDraftChange}
               positionKey={`summary:${workspace.id}`}
+              columnColorSource="local"
               groups={displayedGroups}
               groupBy="status"
               members={members}
@@ -1374,6 +1439,9 @@ export function SummaryBoardWorkspace({
               cardProjects={cardProjects}
               cardCodeVisible={cardCodeVisible}
               cardProjectVisible={cardProjectVisible}
+              defaultCardColor={defaultCardColor}
+              defaultColumnColor={defaultColumnColor}
+              onSetTaskColor={handleSetTaskColor}
               sortProjects={cardProjects}
               columnPreferences={columnPreferences}
               onColumnPreferencesChange={updateColumnPreferences}

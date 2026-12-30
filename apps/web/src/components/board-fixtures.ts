@@ -9,6 +9,7 @@ export const task: TaskDto = {
   status: "col-1",
   columnId: "col-1",
   priority: "none",
+  color: null,
   dueDate: null,
   dueTime: null,
   completedAt: null,

@@ -10,6 +10,7 @@ export interface Task {
   description: string;
   status: string;
   priority: TaskPriority;
+  color: string | null;
   dueDate: string | null;
   dueTime: string | null;
   completedAt: string | null;
@@ -134,6 +135,7 @@ export interface CreateTaskRequest {
   status?: string;
   columnId?: string;
   priority?: TaskPriority;
+  color?: string | null;
   dueDate?: string | null;
   dueTime?: string | null;
   assignees?: string[];
@@ -159,6 +161,7 @@ export interface UpdateTaskRequest {
   status?: string;
   columnId?: string;
   priority?: TaskPriority;
+  color?: string | null;
   dueDate?: string | null;
   dueTime?: string | null;
   assignees?: string[];
@@ -549,6 +552,10 @@ export function validateColumnColor(color: unknown): ValidationResult<string | n
 }
 
 export function validateTagColor(color: unknown): ValidationResult<string | null> {
+  return validateLabelColor(color);
+}
+
+export function validateTaskColor(color: unknown): ValidationResult<string | null> {
   return validateLabelColor(color);
 }
 

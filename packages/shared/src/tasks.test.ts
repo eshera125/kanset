@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  TASK_LABEL_COLOR_MAX_LENGTH,
   TASK_TITLE_MAX_LENGTH,
   validateDueDate,
   validateParent,
+  validateTaskColor,
   validateTaskTitle,
   type Checklist,
   type ChecklistItem,
@@ -19,6 +21,7 @@ describe("task domain types", () => {
       description: "",
       status: "column-todo",
       priority: "medium",
+      color: null,
       dueDate: "2026-12-26",
       dueTime: null,
       completedAt: null,
@@ -111,6 +114,25 @@ describe("validateDueDate", () => {
     ]) {
       expect(validateDueDate(invalid)).toEqual({ ok: false, error: "due_date_invalid" });
     }
+  });
+});
+
+describe("validateTaskColor", () => {
+  it("accepts nullish, empty, and trimmed color strings up to max length", () => {
+    expect(validateTaskColor(undefined)).toEqual({ ok: true, value: null });
+    expect(validateTaskColor(null)).toEqual({ ok: true, value: null });
+    expect(validateTaskColor("   ")).toEqual({ ok: true, value: null });
+    expect(validateTaskColor("  #3e63dd  ")).toEqual({ ok: true, value: "#3e63dd" });
+    const max = "a".repeat(TASK_LABEL_COLOR_MAX_LENGTH);
+    expect(validateTaskColor(max)).toEqual({ ok: true, value: max });
+  });
+
+  it("rejects non-strings and strings over max length", () => {
+    expect(validateTaskColor(123)).toEqual({ ok: false, error: "color_invalid" });
+    expect(validateTaskColor("a".repeat(TASK_LABEL_COLOR_MAX_LENGTH + 1))).toEqual({
+      ok: false,
+      error: "color_too_long",
+    });
   });
 });
 

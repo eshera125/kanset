@@ -15,6 +15,7 @@ import {
   validateTagColor,
   validateTagName,
   validateTaskAddress,
+  validateTaskColor,
   validateTaskCoordinates,
   validateTaskDescription,
   validateTaskPlaceId,
@@ -177,6 +178,7 @@ export interface CreateTaskInput {
   readonly status?: unknown;
   readonly columnId?: unknown;
   readonly priority?: unknown;
+  readonly color?: unknown;
   readonly dueDate?: unknown;
   readonly dueTime?: unknown;
   readonly assignees?: unknown;
@@ -200,6 +202,7 @@ export interface UpdateTaskInput {
   readonly status?: unknown;
   readonly columnId?: unknown;
   readonly priority?: unknown;
+  readonly color?: unknown;
   readonly dueDate?: unknown;
   readonly dueTime?: unknown;
   readonly assignees?: unknown;
@@ -312,6 +315,7 @@ interface TaskRow {
   description: string;
   column_id: string | null;
   priority: string;
+  color: string | null;
   due_date: string | null;
   due_time: string | null;
   completed_at: string | null;
@@ -412,7 +416,7 @@ const COLUMN_SELECT =
 
 const TASK_SELECT =
   "SELECT t.id, t.workspace_id, t.project_id, t.human_id, t.title, t.description, t.column_id, " +
-  "t.priority, t.due_date, t.due_time, t.completed_at, t.archived_at, t.created_by, " +
+  "t.priority, t.color, t.due_date, t.due_time, t.completed_at, t.archived_at, t.created_by, " +
   "t.responsible_user_id, t.parent_id, t.place_id, t.address, t.latitude, t.longitude, " +
   "t.position, t.created_at, t.updated_at FROM tasks t ";
 
@@ -1105,6 +1109,7 @@ export class TaskService {
       status,
       columnId: status,
       priority: row.priority as TaskPriority,
+      color: row.color,
       dueDate: row.due_date,
       dueTime: row.due_time,
       completedAt: row.completed_at,
@@ -2163,6 +2168,7 @@ export class TaskService {
     const statusId = statusInput === undefined ? null : parseRequiredId(statusInput);
     const priority =
       input.priority === undefined ? "none" : unwrap(validateTaskPriority(input.priority));
+    const color = input.color === undefined ? null : unwrap(validateTaskColor(input.color));
     const dueDate = unwrap(validateDueDate(input.dueDate));
     const dueTime = unwrap(validateDueTime(input.dueTime));
     if (dueTime !== null && dueDate === null) {
@@ -2238,10 +2244,11 @@ export class TaskService {
       this.db
         .prepare(
           "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
-            "column_id, priority, due_date, due_time, completed_at, archived_at, created_by, " +
-            "responsible_user_id, parent_id, place_id, address, latitude, longitude, position, " +
-            "due_email_origin, responsible_origin, created_at, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "column_id, priority, color, due_date, due_time, completed_at, archived_at, " +
+            "created_by, responsible_user_id, parent_id, place_id, address, latitude, longitude, " +
+            "position, due_email_origin, responsible_origin, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, " +
+            "?, ?)",
         )
         .run(
           taskId,
@@ -2252,6 +2259,7 @@ export class TaskService {
           description,
           column.id,
           priority,
+          color,
           dueDate,
           dueTime,
           userId,
@@ -2287,6 +2295,7 @@ export class TaskService {
         description: { from: null, to: description },
         status: { from: null, to: column.id },
         priority: { from: null, to: priority },
+        color: { from: null, to: color },
         dueDate: { from: null, to: dueDate },
         dueTime: { from: null, to: dueTime },
         assignees: { from: [], to: onCreate.finalAssigneeIds },
@@ -2378,6 +2387,7 @@ export class TaskService {
       let nextDescription = task.description;
       let nextColumnId = task.column_id;
       let nextPriority = task.priority;
+      let nextColor = task.color;
       let nextDueDate = task.due_date;
       let nextDueTime = task.due_time;
       let nextResponsible = task.responsible_user_id;
@@ -2421,6 +2431,13 @@ export class TaskService {
         nextPriority = unwrap(validateTaskPriority(input.priority));
         if (nextPriority !== task.priority) {
           changes.priority = { from: task.priority, to: nextPriority };
+          hasChanges = true;
+        }
+      }
+      if (input.color !== undefined) {
+        nextColor = unwrap(validateTaskColor(input.color));
+        if (nextColor !== task.color) {
+          changes.color = { from: task.color, to: nextColor };
           hasChanges = true;
         }
       }
@@ -2582,6 +2599,7 @@ export class TaskService {
         "description = ?",
         "column_id = ?",
         "priority = ?",
+        "color = ?",
         "due_date = ?",
         "due_time = ?",
         "responsible_user_id = ?",
@@ -2598,6 +2616,7 @@ export class TaskService {
         nextDescription,
         nextColumnId,
         nextPriority,
+        nextColor,
         nextDueDate,
         nextDueTime,
         nextResponsible,

@@ -118,6 +118,7 @@ const task: TaskDto = {
   status: "p1-todo",
   columnId: "p1-todo",
   priority: "none",
+  color: null,
   dueDate: null,
   dueTime: null,
   completedAt: null,

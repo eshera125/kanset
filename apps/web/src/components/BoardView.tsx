@@ -3,6 +3,7 @@ import {
   useLayoutEffect,
   useMemo,
   type ReactNode,
+  type CSSProperties,
   type RefObject,
   useRef,
   useState,
@@ -27,6 +28,7 @@ import {
   type UpdateColumnRequest,
   type WorkspaceMemberDto,
 } from "@kanset/shared";
+import { resolveTaskColor } from "../lib/appearance";
 import {
   COLUMN_COLOR_PRESETS,
   canMoveColumn,
@@ -84,16 +86,18 @@ function MoveMenu({
   mobile,
   onClose,
   restoreFocusRef,
+  label = "Переместить задачу",
   children,
 }: {
   mobile: boolean;
   onClose: () => void;
   restoreFocusRef?: RefObject<HTMLElement | null>;
+  label?: string;
   children: ReactNode;
 }) {
   if (!mobile) return createPortal(children, document.body);
   return (
-    <BottomSheet label="Переместить задачу" onClose={onClose} restoreFocusRef={restoreFocusRef}>
+    <BottomSheet label={label} onClose={onClose} restoreFocusRef={restoreFocusRef}>
       {children}
     </BottomSheet>
   );
@@ -101,6 +105,7 @@ function MoveMenu({
 
 interface BoardViewProps {
   positionKey?: string;
+  columnColorSource?: "server" | "local";
   projectName?: string;
   groups: BoardGroupDto[];
   groupBy: BoardGroupingField;
@@ -120,6 +125,9 @@ interface BoardViewProps {
   cardProjects?: readonly BoardViewProjectOption[];
   cardCodeVisible?: boolean;
   cardProjectVisible?: boolean;
+  defaultCardColor?: string | null;
+  defaultColumnColor?: string | null;
+  onSetTaskColor?: (task: TaskDto, color: string | null) => Promise<string | void> | string | void;
   sortProjects?: readonly BoardViewProjectOption[];
   columnPreferences?: ColumnPreferences;
   onColumnPreferencesChange?: (preferences: ColumnPreferences) => void;
@@ -199,8 +207,45 @@ export const isBoardComposerDirty = (
 ): boolean =>
   Boolean(composerTitle.trim() || (manageColumnsEnabled && addingColumn && newColumnName.trim()));
 
+export interface TaskColorRequestCallbacks {
+  readonly isActive: () => boolean;
+  readonly isMounted: () => boolean;
+  readonly onError: (message: string) => void;
+  readonly onSuccess: () => void;
+  readonly onSettled: () => void;
+}
+
+export const executeTaskColorRequest = async (
+  task: TaskDto,
+  color: string | null,
+  onSetTaskColor: (task: TaskDto, color: string | null) => Promise<string | void> | string | void,
+  callbacks: TaskColorRequestCallbacks,
+): Promise<void> => {
+  try {
+    const error = await Promise.resolve(onSetTaskColor(task, color));
+    if (!callbacks.isActive()) {
+      return;
+    }
+    if (typeof error === "string" && error) {
+      callbacks.onError(error);
+      return;
+    }
+    callbacks.onSuccess();
+  } catch (caught: unknown) {
+    if (!callbacks.isActive()) {
+      return;
+    }
+    callbacks.onError(errorMessage(caught));
+  } finally {
+    if (callbacks.isMounted()) {
+      callbacks.onSettled();
+    }
+  }
+};
+
 export function BoardView({
   positionKey,
+  columnColorSource,
   projectName,
   groups,
   groupBy,
@@ -220,6 +265,9 @@ export function BoardView({
   cardProjects,
   cardCodeVisible = true,
   cardProjectVisible = true,
+  defaultCardColor = null,
+  defaultColumnColor = null,
+  onSetTaskColor,
   sortProjects,
   columnPreferences,
   onColumnPreferencesChange,
@@ -361,6 +409,17 @@ export function BoardView({
     setComposerError(null);
   }, [composerReset, composer, composerTitle]);
   const [quickMove, setQuickMove] = useState<{ taskId: string; sourceKey: string } | null>(null);
+  const [taskColorPicker, setTaskColorPicker] = useState<{
+    taskId: string;
+    sourceKey: string;
+    focusOnOpen: boolean;
+  } | null>(null);
+  const [taskColorBusy, setTaskColorBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const taskColorBusyRef = useRef(new Set<string>());
+  const [taskColorError, setTaskColorError] = useState<string | null>(null);
+  const taskColorSessionRef = useRef(0);
+  const taskColorRequestRef = useRef(0);
+  const taskColorMountedRef = useRef(true);
   const [moveError, setMoveError] = useState<string | null>(null);
   const [completingTaskId, setCompletingTaskId] = useState<string | null>(null);
   const [completeError, setCompleteError] = useState<string | null>(null);
@@ -378,6 +437,9 @@ export function BoardView({
   const summaryMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const quickMoveMenuRef = useRef<HTMLDivElement | null>(null);
   const quickMoveTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const taskColorPopoverRef = useRef<HTMLDivElement | null>(null);
+  const taskColorTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const focusedTaskColorSessionRef = useRef<number | null>(null);
   const newColumnInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
   const composerSelectionRef = useRef<{
@@ -446,6 +508,40 @@ export function BoardView({
       window.removeEventListener("scroll", place, true);
     };
   }, [mobile, quickMove]);
+
+  useLayoutEffect(() => {
+    const popover = taskColorPopoverRef.current;
+    const trigger = taskColorTriggerRef.current;
+    if (!popover || !trigger || mobile || !taskColorPicker) return;
+    const place = () => {
+      const rect = trigger.getBoundingClientRect();
+      const below = window.innerHeight - rect.bottom;
+      const above = rect.top;
+      const flip = below < popover.scrollHeight + 14 && above > below;
+      popover.style.top = flip ? "auto" : `${rect.bottom + 6}px`;
+      popover.style.bottom = flip ? `${window.innerHeight - rect.top + 6}px` : "auto";
+      const right = Math.min(rect.right, window.innerWidth - 8);
+      popover.style.left = `${Math.max(8, right - popover.offsetWidth)}px`;
+    };
+    place();
+    if (
+      taskColorPicker.focusOnOpen &&
+      focusedTaskColorSessionRef.current !== taskColorSessionRef.current
+    ) {
+      focusedTaskColorSessionRef.current = taskColorSessionRef.current;
+      const target =
+        popover.querySelector<HTMLButtonElement>(".column-color-swatch.active:not(:disabled)") ??
+        popover.querySelector<HTMLButtonElement>(".column-color-swatch:not(:disabled)") ??
+        popover.querySelector<HTMLButtonElement>(".column-color-clear:not(:disabled)");
+      target?.focus({ preventScroll: true });
+    }
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [mobile, taskColorPicker]);
 
   const memberNames = new Map(members.map((member) => [member.userId, member.displayName]));
   const cardProjectById = new Map((cardProjects ?? []).map((project) => [project.id, project]));
@@ -658,8 +754,85 @@ export function BoardView({
   ]);
 
   useEffect(() => {
+    taskColorMountedRef.current = true;
+    return () => {
+      taskColorMountedRef.current = false;
+      taskColorSessionRef.current += 1;
+      taskColorRequestRef.current += 1;
+    };
+  }, []);
+
+  const closeTaskColorPicker = (restoreFocus = false) => {
+    taskColorSessionRef.current += 1;
+    setTaskColorPicker(null);
+    setTaskColorError(null);
+    if (restoreFocus) {
+      taskColorTriggerRef.current?.focus();
+    }
+  };
+
+  const submitTaskColor = (task: TaskDto, color: string | null) => {
+    if (!onSetTaskColor || taskColorBusyRef.current.has(task.id)) {
+      return;
+    }
+    taskColorBusyRef.current.add(task.id);
+    const requestId = taskColorRequestRef.current + 1;
+    taskColorRequestRef.current = requestId;
+    const sessionId = taskColorSessionRef.current;
+    const isActive = () =>
+      taskColorMountedRef.current &&
+      taskColorRequestRef.current === requestId &&
+      taskColorSessionRef.current === sessionId;
+    setTaskColorBusy(new Set(taskColorBusyRef.current));
+    setTaskColorError(null);
+    void executeTaskColorRequest(task, color, onSetTaskColor, {
+      isActive,
+      isMounted: () => taskColorMountedRef.current,
+      onError: (message) => setTaskColorError(message),
+      onSuccess: () => closeTaskColorPicker(true),
+      onSettled: () => {
+        taskColorBusyRef.current.delete(task.id);
+        setTaskColorBusy(new Set(taskColorBusyRef.current));
+      },
+    });
+  };
+
+  useEffect(() => {
+    if (mobile || taskColorPicker === null) {
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        (taskColorPopoverRef.current?.contains(target) ||
+          taskColorTriggerRef.current?.contains(target))
+      ) {
+        return;
+      }
+      taskColorSessionRef.current += 1;
+      setTaskColorPicker(null);
+      setTaskColorError(null);
+    };
+    const unregisterEscape = registerBackLayer(() => {
+      taskColorSessionRef.current += 1;
+      setTaskColorPicker(null);
+      setTaskColorError(null);
+      taskColorTriggerRef.current?.focus();
+    }, ESCAPE_LAYER_PRIORITY.modal + 6);
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      unregisterEscape();
+    };
+  }, [mobile, taskColorPicker]);
+
+  useEffect(() => {
     setQuickMove(null);
     setQuickMoveIndex(0);
+    taskColorSessionRef.current += 1;
+    setTaskColorPicker(null);
+    setTaskColorError(null);
   }, [groupBy]);
 
   const captureComposerSelection = (input: HTMLInputElement | null) => {
@@ -846,26 +1019,30 @@ export function BoardView({
         </button>
         {open ? (
           <div className="column-hidden-list" role="group" aria-label="Скрытые колонки">
-            {items.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                className="column-menu-item column-hidden-item"
-                disabled={disabled}
-                onClick={() => {
-                  closeMenu();
-                  setOpenSummaryMenuKey(null);
-                  onShowOne(item.key);
-                }}
-              >
-                <span
-                  className="column-color"
-                  style={{ background: item.color ?? undefined }}
-                  aria-hidden="true"
-                />
-                <span className="column-hidden-item-name">{item.title}</span>
-              </button>
-            ))}
+            {items.map((item) => {
+              const color = resolveTaskColor(item.color, defaultColumnColor);
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  className="column-menu-item column-hidden-item"
+                  style={color ? ({ "--column-tint": color } as CSSProperties) : undefined}
+                  disabled={disabled}
+                  onClick={() => {
+                    closeMenu();
+                    setOpenSummaryMenuKey(null);
+                    onShowOne(item.key);
+                  }}
+                >
+                  <span
+                    className="column-color"
+                    style={{ background: color ?? undefined }}
+                    aria-hidden="true"
+                  />
+                  <span className="column-hidden-item-name">{item.title}</span>
+                </button>
+              );
+            })}
             {onShowAll ? (
               <button
                 type="button"
@@ -1327,11 +1504,19 @@ export function BoardView({
               .filter(Boolean)
               .join(" ");
             const groupTitle = localizeBoardGroupTitle(group, groupBy, members);
-            const effectiveColor = resolveColumnColor(
-              columnPreferences,
-              group.key,
-              managedColumn ? managedColumn.color : group.color,
-            );
+            const projectColumn = columnById.get(group.id);
+            const usesServerColumnColors =
+              columnColorSource === "server" ||
+              (columnColorSource === undefined && managedColumn !== undefined);
+            const ownColumnColor = usesServerColumnColors
+              ? projectColumn
+                ? projectColumn.color
+                : group.color
+              : resolveColumnColor(columnPreferences, group.key, group.color);
+            const effectiveColor = resolveTaskColor(ownColumnColor, defaultColumnColor);
+            const colorStyle = effectiveColor
+              ? ({ "--column-tint": effectiveColor } as CSSProperties)
+              : undefined;
             const sortPreference = resolveColumnSortPreference(
               columnPreferences,
               group.key,
@@ -1427,6 +1612,7 @@ export function BoardView({
                 <section
                   key={group.key}
                   className={columnClass}
+                  style={colorStyle}
                   aria-label={`Свёрнутая колонка ${groupTitle}`}
                   data-group-key={group.key}
                   onDragOver={(event) => {
@@ -1460,6 +1646,7 @@ export function BoardView({
               <section
                 key={group.key}
                 className={columnClass}
+                style={colorStyle}
                 onDragOver={(event) => {
                   if (handleColumnDragOver(event)) {
                     return;
@@ -1590,7 +1777,7 @@ export function BoardView({
                             Переименовать
                           </button>
                           {onSetGroupColor ? (
-                            renderGroupColorSection(group, effectiveColor)
+                            renderGroupColorSection(group, ownColumnColor)
                           ) : (
                             <>
                               <button
@@ -1666,7 +1853,7 @@ export function BoardView({
                             hiddenManagedColumns.map((column) => ({
                               key: column.id,
                               title: column.name,
-                              color: resolveColumnColor(columnPreferences, column.id, column.color),
+                              color: column.color ?? defaultColumnColor ?? null,
                             })),
                             (columnId) => {
                               void onUpdateColumn?.(columnId, { hidden: false }).catch(() => {
@@ -1772,7 +1959,7 @@ export function BoardView({
                       </button>
                       {summaryMenuOpen ? (
                         <div className="column-menu" role="menu">
-                          {renderGroupColorSection(group, effectiveColor)}
+                          {renderGroupColorSection(group, ownColumnColor)}
                           {renderSortSection(group.key)}
                           {onSetGroupCollapsed ? (
                             <button
@@ -1807,7 +1994,10 @@ export function BoardView({
                           {onShowHiddenGroup
                             ? renderHiddenColumnsSection(
                                 group.key,
-                                summaryHiddenItems,
+                                summaryHiddenItems.map((item) => ({
+                                  ...item,
+                                  color: item.color ?? defaultColumnColor ?? null,
+                                })),
                                 onShowHiddenGroup,
                                 onShowAllColumns,
                                 false,
@@ -2024,10 +2214,20 @@ export function BoardView({
                       task.priority !== "none" ||
                       Boolean(task.completedAt) ||
                       Boolean(task.archivedAt);
+                    const effectiveTaskColor = resolveTaskColor(task.color, defaultCardColor);
+                    const taskColorStyle = effectiveTaskColor
+                      ? ({ "--card-tint": effectiveTaskColor } as CSSProperties)
+                      : undefined;
+                    const taskColorOpen =
+                      canEdit &&
+                      onSetTaskColor !== undefined &&
+                      taskColorPicker?.taskId === task.id &&
+                      taskColorPicker.sourceKey === group.key;
                     const cardClass = [
                       "task-card",
                       movingTaskId === task.id ? "moving" : "",
                       fieldGrouping ? "field-grouping" : "",
+                      effectiveTaskColor ? "has-task-color" : "",
                     ]
                       .filter(Boolean)
                       .join(" ");
@@ -2035,6 +2235,14 @@ export function BoardView({
                       <article
                         key={task.id}
                         className={cardClass}
+                        style={taskColorStyle}
+                        data-task-color={
+                          effectiveTaskColor
+                            ? effectiveTaskColor === resolveTaskColor(task.color, null)
+                              ? "custom"
+                              : "default"
+                            : undefined
+                        }
                         draggable={canEdit && !mobile}
                         onDragStart={(event) => {
                           if (!canEdit) {
@@ -2044,6 +2252,7 @@ export function BoardView({
                           event.dataTransfer.effectAllowed = "move";
                           event.dataTransfer.setData("text/plain", task.id);
                           closeQuickMove();
+                          closeTaskColorPicker();
                           setDrag({ task, sourceKey: group.key });
                         }}
                         onDragEnd={() => {
@@ -2103,6 +2312,97 @@ export function BoardView({
                           >
                             <span>{task.title}</span>
                           </button>
+                          {canEdit && onSetTaskColor ? (
+                            <div className="card-color-wrap">
+                              <button
+                                type="button"
+                                className={`icon-button card-color-trigger ${
+                                  taskColorOpen ? "is-open" : ""
+                                }`.trim()}
+                                aria-label={`Цвет задачи ${task.humanId}`}
+                                aria-haspopup="dialog"
+                                aria-expanded={taskColorOpen}
+                                aria-controls={
+                                  taskColorOpen ? `card-color-popover-${task.id}` : undefined
+                                }
+                                title="Цвет задачи"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  if (taskColorOpen) {
+                                    closeTaskColorPicker();
+                                    return;
+                                  }
+                                  closeMenu();
+                                  closeQuickMove();
+                                  taskColorSessionRef.current += 1;
+                                  taskColorTriggerRef.current = event.currentTarget;
+                                  setTaskColorError(null);
+                                  setTaskColorPicker({
+                                    taskId: task.id,
+                                    sourceKey: group.key,
+                                    focusOnOpen: event.detail === 0,
+                                  });
+                                }}
+                              >
+                                <NavIcon name="palette" size={16} />
+                              </button>
+                              {taskColorOpen ? (
+                                <MoveMenu
+                                  mobile={mobile}
+                                  label={`Цвет задачи ${task.humanId}`}
+                                  onClose={() => closeTaskColorPicker(true)}
+                                  restoreFocusRef={taskColorTriggerRef}
+                                >
+                                  <div
+                                    ref={taskColorPopoverRef}
+                                    id={`card-color-popover-${task.id}`}
+                                    className="card-color-popover"
+                                    role={mobile ? "group" : "dialog"}
+                                    aria-label={`Цвет задачи ${task.humanId}`}
+                                  >
+                                    <span className="quick-move-heading">Цвет задачи</span>
+                                    {taskColorError ? (
+                                      <p className="field-error" role="alert">
+                                        {taskColorError}
+                                      </p>
+                                    ) : null}
+                                    <div className="column-color-row">
+                                      {COLUMN_COLOR_PRESETS.map((preset) => {
+                                        const active = task.color === preset.value;
+                                        return (
+                                          <button
+                                            key={preset.value}
+                                            type="button"
+                                            className={`column-color-swatch ${
+                                              active ? "active" : ""
+                                            }`.trim()}
+                                            style={{ background: preset.value }}
+                                            aria-label={`Цвет задачи: ${preset.label}`}
+                                            aria-pressed={active}
+                                            title={preset.label}
+                                            disabled={taskColorBusy.has(task.id)}
+                                            onClick={() => submitTaskColor(task, preset.value)}
+                                          />
+                                        );
+                                      })}
+                                      <button
+                                        type="button"
+                                        className={`column-color-clear ${
+                                          task.color === null ? "active" : ""
+                                        }`.trim()}
+                                        aria-pressed={task.color === null}
+                                        disabled={taskColorBusy.has(task.id)}
+                                        title="Сбросить цвет задачи к умолчанию"
+                                        onClick={() => submitTaskColor(task, null)}
+                                      >
+                                        Без цвета
+                                      </button>
+                                    </div>
+                                  </div>
+                                </MoveMenu>
+                              ) : null}
+                            </div>
+                          ) : null}
                           {canEdit && moveTargets.length > 0 ? (
                             <div className="quick-move">
                               <button
@@ -2123,6 +2423,7 @@ export function BoardView({
                                     return;
                                   }
                                   closeMenu();
+                                  closeTaskColorPicker();
                                   quickMoveTriggerRef.current = event.currentTarget;
                                   setQuickMoveIndex(0);
                                   setMoveError(null);

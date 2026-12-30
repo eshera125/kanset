@@ -35,6 +35,7 @@ export const NAV_ICON_NAMES = [
   "moon",
   "system",
   "grip",
+  "palette",
 ] as const;
 
 export type NavIconName = (typeof NAV_ICON_NAMES)[number];
@@ -289,6 +290,16 @@ export function NavIcon({ name, size = 20, ...props }: NavIconProps) {
           <circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none" />
           <circle cx="9" cy="18" r="1.4" fill="currentColor" stroke="none" />
           <circle cx="15" cy="18" r="1.4" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "palette":
+      return (
+        <svg {...common}>
+          <path d="M12 3.5a8.5 8.5 0 1 0 0 17h1.4a2.1 2.1 0 0 0 1.4-3.7 1.8 1.8 0 0 1 1.2-3.1h1.5A3.5 3.5 0 0 0 21 10.2C21 6.5 17 3.5 12 3.5Z" />
+          <circle cx="8" cy="10" r="1" fill="currentColor" stroke="none" />
+          <circle cx="11.5" cy="7.5" r="1" fill="currentColor" stroke="none" />
+          <circle cx="15.5" cy="9" r="1" fill="currentColor" stroke="none" />
+          <circle cx="8.5" cy="14" r="1" fill="currentColor" stroke="none" />
         </svg>
       );
   }

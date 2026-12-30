@@ -1914,4 +1914,66 @@ describe("permissions and own_only visibility", () => {
       changes: { parentId: { from: soloParent.id, to: null } },
     });
   });
+
+  it("creates, validates, updates, records activity, and resets task color", async () => {
+    const { app } = setup();
+    const creator = await register(app, "color-creator@example.com", "Creator");
+    const team = await createTeam(app, creator.token);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Colors",
+      prefix: "CLR",
+    });
+
+    const defaultTask = await createTask(app, creator.token, project.id, {
+      title: "Default color",
+    });
+    expect(defaultTask.color).toBeNull();
+
+    const colored = await createTask(app, creator.token, project.id, {
+      title: "Colored task",
+      color: "  #3e63dd  ",
+    });
+    expect(colored.color).toBe("#3e63dd");
+
+    const invalidType = await app.request(
+      `/api/projects/${project.id}/tasks`,
+      jsonRequest({ title: "Bad type", color: 123 }, creator.token),
+    );
+    expect(invalidType.status).toBe(400);
+    expect(await invalidType.json()).toEqual({ error: "invalid_input" });
+
+    const tooLong = await app.request(
+      `/api/projects/${project.id}/tasks`,
+      jsonRequest({ title: "Too long", color: "a".repeat(33) }, creator.token),
+    );
+    expect(tooLong.status).toBe(400);
+    expect(await tooLong.json()).toEqual({ error: "invalid_input" });
+
+    const updated = await updateTask(app, creator.token, defaultTask.id, { color: "#30a46c" });
+    expect(updated.color).toBe("#30a46c");
+    expect((await getTask(app, creator.token, defaultTask.id)).color).toBe("#30a46c");
+
+    const invalidPatch = await app.request(
+      `/api/tasks/${defaultTask.id}`,
+      methodRequest("PATCH", creator.token, { color: "a".repeat(33) }),
+    );
+    expect(invalidPatch.status).toBe(400);
+    expect(await invalidPatch.json()).toEqual({ error: "invalid_input" });
+    expect((await getTask(app, creator.token, defaultTask.id)).color).toBe("#30a46c");
+
+    const reset = await updateTask(app, creator.token, defaultTask.id, { color: null });
+    expect(reset.color).toBeNull();
+    expect((await getTask(app, creator.token, defaultTask.id)).color).toBeNull();
+
+    const events = await listActivity(app, creator.token, defaultTask.id);
+    expect(events.some((event) => event.changes.color?.to === "#30a46c")).toBe(true);
+    expect(
+      events.some(
+        (event) =>
+          event.type === "task_updated" &&
+          event.changes.color?.from === "#30a46c" &&
+          event.changes.color?.to === null,
+      ),
+    ).toBe(true);
+  });
 });

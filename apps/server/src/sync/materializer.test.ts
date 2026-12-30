@@ -1621,4 +1621,85 @@ describe("task parent cycles and createdAt protection", () => {
       ),
     ).toEqual({ project_id: null, body_project_id: null, mentions_project_id: null });
   });
+
+  it("materializes, preserves on omit, resets on null, hydrates, and rebuilds task color", () => {
+    const db = createDb();
+    seedTeam(db);
+    const persistence = new SqliteSyncPersistence({ db, now: () => FIXED_TIME });
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+
+    const createDoc = buildTaskDoc({ withChildren: false });
+    createDoc.getMap("fields").set("color", "  #3e63dd  ");
+    expect(materializer.materializeDocument("task:t1", createDoc).applied).toBe(true);
+    expect(getRow<{ color: string | null }>(db, "SELECT color FROM tasks WHERE id = 't1'")).toEqual(
+      { color: "#3e63dd" },
+    );
+
+    const omitDoc = buildTaskDoc({ withChildren: false, title: "Renamed" });
+    expect(materializer.materializeDocument("task:t1", omitDoc).applied).toBe(true);
+    expect(
+      getRow<{ title: string; color: string | null }>(
+        db,
+        "SELECT title, color FROM tasks WHERE id = 't1'",
+      ),
+    ).toEqual({ title: "Renamed", color: "#3e63dd" });
+
+    const invalidDoc = buildTaskDoc({ withChildren: false, title: "Invalid color" });
+    invalidDoc.getMap("fields").set("color", "a".repeat(33));
+    expect(materializer.materializeDocument("task:t1", invalidDoc).applied).toBe(true);
+    expect(getRow<{ color: string | null }>(db, "SELECT color FROM tasks WHERE id = 't1'")).toEqual(
+      { color: "#3e63dd" },
+    );
+    expect(materializer.normalizeTaskColor("t1", invalidDoc)).toEqual({ changed: true });
+    expect(invalidDoc.getMap("fields").get("color")).toBe("#3e63dd");
+    expect(materializer.normalizeTaskColor("t1", invalidDoc)).toEqual({ changed: false });
+
+    const invalidTypeDoc = buildTaskDoc({ withChildren: false, title: "Invalid color type" });
+    invalidTypeDoc.getMap("fields").set("color", 123);
+    expect(materializer.normalizeTaskColor("t1", invalidTypeDoc)).toEqual({ changed: true });
+    expect(invalidTypeDoc.getMap("fields").get("color")).toBe("#3e63dd");
+
+    const paddedDoc = buildTaskDoc({ withChildren: false, title: "Padded color" });
+    paddedDoc.getMap("fields").set("color", "  #30a46c  ");
+    expect(materializer.normalizeTaskColor("t1", paddedDoc)).toEqual({ changed: true });
+    expect(paddedDoc.getMap("fields").get("color")).toBe("#30a46c");
+
+    const blankDoc = buildTaskDoc({ withChildren: false, title: "Blank color" });
+    blankDoc.getMap("fields").set("color", "   ");
+    expect(materializer.normalizeTaskColor("t1", blankDoc)).toEqual({ changed: true });
+    expect(blankDoc.getMap("fields").get("color")).toBeNull();
+
+    expect(materializer.normalizeTaskColor("t1", omitDoc)).toEqual({ changed: false });
+    expect(omitDoc.getMap("fields").has("color")).toBe(false);
+
+    const hydrated = new Y.Doc();
+    materializer.hydrateDocument("task:t1", hydrated, { syncFromReadModel: true });
+    expect(hydrated.getMap("fields").get("color")).toBe("#3e63dd");
+
+    persistence.save("task:t1", Y.encodeStateAsUpdate(hydrated));
+    db.exec("UPDATE tasks SET color = NULL WHERE id = 't1'");
+    expect(materializer.rebuildDocument("task:t1").applied).toBe(true);
+    expect(getRow<{ color: string | null }>(db, "SELECT color FROM tasks WHERE id = 't1'")).toEqual(
+      { color: "#3e63dd" },
+    );
+
+    const clearDoc = buildTaskDoc({ withChildren: false, title: "Cleared" });
+    clearDoc.getMap("fields").set("color", null);
+    expect(materializer.materializeDocument("task:t1", clearDoc).applied).toBe(true);
+    expect(getRow<{ color: string | null }>(db, "SELECT color FROM tasks WHERE id = 't1'")).toEqual(
+      { color: null },
+    );
+
+    materializer.hydrateDocument("task:t1", hydrated, { syncFromReadModel: true });
+    expect(hydrated.getMap("fields").get("color")).toBeNull();
+
+    createDoc.destroy();
+    omitDoc.destroy();
+    invalidDoc.destroy();
+    invalidTypeDoc.destroy();
+    paddedDoc.destroy();
+    blankDoc.destroy();
+    clearDoc.destroy();
+    hydrated.destroy();
+  });
 });

@@ -11,6 +11,7 @@ import {
   validateParent,
   validateProjectFieldSettingInput,
   validateTaskAddress,
+  validateTaskColor,
   validateTaskCoordinates,
 } from "@kanset/shared";
 import * as Y from "yjs";
@@ -443,6 +444,7 @@ interface TaskRow {
   description: string;
   column_id: string | null;
   priority: string;
+  color: string | null;
   due_date: string | null;
   due_time: string | null;
   completed_at: string | null;
@@ -1491,7 +1493,7 @@ export class SyncMaterializer {
     return this.db
       .prepare(
         "SELECT id, project_id, workspace_id, human_id, title, description, column_id, " +
-          "priority, due_date, due_time, completed_at, archived_at, created_by, " +
+          "priority, color, due_date, due_time, completed_at, archived_at, created_by, " +
           "responsible_user_id, due_email_origin, due_email_origin_known, responsible_origin, " +
           "responsible_origin_known, parent_id, place_id, address, latitude, longitude, " +
           "position, created_at, updated_at FROM tasks WHERE id = ?",
@@ -1833,6 +1835,27 @@ export class SyncMaterializer {
       for (const [key, value] of updates) {
         fields.set(key, value);
       }
+    }, "hydrate");
+    return { changed: true };
+  }
+
+  normalizeTaskColor(taskId: string, doc: Y.Doc): { readonly changed: boolean } {
+    const task = this.getTask(taskId);
+    if (!task) {
+      return { changed: false };
+    }
+    const fields = sharedMap(doc, "fields");
+    if (!fields || !fields.has("color")) {
+      return { changed: false };
+    }
+    const raw = fields.get("color");
+    const colorResult = validateTaskColor(raw);
+    const targetColor = colorResult.ok ? colorResult.value : task.color;
+    if (raw === targetColor) {
+      return { changed: false };
+    }
+    doc.transact(() => {
+      fields.set("color", targetColor);
     }, "hydrate");
     return { changed: true };
   }
@@ -2843,6 +2866,7 @@ export class SyncMaterializer {
         setField("description", task.description);
         setField("columnId", task.column_id, "status", "column_id");
         setField("priority", task.priority);
+        setField("color", task.color);
         setField("dueDate", task.due_date, "due_date");
         setField("dueTime", task.due_time, "due_time");
         setField("completedAt", task.completed_at, "completed_at");
@@ -3562,6 +3586,7 @@ export class SyncMaterializer {
           ["description", task.description, []],
           ["columnId", task.column_id, ["status", "column_id"]],
           ["priority", task.priority, []],
+          ["color", task.color, []],
           ["dueDate", task.due_date, ["due_date"]],
           ["dueTime", task.due_time, ["due_time"]],
           ["completedAt", task.completed_at, ["completed_at"]],
@@ -4805,6 +4830,8 @@ export class SyncMaterializer {
       );
       const dueDateResult = validateDueDate(pick(fields, "dueDate", "due_date"));
       const dueDate = dueDateResult.ok ? dueDateResult.value : null;
+      const colorResult = validateTaskColor(fields.color);
+      const color = colorResult.ok ? colorResult.value : null;
       const latitude = coordinateResult.ok ? coordinateResult.value.latitude : null;
       const longitude = coordinateResult.ok ? coordinateResult.value.longitude : null;
       const createdAt = timestampValue(pick(fields, "createdAt", "created_at")) ?? timestamp;
@@ -4827,11 +4854,12 @@ export class SyncMaterializer {
       this.db
         .prepare(
           "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
-            "column_id, priority, due_date, due_time, completed_at, archived_at, created_by, " +
-            "responsible_user_id, due_email_origin, due_email_origin_known, responsible_origin, " +
-            "responsible_origin_known, parent_id, place_id, address, latitude, longitude, " +
-            "position, created_at, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "column_id, priority, color, due_date, due_time, completed_at, archived_at, " +
+            "created_by, responsible_user_id, due_email_origin, due_email_origin_known, " +
+            "responsible_origin, responsible_origin_known, parent_id, place_id, address, " +
+            "latitude, longitude, position, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, " +
+            "?, ?, ?)",
         )
         .run(
           taskId,
@@ -4842,6 +4870,7 @@ export class SyncMaterializer {
           plainString(fields.description) ?? "",
           columnId,
           priority,
+          color,
           dueDate,
           nullableString(pick(fields, "dueTime", "due_time")) ?? null,
           nullableString(pick(fields, "completedAt", "completed_at")) ?? null,
@@ -4965,6 +4994,13 @@ export class SyncMaterializer {
         if (priority && TASK_PRIORITIES.has(priority)) {
           sets.push("priority = ?");
           values.push(priority);
+        }
+      }
+      if (has(fields, "color")) {
+        const colorResult = validateTaskColor(fields.color);
+        if (colorResult.ok) {
+          sets.push("color = ?");
+          values.push(colorResult.value);
         }
       }
       let nextDueDate = task.due_date;

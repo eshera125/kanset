@@ -105,6 +105,7 @@ export {
   validateTagColor,
   validateTagName,
   validateTaskAddress,
+  validateTaskColor,
   validateTaskCoordinates,
   validateTaskDescription,
   validateTaskPlaceId,

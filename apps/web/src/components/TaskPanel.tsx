@@ -23,7 +23,7 @@ import {
   type WorkspaceMemberDto,
 } from "@kanset/shared";
 import { api } from "../api";
-import { resolveColumnForTaskDraft } from "../lib/columns";
+import { COLUMN_COLOR_PRESETS, resolveColumnForTaskDraft } from "../lib/columns";
 import { describeApiError, errorMessage } from "../lib/errors";
 import { lockScroll } from "./BottomSheet";
 import { ESCAPE_LAYER_PRIORITY, registerBackLayer } from "../lib/escape-stack";
@@ -64,11 +64,13 @@ import {
 import {
   DEFAULT_ACTIVITY_LIMIT,
   TASK_AUTOSAVE_DEBOUNCE_MS,
+  buildChangedTaskColorPayload,
   decideTaskCloseAction,
   getDirtyCustomFields,
   getDirtyTaskFields,
   getTaskSaveStatusLabel,
   getVisibleActivity,
+  reconcileSavedTaskColor,
   shouldScheduleTaskAutosave,
   validateTaskDraft,
   type TaskDraftState,
@@ -124,6 +126,7 @@ const createEmptyDraft = (): TaskDraft => ({
   title: "",
   description: "",
   priority: "none",
+  color: null,
   dueDate: "",
   dueTime: "",
   columnId: "",
@@ -141,6 +144,7 @@ const toDraft = (task: TaskDto): TaskDraft => ({
   title: task.title,
   description: task.description,
   priority: task.priority,
+  color: task.color,
   dueDate: task.dueDate ? task.dueDate.slice(0, 10) : "",
   dueTime: formatDueTime(task.dueTime),
   columnId: task.columnId,
@@ -1039,6 +1043,7 @@ export function TaskPanel({
         assignees: currentDraft.assignees,
         responsible: currentDraft.responsible || null,
         tagIds: currentDraft.tagIds,
+        ...buildChangedTaskColorPayload(baselineDraftRef.current, currentDraft),
         ...buildTaskLocationPayload(validation.location, currentTask, currentDraft),
       };
       if (currentDraft.columnId) {
@@ -1062,6 +1067,13 @@ export function TaskPanel({
           setSaveStatus("saved");
           setSaveError(null);
         } else {
+          const reconciledDraft = reconcileSavedTaskColor(
+            draftRef.current,
+            currentDraft.color,
+            updatedDraft.color,
+          );
+          draftRef.current = reconciledDraft;
+          setDraft(reconciledDraft);
           saveStatusRef.current = "dirty";
           setSaveStatus("dirty");
         }
@@ -2298,6 +2310,39 @@ export function TaskPanel({
                   onChange={(event) => patchDraft({ description: event.target.value })}
                 />
               </label>
+              <div className="field">
+                <span>Цвет задачи</span>
+                <div
+                  className="column-color-row task-color-row"
+                  role="group"
+                  aria-label="Цвет задачи"
+                >
+                  {COLUMN_COLOR_PRESETS.map((preset) => {
+                    const active = draft.color === preset.value;
+                    return (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        className={`column-color-swatch ${active ? "active" : ""}`.trim()}
+                        style={{ background: preset.value }}
+                        aria-label={`Цвет задачи: ${preset.label}`}
+                        aria-pressed={active}
+                        title={preset.label}
+                        onClick={() => patchDraft({ color: preset.value })}
+                      />
+                    );
+                  })}
+                  <button
+                    type="button"
+                    className={`column-color-clear ${draft.color === null ? "active" : ""}`.trim()}
+                    aria-pressed={draft.color === null}
+                    title="Сбросить цвет задачи к умолчанию"
+                    onClick={() => patchDraft({ color: null })}
+                  >
+                    Без цвета
+                  </button>
+                </div>
+              </div>
               <div className="field-grid">
                 <label className="field">
                   <span>Приоритет</span>
