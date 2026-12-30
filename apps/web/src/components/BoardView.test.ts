@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type {
+  ArchiveDoneColumnResult,
   BoardGroupDto,
   ColumnDto,
   ProjectFieldSettingDto,
@@ -23,6 +24,8 @@ import {
   type BoardViewProjectOption,
 } from "./BoardView";
 import { NewTaskModal } from "./NewTaskModal";
+import type { ArchiveTaskPage, ArchiveTaskQuery } from "../lib/task-archive";
+import { ArchiveSection } from "./ArchiveSection";
 import { makeGroup, task } from "./board-fixtures";
 
 const stickerFields = (count: number): ProjectFieldSettingDto[] =>
@@ -58,6 +61,7 @@ const stickerFields = (count: number): ProjectFieldSettingDto[] =>
 const renderBoard = (
   groups: BoardGroupDto[],
   options: {
+    readonly unfilteredGroups?: readonly BoardGroupDto[];
     readonly positionKey?: string;
     readonly columnColorSource?: "server" | "local";
     readonly onSetGroupCollapsed?: (group: BoardGroupDto, collapsed: boolean) => void;
@@ -105,6 +109,17 @@ const renderBoard = (
       source: BoardGroupDto,
       target: BoardGroupDto,
     ) => Promise<string | void> | string | void;
+    readonly onToggleComplete?: () => Promise<string | void> | string | void;
+    readonly onArchiveTask?: (task: TaskDto) => Promise<string | void> | string | void;
+    readonly onArchiveDoneTasks?: (
+      group: BoardGroupDto,
+    ) => Promise<ArchiveDoneColumnResult | string | void> | ArchiveDoneColumnResult | string | void;
+    readonly loadArchivedTasks?: (
+      group: BoardGroupDto,
+      query: ArchiveTaskQuery,
+      signal?: AbortSignal,
+    ) => Promise<ArchiveTaskPage>;
+    readonly archiveEnabled?: boolean;
   } = {},
 ) =>
   renderToStaticMarkup(
@@ -344,8 +359,37 @@ describe("BoardView hidden columns", () => {
     expect(hiddenWithMetaHtml).not.toContain('class="human-id"');
     expect(hiddenWithMetaHtml).not.toContain("project-chip");
     expect(hiddenWithMetaHtml).toContain("priority-chip priority-high");
-    expect(hiddenWithMetaHtml).toContain("status-chip done");
+    expect(hiddenWithMetaHtml).not.toContain("status-chip done");
     expect(hiddenWithMetaHtml).toContain("status-chip archived");
+
+    const completedHtml = renderBoard(
+      [makeGroup({ tasks: [{ ...task, completedAt: "2026-12-02T10:00:00.000Z" }] })],
+      {
+        cardCodeVisible: false,
+        cardProjectVisible: false,
+        permissionsByProject: { [task.projectId]: makeBoardPermissions(true) },
+        onToggleComplete: () => {},
+      },
+    );
+    expect(completedHtml.match(/class="card-complete is-completed/g)).toHaveLength(1);
+    expect(completedHtml).not.toContain("status-chip done");
+    expect(completedHtml).not.toContain('class="card-meta');
+
+    const readOnlyCompletedHtml = renderBoard(
+      [makeGroup({ tasks: [{ ...task, completedAt: "2026-12-02T10:00:00.000Z" }] })],
+      {
+        cardCodeVisible: false,
+        cardProjectVisible: false,
+        permissionsByProject: { [task.projectId]: makeBoardPermissions(false) },
+      },
+    );
+    expect(readOnlyCompletedHtml.match(/class="card-complete is-completed/g)).toHaveLength(1);
+    expect(readOnlyCompletedHtml).toContain(
+      '<span class="card-complete is-completed is-readonly" role="img"',
+    );
+    expect(readOnlyCompletedHtml).not.toContain('<button type="button" class="card-complete');
+    expect(readOnlyCompletedHtml).not.toContain("status-chip done");
+    expect(readOnlyCompletedHtml).not.toContain('class="card-meta');
   });
 
   it("renders empty states with Show all and Reset filters actions", () => {
@@ -1193,5 +1237,176 @@ describe("BoardView surface tones", () => {
     expect(html).toContain('data-column-surface="light"');
     expect(html).toContain('data-surface-dot="light"');
     expect(html).not.toContain("--column-tint");
+  });
+});
+
+describe("BoardView done archive", () => {
+  const doneGroup = (): BoardGroupDto =>
+    makeGroup({
+      id: "col-done",
+      key: "col-done",
+      title: "Готово",
+      isDone: true,
+      tasks: [
+        {
+          ...task,
+          id: "t-root",
+          humanId: "P-1",
+          title: "Выполненная root",
+          columnId: "col-done",
+          completedAt: "2026-12-30T10:00:00.000Z",
+        },
+        {
+          ...task,
+          id: "t-child",
+          humanId: "P-2",
+          title: "Подзадача",
+          parentId: "t-root",
+          columnId: "col-done",
+          completedAt: "2026-12-30T10:00:00.000Z",
+        },
+      ],
+    });
+
+  it("offers hiding only active root done tasks to editors", () => {
+    const html = renderBoard([doneGroup()], {
+      permissionsByProject: { [task.projectId]: makeBoardPermissions(true) },
+      onArchiveDoneTasks: () => ({
+        archivedIds: [],
+        archivedCount: 0,
+        archivedAt: null,
+        failures: [],
+      }),
+      loadArchivedTasks: async () => ({ tasks: [], total: 0 }),
+    });
+    expect(html).toContain("Скрыть выполненные в архив (1)");
+    expect(html).not.toContain("Скрыть выполненные в архив (2)");
+    expect(html).toContain('aria-label="Архив колонки Готово"');
+  });
+
+  it("counts archive roots and availability from unfiltered column tasks", () => {
+    const editableHiddenRoot: TaskDto = {
+      ...task,
+      id: "t-hidden-editable",
+      humanId: "P-10",
+      title: "Скрытая выполненная root",
+      columnId: "col-done",
+    };
+    const editableHiddenChild: TaskDto = {
+      ...task,
+      id: "t-hidden-child",
+      humanId: "P-11",
+      title: "Скрытая подзадача",
+      parentId: editableHiddenRoot.id,
+      columnId: "col-done",
+    };
+    const readOnlyVisibleRoot: TaskDto = {
+      ...task,
+      id: "t-visible-readonly",
+      projectId: "p-2",
+      humanId: "P-12",
+      title: "Видимая readonly",
+      columnId: "col-done",
+    };
+    const filteredGroup = makeGroup({
+      id: "col-done",
+      key: "col-done",
+      title: "Готово",
+      isDone: true,
+      tasks: [readOnlyVisibleRoot],
+    });
+    const unfilteredGroup = makeGroup({
+      id: "col-done",
+      key: "col-done",
+      title: "Готово",
+      isDone: true,
+      tasks: [editableHiddenRoot, editableHiddenChild, readOnlyVisibleRoot],
+    });
+    const html = renderBoard([filteredGroup], {
+      unfilteredGroups: [unfilteredGroup],
+      permissionsByProject: {
+        [task.projectId]: makeBoardPermissions(true),
+        [readOnlyVisibleRoot.projectId]: {
+          ...makeBoardPermissions(false),
+          projectId: readOnlyVisibleRoot.projectId,
+        },
+      },
+      onArchiveDoneTasks: () => ({
+        archivedIds: [],
+        archivedCount: 0,
+        archivedAt: null,
+        failures: [],
+      }),
+      loadArchivedTasks: async () => ({ tasks: [], total: 0 }),
+    });
+    expect(html).toContain("Скрыть выполненные в архив (2)");
+    expect(html).not.toContain("Скрыть выполненные в архив (3)");
+  });
+
+  it("hides archive mutation for read-only users and when archive is disabled", () => {
+    const readOnlyHtml = renderBoard([doneGroup()], {
+      permissionsByProject: { [task.projectId]: makeBoardPermissions(false) },
+      onArchiveDoneTasks: () => ({
+        archivedIds: [],
+        archivedCount: 0,
+        archivedAt: null,
+        failures: [],
+      }),
+      loadArchivedTasks: async () => ({ tasks: [], total: 0 }),
+    });
+    expect(readOnlyHtml).not.toContain("Скрыть выполненные в архив");
+
+    const disabledHtml = renderBoard([doneGroup()], {
+      permissionsByProject: { [task.projectId]: makeBoardPermissions(true) },
+      archiveEnabled: false,
+      onArchiveDoneTasks: () => ({
+        archivedIds: [],
+        archivedCount: 0,
+        archivedAt: null,
+        failures: [],
+      }),
+      loadArchivedTasks: async () => ({ tasks: [], total: 0 }),
+    });
+    expect(disabledHtml).not.toContain("Скрыть выполненные в архив");
+    expect(disabledHtml).not.toContain('aria-label="Архив колонки Готово"');
+  });
+
+  it("renders the persistent Archive (N) toggle for read-only and editor users", () => {
+    const baseProps = {
+      columnKey: "col-done",
+      columnTitle: "Готово",
+      activeRootCount: 1,
+      loadArchive: async () => ({ tasks: [], total: 3 }),
+      onOpenTask: () => {},
+      onRestore: () => {},
+    };
+    const editorHtml = renderToStaticMarkup(
+      createElement(ArchiveSection, {
+        ...baseProps,
+        canHide: true,
+        initialCount: 3,
+        onHideCompleted: () => ({
+          archivedIds: [],
+          archivedCount: 0,
+          archivedAt: null,
+          failures: [],
+        }),
+        canRestore: () => true,
+      }),
+    );
+    expect(editorHtml).toContain("Архив (3)");
+    expect(editorHtml).toContain("Скрыть выполненные в архив (1)");
+    expect(editorHtml).toContain('aria-expanded="false"');
+
+    const readOnlyHtml = renderToStaticMarkup(
+      createElement(ArchiveSection, {
+        ...baseProps,
+        canHide: false,
+        initialCount: 2,
+        canRestore: () => false,
+      }),
+    );
+    expect(readOnlyHtml).toContain("Архив (2)");
+    expect(readOnlyHtml).not.toContain("Скрыть выполненные в архив");
   });
 });

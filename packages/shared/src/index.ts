@@ -33,6 +33,21 @@ export interface HealthResponse {
 }
 
 export type {
+  ArchiveBatch,
+  ArchiveBatchFailure,
+  ArchiveCandidate,
+  ArchiveDoneColumnResult,
+  ArchiveDoneColumnSource,
+  TaskParentLink,
+} from "./archive";
+export {
+  archiveBatchKey,
+  collectTaskSubtreeIds,
+  filterActiveRootTasks,
+  groupArchivedTasksByBatch,
+} from "./archive";
+
+export type {
   ActivityChanges,
   ActivityEventDto,
   ActivityFieldChange,
@@ -324,6 +339,7 @@ export type {
   CreateSavedViewRequest,
   BuildSummaryBoardColumnsInput,
   SummaryBoardColumnDto,
+  SummaryBoardColumnSourceDto,
   SummaryBoardProjectColumnDto,
   SummaryBoardProjectDto,
   WorkspaceSummaryBoardDto,

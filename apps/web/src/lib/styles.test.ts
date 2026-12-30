@@ -5,10 +5,21 @@ const styles = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
 
 describe("board layout css regressions", () => {
   it("keeps wallpaper and scrollbar geometry independent of document height", () => {
-    expect(styles).toMatch(/:root\s*\{[^}]*scrollbar-gutter:\s*stable;/s);
+    expect(styles).not.toMatch(/scrollbar-gutter\s*:/);
     expect(styles).toMatch(
-      /\.app-wallpaper\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*background-size:\s*cover;/s,
+      /\.app-wallpaper\s*\{[^}]*position:\s*fixed;[^}]*top:\s*0;[^}]*bottom:\s*0;[^}]*left:\s*0;[^}]*width:\s*100vw;[^}]*background-size:\s*cover;[^}]*background-position:\s*center;/s,
     );
+    expect(styles).not.toMatch(/\.app-wallpaper\s*\{[^}]*(?:right|inset)\s*:/s);
+    expect(styles).toMatch(/\.app-shell\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*100%;[^}]*\}/s);
+    expect(styles).not.toMatch(/\.app-shell\s*\{[^}]*padding-right:/s);
+    expect(styles).toMatch(
+      /\.app-main\s*\{[^}]*padding-right:\s*calc\(max\(0px, 24px - \(100vw - 100cqw\)\) \+ env\(safe-area-inset-right\)\);/s,
+    );
+    expect(styles).toMatch(
+      /\.app-main\s*\{[^}]*padding-right:\s*calc\(max\(0px, 14px - \(100vw - 100cqw\)\) \+ env\(safe-area-inset-right\)\);/s,
+    );
+    expect(styles).toMatch(/\.app-shell\s*\{[^}]*container-type:\s*inline-size;/s);
+    expect(styles).toMatch(/html,\s*body,\s*#root\s*\{[^}]*overflow-x:\s*clip;/s);
   });
 
   it("uses one fixed desktop column width independent of column count", () => {
@@ -137,9 +148,7 @@ describe("dark theme, mobile typography, and motion regressions", () => {
     expect(styles).toMatch(
       /:root:not\(\[data-theme="light"\]\)\s+\.notification-badge\s*\{[^}]*background:\s*#dc2626;/s,
     );
-    expect(styles).toContain(
-      ':root:not([data-theme="light"]) .app-shell.has-wallpaper .summary-compact-header',
-    );
+    expect(styles).not.toContain(".app-shell.has-wallpaper .summary-compact-header");
     expect(styles).toMatch(/:root\[data-theme="light"\]\s*\{[^}]*--bg:\s*#eef4ff;/s);
     expect(styles).toMatch(
       /:root\[data-theme="light"\]\s+body\s*\{[^}]*linear-gradient\(145deg,\s*#eff6ff,\s*#e0ecff 55%,\s*#f8fafc\);/s,
@@ -236,6 +245,33 @@ describe("panel appearance, column colors toggle, and global wallpaper css", () 
   it("removes legacy wallpaper scope styling and supports embedded global wallpaper panel", () => {
     expect(styles).not.toContain("wallpaper-scope");
     expect(styles).toContain(".wallpaper-panel-embedded");
+  });
+
+  it("merges desktop page headers into the top-left chrome without touching mobile headers", () => {
+    const desktop = styles.slice(styles.lastIndexOf("@media (min-width: 901px)"));
+    expect(desktop).toMatch(
+      /\.app-main \.project-workspace > \.topbar,\s*\.app-main \.project-workspace > \.summary-compact-header,\s*\.app-main \.my-tasks-view > \.topbar\s*\{[^}]*margin-top:\s*calc\(-20px - env\(safe-area-inset-top\)\);[^}]*margin-right:\s*calc\(-1 \* \(max\(0px, 24px - \(100vw - 100cqw\)\) \+ env\(safe-area-inset-right\)\)\);[^}]*margin-left:\s*-24px;[^}]*padding:\s*calc\(6px \+ env\(safe-area-inset-top\)\) calc\(24px \+ env\(safe-area-inset-right\)\) 6px 24px;[^}]*padding-right:\s*calc\(max\(0px, 24px - \(100vw - 100cqw\)\) \+ env\(safe-area-inset-right\)\);[^}]*min-height:\s*44px;[^}]*border-top:\s*0;[^}]*border-left:\s*0;[^}]*border-radius:\s*0;[^}]*background:\s*var\(--panel-bg\);[^}]*backdrop-filter:\s*var\(--panel-blur\);/s,
+    );
+    expect(desktop).not.toContain(":not(:has(> .banner))");
+    expect(desktop).not.toContain(".summary-compact-header:first-child");
+    expect(styles).not.toContain(".app-shell.has-wallpaper .summary-compact-header");
+    expect(styles).toMatch(
+      /\.project-workspace > \.banner,\s*\.my-tasks-view > \.banner\s*\{[^}]*margin-bottom:\s*0;/s,
+    );
+    expect(desktop).toMatch(/\.topbar \.breadcrumb\s*\{[^}]*margin:\s*0;/s);
+    expect(desktop).toMatch(
+      /\.topbar \.project-title\s*\{[^}]*display:\s*flex;[^}]*min-width:\s*0;[^}]*font-size:\s*18px;[^}]*line-height:\s*24px;/s,
+    );
+    expect(desktop).toMatch(
+      /\.topbar \.project-title-name\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
+    );
+    expect(desktop).toMatch(/\.topbar \.project-title \.archived\s*\{[^}]*flex-shrink:\s*0;/s);
+    expect(styles).toMatch(
+      /@media \(max-width: 900px\)\s*\{[\s\S]*?\.sidebar\s*\{[^}]*padding-top:\s*calc\(18px \+ env\(safe-area-inset-top\)\);[^}]*\}\s*\.app-main\s*\{[^}]*padding-top:\s*14px;/s,
+    );
+    expect(styles).toMatch(
+      /@media \(max-width: 900px\)\s*\{\s*\.summary-compact-header\s*\{[^}]*min-height:\s*0;/s,
+    );
   });
 
   it("defines independent light/dark surface tokens for cards and columns", () => {

@@ -5,6 +5,7 @@ import {
   matchesFieldFilterValue,
   PRIORITY_LABELS,
   TASK_PRIORITIES,
+  TASK_SORT_FIELDS,
   type BoardDto,
   type BoardGroupDto,
   type BoardGroupingField,
@@ -258,6 +259,24 @@ const compareTasks = (left: TaskDto, right: TaskDto, sort: readonly ViewSortDto[
           return -1;
         } else {
           comparison = compareText(left.dueDate, right.dueDate);
+          if (spec.direction === "desc") {
+            comparison = -comparison;
+          }
+        }
+        if (comparison !== 0) {
+          return comparison;
+        }
+        continue;
+      }
+      case "archivedAt": {
+        if (left.archivedAt === null && right.archivedAt === null) {
+          comparison = 0;
+        } else if (left.archivedAt === null) {
+          return 1;
+        } else if (right.archivedAt === null) {
+          return -1;
+        } else {
+          comparison = compareText(left.archivedAt, right.archivedAt);
           if (spec.direction === "desc") {
             comparison = -comparison;
           }
@@ -1111,12 +1130,5 @@ export const canManageSavedView = (
 };
 
 export const isTaskSortField = (value: string): value is TaskSortField => {
-  return (
-    value === "position" ||
-    value === "createdAt" ||
-    value === "updatedAt" ||
-    value === "dueDate" ||
-    value === "priority" ||
-    value === "title"
-  );
+  return (TASK_SORT_FIELDS as readonly string[]).includes(value);
 };

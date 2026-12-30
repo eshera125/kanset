@@ -32,6 +32,7 @@ import type { ColumnPreferences } from "./lib/column-preferences";
 import { DEFAULT_MAP_ZOOM } from "./lib/places";
 import { SUBTASK_TEMPLATES_STORAGE_KEY } from "./lib/subtask-templates";
 import { summaryBoardProjectOptions } from "./lib/summary-board";
+import { sortArchivedTasksNewestFirst } from "./lib/task-archive";
 import { SyncClient } from "./sync/client";
 import "./styles.css";
 
@@ -301,6 +302,7 @@ function SummaryStickerFixture({
         workspaces={scopeWorkspaces}
         userId="u"
         refreshToken={refreshToken}
+        columnsVersion={0}
         onOpenTask={(id) => {
           onOpenTask(id);
           if (showTask && !taskOpened.current) {
@@ -403,6 +405,55 @@ async function run() {
     taskFlags: { assigned: readerFlags, unassigned: readerFlags },
   };
   const mobile = innerWidth <= 900;
+  const assertHeaderChrome = (label: string, header: HTMLElement) => {
+    const sidebar = find(".sidebar");
+    const rect = header.getBoundingClientRect();
+    if (mobile) {
+      const mobileTop = find(".mobile-topbar").getBoundingClientRect();
+      assert(Math.abs(mobileTop.top) <= 1, `${label}: mobile topbar top ${mobileTop.top}`);
+      assert(rect.top >= mobileTop.bottom - 1, `${label}: mobile header overlaps topbar`);
+      assert(
+        rect.left >= 0 && rect.right <= innerWidth + 1,
+        `${label}: mobile header overflows viewport`,
+      );
+      return;
+    }
+    const sidebarRect = sidebar.getBoundingClientRect();
+    assert(Math.abs(rect.top) <= 1, `${label}: desktop header top ${rect.top}`);
+    assert(
+      Math.abs(rect.left - sidebarRect.right) <= 1,
+      `${label}: desktop header left ${rect.left} vs sidebar ${sidebarRect.right}`,
+    );
+    const style = getComputedStyle(header);
+    const sidebarStyle = getComputedStyle(sidebar);
+    assert(style.borderTopWidth === "0px", `${label}: desktop header has top border`);
+    assert(style.borderLeftWidth === "0px", `${label}: desktop header has left border`);
+    assert(style.borderTopLeftRadius === "0px", `${label}: desktop header top-left radius`);
+    assert(
+      style.backgroundColor === sidebarStyle.backgroundColor,
+      `${label}: header background differs from sidebar`,
+    );
+    assert(
+      style.backdropFilter === sidebarStyle.backdropFilter,
+      `${label}: header blur differs from sidebar`,
+    );
+    assert(
+      style.borderBottomColor === sidebarStyle.borderRightColor,
+      `${label}: header border differs from sidebar`,
+    );
+    assert(
+      style.borderRightColor === sidebarStyle.borderRightColor,
+      `${label}: header right border differs from sidebar`,
+    );
+  };
+  const assertNoPersonalWorkspaceName = (label: string, header: HTMLElement) => {
+    for (const variant of ["Personal", "Личное"]) {
+      assert(
+        !header.textContent?.includes(variant),
+        `${label}: workspace name ${variant} kept in header`,
+      );
+    }
+  };
   const project = projects[9]!;
   const fields: ProjectFieldSettingDto[] = Array.from({ length: 6 }, (_, index) => {
     const id = `field-${index}`;
@@ -487,7 +538,7 @@ async function run() {
   const editor = { ...permissions, projectId: project.id };
   const summary: WorkspaceSummaryBoardDto = {
     workspaceId: project.workspaceId,
-    columns: projectBoard.columns,
+    columns: projectBoard.columns.map((column) => ({ ...column, sourceProjectIds: [project.id] })),
     projects: [{ ...project, columns, permissions: editor }],
     tags: [],
     fieldSettingsByProject: { [project.id]: fields },
@@ -610,7 +661,10 @@ async function run() {
     wallpaperTasksOverride
       ? {
           ...summary,
-          columns: getWallpaperProjectBoard().columns,
+          columns: getWallpaperProjectBoard().columns.map((column) => ({
+            ...column,
+            sourceProjectIds: [project.id],
+          })),
         }
       : summary;
   window.fetch = async (url, init) => {
@@ -1262,6 +1316,57 @@ async function run() {
     find('[aria-label="Закрыть настройки"]').click();
     await settle();
     try {
+      await loadWallpaperTasks(false, 24);
+      const scrollbarWidth = window.innerWidth - document.documentElement.clientWidth;
+      const scrollbarProfile = new URLSearchParams(window.location.search).get("scrollbar");
+      assert(
+        scrollbarProfile === null ||
+          scrollbarProfile === "classic" ||
+          scrollbarProfile === "overlay",
+        "unknown scrollbar profile",
+      );
+      const classicScrollbar =
+        scrollbarProfile === "classic" || (scrollbarProfile === null && scrollbarWidth > 0);
+      if (classicScrollbar) {
+        assert(scrollbarWidth > 0, "classic scrollbar profile requires a classic scrollbar");
+      } else {
+        assert(scrollbarWidth === 0, "overlay scrollbar profile requires an overlay scrollbar");
+      }
+      if (mobile) {
+        const fixture = document.createElement("div");
+        fixture.style.cssText = "position: fixed; top: 0; left: 0; visibility: hidden";
+        fixture.innerHTML =
+          '<div class="app-shell"><main class="app-main"><div class="board-scroll"></div></main></div>';
+        document.body.append(fixture);
+        try {
+          const fixtureBoard = fixture.querySelector<HTMLElement>(".board-scroll")!;
+          const measure = (reserved: number) => {
+            fixture.style.width = `calc(100vw - ${reserved}px)`;
+            return fixtureBoard.getBoundingClientRect();
+          };
+          const fullWidth = measure(0).width;
+          const fixtureMain = fixture.querySelector<HTMLElement>(".app-main")!;
+          const paddingLeft = Number.parseFloat(getComputedStyle(fixtureMain).paddingLeft);
+          const safeRight = Number.parseFloat(getComputedStyle(fixtureMain).paddingRight) - 14;
+          assert(
+            Math.abs(fullWidth - (window.innerWidth - paddingLeft - 14 - safeRight)) <= 1,
+            "mobile board has an extra right reserve without a scrollbar",
+          );
+          const classicWidth = measure(17).width;
+          assert(
+            Math.abs(classicWidth - (fullWidth - 3)) <= 1,
+            "17px scrollbar exceeds available mobile board width",
+          );
+          const wideBoard = measure(30);
+          assert(
+            wideBoard.right <= window.innerWidth - 30 + 1 &&
+              Math.abs(wideBoard.width - (fullWidth - 16)) <= 1,
+            "wide scrollbar exceeds available mobile board width",
+          );
+        } finally {
+          fixture.remove();
+        }
+      }
       for (const theme of ["light", "dark"]) {
         document.documentElement.dataset.theme = theme;
         for (const isSummary of [false, true]) {
@@ -1287,8 +1392,72 @@ async function run() {
             const wallpaperRect = wallpaper.getBoundingClientRect();
             const wallpaperStyle = getComputedStyle(wallpaper);
             const wallpaperPosition = wallpaperStyle.backgroundPosition;
-            const wallpaperWidth = document.documentElement.clientWidth;
+            const wallpaperImage = wallpaperStyle.backgroundImage;
+            const viewportWidth = window.innerWidth;
+            const initialScrollbarWidth = viewportWidth - document.documentElement.clientWidth;
             const expectedScrollY = window.scrollY;
+            const boardScroll = find(`${boardSelector} .board-scroll`);
+            const columns = boardScroll.querySelectorAll<HTMLElement>(".board-column");
+            const lastColumn = columns[columns.length - 1];
+            assert(Boolean(lastColumn), "last board column missing");
+            const originalScrollLeft = boardScroll.scrollLeft;
+            boardScroll.scrollLeft +=
+              lastColumn!.getBoundingClientRect().left - boardScroll.getBoundingClientRect().left;
+            await settle();
+            const checkRightEdge = () => {
+              const boardRect = boardScroll.getBoundingClientRect();
+              const currentColumns = boardScroll.querySelectorAll<HTMLElement>(".board-column");
+              const currentLastColumn = currentColumns[currentColumns.length - 1];
+              assert(Boolean(currentLastColumn), "last board column missing");
+              const lastColumnRect = currentLastColumn!.getBoundingClientRect();
+              const visibleRight = document.documentElement.clientWidth;
+              const main = find(".app-main");
+              const mainRight = main.getBoundingClientRect().right;
+              const mainPaddingRight = Number.parseFloat(getComputedStyle(main).paddingRight);
+              assert(
+                boardRect.left >= -1 &&
+                  boardRect.right <= visibleRight + 1 &&
+                  boardRect.right <= viewportWidth + 1 &&
+                  Math.abs(boardRect.right - (mainRight - mainPaddingRight)) <= 1,
+                "board bounds exceed the viewport",
+              );
+              assert(
+                lastColumnRect.left >= boardRect.left - 1 &&
+                  lastColumnRect.right <= boardRect.right + 1,
+                "last board column is clipped at the right edge",
+              );
+              const lastCard = currentLastColumn!.querySelector<HTMLElement>(".task-card");
+              assert(Boolean(lastCard), "last board column card missing");
+              const lastCardRect = lastCard!.getBoundingClientRect();
+              assert(
+                lastCardRect.left >= boardRect.left - 1 &&
+                  lastCardRect.right <= boardRect.right + 1 &&
+                  lastCardRect.left >= 0 &&
+                  lastCardRect.right <= visibleRight + 1,
+                "last board card is clipped at the right edge",
+              );
+            };
+            checkRightEdge();
+            boardScroll.scrollLeft = originalScrollLeft;
+            await settle();
+            const geometrySelectors = [
+              ["board-scroll", `${boardSelector} .board-scroll`],
+              ["board", `${boardSelector} .board`],
+              ["column", `${boardSelector} .board-column`],
+              ["card", `${boardSelector} .task-card`],
+            ] as const;
+            const readContentGeometry = () =>
+              geometrySelectors.map(([name, selector]) => {
+                const rect = find(selector).getBoundingClientRect();
+                return { name, left: rect.left, right: rect.right, width: rect.width };
+              });
+            const baselineGeometry = readContentGeometry();
+            const desktopHeader = mobile
+              ? null
+              : find(isSummary ? ".summary-compact-header" : ".project-workspace > .topbar");
+            const desktopActions = mobile || isSummary ? null : find(".topbar-actions");
+            const baselineHeader = desktopHeader?.getBoundingClientRect();
+            const baselineActions = desktopActions?.getBoundingClientRect();
             assert(
               wallpaperStyle.backgroundSize === "cover",
               "wallpaper background-size is not cover",
@@ -1298,17 +1467,79 @@ async function run() {
               assert(active === wallpaper, `wallpaper element remounted during ${phase}`);
               const rect = wallpaper.getBoundingClientRect();
               const style = getComputedStyle(wallpaper);
+              const clientWidth = document.documentElement.clientWidth;
+              const shellRect = find(".app-shell").getBoundingClientRect();
               assert(
                 rect.left === wallpaperRect.left &&
                   rect.top === wallpaperRect.top &&
                   rect.width === wallpaperRect.width &&
                   rect.height === wallpaperRect.height &&
-                  document.documentElement.clientWidth === wallpaperWidth &&
+                  rect.top === 0 &&
+                  rect.bottom === window.innerHeight &&
+                  rect.left === 0 &&
+                  rect.right === viewportWidth &&
+                  rect.width === viewportWidth &&
+                  window.innerWidth === viewportWidth &&
+                  getComputedStyle(document.documentElement).scrollbarGutter === "auto" &&
+                  document.documentElement.scrollWidth <= clientWidth &&
+                  document.body.scrollWidth <= clientWidth &&
+                  document.documentElement.scrollWidth <= viewportWidth &&
+                  Math.abs(shellRect.left) <= 1 &&
+                  Math.abs(shellRect.width - clientWidth) <= 1 &&
                   window.scrollY === expectedScrollY &&
                   style.backgroundSize === "cover" &&
+                  style.backgroundImage === wallpaperImage &&
                   style.backgroundPosition === wallpaperPosition,
                 `wallpaper geometry or scroll changed during ${phase}`,
               );
+              const geometry = readContentGeometry();
+              const currentScrollbarWidth = viewportWidth - clientWidth;
+              const paddingBudget = mobile ? 14 : 24;
+              const widthChange =
+                Math.max(0, initialScrollbarWidth - paddingBudget) -
+                Math.max(0, currentScrollbarWidth - paddingBudget);
+              for (const baseline of baselineGeometry) {
+                const current = geometry.find((item) => item.name === baseline.name);
+                assert(Boolean(current), `content geometry missing during ${phase}`);
+                const expectedChange =
+                  baseline.name === "board-scroll" || baseline.name === "board" || mobile
+                    ? widthChange
+                    : 0;
+                assert(
+                  Math.abs(current!.left - baseline.left) <= 1 &&
+                    Math.abs(current!.right - baseline.right - expectedChange) <= 1 &&
+                    Math.abs(current!.width - baseline.width - expectedChange) <= 1,
+                  `content geometry changed during ${phase} (${baseline.name})`,
+                );
+              }
+              const boardBounds = boardScroll.getBoundingClientRect();
+              assert(
+                boardBounds.left >= -1 && boardBounds.right <= clientWidth + 1,
+                `board exceeds available width during ${phase}`,
+              );
+              if (mobile) {
+                const header = find(".mobile-topbar").getBoundingClientRect();
+                assert(
+                  Math.abs(header.left) <= 1 && Math.abs(header.right - clientWidth) <= 1,
+                  `mobile header does not fill the available width during ${phase}`,
+                );
+              } else if (desktopHeader && baselineHeader) {
+                const header = desktopHeader.getBoundingClientRect();
+                const headerChange = initialScrollbarWidth - currentScrollbarWidth;
+                assert(
+                  Math.abs(header.right - baselineHeader.right - headerChange) <= 1 &&
+                    Math.abs(header.width - baselineHeader.width - headerChange) <= 1,
+                  `desktop header geometry changed during ${phase}`,
+                );
+                if (desktopActions && baselineActions) {
+                  const actions = desktopActions.getBoundingClientRect();
+                  assert(
+                    Math.abs(actions.right - baselineActions.right - widthChange) <= 1 &&
+                      Math.abs(actions.width - baselineActions.width) <= 1,
+                    `desktop header actions moved during ${phase}`,
+                  );
+                }
+              }
             };
             const watcher: { active: boolean; phase: string; error: unknown } = {
               active: true,
@@ -1412,6 +1643,58 @@ async function run() {
                   document.documentElement.scrollHeight > document.documentElement.clientHeight,
                   `task insertion did not cross scroll threshold (${label})`,
                 );
+                if (classicScrollbar) {
+                  assert(
+                    initialScrollbarWidth === 0 &&
+                      window.innerWidth - document.documentElement.clientWidth > 0,
+                    `classic scrollbar did not appear after threshold (${label})`,
+                  );
+                } else {
+                  assert(
+                    window.innerWidth - document.documentElement.clientWidth === 0,
+                    `overlay scrollbar consumed layout width (${label})`,
+                  );
+                }
+              }
+              watcher.active = false;
+              if (watcher.error) throw watcher.error;
+              const currentColumns = boardScroll.querySelectorAll<HTMLElement>(".board-column");
+              const currentLastColumn = currentColumns[currentColumns.length - 1];
+              assert(Boolean(currentLastColumn), "last board column missing after creation");
+              boardScroll.scrollLeft +=
+                currentLastColumn!.getBoundingClientRect().left -
+                boardScroll.getBoundingClientRect().left;
+              await settle();
+              checkRightEdge();
+              boardScroll.scrollLeft = originalScrollLeft;
+              await settle();
+              if (scenario === "threshold" && classicScrollbar && !mobile) {
+                await loadWallpaperTasks(isSummary, beforeCount);
+                assert(
+                  window.innerWidth - document.documentElement.clientWidth === 0,
+                  `classic scrollbar did not disappear after resetting fixture (${label})`,
+                );
+                const header = find(
+                  isSummary ? ".summary-compact-header" : ".project-workspace > .topbar",
+                ).getBoundingClientRect();
+                const restoredWallpaper = find(".app-wallpaper").getBoundingClientRect();
+                assert(
+                  Boolean(baselineHeader) &&
+                    Math.abs(header.right - baselineHeader!.right) <= 1 &&
+                    Math.abs(header.width - baselineHeader!.width) <= 1 &&
+                    restoredWallpaper.right === wallpaperRect.right &&
+                    restoredWallpaper.width === wallpaperRect.width &&
+                    window.scrollY === expectedScrollY,
+                  `desktop header or wallpaper did not return after scrollbar removal (${label})`,
+                );
+                if (baselineActions) {
+                  const actions = find(".topbar-actions").getBoundingClientRect();
+                  assert(
+                    Math.abs(actions.right - baselineActions.right) <= 1 &&
+                      Math.abs(actions.width - baselineActions.width) <= 1,
+                    `desktop header actions did not return after scrollbar removal (${label})`,
+                  );
+                }
               }
             } finally {
               watcher.active = false;
@@ -1422,6 +1705,156 @@ async function run() {
             if (watcher.error) throw watcher.error;
           }
         }
+      }
+      if (classicScrollbar) {
+        document.documentElement.dataset.theme = "dark";
+        await loadWallpaperTasks(false, 24);
+        assert(
+          document.documentElement.scrollHeight > document.documentElement.clientHeight,
+          "classic scrollbar fixture did not overflow the document",
+        );
+        const classicScrollbarWidth = window.innerWidth - document.documentElement.clientWidth;
+        assert(
+          classicScrollbarWidth > 0,
+          "classic desktop scrollbar did not appear for the long document",
+        );
+        const docClientWidth = document.documentElement.clientWidth;
+        const wallpaper = find(".app-wallpaper").getBoundingClientRect();
+        assert(
+          wallpaper.left === 0 &&
+            wallpaper.right === window.innerWidth &&
+            wallpaper.width === window.innerWidth &&
+            Math.abs(wallpaper.top) <= 1 &&
+            Math.abs(wallpaper.bottom - window.innerHeight) <= 1,
+          "wallpaper does not cover the classic scrollbar edge",
+        );
+        const shell = find(".app-shell").getBoundingClientRect();
+        assert(
+          Math.abs(shell.left) <= 1 && Math.abs(shell.width - docClientWidth) <= 1,
+          "layout exceeds the available width with a classic scrollbar",
+        );
+        assert(
+          document.documentElement.scrollWidth <= docClientWidth &&
+            document.body.scrollWidth <= docClientWidth,
+          "classic scrollbar causes horizontal overflow",
+        );
+        const boardScroll = find("#workspace-tabpanel .board-scroll");
+        const boardBounds = boardScroll.getBoundingClientRect();
+        assert(
+          boardBounds.left >= -1 && boardBounds.right <= docClientWidth + 1,
+          "board is clipped by the classic scrollbar",
+        );
+        const boardColumns = boardScroll.querySelectorAll<HTMLElement>(".board-column");
+        const lastBoardColumn = boardColumns[boardColumns.length - 1];
+        assert(Boolean(lastBoardColumn), "classic scrollbar board column missing");
+        boardScroll.scrollLeft += lastBoardColumn!.getBoundingClientRect().left - boardBounds.left;
+        await settle();
+        const lastColumnBounds = lastBoardColumn!.getBoundingClientRect();
+        const lastColumnCard = lastBoardColumn!.querySelector<HTMLElement>(".task-card");
+        assert(Boolean(lastColumnCard), "classic scrollbar board card missing");
+        const lastCardBounds = lastColumnCard!.getBoundingClientRect();
+        assert(
+          lastColumnBounds.left >= boardBounds.left - 1 &&
+            lastColumnBounds.right <= boardBounds.right + 1 &&
+            lastCardBounds.left >= boardBounds.left - 1 &&
+            lastCardBounds.right <= boardBounds.right + 1 &&
+            lastCardBounds.right <= docClientWidth + 1,
+          "last board column or card is clipped with a classic scrollbar",
+        );
+        boardScroll.scrollLeft = 0;
+        window.scrollTo(0, 0);
+        await settle();
+      }
+      const headerChromeTheme = document.documentElement.dataset.theme;
+      const headerChromeAppearance = document.documentElement.getAttribute("data-panel-appearance");
+      try {
+        window.dispatchEvent(new Event("offline"));
+        for (
+          let i = 0;
+          i < 30 && !document.querySelector(".app-main .banner.pwa-offline-banner");
+          i++
+        ) {
+          await frame();
+        }
+        await settle();
+        assert(
+          Boolean(document.querySelector(".app-main .banner.pwa-offline-banner")),
+          "offline banner missing for header geometry check",
+        );
+        for (const theme of ["light", "dark"]) {
+          document.documentElement.dataset.theme = theme;
+          for (const appearance of ["solid", "translucent", "transparent"]) {
+            document.documentElement.dataset.panelAppearance = appearance;
+            for (const isSummary of [false, true]) {
+              await selectWorkspaceView(isSummary);
+              await settle();
+              if (mobile && find(".sidebar").classList.contains("open")) {
+                find(".sidebar-close").click();
+                await settle();
+              }
+              window.scrollTo(0, 0);
+              await settle();
+              const label = `header chrome ${theme}/${appearance}/${
+                isSummary ? "summary" : "project"
+              }`;
+              assert(
+                Boolean(document.querySelector(".app-shell.has-wallpaper")),
+                `${label}: wallpaper shell missing`,
+              );
+              const banner = find(".app-main .banner.pwa-offline-banner");
+              const bannerRect = banner.getBoundingClientRect();
+              assert(
+                bannerRect.left >= 0 && bannerRect.right <= innerWidth + 1,
+                `${label}: banner overflows viewport`,
+              );
+              if (mobile) {
+                const mobileTop = find(".mobile-topbar").getBoundingClientRect();
+                assert(
+                  Math.abs(mobileTop.top) <= 1,
+                  `${label}: mobile topbar top ${mobileTop.top}`,
+                );
+                assert(
+                  bannerRect.top >= mobileTop.bottom - 1,
+                  `${label}: banner overlaps mobile topbar`,
+                );
+                continue;
+              }
+              const header = find(
+                isSummary ? ".summary-compact-header" : ".project-workspace > .topbar",
+              );
+              assertHeaderChrome(label, header);
+              const headerRect = header.getBoundingClientRect();
+              assert(
+                bannerRect.top >= headerRect.bottom - 1,
+                `${label}: banner overlaps merged header`,
+              );
+              const content = find(
+                isSummary ? ".summary-board-workspace .board-column" : ".board-toolbar",
+              );
+              assert(
+                content.getBoundingClientRect().top >= bannerRect.bottom - 1,
+                `${label}: content overlaps banner`,
+              );
+            }
+          }
+        }
+      } finally {
+        window.dispatchEvent(new Event("online"));
+        for (
+          let i = 0;
+          i < 30 && document.querySelector(".app-main .banner.pwa-offline-banner");
+          i++
+        ) {
+          await frame();
+        }
+        await settle();
+        if (headerChromeTheme === undefined) delete document.documentElement.dataset.theme;
+        else document.documentElement.dataset.theme = headerChromeTheme;
+        if (headerChromeAppearance === null)
+          document.documentElement.removeAttribute("data-panel-appearance");
+        else document.documentElement.dataset.panelAppearance = headerChromeAppearance;
+        window.scrollTo(0, 0);
+        await settle();
       }
     } finally {
       wallpaperTasksOverride = null;
@@ -1560,6 +1993,13 @@ async function run() {
           find(".sidebar-collapse").click();
           await settle();
           assert(sidebar.classList.contains("collapsed"), "sidebar did not collapse");
+          assert(
+            Math.abs(
+              find(".summary-compact-header").getBoundingClientRect().left -
+                sidebar.getBoundingClientRect().right,
+            ) <= 1,
+            "desktop summary header not flush with collapsed sidebar",
+          );
           for (const selector of [".sidebar-search-trigger", ".sidebar-item.active"]) {
             const item = sidebar.querySelector<HTMLElement>(selector);
             assert(Boolean(item), `collapsed sidebar icon missing: ${selector}`);
@@ -1655,6 +2095,7 @@ async function run() {
       });
       host.dataset.measurements = JSON.stringify(measurements);
       const originalTheme = document.documentElement.dataset.theme;
+      window.scrollTo(0, 0);
       for (const theme of ["light", "dark"]) {
         document.documentElement.dataset.theme = theme;
         assert(
@@ -1665,8 +2106,30 @@ async function run() {
           const headerBottom = find(".mobile-topbar").getBoundingClientRect().bottom;
           const columnTop = find(`${selector} .board-column`).getBoundingClientRect().top;
           assert(columnTop >= headerBottom && columnTop - headerBottom <= 16, "board gap");
+          if (isSummary) {
+            assert(
+              getComputedStyle(find(".summary-compact-header")).display === "none",
+              "mobile summary header shown",
+            );
+          } else {
+            assert(
+              getComputedStyle(find(".project-workspace > .topbar")).display === "none",
+              "mobile project topbar shown",
+            );
+          }
         } else {
           const header = find(isSummary ? ".summary-compact-header" : ".topbar");
+          assertHeaderChrome(`desktop ${isSummary ? "summary" : "project"} ${theme}`, header);
+          if (!isSummary) {
+            assert(
+              header.querySelector(".breadcrumb")?.textContent?.trim() === project.prefix,
+              `project header breadcrumb should keep only prefix in ${theme}`,
+            );
+            assert(
+              !header.textContent?.includes("ws /") && !header.textContent?.includes("ws "),
+              `project header kept workspace context in ${theme}`,
+            );
+          }
           const content = find(isSummary ? `${selector} .board-column` : ".board-toolbar");
           const gap = content.getBoundingClientRect().top - header.getBoundingClientRect().bottom;
           assert(gap >= 0 && gap <= 16, `desktop board gap in ${theme}`);
@@ -2308,6 +2771,18 @@ async function run() {
       assert(!find(".sidebar").classList.contains("open"), `mobile drawer stayed open: ${label}`);
     }
   };
+  const assertPersonalPageHeader = async (label: string, title: string) => {
+    window.scrollTo(0, 0);
+    await settle();
+    const header = find(".project-workspace > .topbar, .my-tasks-view > .topbar");
+    assert(
+      header.querySelector("h1.project-title")?.textContent?.trim() === title,
+      `${label}: heading changed`,
+    );
+    assert(!header.querySelector(".breadcrumb"), `${label}: workspace breadcrumb kept`);
+    assertNoPersonalWorkspaceName(label, header);
+    assertHeaderChrome(label, header);
+  };
   try {
     root.render(<App />);
     for (
@@ -2351,16 +2826,50 @@ async function run() {
       Boolean(document.body.textContent?.includes("Личная задача")),
       "personal task not created on board",
     );
+    window.scrollTo(0, 0);
+    await settle();
+    const personalProjectHeader = find(".project-workspace > .topbar");
+    assert(
+      personalProjectHeader.querySelector("h1")?.textContent?.trim() === "Личный проект",
+      "personal project heading changed",
+    );
+    assert(
+      personalProjectHeader.querySelector(".breadcrumb")?.textContent?.trim() === "PRS",
+      "personal project breadcrumb should keep only prefix",
+    );
+    assertNoPersonalWorkspaceName("personal project", personalProjectHeader);
+    assert(
+      personalProjectHeader.querySelectorAll('[role="tab"]').length === 4,
+      "personal project tabs missing",
+    );
+    if (mobile) {
+      assert(
+        getComputedStyle(personalProjectHeader).display === "none",
+        "personal project topbar shown on mobile",
+      );
+      assert(
+        find(".mobile-topbar strong").textContent?.trim() === "Личный проект",
+        "personal project mobile title changed",
+      );
+    } else {
+      assertHeaderChrome("personal project", personalProjectHeader);
+    }
 
     // Open My Tasks, Notes (create note), Places (create place), Calendar (see due task)
     await clickPersonalTool("Мои задачи");
     assert(Boolean(document.querySelector(".my-tasks-view")), "personal my-tasks did not open");
+    await assertPersonalPageHeader("personal my tasks", "Мои задачи");
+    assert(
+      Boolean(document.querySelector('.my-tasks-view input[type="search"]')),
+      "personal my tasks actions missing",
+    );
 
     await clickPersonalTool("Заметки");
     for (let i = 0; i < 40 && !document.querySelector(".notes-panel"); i++) {
       await frame();
     }
     assert(Boolean(document.querySelector(".notes-panel")), "personal notes did not open");
+    await assertPersonalPageHeader("personal notes", "Заметки");
     const newNoteBtn = Array.from(
       document.querySelectorAll<HTMLButtonElement>(".notes-header button"),
     ).find((button) => button.textContent?.includes("Новая заметка"));
@@ -2376,6 +2885,7 @@ async function run() {
       await frame();
     }
     assert(Boolean(document.querySelector(".places-panel")), "personal places did not open");
+    await assertPersonalPageHeader("personal places", "Места");
     const newPlaceBtn = Array.from(
       document.querySelectorAll<HTMLButtonElement>(".places-header button"),
     ).find((button) => button.textContent?.includes("Новое место"));
@@ -2405,6 +2915,11 @@ async function run() {
       Boolean(document.querySelector(".workspace-calendar")),
       "personal calendar did not open",
     );
+    await assertPersonalPageHeader("personal calendar", "Календарь");
+    assert(
+      find(".workspace-calendar").textContent?.includes("Настройки календаря") === true,
+      "personal calendar actions missing",
+    );
     for (
       let i = 0;
       i < 40 &&
@@ -2425,6 +2940,11 @@ async function run() {
       find(".members-workspace-page .project-title").textContent?.trim() === "Участники",
       "personal members did not open",
     );
+    await assertPersonalPageHeader("personal members", "Участники");
+    assert(
+      Boolean(document.querySelector(".members-workspace")),
+      "personal members actions missing",
+    );
     assert(
       document.title.startsWith("Участники"),
       `personal members document title mismatch: ${document.title}`,
@@ -2440,6 +2960,10 @@ async function run() {
     assert(
       Boolean(document.body.textContent?.includes("В личном пространстве приглашения недоступны.")),
       "personal members empty state missing",
+    );
+    assert(
+      Boolean(document.querySelector('.members-workspace input[type="search"]')),
+      "personal members search field missing after load",
     );
     assert(
       document.querySelectorAll(".member-card").length === 1 &&
@@ -2480,6 +3004,27 @@ async function run() {
       summaryBoardEl !== null && Boolean(summaryBoardEl.textContent?.includes("Личная задача")),
       "personal summary did not open with personal task",
     );
+    window.scrollTo(0, 0);
+    await settle();
+    if (mobile) {
+      assert(
+        find(".mobile-topbar strong").textContent?.trim() === "Сводная",
+        "personal summary mobile title changed",
+      );
+    } else {
+      const summaryHeader = find(".summary-compact-header");
+      assert(
+        summaryHeader.querySelector("h1")?.textContent?.trim() === "Сводная",
+        "personal summary heading changed",
+      );
+      assertNoPersonalWorkspaceName("personal summary", summaryHeader);
+      assert(
+        Boolean(summaryHeader.querySelector(".summary-column-settings-menu")) &&
+          Boolean(summaryHeader.querySelector(".filter-trigger-btn")),
+        "personal summary header actions missing",
+      );
+      assertHeaderChrome("personal summary", summaryHeader);
+    }
 
     const personalCompleteButton = document.querySelector<HTMLButtonElement>(
       '[aria-label="Выполнить задачу PRS-1"]',
@@ -2783,6 +3328,55 @@ async function run() {
     return new Response(null, { status: 503 });
   };
   try {
+    if (!mobile) {
+      const archivedProject: ProjectDto = {
+        ...project,
+        name: "Очень длинное название архивного проекта ".repeat(12),
+        archivedAt: task.createdAt,
+      };
+      root.render(
+        <div style={{ display: "flex", width: "min(901px, 100%)" }}>
+          <div style={{ flex: "0 0 240px" }} />
+          <main className="app-main">
+            <ProjectWorkspace
+              project={archivedProject}
+              projects={projects}
+              workspace={workspaces[0]!}
+              refreshToken={0}
+              action={null}
+              onActionHandled={() => {}}
+              onOpenTask={() => {}}
+            />
+          </main>
+        </div>,
+      );
+      await settle();
+      const header = find(".project-workspace > .topbar");
+      const title = find(".project-title-name");
+      const badge = find(".project-title .archived");
+      const tabs = Array.from(header.querySelectorAll<HTMLElement>('[role="tab"]'));
+      const headerRect = header.getBoundingClientRect();
+      const badgeRect = badge.getBoundingClientRect();
+      assert(title.scrollWidth > title.clientWidth, "long project title was not truncated");
+      assert(
+        badge.textContent?.trim() === "В архиве" &&
+          badgeRect.width > 0 &&
+          badgeRect.left >= headerRect.left &&
+          badgeRect.right <= headerRect.right,
+        "archived project badge clipped",
+      );
+      assert(
+        tabs.length === 4 &&
+          tabs.every((tab) => {
+            const rect = tab.getBoundingClientRect();
+            return rect.width > 0 && rect.left >= headerRect.left && rect.right <= headerRect.right;
+          }),
+        "archived project tabs clipped",
+      );
+      assert(header.scrollWidth <= header.clientWidth, "archived project header overflows");
+      root.render(null);
+      await settle();
+    }
     root.render(
       <ProjectWorkspace
         columnsSlot={slot}
@@ -3124,6 +3718,7 @@ async function run() {
     columns: projectBoard.columns.map((column) => ({
       ...column,
       key: `name:${column.title.toLowerCase()}`,
+      sourceProjectIds: twoProjects.map((item) => item.id),
     })),
     projects: twoProjects.map((item) => ({
       ...item,
@@ -4178,7 +4773,7 @@ async function run() {
       ],
     },
   ];
-  const summaryBoardPayload: WorkspaceSummaryBoardDto = {
+  let summaryBoardPayload: WorkspaceSummaryBoardDto = {
     workspaceId: "ws",
     columns: [
       {
@@ -4189,6 +4784,7 @@ async function run() {
         position: 0,
         isDone: false,
         hidden: false,
+        sourceProjectIds: ["sp-1", "sp-2"],
         tasks: [{ ...task, id: "st-1", projectId: "sp-1", columnId: "sp1-todo" }],
       },
       {
@@ -4199,6 +4795,7 @@ async function run() {
         position: 1,
         isDone: false,
         hidden: false,
+        sourceProjectIds: ["sp-1"],
         tasks: [],
       },
       {
@@ -4209,6 +4806,7 @@ async function run() {
         position: 2,
         isDone: true,
         hidden: false,
+        sourceProjectIds: ["sp-1", "sp-2"],
         tasks: [{ ...task, id: "st-2", projectId: "sp-2", columnId: "sp2-done" }],
       },
     ],
@@ -4219,7 +4817,7 @@ async function run() {
   };
   const summaryColSlot = document.createElement("div");
   document.body.append(summaryColSlot);
-  const summaryScopeProjects: ProjectDto[] = summaryProjectsFixture.map((item) => ({
+  let summaryScopeProjects: ProjectDto[] = summaryProjectsFixture.map((item) => ({
     id: item.id,
     name: item.name,
     prefix: item.prefix,
@@ -4250,7 +4848,7 @@ async function run() {
     }
     return new Response(null, { status: 503 });
   };
-  const SummaryColumnOrderFixture = () => {
+  const SummaryColumnOrderFixture = ({ version = 0 }: { version?: number }) => {
     const scope = useSummaryScope("u", "ws", [workspaces[0]!], 0, true, true, () => true);
     return (
       <SummaryBoardWorkspace
@@ -4261,6 +4859,7 @@ async function run() {
         workspaces={[workspaces[0]!]}
         userId="u"
         refreshToken={0}
+        columnsVersion={version}
         onOpenTask={() => {}}
         onCreateProject={async () => {}}
       />
@@ -4270,7 +4869,7 @@ async function run() {
     root.render(<SummaryColumnOrderFixture />);
     for (
       let i = 0;
-      i < 60 && document.querySelectorAll(".summary-board-workspace .board-column").length < 3;
+      i < 60 && document.querySelectorAll(".summary-board-workspace .board-column").length < 2;
       i++
     ) {
       await frame();
@@ -4288,6 +4887,57 @@ async function run() {
       Array.from(
         document.querySelectorAll(".summary-board-workspace .board-column .column-header h3"),
       ).map((el) => el.textContent?.trim());
+    assert(summaryTitles().join(",") === "To Do,Done", "empty unique column remained visible");
+    const doneColumn = Array.from(
+      document.querySelectorAll<HTMLElement>(".summary-board-workspace .board-column"),
+    ).find((column) => column.querySelector("h3")?.textContent?.trim() === "Done")!;
+    const priorTheme = document.documentElement.getAttribute("data-theme");
+    const priorAppearance = document.documentElement.getAttribute("data-panel-appearance");
+    try {
+      for (const theme of ["light", "dark"]) {
+        document.documentElement.dataset.theme = theme;
+        for (const appearance of ["solid", "translucent", "transparent"]) {
+          document.documentElement.dataset.panelAppearance = appearance;
+          assert(!doneColumn.style.getPropertyValue("--column-tint"), "done column got a tint");
+          assert(
+            getComputedStyle(doneColumn.querySelector<HTMLElement>(".column-header")!).boxShadow ===
+              "none",
+            `done column got an accent in ${theme} ${appearance}`,
+          );
+        }
+      }
+    } finally {
+      if (priorTheme === null) document.documentElement.removeAttribute("data-theme");
+      else document.documentElement.setAttribute("data-theme", priorTheme);
+      if (priorAppearance === null)
+        document.documentElement.removeAttribute("data-panel-appearance");
+      else document.documentElement.setAttribute("data-panel-appearance", priorAppearance);
+    }
+    doneColumn.querySelector<HTMLButtonElement>(".column-menu-trigger")!.click();
+    await settle();
+    find(".column-menu-item[aria-expanded]").click();
+    await settle();
+    find('[aria-label="Зелёный"]').click();
+    await settle();
+    assert(
+      doneColumn.style.getPropertyValue("--column-tint") === "#30a46c",
+      "done color not applied",
+    );
+    doneColumn.querySelector<HTMLButtonElement>(".column-menu-trigger")!.click();
+    await settle();
+    find(".column-menu-item[aria-expanded]").click();
+    await settle();
+    find(".column-color-clear").click();
+    await settle();
+    assert(!doneColumn.style.getPropertyValue("--column-tint"), "done color not cleared");
+    find(".summary-column-settings-menu summary").click();
+    await settle();
+    const reviewOption = Array.from(
+      document.querySelectorAll<HTMLLabelElement>(".summary-column-settings-panel label"),
+    ).find((label) => label.textContent?.includes("Review"));
+    assert(Boolean(reviewOption), "hidden unique column missing from settings");
+    reviewOption!.querySelector("input")!.click();
+    await settle();
     assert(
       summaryTitles().join(",") === "To Do,Review,Done",
       "unexpected initial summary column order",
@@ -4346,6 +4996,136 @@ async function run() {
     await settle();
     assert(summaryTitles().join(",") === "Done,Review,To Do", "summary DnD reorder failed");
     assert(summaryColumnMutations === 0, "summary column reorder mutated source projects");
+    const personalProject: SummaryBoardProjectDto = {
+      id: "sp-personal",
+      name: "Personal",
+      prefix: "PE",
+      color: "#d97706",
+      icon: null,
+      archivedAt: null,
+      permissions: { ...permissions, projectId: "sp-personal" },
+      columns: [
+        {
+          id: "sp-personal-review",
+          name: "Review",
+          color: null,
+          position: 0,
+          isDoneColumn: false,
+          hidden: false,
+        },
+      ],
+    };
+    const crossProjectsFixture: SummaryBoardProjectDto[] = [
+      {
+        ...summaryProjectsFixture[0]!,
+        columns: summaryProjectsFixture[0]!.columns.filter((column) => column.id !== "sp1-review"),
+      },
+      summaryProjectsFixture[1]!,
+      personalProject,
+    ];
+    summaryScopeProjects = crossProjectsFixture.map((item) => ({
+      id: item.id,
+      name: item.name,
+      prefix: item.prefix,
+      workspaceId: "ws",
+      archivedAt: null,
+      background: null,
+      color: item.color,
+      icon: null,
+      description: null,
+      boardSettings: { defaultGroupField: "status", doneColumnId: null },
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    }));
+    summaryBoardPayload = {
+      ...summaryBoardPayload,
+      projects: crossProjectsFixture,
+      columns: [
+        summaryBoardPayload.columns[0]!,
+        {
+          ...summaryBoardPayload.columns[1]!,
+          sourceProjectIds: ["sp-personal"],
+          tasks: [
+            { ...task, id: "st-review", projectId: "sp-personal", columnId: "sp-personal-review" },
+          ],
+        },
+        summaryBoardPayload.columns[2]!,
+      ],
+    };
+    localStorage.setItem(
+      summaryStorageKey,
+      JSON.stringify({
+        collapsed: ["name:stale"],
+        hidden: ["name:stale"],
+        shown: ["name:stale"],
+        order: ["name:stale"],
+      }),
+    );
+    root.render(null);
+    await settle();
+    root.render(<SummaryColumnOrderFixture />);
+    for (
+      let i = 0;
+      i < 60 &&
+      (!summaryTitles().includes("Review") ||
+        !document.querySelector('[data-task-id="st-review"]'));
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(summaryTitles().includes("Review"), "unique column with a task was hidden");
+    assert(
+      localStorage.getItem(summaryStorageKey) ===
+        JSON.stringify({ collapsed: [], hidden: [], shown: [], order: [] }),
+      "stale summary column prefs were not pruned",
+    );
+    assert(
+      !personalProject.columns.some((column) => column.name === "To Do"),
+      "personal fixture already had To Do",
+    );
+    summaryBoardPayload = {
+      ...summaryBoardPayload,
+      projects: summaryBoardPayload.projects.map((item) =>
+        item.id === "sp-personal"
+          ? {
+              ...item,
+              columns: item.columns.map((column) =>
+                column.id === "sp-personal-review" ? { ...column, name: "To Do" } : column,
+              ),
+            }
+          : item,
+      ),
+    };
+    root.render(<SummaryColumnOrderFixture version={1} />);
+    const todoColumnAfterMerge = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>(".summary-board-workspace .board-column"),
+      ).find(
+        (column) => column.querySelector(".column-header h3")?.textContent?.trim() === "To Do",
+      );
+    for (
+      let i = 0;
+      i < 60 &&
+      (summaryTitles().includes("Review") ||
+        !todoColumnAfterMerge()?.querySelector('[data-task-id="st-review"]'));
+      i++
+    ) {
+      await frame();
+    }
+    assert(!summaryTitles().includes("Review"), "old column name remained after rename");
+    assert(
+      summaryTitles().filter((title) => title === "To Do").length === 1,
+      "rename did not merge columns",
+    );
+    assert(
+      Boolean(todoColumnAfterMerge()?.querySelector('[data-task-id="st-review"]')),
+      "merged task not found inside To Do column",
+    );
+    assert(
+      Boolean(todoColumnAfterMerge()?.querySelector('[data-task-id="st-1"]')),
+      "existing Alpha task missing from merged To Do column",
+    );
   } finally {
     root.render(null);
     await settle();
@@ -5565,8 +6345,10 @@ async function run() {
         "bulk complete did not exit selection mode",
       );
       assert(
-        Boolean(document.querySelector('[data-task-id="s4-1"] .status-chip.done')) &&
-          Boolean(document.querySelector('[data-task-id="s4-2"] .status-chip.done')),
+        Boolean(document.querySelector('[data-task-id="s4-1"] .card-complete.is-completed')) &&
+          Boolean(document.querySelector('[data-task-id="s4-2"] .card-complete.is-completed')) &&
+          !document.querySelector('[data-task-id="s4-1"] .status-chip.done') &&
+          !document.querySelector('[data-task-id="s4-2"] .status-chip.done'),
         "bulk complete did not mark both cards completed",
       );
 
@@ -5685,6 +6467,1021 @@ async function run() {
       localStorage.removeItem(SUBTASK_TEMPLATES_STORAGE_KEY);
       root.render(null);
       await settle();
+    }
+  }
+
+  // Sprint 9 stage 2: done column archive batches, persistent archive section, restore and read-only
+  {
+    let stage9Tasks: TaskDto[] = [
+      {
+        ...task,
+        id: "s9-root",
+        humanId: "S9-1",
+        title: "Выполненная задача",
+        description: "Описание выполненной задачи",
+        columnId: "s9-done",
+        status: "s9-done",
+        completedAt: "2026-12-30T09:00:00.000Z",
+      },
+      {
+        ...task,
+        id: "s9-child",
+        humanId: "S9-2",
+        title: "Подзадача выполненной",
+        parentId: "s9-root",
+        columnId: "s9-done",
+        status: "s9-done",
+        completedAt: "2026-12-30T09:05:00.000Z",
+      },
+    ];
+    let stage9Batch = 0;
+    let stage9OpenedTaskId: string | null = null;
+    const stage9ReadOnly: ProjectPermissionsDto = {
+      ...permissions,
+      projectFlags: readerFlags,
+      taskFlags: { assigned: readerFlags, unassigned: readerFlags },
+    };
+    const Stage9Harness = ({ readOnly = false }: { readOnly?: boolean }) => {
+      const [, setTick] = useState(0);
+      const scopedPermissions = readOnly ? stage9ReadOnly : permissions;
+      const update = (updater: (current: TaskDto[]) => TaskDto[]) => {
+        stage9Tasks = updater(stage9Tasks);
+        setTick((value) => value + 1);
+      };
+      const activeDone = stage9Tasks.filter(
+        (item) => item.columnId === "s9-done" && item.archivedAt === null,
+      );
+      const activeTodo = stage9Tasks.filter(
+        (item) => item.columnId === "s9-todo" && item.archivedAt === null,
+      );
+      const groups = [
+        makeGroup({ id: "s9-todo", key: "s9-todo", title: "В работе", tasks: activeTodo }),
+        makeGroup({
+          id: "s9-done",
+          key: "s9-done",
+          title: "Готово",
+          isDone: true,
+          tasks: activeDone,
+        }),
+      ];
+      return (
+        <div>
+          <button
+            type="button"
+            className="harness-add-done"
+            onClick={() =>
+              update((current) => [
+                ...current,
+                {
+                  ...task,
+                  id: `s9-new-${Date.now()}`,
+                  humanId: "S9-NEW",
+                  title: "Новая выполненная",
+                  columnId: "s9-done",
+                  status: "s9-done",
+                  completedAt: "2026-12-30T12:00:00.000Z",
+                  createdAt: "2026-12-30T12:00:00.000Z",
+                  updatedAt: "2026-12-30T12:00:00.000Z",
+                },
+              ])
+            }
+          >
+            add done
+          </button>
+          <BoardView
+            groups={groups}
+            groupBy="status"
+            members={[]}
+            permissionsByProject={{ [task.projectId]: scopedPermissions }}
+            columnsByProject={{ [task.projectId]: [{ id: "s9-todo" }, { id: "s9-done" }] }}
+            cardProjects={[{ id: task.projectId, name: "Проект", color: "#3b82f6" }]}
+            userId="u"
+            movingTaskId={null}
+            onOpenTask={(taskId) => {
+              stage9OpenedTaskId = taskId;
+            }}
+            onMove={() => {}}
+            onArchiveDoneTasks={(group) => {
+              stage9Batch += 1;
+              const archivedAt = `2026-12-30T10:0${stage9Batch}.000Z`;
+              const ids = new Set<string>();
+              for (const root of group.tasks.filter((item) => item.parentId === null)) {
+                const queue = [root.id];
+                while (queue.length > 0) {
+                  const id = queue.shift();
+                  if (!id || ids.has(id)) continue;
+                  ids.add(id);
+                  for (const child of stage9Tasks) {
+                    if (child.parentId === id) queue.push(child.id);
+                  }
+                }
+              }
+              update((current) =>
+                current.map((item) => (ids.has(item.id) ? { ...item, archivedAt } : item)),
+              );
+              return { archivedIds: [...ids], archivedCount: ids.size, archivedAt, failures: [] };
+            }}
+            loadArchivedTasks={async (_group, query) => {
+              const needle = query.search.trim().toLowerCase();
+              const matches = sortArchivedTasksNewestFirst(
+                stage9Tasks.filter(
+                  (item) =>
+                    item.columnId === "s9-done" &&
+                    item.archivedAt !== null &&
+                    (needle.length === 0 ||
+                      item.title.toLowerCase().includes(needle) ||
+                      item.description.toLowerCase().includes(needle)),
+                ),
+              );
+              return {
+                tasks: matches.slice(query.offset, query.offset + query.limit),
+                total: matches.length,
+              };
+            }}
+            onArchiveTask={async (target) => {
+              if (readOnly) return "Недостаточно прав для архивации задачи.";
+              update((current) =>
+                current.map((item) =>
+                  item.id === target.id ? { ...item, archivedAt: null } : item,
+                ),
+              );
+            }}
+          />
+        </div>
+      );
+    };
+    try {
+      root.render(<Stage9Harness />);
+      await settle();
+      const firstHide = find(".column-archive-hide");
+      assert(
+        firstHide.textContent?.includes("Скрыть выполненные в архив (1)") === true,
+        "done archive hide action missing root count",
+      );
+      firstHide.click();
+      await settle();
+      assert(!document.querySelector('[data-task-id="s9-root"]'), "archived root stayed on board");
+      assert(
+        !document.querySelector('[data-task-id="s9-child"]'),
+        "archived child stayed on board",
+      );
+      assert(
+        find(".column-archive-toggle").textContent?.includes("Архив (2)") === true,
+        "archive counter did not include root and child",
+      );
+
+      find(".harness-add-done").click();
+      await settle();
+      assert(
+        Boolean(document.querySelector('[data-task-id^="s9-new-"]')),
+        "new active done card missing",
+      );
+      find(".column-archive-hide").click();
+      await settle();
+      assert(
+        find(".column-archive-toggle").textContent?.includes("Архив (3)") === true,
+        "repeat hide did not extend archive",
+      );
+
+      find(".column-archive-toggle").click();
+      await settle();
+      for (
+        let i = 0;
+        i < 60 && document.querySelectorAll(".column-archive-row").length !== 3;
+        i++
+      ) {
+        await frame();
+      }
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 3,
+        "archive list not loaded",
+      );
+      assert(
+        document.querySelectorAll(".column-archive-batch").length === 2,
+        "archive batches were not separated",
+      );
+      find(".column-archive-open").click();
+      await settle();
+      assert(stage9OpenedTaskId !== null, "archive row did not open task panel");
+
+      const archiveSearch = find('[aria-label="Поиск по архиву"]') as HTMLInputElement;
+      setInput(archiveSearch, "Новая");
+      for (
+        let i = 0;
+        i < 120 && document.querySelectorAll(".column-archive-row").length !== 1;
+        i++
+      ) {
+        await frame();
+      }
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 1 &&
+          find(".column-archive-open").textContent?.includes("Новая выполненная") === true,
+        "archive search did not filter rows",
+      );
+      find(".column-archive-restore").click();
+      await settle();
+      for (let i = 0; i < 60 && !document.querySelector('[data-task-id^="s9-new-"]'); i++) {
+        await frame();
+      }
+      assert(
+        Boolean(document.querySelector('[data-task-id^="s9-new-"]')),
+        "restored task did not return to done column",
+      );
+
+      root.render(null);
+      await settle();
+      root.render(<Stage9Harness />);
+      await settle();
+      assert(
+        find(".column-archive-toggle").textContent?.includes("Архив (2)") === true,
+        "archive counter lost after reload",
+      );
+      find(".column-archive-toggle").click();
+      await settle();
+      for (
+        let i = 0;
+        i < 60 && document.querySelectorAll(".column-archive-row").length !== 2;
+        i++
+      ) {
+        await frame();
+      }
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 2,
+        "archive lost after reload",
+      );
+
+      root.render(null);
+      await settle();
+      root.render(<Stage9Harness readOnly />);
+      await settle();
+      assert(!document.querySelector(".column-archive-hide"), "read-only saw hide action");
+      find(".column-archive-toggle").click();
+      await settle();
+      for (
+        let i = 0;
+        i < 60 && document.querySelectorAll(".column-archive-row").length !== 2;
+        i++
+      ) {
+        await frame();
+      }
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 2,
+        "read-only archive list missing",
+      );
+      assert(!document.querySelector(".column-archive-restore"), "read-only saw restore action");
+    } finally {
+      root.render(null);
+      await settle();
+    }
+  }
+
+  // Sprint 9 stage 2: summary archive across workspaces, API reload, panel, pagination and rights
+  {
+    const originalFetch = window.fetch;
+    const summarySelectionKey = "kanset.summarySelection.u";
+    const summaryColumnsKey = "kanset.summaryColumns.u.other,ws";
+    const summaryColumnPrefsKey = "kanset.columnPreferences.u.summary:other,ws";
+    localStorage.removeItem(summarySelectionKey);
+    localStorage.removeItem(summaryColumnsKey);
+    localStorage.removeItem(summaryColumnPrefsKey);
+    localStorage.setItem(
+      summarySelectionKey,
+      JSON.stringify({ workspaceIds: ["ws", "other"], projectSelection: ["s9p-a", "s9p-b"] }),
+    );
+    const pAProject: ProjectDto = {
+      ...project,
+      id: "s9p-a",
+      workspaceId: "ws",
+      name: "Alpha",
+      prefix: "ALP",
+      color: "#3e63dd",
+    };
+    const pBProject: ProjectDto = {
+      ...project,
+      id: "s9p-b",
+      workspaceId: "other",
+      name: "Beta",
+      prefix: "BET",
+      color: "#30a46c",
+    };
+    const pAColumns: SummaryBoardProjectDto["columns"] = [
+      {
+        id: "s9p-a-done",
+        name: "Готово",
+        color: null,
+        position: 0,
+        isDoneColumn: true,
+        hidden: false,
+      },
+    ];
+    const pBColumns: SummaryBoardProjectDto["columns"] = [
+      {
+        id: "s9p-b-done",
+        name: "Готово",
+        color: null,
+        position: 0,
+        isDoneColumn: true,
+        hidden: false,
+      },
+    ];
+    const projectById = new Map<string, ProjectDto>([
+      [pAProject.id, pAProject],
+      [pBProject.id, pBProject],
+    ]);
+    const columnsByProject = new Map<string, SummaryBoardProjectDto["columns"]>([
+      [pAProject.id, pAColumns],
+      [pBProject.id, pBColumns],
+    ]);
+    const workspaceProjectIds: Record<string, string[]> = {
+      ws: [pAProject.id],
+      other: [pBProject.id],
+    };
+    let s9ReadOnly = false;
+    const s9ViewerProjects = new Set<string>();
+    let s9ArchiveSeq = 0;
+    let s9ArchiveRequests = 0;
+    const s9RestoredIds: string[] = [];
+    const s9CanEdit = (projectId: string): boolean =>
+      !s9ReadOnly && !s9ViewerProjects.has(projectId);
+    const s9PermissionsFor = (projectId: string, workspaceId: string): ProjectPermissionsDto => {
+      const editable = s9CanEdit(projectId);
+      const base = editable ? permissions : readOnly;
+      const taskFlags = editable
+        ? { assigned: flags, unassigned: flags }
+        : { assigned: readerFlags, unassigned: readerFlags };
+      return {
+        ...base,
+        projectId,
+        workspaceId,
+        workspaceRole: editable ? "member" : "guest",
+        projectFlags: editable ? flags : readerFlags,
+        taskFlags,
+      };
+    };
+    const makeS9Task = (
+      overrides: Partial<TaskDto> & {
+        readonly id: string;
+        readonly title: string;
+        readonly projectId: string;
+        readonly columnId: string;
+      },
+    ): TaskDto => ({
+      ...task,
+      status: overrides.columnId,
+      humanId: overrides.id.toUpperCase(),
+      description: "",
+      completedAt: "2026-12-30T09:00:00.000Z",
+      archivedAt: null,
+      parentId: null,
+      checklists: [],
+      ...overrides,
+    });
+    const s9Tasks: TaskDto[] = [
+      makeS9Task({
+        id: "a-root",
+        humanId: "ALP-1",
+        projectId: "s9p-a",
+        columnId: "s9p-a-done",
+        title: "Уникальный отчёт",
+        description: "Описание Alpha",
+        checklists: [
+          {
+            id: "cl-a",
+            taskId: "a-root",
+            title: "Пометка",
+            position: 0,
+            items: [
+              {
+                id: "ci-a",
+                checklistId: "cl-a",
+                taskId: "a-root",
+                title: "Проверить",
+                done: false,
+                position: 0,
+              },
+            ],
+            progress: { completed: 0, total: 1 },
+            createdAt: task.createdAt,
+            updatedAt: task.updatedAt,
+          },
+        ],
+      }),
+      makeS9Task({
+        id: "a-child",
+        humanId: "ALP-2",
+        projectId: "s9p-a",
+        columnId: "s9p-a-done",
+        title: "Подзадача Alpha",
+        parentId: "a-root",
+      }),
+      makeS9Task({
+        id: "b-root",
+        humanId: "BET-1",
+        projectId: "s9p-b",
+        columnId: "s9p-b-done",
+        title: "Отчёт Beta",
+        description: "Описание Beta",
+      }),
+      makeS9Task({
+        id: "old-a-1",
+        humanId: "ALP-OLD",
+        projectId: "s9p-a",
+        columnId: "s9p-a-done",
+        title: "Старый архив A",
+        archivedAt: "2026-12-20T10:00:00.000Z",
+      }),
+      ...Array.from({ length: 24 }, (_, index) =>
+        makeS9Task({
+          id: `old-b-${index + 1}`,
+          humanId: `BET-OLD-${index + 1}`,
+          projectId: "s9p-b",
+          columnId: "s9p-b-done",
+          title: `Архив B ${index + 1}`,
+          archivedAt: "2026-12-20T10:00:00.000Z",
+        }),
+      ),
+    ];
+    const collectS9SubtreeIds = (rootId: string): string[] => {
+      const queue = [rootId];
+      const seen = new Set<string>();
+      const result: string[] = [];
+      while (queue.length > 0) {
+        const id = queue.shift();
+        if (!id || seen.has(id)) {
+          continue;
+        }
+        seen.add(id);
+        result.push(id);
+        for (const item of s9Tasks) {
+          if (item.parentId === id) {
+            queue.push(item.id);
+          }
+        }
+      }
+      return result;
+    };
+    const summaryBoardFor = (workspaceId: string): WorkspaceSummaryBoardDto => {
+      const projects: SummaryBoardProjectDto[] = (workspaceProjectIds[workspaceId] ?? []).map(
+        (projectId) => {
+          const definition = projectById.get(projectId)!;
+          const columns = columnsByProject.get(projectId)!;
+          return {
+            id: definition.id,
+            name: definition.name,
+            prefix: definition.prefix,
+            color: definition.color,
+            icon: definition.icon,
+            archivedAt: definition.archivedAt,
+            permissions: s9PermissionsFor(definition.id, definition.workspaceId),
+            columns,
+          };
+        },
+      );
+      const columns: WorkspaceSummaryBoardDto["columns"] = [];
+      for (const summaryProject of projects) {
+        for (const column of summaryProject.columns) {
+          const key = `name:${column.name.trim().toLowerCase()}`;
+          const tasks = s9Tasks.filter(
+            (item) =>
+              item.projectId === summaryProject.id &&
+              item.columnId === column.id &&
+              item.archivedAt === null,
+          );
+          const existing = columns.find((item) => item.key === key);
+          if (existing) {
+            existing.sourceProjectIds = [...existing.sourceProjectIds, summaryProject.id];
+            existing.sourceColumns = [
+              ...(existing.sourceColumns ?? []),
+              { projectId: summaryProject.id, columnId: column.id },
+            ];
+            existing.tasks = [...existing.tasks, ...tasks];
+            continue;
+          }
+          columns.push({
+            id: key,
+            key,
+            title: column.name,
+            color: column.color,
+            position: column.position,
+            isDone: column.isDoneColumn,
+            hidden: column.hidden,
+            sourceProjectIds: [summaryProject.id],
+            sourceColumns: [{ projectId: summaryProject.id, columnId: column.id }],
+            tasks,
+          });
+        }
+      }
+      return {
+        workspaceId,
+        columns,
+        projects,
+        tags: [],
+        fieldSettingsByProject: {},
+        fieldValuesByTask: {},
+      };
+    };
+    window.fetch = async (input, init) => {
+      const url = new URL(String(input), location.origin);
+      const path = url.pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const segments = path.split("/");
+      if (method === "GET" && path.endsWith("/projects") && path.startsWith("/api/workspaces/")) {
+        const workspaceId = segments[3] ?? "";
+        const projects = (workspaceProjectIds[workspaceId] ?? [])
+          .map((id) => projectById.get(id))
+          .filter((item): item is ProjectDto => item !== undefined);
+        return Response.json({ projects });
+      }
+      if (
+        method === "GET" &&
+        path.endsWith("/summary-board") &&
+        path.startsWith("/api/workspaces/")
+      ) {
+        const workspaceId = segments[3] ?? "";
+        return Response.json({ board: summaryBoardFor(workspaceId) });
+      }
+      if (method === "GET" && path.startsWith("/api/workspaces/") && path.endsWith("/members")) {
+        return Response.json({ members: [] });
+      }
+      if (method === "GET" && path.startsWith("/api/workspaces/") && path.endsWith("/tags")) {
+        return Response.json({ tags: [] });
+      }
+      if (method === "GET" && path.startsWith("/api/workspaces/") && path.endsWith("/places")) {
+        return Response.json({ places: [], total: 0, limit: 20, offset: 0 });
+      }
+      if (method === "GET" && path.startsWith("/api/workspaces/") && path.endsWith("/tasks")) {
+        const workspaceId = segments[3] ?? "";
+        const archived = url.searchParams.get("archived");
+        const statusIds = (url.searchParams.get("status") ?? "").split(",").filter(Boolean);
+        const projectIds = (url.searchParams.get("projectIds") ?? "").split(",").filter(Boolean);
+        const needle = (url.searchParams.get("search") ?? "").trim().toLowerCase();
+        const limit = Number(url.searchParams.get("limit") ?? "25");
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        const workspaceProjects = new Set(workspaceProjectIds[workspaceId] ?? []);
+        const matches = s9Tasks
+          .filter((item) => {
+            if (!workspaceProjects.has(item.projectId)) return false;
+            if (projectIds.length > 0 && !projectIds.includes(item.projectId)) return false;
+            if (statusIds.length > 0 && !statusIds.includes(item.columnId)) return false;
+            if (archived === "archived" && item.archivedAt === null) return false;
+            if (archived === "active" && item.archivedAt !== null) return false;
+            if (
+              needle.length > 0 &&
+              !item.title.toLowerCase().includes(needle) &&
+              !item.description.toLowerCase().includes(needle)
+            ) {
+              return false;
+            }
+            return true;
+          })
+          .sort((left, right) => {
+            const leftAt = left.archivedAt ?? "";
+            const rightAt = right.archivedAt ?? "";
+            if (leftAt !== rightAt) return leftAt < rightAt ? 1 : -1;
+            if (left.position !== right.position) return left.position - right.position;
+            return left.id.localeCompare(right.id);
+          });
+        return Response.json({
+          tasks: matches.slice(offset, offset + limit),
+          total: matches.length,
+          limit,
+          offset,
+        });
+      }
+      if (method === "GET" && path === "/api/maps/config") {
+        return Response.json({ enabled: false, geocoderEnabled: false, tilesUrl: null });
+      }
+      if (method === "POST" && path === "/api/archive-done") {
+        s9ArchiveRequests += 1;
+        s9ArchiveSeq += 1;
+        const archivedAt = `2026-12-30T10:0${s9ArchiveSeq}:00.000Z`;
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          readonly sources?: readonly { readonly projectId: string; readonly columnId: string }[];
+        };
+        const archivedIds: string[] = [];
+        const failures: { taskId: string; code: string }[] = [];
+        for (const source of body.sources ?? []) {
+          const sourceProject = projectById.get(source.projectId);
+          if (
+            !sourceProject ||
+            !(workspaceProjectIds[sourceProject.workspaceId] ?? []).includes(source.projectId)
+          ) {
+            failures.push({ taskId: source.columnId, code: "project_not_found" });
+            continue;
+          }
+          const roots = s9Tasks.filter(
+            (item) =>
+              item.projectId === source.projectId &&
+              item.columnId === source.columnId &&
+              item.archivedAt === null &&
+              item.parentId === null,
+          );
+          if (!s9CanEdit(source.projectId)) {
+            failures.push(...roots.map((item) => ({ taskId: item.id, code: "forbidden" })));
+            continue;
+          }
+          const ids = new Set<string>();
+          for (const root of roots) {
+            for (const id of collectS9SubtreeIds(root.id)) {
+              ids.add(id);
+            }
+          }
+          for (const item of s9Tasks) {
+            if (ids.has(item.id) && item.archivedAt === null) {
+              item.archivedAt = archivedAt;
+              archivedIds.push(item.id);
+            }
+          }
+        }
+        return Response.json({
+          archivedIds,
+          archivedCount: archivedIds.length,
+          archivedAt: archivedIds.length > 0 ? archivedAt : null,
+          failures,
+        });
+      }
+      if (method === "POST" && /^\/api\/tasks\/[^/]+\/unarchive-tree$/.test(path)) {
+        const taskId = segments[3] ?? "";
+        const target = s9Tasks.find((item) => item.id === taskId);
+        if (!target) {
+          return Response.json({ error: "task_not_found" }, { status: 404 });
+        }
+        if (!s9CanEdit(target.projectId)) {
+          return Response.json({ error: "forbidden" }, { status: 403 });
+        }
+        const ids = new Set(collectS9SubtreeIds(taskId));
+        for (const item of s9Tasks) {
+          if (ids.has(item.id) && item.archivedAt !== null) {
+            item.archivedAt = null;
+            s9RestoredIds.push(item.id);
+          }
+        }
+        return Response.json({ task: target });
+      }
+      if (path.startsWith("/api/tasks/")) {
+        const taskId = segments[3] ?? "";
+        const target = s9Tasks.find((item) => item.id === taskId);
+        if (!target) {
+          return Response.json({ error: "task_not_found" }, { status: 404 });
+        }
+        const suffix = segments.slice(4).join("/");
+        if (method === "GET" && suffix === "") return Response.json({ task: target });
+        if (method === "GET" && suffix === "fields") return Response.json({ fieldValues: {} });
+        if (method === "GET" && suffix === "comments") return Response.json({ comments: [] });
+        if (method === "GET" && suffix === "activity") {
+          return Response.json({ activity: [], events: [] });
+        }
+        if (method === "GET" && suffix === "backlinks") return Response.json({ links: [] });
+        if (method === "POST" && suffix === "archive") {
+          target.archivedAt = "2026-12-30T12:00:00.000Z";
+          return Response.json({ task: target });
+        }
+        if (method === "POST" && suffix === "unarchive") {
+          target.archivedAt = null;
+          return Response.json({ task: target });
+        }
+        if (method === "PATCH" && suffix === "") return Response.json({ task: target });
+        return new Response(null, { status: 503 });
+      }
+      if (path.startsWith("/api/projects/")) {
+        const projectId = segments[3] ?? "";
+        const definition = projectById.get(projectId);
+        if (!definition) {
+          return Response.json({ error: "project_not_found" }, { status: 404 });
+        }
+        const suffix = segments.slice(4).join("/");
+        if (method === "GET" && suffix === "permissions") {
+          return Response.json({
+            permissions: s9PermissionsFor(definition.id, definition.workspaceId),
+          });
+        }
+        if (method === "GET" && suffix === "columns") {
+          const columns = (columnsByProject.get(projectId) ?? []).map((column) => ({
+            id: column.id,
+            workspaceId: definition.workspaceId,
+            projectId: definition.id,
+            name: column.name,
+            color: column.color,
+            position: column.position,
+            isDoneColumn: column.isDoneColumn,
+            hidden: column.hidden,
+            createdAt: task.createdAt,
+            updatedAt: task.updatedAt,
+          }));
+          return Response.json({ columns });
+        }
+        if (method === "GET" && suffix === "fields") return Response.json({ fields: [] });
+        if (method === "GET" && suffix === "tasks") {
+          const items = s9Tasks.filter(
+            (item) => item.projectId === projectId && item.archivedAt === null,
+          );
+          return Response.json({ tasks: items, total: items.length, limit: 200, offset: 0 });
+        }
+        return new Response(null, { status: 503 });
+      }
+      return new Response(null, { status: 503 });
+    };
+    const S9SummaryHarness = () => {
+      const scope = useSummaryScope(
+        "u",
+        "ws",
+        [workspaces[0]!, workspaces[1]!],
+        0,
+        true,
+        true,
+        () => true,
+      );
+      const [panelTaskId, setPanelTaskId] = useState<string | null>(null);
+      return (
+        <div>
+          <SummaryBoardWorkspace
+            scope={scope}
+            onSettings={() => {}}
+            columnsSlot={null}
+            workspace={workspaces[0]!}
+            workspaces={[workspaces[0]!, workspaces[1]!]}
+            userId="u"
+            refreshToken={0}
+            columnsVersion={0}
+            onOpenTask={setPanelTaskId}
+            onCreateProject={async () => {}}
+          />
+          {panelTaskId ? (
+            <TaskPanel
+              key={panelTaskId}
+              taskId={panelTaskId}
+              userId="u"
+              onClose={() => setPanelTaskId(null)}
+              onChanged={() => {}}
+              onOpenTask={setPanelTaskId}
+            />
+          ) : null}
+        </div>
+      );
+    };
+    const archiveToggleText = () =>
+      document.querySelector(".column-archive-toggle")?.textContent ?? "";
+    const waitArchiveCount = async (count: number) => {
+      for (let i = 0; i < 100 && !archiveToggleText().includes(`Архив (${count})`); i++) {
+        await frame();
+      }
+      await settle();
+    };
+    try {
+      root.render(<S9SummaryHarness />);
+      for (
+        let i = 0;
+        i < 100 &&
+        !(
+          document.querySelector(".summary-board-workspace .column-archive-toggle") &&
+          document.querySelector('[data-task-id="a-root"]') &&
+          document.querySelector('[data-task-id="b-root"]')
+        );
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        archiveToggleText().includes("Архив (25)"),
+        "summary archive counter missing initial archived tasks",
+      );
+      assert(
+        find(".column-archive-hide").textContent?.includes("Скрыть выполненные в архив (2)") ===
+          true,
+        "summary hide action missing active root count",
+      );
+      find(".column-archive-hide").click();
+      await waitArchiveCount(28);
+      assert(s9ArchiveRequests === 1, "summary hide should issue one batch request");
+      assert(
+        !document.querySelector('[data-task-id="a-root"]') &&
+          !document.querySelector('[data-task-id="b-root"]'),
+        "summary hide did not remove active done cards",
+      );
+      assert(
+        s9Tasks
+          .filter((item) => ["a-root", "a-child", "b-root"].includes(item.id))
+          .every((item) => item.archivedAt === "2026-12-30T10:01:00.000Z"),
+        "summary hide did not archive one shared batch timestamp",
+      );
+
+      find(".column-archive-toggle").click();
+      for (
+        let i = 0;
+        i < 100 && document.querySelectorAll(".column-archive-row").length !== 25;
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 25,
+        "summary archive first page did not load",
+      );
+      const moreButton = find(".column-archive-more");
+      assert(moreButton.textContent?.includes("Показать ещё") === true, "load more missing");
+      moreButton.click();
+      for (
+        let i = 0;
+        i < 100 && document.querySelectorAll(".column-archive-row").length !== 28;
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 28,
+        "archive load more did not append old tasks",
+      );
+      assert(
+        document.querySelectorAll(".column-archive-batch").length === 2,
+        "summary archive batches were not grouped",
+      );
+
+      s9Tasks.push(
+        makeS9Task({
+          id: "b-new",
+          humanId: "BET-NEW",
+          projectId: "s9p-b",
+          columnId: "s9p-b-done",
+          title: "Новая выполненная B",
+        }),
+      );
+      root.render(null);
+      await settle();
+      root.render(<S9SummaryHarness />);
+      for (
+        let i = 0;
+        i < 100 &&
+        !(
+          document.querySelector('[data-task-id="b-new"]') &&
+          archiveToggleText().includes("Архив (28)")
+        );
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        archiveToggleText().includes("Архив (28)"),
+        "summary archive counter lost after reload",
+      );
+      find(".column-archive-hide").click();
+      await waitArchiveCount(29);
+      assert(s9ArchiveRequests === 2, "repeat hide should be a single batch request");
+      assert(
+        (s9Tasks.find((item) => item.id === "old-a-1")?.archivedAt ?? null) ===
+          "2026-12-20T10:00:00.000Z",
+        "repeat hide changed old archive batch",
+      );
+      assert(
+        (s9Tasks.find((item) => item.id === "b-new")?.archivedAt ?? null) ===
+          "2026-12-30T10:02:00.000Z",
+        "repeat hide did not archive only the new task",
+      );
+
+      find(".column-archive-toggle").click();
+      for (
+        let i = 0;
+        i < 100 && document.querySelectorAll(".column-archive-row").length !== 25;
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      const archiveSearch = find('.column-archive-panel input[type="search"]') as HTMLInputElement;
+      setInput(archiveSearch, "Уникальный");
+      for (
+        let i = 0;
+        i < 140 &&
+        !(
+          document.querySelectorAll(".column-archive-row").length === 1 &&
+          document.querySelector(".column-archive-open")?.textContent?.includes("Уникальный отчёт")
+        );
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 1 &&
+          find(".column-archive-open").textContent?.includes("Уникальный отчёт") === true,
+        "summary archive search did not filter rows",
+      );
+      find(".column-archive-open").click();
+      for (let i = 0; i < 100 && !document.querySelector(".task-panel"); i++) {
+        await frame();
+      }
+      await settle();
+      assert(
+        find(".task-panel-header").textContent?.includes("Уникальный отчёт") === true,
+        "archive row did not open full task panel",
+      );
+      assert(
+        (find(".task-description textarea") as HTMLTextAreaElement).value === "Описание Alpha",
+        "full task panel lost archived description",
+      );
+      find('.task-panel-header [aria-label="Закрыть"]').click();
+      for (let i = 0; i < 80 && document.querySelector(".task-panel"); i++) {
+        await frame();
+      }
+      await settle();
+      find(".column-archive-restore").click();
+      for (let i = 0; i < 100 && !document.querySelector('[data-task-id="a-root"]'); i++) {
+        await frame();
+      }
+      await settle();
+      assert(
+        Boolean(document.querySelector('[data-task-id="a-root"]')),
+        "restored task did not return to summary done column",
+      );
+      assert(
+        s9RestoredIds.includes("a-root") && s9RestoredIds.includes("a-child"),
+        "summary restore did not cascade archived subtask",
+      );
+      await waitArchiveCount(27);
+
+      s9Tasks.push(
+        makeS9Task({
+          id: "b-locked",
+          humanId: "BET-LOCKED",
+          projectId: "s9p-b",
+          columnId: "s9p-b-done",
+          title: "Недоступная для архива B",
+        }),
+      );
+      s9ViewerProjects.add("s9p-b");
+      root.render(null);
+      await settle();
+      root.render(<S9SummaryHarness />);
+      for (
+        let i = 0;
+        i < 100 &&
+        !(
+          document.querySelector('[data-task-id="b-locked"]') &&
+          archiveToggleText().includes("Архив (27)")
+        );
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        find(".column-archive-hide").textContent?.includes("Скрыть выполненные в архив (2)") ===
+          true,
+        "summary partial-rights hide count incorrect",
+      );
+      find(".column-archive-hide").click();
+      await waitArchiveCount(29);
+      assert(
+        Boolean(document.querySelector('[data-task-id="b-locked"]')),
+        "summary hide archived task from read-only project",
+      );
+      assert(
+        find(".column-archive-message.field-error").textContent?.includes("Недостаточно прав") ===
+          true,
+        "summary partial failure message missing",
+      );
+
+      s9ReadOnly = true;
+      root.render(null);
+      await settle();
+      root.render(<S9SummaryHarness />);
+      for (
+        let i = 0;
+        i < 100 &&
+        !(
+          document.querySelector('[data-task-id="b-locked"]') &&
+          archiveToggleText().includes("Архив (29)")
+        );
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(!document.querySelector(".column-archive-hide"), "read-only saw hide action");
+      find(".column-archive-toggle").click();
+      for (
+        let i = 0;
+        i < 100 && document.querySelectorAll(".column-archive-row").length !== 25;
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 25,
+        "read-only archive list missing",
+      );
+      assert(!document.querySelector(".column-archive-restore"), "read-only saw restore action");
+    } finally {
+      root.render(null);
+      await settle();
+      window.fetch = originalFetch;
+      localStorage.removeItem(summarySelectionKey);
+      localStorage.removeItem(summaryColumnsKey);
+      localStorage.removeItem(summaryColumnPrefsKey);
     }
   }
 

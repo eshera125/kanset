@@ -53,12 +53,7 @@ import {
   onBackOverlayIdle,
   registerBackLayer,
 } from "./lib/escape-stack";
-import {
-  APP_DOCUMENT_TITLE,
-  displayWorkspaceName,
-  projectDocumentTitle,
-  sectionDocumentTitle,
-} from "./lib/format";
+import { APP_DOCUMENT_TITLE, projectDocumentTitle, sectionDocumentTitle } from "./lib/format";
 import { attachFocusTrap } from "./lib/focus-trap";
 import { resolveGlobalSearchNavigationAction, type GlobalSearchResult } from "./lib/global-search";
 import {
@@ -1825,9 +1820,12 @@ export function App() {
     if (navMode === "summary") {
       if (!selectedWorkspace) {
         return (
-          <div className="state-wrap">
-            <div className="state-card">Выберите пространство.</div>
-          </div>
+          <>
+            {appBanners}
+            <div className="state-wrap">
+              <div className="state-card">Выберите пространство.</div>
+            </div>
+          </>
         );
       }
       return (
@@ -1835,12 +1833,14 @@ export function App() {
           scope={scope}
           onComposerDirtyChange={handleComposerDirtyChange}
           columnsSlot={columnsSlot}
+          banners={appBanners}
           onSettings={() => setSummarySettingsOpen(true)}
           key={selectedWorkspace.id}
           workspace={selectedWorkspace}
           workspaces={workspaces}
           userId={user.id}
           refreshToken={refreshToken}
+          columnsVersion={columnsVersion}
           onOpenTask={handleOpenTask}
           onCreateProject={handleCreateProject}
           cardCodeVisible={cardCodeVisible}
@@ -1853,19 +1853,22 @@ export function App() {
     if (navMode === "calendar") {
       if (!selectedWorkspace) {
         return (
-          <div className="state-wrap">
-            <div className="state-card">Выберите пространство.</div>
-          </div>
+          <>
+            {appBanners}
+            <div className="state-wrap">
+              <div className="state-card">Выберите пространство.</div>
+            </div>
+          </>
         );
       }
       return (
         <section className="project-workspace notes-workspace calendar-workspace">
           <header className="topbar">
             <div>
-              <p className="breadcrumb">{displayWorkspaceName(selectedWorkspace)}</p>
               <h1 className="project-title">Календарь</h1>
             </div>
           </header>
+          {appBanners}
           <WorkspaceCalendar
             key={selectedWorkspace.id}
             workspace={selectedWorkspace}
@@ -1879,19 +1882,22 @@ export function App() {
     if (navMode === "notes") {
       if (!selectedWorkspace) {
         return (
-          <div className="state-wrap">
-            <div className="state-card">Выберите пространство.</div>
-          </div>
+          <>
+            {appBanners}
+            <div className="state-wrap">
+              <div className="state-card">Выберите пространство.</div>
+            </div>
+          </>
         );
       }
       return (
         <section className="project-workspace notes-workspace">
           <header className="topbar">
             <div>
-              <p className="breadcrumb">{displayWorkspaceName(selectedWorkspace)}</p>
               <h1 className="project-title">Заметки</h1>
             </div>
           </header>
+          {appBanners}
           <NotesPanel
             workspace={selectedWorkspace}
             projects={activeProjects}
@@ -1911,9 +1917,12 @@ export function App() {
     if (navMode === "my-tasks") {
       if (!selectedWorkspace) {
         return (
-          <div className="state-wrap">
-            <div className="state-card">Выберите пространство.</div>
-          </div>
+          <>
+            {appBanners}
+            <div className="state-wrap">
+              <div className="state-card">Выберите пространство.</div>
+            </div>
+          </>
         );
       }
       return (
@@ -1922,6 +1931,7 @@ export function App() {
           workspace={selectedWorkspace}
           projects={activeProjects}
           refreshToken={refreshToken}
+          banners={appBanners}
           archivedFilter={myTasksArchivedFilter}
           onArchivedFilterChange={setMyTasksArchivedFilter}
           resetFiltersNonce={myTasksResetNonce}
@@ -1932,19 +1942,22 @@ export function App() {
     if (navMode === "places") {
       if (!selectedWorkspace) {
         return (
-          <div className="state-wrap">
-            <div className="state-card">Выберите пространство.</div>
-          </div>
+          <>
+            {appBanners}
+            <div className="state-wrap">
+              <div className="state-card">Выберите пространство.</div>
+            </div>
+          </>
         );
       }
       return (
         <section className="project-workspace notes-workspace places-workspace">
           <header className="topbar">
             <div>
-              <p className="breadcrumb">{displayWorkspaceName(selectedWorkspace)}</p>
               <h1 className="project-title">Места</h1>
             </div>
           </header>
+          {appBanners}
           <PlacesPanel
             key={selectedWorkspace.id}
             workspace={selectedWorkspace}
@@ -1960,19 +1973,22 @@ export function App() {
     if (navMode === "members") {
       if (!selectedWorkspace) {
         return (
-          <div className="state-wrap">
-            <div className="state-card">Выберите пространство.</div>
-          </div>
+          <>
+            {appBanners}
+            <div className="state-wrap">
+              <div className="state-card">Выберите пространство.</div>
+            </div>
+          </>
         );
       }
       return (
         <section className="project-workspace notes-workspace members-workspace-page">
           <header className="topbar">
             <div>
-              <p className="breadcrumb">{displayWorkspaceName(selectedWorkspace)}</p>
               <h1 className="project-title">Участники</h1>
             </div>
           </header>
+          {appBanners}
           <MembersWorkspace
             key={selectedWorkspace.id}
             workspace={selectedWorkspace}
@@ -1989,30 +2005,39 @@ export function App() {
     }
     if (!selectedWorkspace) {
       return (
-        <div className="state-wrap">
-          <div className="state-card">
-            <h1>KanSet</h1>
-            <p>Создайте или выберите пространство в боковой панели.</p>
+        <>
+          {appBanners}
+          <div className="state-wrap">
+            <div className="state-card">
+              <h1>KanSet</h1>
+              <p>Создайте или выберите пространство в боковой панели.</p>
+            </div>
           </div>
-        </div>
+        </>
       );
     }
     if (projectsLoading) {
       return (
-        <div className="state-wrap">
-          <div className="state-card">Загрузка проектов…</div>
-        </div>
+        <>
+          {appBanners}
+          <div className="state-wrap">
+            <div className="state-card">Загрузка проектов…</div>
+          </div>
+        </>
       );
     }
     if (!selectedProject) {
       return (
-        <EmptyProjectNotice
-          workspace={selectedWorkspace}
-          projects={activeProjects}
-          projectsError={projectsError}
-          onSelectProject={handleSelectProject}
-          onCreateProject={handleCreateProject}
-        />
+        <>
+          {appBanners}
+          <EmptyProjectNotice
+            workspace={selectedWorkspace}
+            projects={activeProjects}
+            projectsError={projectsError}
+            onSelectProject={handleSelectProject}
+            onCreateProject={handleCreateProject}
+          />
+        </>
       );
     }
     return (
@@ -2023,6 +2048,7 @@ export function App() {
         projects={activeProjects}
         workspace={selectedWorkspace}
         refreshToken={refreshToken}
+        banners={appBanners}
         onOpenTask={handleOpenTask}
         action={actionForProject(projectAction, selectedWorkspace.id, selectedProject.id)}
         onActionHandled={() => setProjectAction(null)}
@@ -2042,6 +2068,58 @@ export function App() {
 
   const showUpdateBanner =
     shouldShowUpdateBanner(pwa.updateStatus, pwa.updateId, dismissedUpdateId) || pwa.pendingReload;
+  const appBanners = (
+    <>
+      {!online ? (
+        <div className="banner pwa-banner pwa-offline-banner" role="status" aria-live="polite">
+          <span>Нет соединения. Часть действий может быть недоступна до восстановления сети.</span>
+        </div>
+      ) : null}
+      {showUpdateBanner ? (
+        <div className="banner pwa-banner pwa-update-banner" role="status" aria-live="polite">
+          <span>
+            {pwa.pendingReload
+              ? "Обновление готово и применится после сохранения или закрытия заметки."
+              : pendingUpdate
+                ? "Обновление отложено до сохранения или закрытия заметки."
+                : "Доступно обновление KanSet."}
+          </span>
+          <div className="banner-actions">
+            <button
+              type="button"
+              className="primary small"
+              disabled={!pwa.pendingReload && pwa.updateStatus === "activating"}
+              onClick={handleApplyUpdate}
+            >
+              {pwa.pendingReload
+                ? "Перезагрузить"
+                : pwa.updateStatus === "activating"
+                  ? "Обновление…"
+                  : "Обновить"}
+            </button>
+            {!pwa.pendingReload ? (
+              <button
+                type="button"
+                className="ghost small"
+                disabled={pwa.updateStatus === "activating"}
+                onClick={handleDismissUpdate}
+              >
+                Позже
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+      {notificationNotice ? (
+        <div className="banner warning" role="status" aria-live="polite">
+          <span>{notificationNotice}</span>
+          <button type="button" className="ghost small" onClick={() => setNotificationNotice(null)}>
+            Закрыть
+          </button>
+        </div>
+      ) : null}
+    </>
+  );
   const renderSessionEpoch = sessionEpochRef.current;
   const renderUserId = user.id;
   const enqueueWallpaper = <T,>(
@@ -2306,63 +2384,7 @@ export function App() {
           onClose={() => setAccountSettingsOpen(false)}
         />
       ) : null}
-      <main className="app-main">
-        {!online ? (
-          <div className="banner pwa-banner pwa-offline-banner" role="status" aria-live="polite">
-            <span>
-              Нет соединения. Часть действий может быть недоступна до восстановления сети.
-            </span>
-          </div>
-        ) : null}
-        {showUpdateBanner ? (
-          <div className="banner pwa-banner pwa-update-banner" role="status" aria-live="polite">
-            <span>
-              {pwa.pendingReload
-                ? "Обновление готово и применится после сохранения или закрытия заметки."
-                : pendingUpdate
-                  ? "Обновление отложено до сохранения или закрытия заметки."
-                  : "Доступно обновление KanSet."}
-            </span>
-            <div className="banner-actions">
-              <button
-                type="button"
-                className="primary small"
-                disabled={!pwa.pendingReload && pwa.updateStatus === "activating"}
-                onClick={handleApplyUpdate}
-              >
-                {pwa.pendingReload
-                  ? "Перезагрузить"
-                  : pwa.updateStatus === "activating"
-                    ? "Обновление…"
-                    : "Обновить"}
-              </button>
-              {!pwa.pendingReload ? (
-                <button
-                  type="button"
-                  className="ghost small"
-                  disabled={pwa.updateStatus === "activating"}
-                  onClick={handleDismissUpdate}
-                >
-                  Позже
-                </button>
-              ) : null}
-            </div>
-          </div>
-        ) : null}
-        {notificationNotice ? (
-          <div className="banner warning" role="status" aria-live="polite">
-            <span>{notificationNotice}</span>
-            <button
-              type="button"
-              className="ghost small"
-              onClick={() => setNotificationNotice(null)}
-            >
-              Закрыть
-            </button>
-          </div>
-        ) : null}
-        {renderMain()}
-      </main>
+      <main className="app-main">{renderMain()}</main>
       {searchOpen ? (
         <GlobalSearchDialog
           workspaces={workspaces}

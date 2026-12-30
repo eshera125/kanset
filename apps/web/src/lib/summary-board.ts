@@ -2,6 +2,8 @@ import {
   buildSummaryBoardColumns,
   resolveSummaryCreateColumnId,
   resolveSummaryMoveColumnId,
+  summaryColumnKeyForName,
+  type ArchivedFilter,
   type BoardMoveRequest,
   type CreateTaskRequest,
   type ProjectFieldSettingDto,
@@ -129,17 +131,34 @@ export const resolveSummaryTargetProject = (
   return { ok: true, project };
 };
 
+export const filterVisibleSummaryColumns = <
+  T extends { readonly name: string; readonly hidden: boolean },
+>(
+  columns: readonly T[],
+  hiddenKeys: ReadonlySet<string>,
+): T[] =>
+  columns.filter(
+    (column) => !column.hidden && !hiddenKeys.has(summaryColumnKeyForName(column.name)),
+  );
+
 export const resolveSummaryCreateTask = (input: {
   readonly projects: readonly SummaryBoardProjectDto[];
   readonly projectId: string | undefined;
   readonly columnKey: string;
   readonly title: string;
+  readonly hiddenKeys?: ReadonlySet<string>;
 }): { readonly projectId: string; readonly payload: CreateTaskRequest } | null => {
   const project = activeSummaryProjects(input.projects).find((item) => item.id === input.projectId);
   if (!project) {
     return null;
   }
-  const columnId = resolveSummaryCreateColumnId(project.columns, input.columnKey);
+  const availableColumns = input.hiddenKeys
+    ? filterVisibleSummaryColumns(project.columns, input.hiddenKeys)
+    : project.columns;
+  const columnId = resolveSummaryCreateColumnId(availableColumns, input.columnKey);
+  if (input.hiddenKeys && !columnId) {
+    return null;
+  }
   return {
     projectId: project.id,
     payload: {
@@ -361,12 +380,14 @@ export const selectAllSummaryProjects = (selection: SummarySelection): SummarySe
 export interface SummaryColumnPrefs {
   readonly collapsed: readonly string[];
   readonly hidden: readonly string[];
+  readonly shown: readonly string[];
   readonly order: readonly string[];
 }
 
 export const emptySummaryColumnPrefs = (): SummaryColumnPrefs => ({
   collapsed: [],
   hidden: [],
+  shown: [],
   order: [],
 });
 
@@ -389,10 +410,13 @@ export const parseSummaryColumnPrefs = (raw: string | null): SummaryColumnPrefs 
     const hidden = Array.isArray(record.hidden)
       ? [...new Set(record.hidden.filter((id): id is string => typeof id === "string"))]
       : [];
+    const shown = Array.isArray(record.shown)
+      ? [...new Set(record.shown.filter((id): id is string => typeof id === "string"))]
+      : [];
     const order = Array.isArray(record.order)
       ? [...new Set(record.order.filter((id): id is string => typeof id === "string"))]
       : [];
-    return { collapsed, hidden, order };
+    return { collapsed, hidden, shown, order };
   } catch {
     return emptySummaryColumnPrefs();
   }
@@ -402,6 +426,7 @@ export const serializeSummaryColumnPrefs = (prefs: SummaryColumnPrefs): string =
   JSON.stringify({
     collapsed: [...prefs.collapsed],
     hidden: [...prefs.hidden],
+    shown: [...prefs.shown],
     order: [...prefs.order],
   });
 
@@ -420,6 +445,7 @@ export const setSummaryColumnCollapsed = (
   return {
     collapsed: [...nextCollapsed],
     hidden: nextHidden,
+    shown: [...prefs.shown],
     order: [...prefs.order],
   };
 };
@@ -442,14 +468,84 @@ export const setSummaryColumnHidden = (
     // Keep the column expanded when it becomes visible again.
     nextCollapsed = nextCollapsed.filter((id) => id !== columnKey);
   }
-  return { collapsed: nextCollapsed, hidden: [...nextHidden], order: [...prefs.order] };
+  const shown = new Set(prefs.shown);
+  if (hidden) {
+    shown.delete(columnKey);
+  } else {
+    shown.add(columnKey);
+  }
+  return {
+    collapsed: nextCollapsed,
+    hidden: [...nextHidden],
+    shown: [...shown],
+    order: [...prefs.order],
+  };
 };
 
-export const showAllSummaryColumns = (prefs: SummaryColumnPrefs): SummaryColumnPrefs => ({
+export const showAllSummaryColumns = (
+  prefs: SummaryColumnPrefs,
+  keys: readonly string[] = [],
+): SummaryColumnPrefs => ({
   collapsed: [...prefs.collapsed],
   hidden: [],
+  shown: [...new Set([...prefs.shown, ...keys])],
   order: [...prefs.order],
 });
+
+export const pruneSummaryColumnPrefs = (
+  prefs: SummaryColumnPrefs,
+  activeKeys: ReadonlySet<string>,
+): SummaryColumnPrefs => ({
+  collapsed: prefs.collapsed.filter((key) => activeKeys.has(key)),
+  hidden: prefs.hidden.filter((key) => activeKeys.has(key)),
+  shown: prefs.shown.filter((key) => activeKeys.has(key)),
+  order: prefs.order.filter((key) => activeKeys.has(key)),
+});
+
+export const summaryColumnPrefsEqual = (
+  left: SummaryColumnPrefs,
+  right: SummaryColumnPrefs,
+): boolean =>
+  left.collapsed.length === right.collapsed.length &&
+  left.collapsed.every((key, index) => key === right.collapsed[index]) &&
+  left.hidden.length === right.hidden.length &&
+  left.hidden.every((key, index) => key === right.hidden[index]) &&
+  left.shown.length === right.shown.length &&
+  left.shown.every((key, index) => key === right.shown[index]) &&
+  left.order.length === right.order.length &&
+  left.order.every((key, index) => key === right.order[index]);
+
+export const hiddenSummaryColumnKeys = (
+  columns: readonly {
+    readonly key: string;
+    readonly sourceProjectIds: readonly string[];
+    readonly tasks: readonly { readonly archivedAt: string | null }[];
+  }[],
+  projectCount: number,
+  prefs: SummaryColumnPrefs,
+  archived: ArchivedFilter = "active",
+): Set<string> => {
+  const activeKeys = new Set(columns.map((column) => column.key));
+  const activePrefs = pruneSummaryColumnPrefs(prefs, activeKeys);
+  const hidden = new Set(activePrefs.hidden);
+  const shown = new Set(activePrefs.shown);
+  if (projectCount > 1) {
+    for (const column of columns) {
+      if (
+        column.sourceProjectIds.length === 1 &&
+        !column.tasks.some(
+          (task) =>
+            archived === "all" ||
+            (archived === "archived" ? Boolean(task.archivedAt) : !task.archivedAt),
+        ) &&
+        !shown.has(column.key)
+      ) {
+        hidden.add(column.key);
+      }
+    }
+  }
+  return hidden;
+};
 
 export const orderSummaryBoardColumns = <T extends { readonly key: string }>(
   columns: readonly T[],
@@ -522,6 +618,7 @@ const mergeVisibleSummaryOrder = (
   return {
     collapsed: [...prefs.collapsed],
     hidden: [...prefs.hidden],
+    shown: [...prefs.shown],
     order: [...mergedActive, ...extraKeys],
   };
 };

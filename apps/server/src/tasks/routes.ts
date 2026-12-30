@@ -1,5 +1,5 @@
 import type { Hono } from "hono";
-import { TASK_COVER_MAX_SIZE_BYTES } from "@kanset/shared";
+import { TASK_COVER_MAX_SIZE_BYTES, type ArchiveDoneColumnSource } from "@kanset/shared";
 import { handleApiError, parseJsonBody, requireUser, type AuthService } from "../auth";
 import { taskListFilterInputFromQuery } from "../views/query";
 import { TaskError, type TaskService } from "./service";
@@ -206,6 +206,48 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
     }
   });
 
+  app.post("/api/projects/:projectId/columns/:columnId/archive-done", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const result = requireService().archiveDoneColumn(
+        user.id,
+        c.req.param("projectId"),
+        c.req.param("columnId"),
+      );
+      return c.json(result, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/archive-done", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      if (!Array.isArray(body.sources)) {
+        throw new TaskError("invalid_input", 400);
+      }
+      const sources: ArchiveDoneColumnSource[] = [];
+      for (const item of body.sources) {
+        if (typeof item !== "object" || item === null) {
+          throw new TaskError("invalid_input", 400);
+        }
+        const candidate = item as Record<string, unknown>;
+        if (typeof candidate.projectId !== "string" || typeof candidate.columnId !== "string") {
+          throw new TaskError("invalid_input", 400);
+        }
+        if (candidate.projectId.length === 0 || candidate.columnId.length === 0) {
+          throw new TaskError("invalid_input", 400);
+        }
+        sources.push({ projectId: candidate.projectId, columnId: candidate.columnId });
+      }
+      const result = requireService().archiveDoneColumns(user.id, sources);
+      return c.json(result, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
   app.get("/api/projects/:projectId/tasks", (c) => {
     try {
       const { user } = requireUser(c, authService);
@@ -354,6 +396,16 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
     try {
       const { user } = requireUser(c, authService);
       const task = requireService().unarchiveTask(user.id, c.req.param("id"));
+      return c.json({ task }, 200);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
+  app.post("/api/tasks/:id/unarchive-tree", (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const task = requireService().unarchiveTaskTree(user.id, c.req.param("id"));
       return c.json({ task }, 200);
     } catch (error) {
       return handleApiError(c, error);

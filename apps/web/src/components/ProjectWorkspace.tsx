@@ -5,11 +5,13 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from "react";
 import {
   TASK_SORT_FIELDS,
   customFieldIdFromGroupField,
   isCustomFieldGroupField,
+  type ArchiveDoneColumnResult,
   type BoardDto,
   type BoardGroupDto,
   type BoardGroupingField,
@@ -73,6 +75,11 @@ import {
   fetchAllPaginatedTasks,
 } from "../lib/query";
 import {
+  buildArchiveTaskParams,
+  type ArchiveTaskPage,
+  type ArchiveTaskQuery,
+} from "../lib/task-archive";
+import {
   applyViewToBoard,
   buildBoardGroupCreatePayload,
   buildBoardMoveRequest,
@@ -127,6 +134,7 @@ interface ProjectWorkspaceProps {
   projects?: ProjectDto[];
   workspace: WorkspaceDto;
   refreshToken: number;
+  banners?: ReactNode;
   action: { projectId: string; action: ProjectMenuAction } | null;
   onActionHandled: () => void;
   onOpenTask: (taskId: string) => void;
@@ -151,6 +159,7 @@ export function ProjectWorkspace({
   projects,
   workspace,
   refreshToken,
+  banners,
   action,
   onActionHandled,
   onOpenTask,
@@ -1061,7 +1070,7 @@ export function ProjectWorkspace({
     setActionError(null);
     try {
       const updated = task.archivedAt
-        ? await api.unarchiveTask(task.id)
+        ? await api.unarchiveTaskTree(task.id)
         : await api.archiveTask(task.id);
       setBoard((current) => {
         if (!current) return current;
@@ -1082,6 +1091,38 @@ export function ProjectWorkspace({
       return `Не удалось изменить архивный статус: ${errorMessage(caught)}`;
     }
   };
+
+  const handleArchiveDoneTasks = useCallback(
+    async (group: BoardGroupDto): Promise<ArchiveDoneColumnResult | string> => {
+      if (boardGroupBy !== "status") {
+        return "Архивация выполненных доступна только в группировке по статусу.";
+      }
+      if (!permissions?.projectFlags.edit_tasks) {
+        return "Недостаточно прав для архивации выполненных задач.";
+      }
+      try {
+        const result = await api.archiveDoneColumn(project.id, group.id);
+        setLocalRefresh((value) => value + 1);
+        return result;
+      } catch (caught) {
+        return errorMessage(caught);
+      }
+    },
+    [boardGroupBy, permissions, project.id],
+  );
+
+  const loadArchivedTasks = useCallback(
+    async (
+      group: BoardGroupDto,
+      query: ArchiveTaskQuery,
+      signal?: AbortSignal,
+    ): Promise<ArchiveTaskPage> => {
+      const params = buildArchiveTaskParams([group.id], query);
+      const result = await api.listTasks(project.id, params, { signal });
+      return { tasks: result.tasks, total: result.total };
+    },
+    [project.id],
+  );
 
   const handleDuplicateTask = async (task: TaskDto): Promise<string | void> => {
     if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
@@ -2013,6 +2054,7 @@ export function ProjectWorkspace({
           highlightedTaskId={highlightedTaskId}
           onSetTaskColor={handleSetTaskColor}
           groups={displayedGroups}
+          unfilteredGroups={board.columns}
           groupBy={board.groupBy}
           members={members}
           permissionsByProject={permissionsByProject}
@@ -2029,6 +2071,9 @@ export function ProjectWorkspace({
           onRenameTask={handleRenameTask}
           onTogglePinTask={handleTogglePinTask}
           onArchiveTask={handleArchiveTask}
+          onArchiveDoneTasks={handleArchiveDoneTasks}
+          loadArchivedTasks={loadArchivedTasks}
+          archiveEnabled={(boardFilters.archived ?? "active") === "active"}
           onDuplicateTask={handleDuplicateTask}
           onCreateMirror={handleCreateMirrorTask}
           onDeleteTask={handleDeleteTask}
@@ -2139,11 +2184,9 @@ export function ProjectWorkspace({
       {mobile && columnsSlot && permissions && createPortal(mobileActions, columnsSlot)}
       <header className="topbar">
         <div>
-          <p className="breadcrumb">
-            {workspace.name} / {project.prefix}
-          </p>
+          <p className="breadcrumb">{project.prefix}</p>
           <h1 className="project-title">
-            {project.name}
+            <span className="project-title-name">{project.name}</span>
             {project.archivedAt ? (
               <>
                 {" "}
@@ -2180,6 +2223,7 @@ export function ProjectWorkspace({
           </div>
         </div>
       </header>
+      {banners}
 
       {metaLoading && !permissions ? (
         <div className="state-wrap">

@@ -13,13 +13,16 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { createPortal } from "react-dom";
+import { ArchiveSection } from "./ArchiveSection";
 import { BottomSheet, useMobileLayout } from "./BottomSheet";
 import {
   COLUMN_NAME_MAX_LENGTH,
   TASK_TITLE_MAX_LENGTH,
+  filterActiveRootTasks,
   isCustomFieldGroupField,
   validateTaskTitle,
   type BoardGroupDto,
+  type ArchiveDoneColumnResult,
   type BoardGroupingField,
   type BoardMoveRequest,
   type ColumnDto,
@@ -76,6 +79,7 @@ import {
   type SubtaskTemplateInput,
 } from "../lib/subtask-templates";
 import { copyTextToClipboard, taskShareUrl } from "../lib/task-link";
+import type { ArchiveTaskPage, ArchiveTaskQuery } from "../lib/task-archive";
 import {
   buildBoardMoveRequest,
   localizeBoardGroupTitle,
@@ -135,6 +139,7 @@ interface BoardViewProps {
   columnColorSource?: "server" | "local";
   projectName?: string;
   groups: BoardGroupDto[];
+  unfilteredGroups?: readonly BoardGroupDto[];
   groupBy: BoardGroupingField;
   members: WorkspaceMemberDto[];
   permissionsByProject: Readonly<Record<string, ProjectPermissionsDto | undefined>>;
@@ -178,6 +183,15 @@ interface BoardViewProps {
   onRenameTask?: (task: TaskDto, title: string) => Promise<void>;
   onTogglePinTask?: (task: TaskDto) => Promise<string | void> | string | void;
   onArchiveTask?: (task: TaskDto) => Promise<string | void> | string | void;
+  onArchiveDoneTasks?: (
+    group: BoardGroupDto,
+  ) => Promise<ArchiveDoneColumnResult | string | void> | ArchiveDoneColumnResult | string | void;
+  loadArchivedTasks?: (
+    group: BoardGroupDto,
+    query: ArchiveTaskQuery,
+    signal?: AbortSignal,
+  ) => Promise<ArchiveTaskPage>;
+  archiveEnabled?: boolean;
   onDuplicateTask?: (task: TaskDto) => Promise<string | void> | string | void;
   onCreateMirror?: (
     task: TaskDto,
@@ -322,6 +336,7 @@ export function BoardView({
   columnColorSource,
   projectName,
   groups,
+  unfilteredGroups,
   groupBy,
   members,
   permissionsByProject,
@@ -353,6 +368,9 @@ export function BoardView({
   onRenameTask,
   onTogglePinTask,
   onArchiveTask,
+  onArchiveDoneTasks,
+  loadArchivedTasks,
+  archiveEnabled = true,
   onDuplicateTask,
   onCreateMirror,
   onDeleteTask,
@@ -2059,7 +2077,6 @@ export function BoardView({
       cardCodeVisible ||
       Boolean(visibleCardProject) ||
       task.priority !== "none" ||
-      Boolean(task.completedAt) ||
       Boolean(task.archivedAt);
     const effectiveTaskColor = resolveTaskColor(task.color, defaultCardColor);
     const resolvedTaskAppearance = resolveSurfaceAppearance(task.color, defaultCardColor);
@@ -2333,6 +2350,17 @@ export function BoardView({
                 <NavIcon name="check" size={14} />
               </span>
             </button>
+          ) : task.completedAt !== null ? (
+            <span
+              className="card-complete is-completed is-readonly"
+              role="img"
+              aria-label={`Задача ${task.humanId} выполнена`}
+              title="Выполнено"
+            >
+              <span className="card-complete-ring" aria-hidden="true">
+                <NavIcon name="check" size={14} />
+              </span>
+            </span>
           ) : null}
           <button
             type="button"
@@ -2990,16 +3018,6 @@ export function BoardView({
                 <NavIcon name="priority" size={16} />
               </span>
             ) : null}
-            {task.completedAt ? (
-              <span
-                className="chip status-chip done"
-                title="Выполнено"
-                aria-label="Выполнено"
-                role="img"
-              >
-                <NavIcon name="check" size={16} />
-              </span>
-            ) : null}
             {task.archivedAt ? (
               <span
                 className="chip status-chip archived"
@@ -3393,6 +3411,11 @@ export function BoardView({
               ? groups.find((item) => item.key === drag.sourceKey)
               : undefined;
             const isCollapsed = group.kind === "column" && group.hidden;
+            const showColumnArchive =
+              archiveEnabled &&
+              groupBy === "status" &&
+              group.isDone &&
+              (loadArchivedTasks !== undefined || onArchiveDoneTasks !== undefined);
             const canDropTask =
               drag && dragSourceGroup && canEditTask(drag.task) && !isCollapsed
                 ? resolveMove(drag.task, dragSourceGroup, group) !== null
@@ -3438,6 +3461,12 @@ export function BoardView({
             const sortedTasks = sortColumnTasks(group.tasks, sortPreference);
             const topLevelTasks = sortedTasks.filter(
               (task) => !hierarchy.nestedTaskIds.has(task.id),
+            );
+            const unfilteredGroup = unfilteredGroups?.find(
+              (item) => item.key === group.key || item.id === group.id,
+            );
+            const archiveRootTasks = filterActiveRootTasks(
+              unfilteredGroup ? unfilteredGroup.tasks : topLevelTasks,
             );
             const menuOpen = managedColumn !== undefined && openMenuColumnId === managedColumn.id;
             const colorPickerOpen =
@@ -3969,6 +3998,33 @@ export function BoardView({
                     </div>
                   ) : null}
                 </header>
+                {showColumnArchive ? (
+                  <ArchiveSection
+                    columnKey={group.key}
+                    columnTitle={groupTitle}
+                    activeRootCount={archiveRootTasks.length}
+                    canHide={
+                      onArchiveDoneTasks !== undefined &&
+                      archiveRootTasks.some((task) => canEditTask(task))
+                    }
+                    loadArchive={(query, signal) =>
+                      loadArchivedTasks
+                        ? loadArchivedTasks(group, query, signal)
+                        : Promise.resolve({ tasks: [], total: 0 })
+                    }
+                    onHideCompleted={
+                      onArchiveDoneTasks ? () => onArchiveDoneTasks(group) : undefined
+                    }
+                    onOpenTask={onOpenTask}
+                    onRestore={
+                      onArchiveTask
+                        ? (task) => onArchiveTask(task)
+                        : () => "Восстановление из архива недоступно."
+                    }
+                    canRestore={(task) => onArchiveTask !== undefined && canEditTask(task)}
+                    projectForTask={(task) => cardProjectById.get(task.projectId)}
+                  />
+                ) : null}
                 {canCreateTasks && onCreateTask && composerGroupKey === group.key ? (
                   <form
                     className="column-composer"

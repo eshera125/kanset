@@ -1,7 +1,17 @@
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import {
   TASK_SORT_FIELDS,
+  resolveSummaryCreateColumnId,
+  type ArchiveDoneColumnResult,
   type BoardDto,
   type BoardGroupDto,
   type BoardMoveRequest,
@@ -45,12 +55,15 @@ import { displayWorkspaceName, TASK_SORT_LABELS } from "../lib/format";
 import { buildSummaryBoardParams } from "../lib/query";
 import {
   emptySummaryColumnPrefs,
+  filterVisibleSummaryColumns,
+  hiddenSummaryColumnKeys,
   mergeSummaryBoards,
   moveSummaryColumn,
   normalizeSummarySelection,
   orderSummaryBoardColumns,
   parseSummaryColumnPrefs,
   parseSummarySelection,
+  pruneSummaryColumnPrefs,
   reorderSummaryColumnByTarget,
   resolveSummaryCreateTask,
   resolveSummaryMoveRequest,
@@ -68,6 +81,7 @@ import {
   summaryBoardPermissionsByProject,
   summaryBoardProjectName,
   summaryBoardProjectOptions,
+  summaryColumnPrefsEqual,
   summaryColumnsStorageKey,
   summarySelectionStorageKey,
   toggleSummaryProject,
@@ -75,6 +89,12 @@ import {
   type SummaryColumnPrefs,
   type SummarySelection,
 } from "../lib/summary-board";
+import {
+  loadSummaryArchivePage,
+  resolveSummaryArchiveSources,
+  type ArchiveTaskPage,
+  type ArchiveTaskQuery,
+} from "../lib/task-archive";
 import { applyViewToBoard, resolveTaskFlagsByProject } from "../lib/view-utils";
 import { BoardView } from "./BoardView";
 import { NavIcon } from "./NavIcons";
@@ -88,10 +108,12 @@ interface SummaryBoardWorkspaceProps {
   readonly onComposerDirtyChange?: (dirty: boolean) => void;
   onSettings: () => void;
   columnsSlot: HTMLElement | null;
+  banners?: ReactNode;
   readonly workspace: WorkspaceDto;
   readonly workspaces: readonly WorkspaceDto[];
   readonly userId: string;
   readonly refreshToken: number;
+  readonly columnsVersion: number;
   readonly onOpenTask: (taskId: string) => void;
   readonly onCreateProject: (name: string, prefix: string | undefined) => Promise<void>;
   readonly filtersOpen?: boolean;
@@ -311,10 +333,12 @@ export function SummaryBoardWorkspace({
   onComposerDirtyChange,
   onSettings,
   columnsSlot,
+  banners,
   workspace,
   workspaces,
   userId,
   refreshToken,
+  columnsVersion,
   onOpenTask,
   onCreateProject,
   filtersOpen,
@@ -329,6 +353,7 @@ export function SummaryBoardWorkspace({
   const [rawBoard, setBoard] = useState<WorkspaceSummaryBoardDto | null>(null);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [columnPrefs, setColumnPrefs] = useState<SummaryColumnPrefs>(emptySummaryColumnPrefs);
+  const [columnPrefsStorageKey, setColumnPrefsStorageKey] = useState<string | null>(null);
   const [columnPreferences, setColumnPreferences] =
     useState<ColumnPreferences>(emptyColumnPreferences);
   const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
@@ -348,6 +373,7 @@ export function SummaryBoardWorkspace({
   const [projectPrefix, setProjectPrefix] = useState("");
   const [projectSubmitting, setProjectSubmitting] = useState(false);
   const [projectFormError, setProjectFormError] = useState<string | null>(null);
+  const [columnsSheetOpen, setColumnsSheetOpen] = useState(false);
   const [expandedDraft, setExpandedDraft] = useState<{
     projectId: string;
     workspaceId: string;
@@ -468,10 +494,15 @@ export function SummaryBoardWorkspace({
     () => (selection ? summaryColumnsStorageKey(userId, selection.workspaceIds) : null),
     [userId, selection],
   );
+  const boardColumnKeys = useMemo(
+    () => new Set(board?.columns.map((column) => column.key) ?? []),
+    [board],
+  );
 
   useEffect(() => {
     if (!columnStorageKey) {
       columnStorageKeyRef.current = null;
+      setColumnPrefsStorageKey(null);
       setColumnPrefs(emptySummaryColumnPrefs());
       return;
     }
@@ -479,13 +510,33 @@ export function SummaryBoardWorkspace({
       return;
     }
     columnStorageKeyRef.current = columnStorageKey;
+    setColumnPrefsStorageKey(columnStorageKey);
     setColumnPrefs(parseSummaryColumnPrefs(readLocal(columnStorageKey)));
   }, [columnStorageKey]);
 
+  useEffect(() => {
+    if (
+      !board ||
+      board.projects.length === 0 ||
+      !columnStorageKey ||
+      columnPrefsStorageKey !== columnStorageKey
+    ) {
+      return;
+    }
+    const pruned = pruneSummaryColumnPrefs(columnPrefs, boardColumnKeys);
+    if (summaryColumnPrefsEqual(pruned, columnPrefs)) {
+      return;
+    }
+    setColumnPrefs(pruned);
+    writeLocal(columnStorageKey, serializeSummaryColumnPrefs(pruned));
+  }, [board, boardColumnKeys, columnPrefs, columnPrefsStorageKey, columnStorageKey]);
+
   const updateColumnPrefs = (next: SummaryColumnPrefs) => {
-    setColumnPrefs(next);
+    const pruned =
+      board && board.projects.length > 0 ? pruneSummaryColumnPrefs(next, boardColumnKeys) : next;
+    setColumnPrefs(pruned);
     if (columnStorageKey) {
-      writeLocal(columnStorageKey, serializeSummaryColumnPrefs(next));
+      writeLocal(columnStorageKey, serializeSummaryColumnPrefs(pruned));
     }
   };
 
@@ -582,6 +633,7 @@ export function SummaryBoardWorkspace({
     selectedProjectIdsKey,
     filters.archived,
     refreshToken,
+    columnsVersion,
     localRefresh,
   ]);
 
@@ -676,7 +728,18 @@ export function SummaryBoardWorkspace({
     }
   }, [expandedDraft, expandedProject]);
   const collapsedKeys = useMemo(() => new Set(columnPrefs.collapsed), [columnPrefs.collapsed]);
-  const hiddenKeys = useMemo(() => new Set(columnPrefs.hidden), [columnPrefs.hidden]);
+  const hiddenKeys = useMemo(
+    () =>
+      hiddenSummaryColumnKeys(
+        board?.columns ?? [],
+        board?.projects.length ?? 0,
+        columnPrefs,
+        filters.archived,
+      ),
+    [board, columnPrefs, filters.archived],
+  );
+  const hiddenKeysRef = useRef(hiddenKeys);
+  hiddenKeysRef.current = hiddenKeys;
   const orderedSummaryColumns = useMemo(
     () => (board ? orderSummaryBoardColumns(board.columns, columnPrefs.order) : []),
     [board, columnPrefs.order],
@@ -723,6 +786,26 @@ export function SummaryBoardWorkspace({
       fieldValuesByTask,
     }).filter((group) => !hiddenKeys.has(group.key));
   }, [pseudoBoard, filters, sort, fieldValuesByTask, hiddenKeys]);
+  const archiveGroups = useMemo(() => {
+    if (!pseudoBoard || !board) {
+      return [];
+    }
+    return pseudoBoard.columns.map((group) => {
+      if (!group.isDone) {
+        return group;
+      }
+      const sources = resolveSummaryArchiveSources(board.projects, group);
+      const sourceKeys = new Set(
+        sources.map((source) => `${source.projectId}\u0000${source.columnId}`),
+      );
+      return {
+        ...group,
+        tasks: group.tasks.filter((item) =>
+          sourceKeys.has(`${item.projectId}\u0000${item.columnId}`),
+        ),
+      };
+    });
+  }, [pseudoBoard, board]);
   const editableProjectIds = useMemo(
     () =>
       projects
@@ -771,9 +854,10 @@ export function SummaryBoardWorkspace({
       projectId: target.project.id,
       columnKey: group.key,
       title,
+      hiddenKeys,
     });
-    if (!created) {
-      const message = "Не удалось определить колонку для новой задачи.";
+    if (!created || !created.payload.columnId) {
+      const message = "Нет видимых колонок для создания задачи в выбранном проекте.";
       setActionError(message);
       throw new Error(message);
     }
@@ -808,12 +892,6 @@ export function SummaryBoardWorkspace({
       .flat()
       .find((item) => item.id === project.id);
     const targetWorkspaceId = source?.workspaceId ?? project.permissions.workspaceId;
-    const created = resolveSummaryCreateTask({
-      projects: [project],
-      projectId: project.id,
-      columnKey: group.key,
-      title,
-    });
     try {
       const columns = await api.listColumns(project.id);
       const current = fullCreateContextRef.current;
@@ -831,11 +909,16 @@ export function SummaryBoardWorkspace({
       ) {
         return;
       }
-      const targetColumnId = created?.payload.columnId ?? columns[0]?.id ?? "";
+      const visibleColumns = filterVisibleSummaryColumns(columns, hiddenKeysRef.current);
+      const targetColumnId = resolveSummaryCreateColumnId(visibleColumns, group.key);
+      if (visibleColumns.length === 0 || !targetColumnId) {
+        setActionError("Нет видимых колонок для создания задачи в выбранном проекте.");
+        return;
+      }
       setExpandedDraft({
         projectId: project.id,
         workspaceId: targetWorkspaceId,
-        columns,
+        columns: visibleColumns,
         columnId: targetColumnId,
         key: group.key,
         title,
@@ -1207,7 +1290,7 @@ export function SummaryBoardWorkspace({
     setActionError(null);
     try {
       const updated = task.archivedAt
-        ? await api.unarchiveTask(task.id)
+        ? await api.unarchiveTaskTree(task.id)
         : await api.archiveTask(task.id);
       setBoard((current) => {
         if (!current) return current;
@@ -1228,6 +1311,85 @@ export function SummaryBoardWorkspace({
       return `Не удалось изменить архивный статус: ${errorMessage(caught)}`;
     }
   };
+
+  const handleArchiveDoneTasks = useCallback(
+    async (group: BoardGroupDto): Promise<ArchiveDoneColumnResult> => {
+      if (!board) {
+        return { archivedIds: [], archivedCount: 0, archivedAt: null, failures: [] };
+      }
+      const column = board.columns.find((item) => item.key === group.key);
+      const sources = column ? resolveSummaryArchiveSources(board.projects, column) : [];
+      const editableSources: { projectId: string; columnId: string }[] = [];
+      const failures: { taskId: string; code: string }[] = [];
+      for (const source of sources) {
+        const activeRoots = (column?.tasks ?? []).filter(
+          (task) =>
+            task.projectId === source.projectId &&
+            task.columnId === source.columnId &&
+            task.archivedAt === null &&
+            task.parentId === null,
+        );
+        const hasEdit = permissionsByProject[source.projectId]?.projectFlags.edit_tasks ?? false;
+        if (!hasEdit) {
+          failures.push(...activeRoots.map((task) => ({ taskId: task.id, code: "forbidden" })));
+          continue;
+        }
+        editableSources.push({ projectId: source.projectId, columnId: source.columnId });
+      }
+      let result: ArchiveDoneColumnResult = {
+        archivedIds: [],
+        archivedCount: 0,
+        archivedAt: null,
+        failures: [],
+      };
+      if (editableSources.length > 0) {
+        try {
+          result = await api.archiveDoneColumns(editableSources);
+        } catch (caught) {
+          const code = caught instanceof ApiError ? caught.code : "network_error";
+          failures.push(...editableSources.map((source) => ({ taskId: source.columnId, code })));
+        }
+      }
+      failures.push(...result.failures);
+      if (result.archivedCount > 0) {
+        setLocalRefresh((value) => value + 1);
+      }
+      return {
+        archivedIds: result.archivedIds,
+        archivedCount: result.archivedCount,
+        archivedAt: result.archivedAt,
+        failures,
+      };
+    },
+    [board, permissionsByProject],
+  );
+
+  const loadArchivedTasks = useCallback(
+    async (
+      group: BoardGroupDto,
+      query: ArchiveTaskQuery,
+      signal?: AbortSignal,
+    ): Promise<ArchiveTaskPage> => {
+      if (!board) {
+        return { tasks: [], total: 0 };
+      }
+      const column = board.columns.find((item) => item.key === group.key);
+      const sources = column ? resolveSummaryArchiveSources(board.projects, column) : [];
+      return loadSummaryArchivePage(
+        board.projects,
+        sources,
+        query,
+        (workspaceId, params, requestSignal) =>
+          api.listWorkspaceTasks(
+            workspaceId,
+            params,
+            requestSignal ? { signal: requestSignal } : undefined,
+          ),
+        signal,
+      );
+    },
+    [board],
+  );
 
   const handleDuplicateTask = async (task: TaskDto): Promise<string | void> => {
     if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
@@ -1593,23 +1755,39 @@ export function SummaryBoardWorkspace({
 
   const setColumnHidden = (key: string, hidden: boolean) =>
     updateColumnPrefs(setSummaryColumnHidden(columnPrefs, key, hidden));
-  const showAllColumns = () => updateColumnPrefs(showAllSummaryColumns(columnPrefs));
+  const showAllColumns = () =>
+    updateColumnPrefs(
+      showAllSummaryColumns(
+        columnPrefs,
+        board?.columns.map((column) => column.key),
+      ),
+    );
   const handleMoveSummaryColumn = (group: BoardGroupDto, direction: "left" | "right") => {
     if (!board) {
       return;
     }
-    const next = moveSummaryColumn(board.columns, columnPrefs, group.key, direction);
+    const next = moveSummaryColumn(
+      board.columns,
+      { ...columnPrefs, hidden: [...hiddenKeys] },
+      group.key,
+      direction,
+    );
     if (next) {
-      updateColumnPrefs(next);
+      updateColumnPrefs({ ...next, hidden: columnPrefs.hidden });
     }
   };
   const handleReorderSummaryColumns = (sourceKey: string, targetKey: string) => {
     if (!board) {
       return;
     }
-    const next = reorderSummaryColumnByTarget(board.columns, columnPrefs, sourceKey, targetKey);
+    const next = reorderSummaryColumnByTarget(
+      board.columns,
+      { ...columnPrefs, hidden: [...hiddenKeys] },
+      sourceKey,
+      targetKey,
+    );
     if (next) {
-      updateColumnPrefs(next);
+      updateColumnPrefs({ ...next, hidden: columnPrefs.hidden });
     }
   };
   const customSortActive = isCustomSort(sort[0] ?? DEFAULT_SORT);
@@ -1629,7 +1807,48 @@ export function SummaryBoardWorkspace({
     selection !== null &&
     (selection.projectSelection !== "all" ? selectedProjectIds.length === 0 : false);
   const hasActiveProjectSelection = (board?.projects.length ?? 0) > 0;
+  const hasActiveColumns = hasActiveProjectSelection && Boolean(board && board.columns.length > 0);
   const mobile = useMobileLayout();
+  useEffect(() => {
+    if (columnsSheetOpen && (!mobile || !hasActiveColumns)) {
+      setColumnsSheetOpen(false);
+    }
+  }, [columnsSheetOpen, mobile, hasActiveColumns]);
+  const summaryColumnsControls = (
+    <>
+      <button type="button" onClick={showAllColumns}>
+        Показать все
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          let next = columnPrefs;
+          for (const column of orderedSummaryColumns) {
+            if (column.tasks.length === 0) {
+              next = setSummaryColumnHidden(next, column.key, true);
+            }
+          }
+          updateColumnPrefs(next);
+        }}
+      >
+        Скрыть пустые
+      </button>
+      {orderedSummaryColumns.map((column) => (
+        <label key={column.key}>
+          <input
+            type="checkbox"
+            checked={!hiddenKeys.has(column.key)}
+            onChange={(event) => setColumnHidden(column.key, !event.target.checked)}
+          />
+          {column.title} —{" "}
+          {column.sourceProjectIds
+            .map((id) => projects.find((project) => project.id === id)?.name ?? id)
+            .join(", ")}{" "}
+          ({column.tasks.length})
+        </label>
+      ))}
+    </>
+  );
   const mobileActions =
     mobile && columnsSlot
       ? createPortal(
@@ -1665,6 +1884,18 @@ export function SummaryBoardWorkspace({
             >
               {(close) => (
                 <div className="project-mobile-actions">
+                  {hasActiveColumns ? (
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={() => {
+                        close();
+                        setColumnsSheetOpen(true);
+                      }}
+                    >
+                      Столбцы сводной
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="ghost"
@@ -1690,6 +1921,7 @@ export function SummaryBoardWorkspace({
       {showCatalogErrorCard ? (
         <>
           {mobileActions}
+          {banners}
           <div className="state-wrap">
             <div className="state-card error" role="alert">
               <p>{scope.catalogError}</p>
@@ -1708,6 +1940,7 @@ export function SummaryBoardWorkspace({
       ) : !selection || (loading && !board) ? (
         <>
           {mobileActions}
+          {banners}
           {error && !board ? (
             <div className="state-wrap">
               <div className="state-card error" role="alert">
@@ -1732,6 +1965,38 @@ export function SummaryBoardWorkspace({
       ) : (
         <>
           {mobileActions}
+          <header className="summary-compact-header">
+            <h1 className="summary-compact-title">Сводная</h1>
+            <div className="summary-compact-actions">
+              <details className="summary-column-settings-menu">
+                <summary>Столбцы сводной</summary>
+                <div className="summary-column-settings-panel">{summaryColumnsControls}</div>
+              </details>
+              <button
+                ref={filterTriggerRef}
+                type="button"
+                className={`icon-button toolbar-icon-btn filter-trigger-btn ${
+                  filterCount > 0 ? "has-active" : ""
+                } ${customSortActive ? "has-custom-sort" : ""}`.trim()}
+                aria-label={filterLabel}
+                aria-expanded={resolvedFiltersOpen}
+                aria-haspopup="dialog"
+                title={filterLabel}
+                data-tooltip={filterLabel}
+                onClick={() => setFiltersOpenState(!resolvedFiltersOpen)}
+              >
+                <NavIcon name="filter" size={16} />
+                {filterCount > 0 ? (
+                  <span className="filter-badge" aria-hidden="true">
+                    {filterCount}
+                  </span>
+                ) : customSortActive ? (
+                  <span className="toolbar-active-dot" aria-hidden="true" />
+                ) : null}
+              </button>
+            </div>
+          </header>
+          {banners}
           {scope.catalogError ? (
             <div className="banner error" role="alert">
               <span>{scope.catalogError}</span>
@@ -1764,33 +2029,6 @@ export function SummaryBoardWorkspace({
               </button>
             </div>
           ) : null}
-          <header className="summary-compact-header">
-            <h1 className="summary-compact-title">Сводная</h1>
-            <div className="summary-compact-actions">
-              <button
-                ref={filterTriggerRef}
-                type="button"
-                className={`icon-button toolbar-icon-btn filter-trigger-btn ${
-                  filterCount > 0 ? "has-active" : ""
-                } ${customSortActive ? "has-custom-sort" : ""}`.trim()}
-                aria-label={filterLabel}
-                aria-expanded={resolvedFiltersOpen}
-                aria-haspopup="dialog"
-                title={filterLabel}
-                data-tooltip={filterLabel}
-                onClick={() => setFiltersOpenState(!resolvedFiltersOpen)}
-              >
-                <NavIcon name="filter" size={16} />
-                {filterCount > 0 ? (
-                  <span className="filter-badge" aria-hidden="true">
-                    {filterCount}
-                  </span>
-                ) : customSortActive ? (
-                  <span className="toolbar-active-dot" aria-hidden="true" />
-                ) : null}
-              </button>
-            </div>
-          </header>
           <TaskFilterBar
             filters={filters}
             columns={[]}
@@ -1942,6 +2180,7 @@ export function SummaryBoardWorkspace({
               positionKey={`summary:${workspace.id}`}
               columnColorSource="local"
               groups={displayedGroups}
+              unfilteredGroups={archiveGroups}
               groupBy="status"
               members={members}
               permissionsByProject={permissionsByProject}
@@ -1975,6 +2214,9 @@ export function SummaryBoardWorkspace({
               onRenameTask={handleRenameTask}
               onTogglePinTask={handleTogglePinTask}
               onArchiveTask={handleArchiveTask}
+              onArchiveDoneTasks={handleArchiveDoneTasks}
+              loadArchivedTasks={loadArchivedTasks}
+              archiveEnabled={(filters.archived ?? "active") === "active"}
               onDuplicateTask={handleDuplicateTask}
               onCreateMirror={handleCreateMirrorTask}
               onDeleteTask={handleDeleteTask}
@@ -2001,7 +2243,7 @@ export function SummaryBoardWorkspace({
               onHideGroup={(group) => setColumnHidden(group.key, true)}
               hiddenGroups={hiddenSummaryColumns}
               onShowHiddenGroup={(columnKey) => setColumnHidden(columnKey, false)}
-              onShowAllColumns={columnPrefs.hidden.length > 0 ? showAllColumns : undefined}
+              onShowAllColumns={hiddenKeys.size > 0 ? showAllColumns : undefined}
               onMoveGroup={handleMoveSummaryColumn}
               onReorderGroups={handleReorderSummaryColumns}
               hasActiveFilters={filterCount > 0}
@@ -2011,6 +2253,16 @@ export function SummaryBoardWorkspace({
           ) : null}
         </>
       )}
+      {mobile && columnsSheetOpen && hasActiveColumns ? (
+        <BottomSheet label="Столбцы сводной" onClose={() => setColumnsSheetOpen(false)}>
+          <div className="summary-settings">
+            <header>
+              <strong>Столбцы сводной</strong>
+            </header>
+            <div className="summary-column-settings-panel is-sheet">{summaryColumnsControls}</div>
+          </div>
+        </BottomSheet>
+      ) : null}
       {expandedDraft && expandedProject ? (
         <NewTaskModal
           key={`${expandedDraft.projectId}:${expandedDraft.columnId}:${expandedDraft.title}`}

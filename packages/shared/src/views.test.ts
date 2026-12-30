@@ -59,6 +59,7 @@ describe("view validators", () => {
     }
     expect(validateTaskSortField("created_at")).toEqual({ ok: true, value: "createdAt" });
     expect(validateTaskSortField("due_date")).toEqual({ ok: true, value: "dueDate" });
+    expect(validateTaskSortField("archived_at")).toEqual({ ok: true, value: "archivedAt" });
     expect(validateTaskSortField("bogus").ok).toBe(false);
     expect(validatePinned(true)).toEqual({ ok: true, value: true });
     expect(validatePinned("yes").ok).toBe(false);
@@ -171,6 +172,10 @@ describe("view validators", () => {
         { field: "priority", direction: "desc" },
         { field: "title", direction: "asc" },
       ],
+    });
+    expect(validateViewSort("archivedAt:desc")).toEqual({
+      ok: true,
+      value: [{ field: "archivedAt", direction: "desc" }],
     });
     expect(
       validateViewSort([
@@ -402,7 +407,12 @@ describe("workspace summary board helpers", () => {
       position: 1,
       isDone: false,
       hidden: false,
+      sourceProjectIds: ["p1", "p2"],
     });
+    expect(columns[0]?.sourceColumns).toEqual([
+      { projectId: "p1", columnId: "p1-todo" },
+      { projectId: "p2", columnId: "p2-todo" },
+    ]);
     expect(columns[0]?.tasks.map((task) => task.id)).toEqual(["t1", "t2"]);
     expect(columns[1]).toMatchObject({
       title: "Done",
@@ -411,6 +421,10 @@ describe("workspace summary board helpers", () => {
       isDone: true,
       hidden: false,
     });
+    expect(columns[1]?.sourceColumns).toEqual([
+      { projectId: "p1", columnId: "p1-done" },
+      { projectId: "p2", columnId: "p2-done" },
+    ]);
     expect(columns[1]?.tasks.map((task) => task.id)).toEqual(["t3"]);
     expect(columns[2]).toMatchObject({ title: "Без статуса", isDone: false });
     expect(columns[2]?.tasks.map((task) => task.id)).toEqual(["t4", "t5"]);

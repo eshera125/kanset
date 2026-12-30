@@ -2679,4 +2679,12 @@ export const migrations: readonly Migration[] = [
       END;
     `,
   },
+  {
+    version: 38,
+    name: "clear_legacy_done_column_color",
+    sql: `
+      UPDATE columns SET color = NULL
+      WHERE is_done_column = 1 AND color = '#22c55e';
+    `,
+  },
 ];

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ARCHIVED_FILTERS,
   TASK_PRIORITIES,
@@ -28,6 +28,7 @@ interface MyTasksViewProps {
   archivedFilter?: ArchivedFilter;
   onArchivedFilterChange?: (archived: ArchivedFilter) => void;
   resetFiltersNonce?: number;
+  banners?: ReactNode;
   onOpenTask: (taskId: string) => void;
 }
 
@@ -40,6 +41,7 @@ export function MyTasksView({
   archivedFilter,
   onArchivedFilterChange,
   resetFiltersNonce = 0,
+  banners,
   onOpenTask,
 }: MyTasksViewProps) {
   const [filters, setFilters] = useState<ViewFiltersDto>({
@@ -158,10 +160,10 @@ export function MyTasksView({
     <section className="my-tasks-view">
       <header className="topbar">
         <div>
-          <p className="breadcrumb">{workspace.name}</p>
           <h1 className="project-title">Мои задачи</h1>
         </div>
       </header>
+      {banners}
       <div className="table-toolbar">
         <form
           className="search-form"

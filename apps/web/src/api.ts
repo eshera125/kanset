@@ -7,6 +7,8 @@ import type {
   CreateMcpTokenResponse,
   CreateWorkspaceInviteRequest,
   ActivityEventDto,
+  ArchiveDoneColumnResult,
+  ArchiveDoneColumnSource,
   AuthResponse,
   AutomationRunListResponse,
   BoardAutomationSettingsDto,
@@ -505,8 +507,15 @@ export const api = {
       query,
       ...(options?.signal ? { signal: options.signal } : {}),
     }),
-  listTasks: (projectId: string, query: URLSearchParams): Promise<TaskListResponse> =>
-    request<TaskListResponse>(`/api/projects/${segment(projectId)}/tasks`, { query }),
+  listTasks: (
+    projectId: string,
+    query: URLSearchParams,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<TaskListResponse> =>
+    request<TaskListResponse>(`/api/projects/${segment(projectId)}/tasks`, {
+      query,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    }),
   getTask: (taskId: string): Promise<TaskDto> =>
     request<TaskResponse>(`/api/tasks/${segment(taskId)}`).then((res) => res.task),
   createTask: (projectId: string, input: CreateTaskRequest): Promise<TaskDto> =>
@@ -529,8 +538,19 @@ export const api = {
     ok<TaskResponse>(`/api/tasks/${segment(taskId)}/uncomplete`, {}).then((res) => res.task),
   archiveTask: (taskId: string): Promise<TaskDto> =>
     ok<TaskResponse>(`/api/tasks/${segment(taskId)}/archive`, {}).then((res) => res.task),
+  archiveDoneColumn: (projectId: string, columnId: string): Promise<ArchiveDoneColumnResult> =>
+    ok<ArchiveDoneColumnResult>(
+      `/api/projects/${segment(projectId)}/columns/${segment(columnId)}/archive-done`,
+      {},
+    ),
+  archiveDoneColumns: (
+    sources: readonly ArchiveDoneColumnSource[],
+  ): Promise<ArchiveDoneColumnResult> =>
+    ok<ArchiveDoneColumnResult>("/api/archive-done", { sources }),
   unarchiveTask: (taskId: string): Promise<TaskDto> =>
     ok<TaskResponse>(`/api/tasks/${segment(taskId)}/unarchive`, {}).then((res) => res.task),
+  unarchiveTaskTree: (taskId: string): Promise<TaskDto> =>
+    ok<TaskResponse>(`/api/tasks/${segment(taskId)}/unarchive-tree`, {}).then((res) => res.task),
   duplicateTask: (taskId: string): Promise<TaskDto> =>
     ok<TaskResponse>(`/api/tasks/${segment(taskId)}/duplicate`, {}).then((res) => res.task),
   createTaskMirror: (taskId: string, input: CreateTaskMirrorRequest): Promise<TaskDto> =>
