@@ -2698,6 +2698,19 @@ ul {
   opacity: 0.6;
 }
 
+.card-complete.is-readonly {
+  cursor: default;
+}
+
+.card-complete.is-readonly:hover,
+.card-complete.is-readonly:focus-visible,
+.card-complete.is-readonly:active {
+  color: var(--muted);
+  border-color: transparent;
+  background: transparent;
+  transform: none;
+}
+
 @media (pointer: coarse) {
   .card-complete {
     width: 44px;
@@ -7951,6 +7964,48 @@ summary:focus-visible,
   flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
+}
+
+.summary-column-settings-menu {
+  position: relative;
+}
+
+.summary-column-settings-menu summary {
+  cursor: pointer;
+}
+
+.summary-column-settings-panel {
+  position: absolute;
+  z-index: 20;
+  right: 0;
+  display: grid;
+  gap: 8px;
+  width: 320px;
+  max-width: 90vw;
+  max-height: 60vh;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--bg-card-strong);
+  box-shadow: var(--shadow);
+}
+
+.summary-column-settings-panel label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.summary-column-settings-panel.is-sheet {
+  position: static;
+  width: 100%;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .summary-scope-trigger {

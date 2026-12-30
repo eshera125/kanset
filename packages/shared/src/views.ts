@@ -169,6 +169,7 @@ export interface SummaryBoardColumnDto {
   position: number;
   isDone: boolean;
   hidden: boolean;
+  sourceProjectIds: string[];
   tasks: TaskDto[];
 }
 
@@ -262,6 +263,7 @@ interface SummaryColumnAccumulator {
   position: number;
   isDone: boolean;
   hidden: boolean;
+  sourceProjectIds: string[];
   tasks: TaskDto[];
 }
 
@@ -279,6 +281,9 @@ export const buildSummaryBoardColumns = (
       columnKeys.set(column.id, key);
       const existing = columnsByKey.get(key);
       if (existing) {
+        if (!existing.sourceProjectIds.includes(project.id)) {
+          existing.sourceProjectIds.push(project.id);
+        }
         existing.color = existing.color ?? column.color;
         existing.position = Math.min(existing.position, column.position);
         existing.isDone = existing.isDone || column.isDoneColumn;
@@ -291,6 +296,7 @@ export const buildSummaryBoardColumns = (
           position: column.position,
           isDone: column.isDoneColumn,
           hidden: column.hidden,
+          sourceProjectIds: [project.id],
           tasks: [],
         });
       }
@@ -305,6 +311,7 @@ export const buildSummaryBoardColumns = (
     position: Number.MAX_SAFE_INTEGER,
     isDone: false,
     hidden: false,
+    sourceProjectIds: [],
     tasks: [],
   };
 
@@ -342,6 +349,7 @@ export const buildSummaryBoardColumns = (
     position: column.position,
     isDone: column.isDone,
     hidden: column.hidden,
+    sourceProjectIds: column.sourceProjectIds,
     tasks: [...column.tasks].sort((left, right) =>
       left.pinned === right.pinned ? 0 : left.pinned ? -1 : 1,
     ),

@@ -301,6 +301,7 @@ function SummaryStickerFixture({
         workspaces={scopeWorkspaces}
         userId="u"
         refreshToken={refreshToken}
+        columnsVersion={0}
         onOpenTask={(id) => {
           onOpenTask(id);
           if (showTask && !taskOpened.current) {
@@ -487,7 +488,7 @@ async function run() {
   const editor = { ...permissions, projectId: project.id };
   const summary: WorkspaceSummaryBoardDto = {
     workspaceId: project.workspaceId,
-    columns: projectBoard.columns,
+    columns: projectBoard.columns.map((column) => ({ ...column, sourceProjectIds: [project.id] })),
     projects: [{ ...project, columns, permissions: editor }],
     tags: [],
     fieldSettingsByProject: { [project.id]: fields },
@@ -610,7 +611,10 @@ async function run() {
     wallpaperTasksOverride
       ? {
           ...summary,
-          columns: getWallpaperProjectBoard().columns,
+          columns: getWallpaperProjectBoard().columns.map((column) => ({
+            ...column,
+            sourceProjectIds: [project.id],
+          })),
         }
       : summary;
   window.fetch = async (url, init) => {
@@ -3124,6 +3128,7 @@ async function run() {
     columns: projectBoard.columns.map((column) => ({
       ...column,
       key: `name:${column.title.toLowerCase()}`,
+      sourceProjectIds: twoProjects.map((item) => item.id),
     })),
     projects: twoProjects.map((item) => ({
       ...item,
@@ -4178,7 +4183,7 @@ async function run() {
       ],
     },
   ];
-  const summaryBoardPayload: WorkspaceSummaryBoardDto = {
+  let summaryBoardPayload: WorkspaceSummaryBoardDto = {
     workspaceId: "ws",
     columns: [
       {
@@ -4189,6 +4194,7 @@ async function run() {
         position: 0,
         isDone: false,
         hidden: false,
+        sourceProjectIds: ["sp-1", "sp-2"],
         tasks: [{ ...task, id: "st-1", projectId: "sp-1", columnId: "sp1-todo" }],
       },
       {
@@ -4199,6 +4205,7 @@ async function run() {
         position: 1,
         isDone: false,
         hidden: false,
+        sourceProjectIds: ["sp-1"],
         tasks: [],
       },
       {
@@ -4209,6 +4216,7 @@ async function run() {
         position: 2,
         isDone: true,
         hidden: false,
+        sourceProjectIds: ["sp-1", "sp-2"],
         tasks: [{ ...task, id: "st-2", projectId: "sp-2", columnId: "sp2-done" }],
       },
     ],
@@ -4219,7 +4227,7 @@ async function run() {
   };
   const summaryColSlot = document.createElement("div");
   document.body.append(summaryColSlot);
-  const summaryScopeProjects: ProjectDto[] = summaryProjectsFixture.map((item) => ({
+  let summaryScopeProjects: ProjectDto[] = summaryProjectsFixture.map((item) => ({
     id: item.id,
     name: item.name,
     prefix: item.prefix,
@@ -4250,7 +4258,7 @@ async function run() {
     }
     return new Response(null, { status: 503 });
   };
-  const SummaryColumnOrderFixture = () => {
+  const SummaryColumnOrderFixture = ({ version = 0 }: { version?: number }) => {
     const scope = useSummaryScope("u", "ws", [workspaces[0]!], 0, true, true, () => true);
     return (
       <SummaryBoardWorkspace
@@ -4261,6 +4269,7 @@ async function run() {
         workspaces={[workspaces[0]!]}
         userId="u"
         refreshToken={0}
+        columnsVersion={version}
         onOpenTask={() => {}}
         onCreateProject={async () => {}}
       />
@@ -4270,7 +4279,7 @@ async function run() {
     root.render(<SummaryColumnOrderFixture />);
     for (
       let i = 0;
-      i < 60 && document.querySelectorAll(".summary-board-workspace .board-column").length < 3;
+      i < 60 && document.querySelectorAll(".summary-board-workspace .board-column").length < 2;
       i++
     ) {
       await frame();
@@ -4288,6 +4297,57 @@ async function run() {
       Array.from(
         document.querySelectorAll(".summary-board-workspace .board-column .column-header h3"),
       ).map((el) => el.textContent?.trim());
+    assert(summaryTitles().join(",") === "To Do,Done", "empty unique column remained visible");
+    const doneColumn = Array.from(
+      document.querySelectorAll<HTMLElement>(".summary-board-workspace .board-column"),
+    ).find((column) => column.querySelector("h3")?.textContent?.trim() === "Done")!;
+    const priorTheme = document.documentElement.getAttribute("data-theme");
+    const priorAppearance = document.documentElement.getAttribute("data-panel-appearance");
+    try {
+      for (const theme of ["light", "dark"]) {
+        document.documentElement.dataset.theme = theme;
+        for (const appearance of ["solid", "translucent", "transparent"]) {
+          document.documentElement.dataset.panelAppearance = appearance;
+          assert(!doneColumn.style.getPropertyValue("--column-tint"), "done column got a tint");
+          assert(
+            getComputedStyle(doneColumn.querySelector<HTMLElement>(".column-header")!).boxShadow ===
+              "none",
+            `done column got an accent in ${theme} ${appearance}`,
+          );
+        }
+      }
+    } finally {
+      if (priorTheme === null) document.documentElement.removeAttribute("data-theme");
+      else document.documentElement.setAttribute("data-theme", priorTheme);
+      if (priorAppearance === null)
+        document.documentElement.removeAttribute("data-panel-appearance");
+      else document.documentElement.setAttribute("data-panel-appearance", priorAppearance);
+    }
+    doneColumn.querySelector<HTMLButtonElement>(".column-menu-trigger")!.click();
+    await settle();
+    find(".column-menu-item[aria-expanded]").click();
+    await settle();
+    find('[aria-label="Зелёный"]').click();
+    await settle();
+    assert(
+      doneColumn.style.getPropertyValue("--column-tint") === "#30a46c",
+      "done color not applied",
+    );
+    doneColumn.querySelector<HTMLButtonElement>(".column-menu-trigger")!.click();
+    await settle();
+    find(".column-menu-item[aria-expanded]").click();
+    await settle();
+    find(".column-color-clear").click();
+    await settle();
+    assert(!doneColumn.style.getPropertyValue("--column-tint"), "done color not cleared");
+    find(".summary-column-settings-menu summary").click();
+    await settle();
+    const reviewOption = Array.from(
+      document.querySelectorAll<HTMLLabelElement>(".summary-column-settings-panel label"),
+    ).find((label) => label.textContent?.includes("Review"));
+    assert(Boolean(reviewOption), "hidden unique column missing from settings");
+    reviewOption!.querySelector("input")!.click();
+    await settle();
     assert(
       summaryTitles().join(",") === "To Do,Review,Done",
       "unexpected initial summary column order",
@@ -4346,6 +4406,136 @@ async function run() {
     await settle();
     assert(summaryTitles().join(",") === "Done,Review,To Do", "summary DnD reorder failed");
     assert(summaryColumnMutations === 0, "summary column reorder mutated source projects");
+    const personalProject: SummaryBoardProjectDto = {
+      id: "sp-personal",
+      name: "Personal",
+      prefix: "PE",
+      color: "#d97706",
+      icon: null,
+      archivedAt: null,
+      permissions: { ...permissions, projectId: "sp-personal" },
+      columns: [
+        {
+          id: "sp-personal-review",
+          name: "Review",
+          color: null,
+          position: 0,
+          isDoneColumn: false,
+          hidden: false,
+        },
+      ],
+    };
+    const crossProjectsFixture: SummaryBoardProjectDto[] = [
+      {
+        ...summaryProjectsFixture[0]!,
+        columns: summaryProjectsFixture[0]!.columns.filter((column) => column.id !== "sp1-review"),
+      },
+      summaryProjectsFixture[1]!,
+      personalProject,
+    ];
+    summaryScopeProjects = crossProjectsFixture.map((item) => ({
+      id: item.id,
+      name: item.name,
+      prefix: item.prefix,
+      workspaceId: "ws",
+      archivedAt: null,
+      background: null,
+      color: item.color,
+      icon: null,
+      description: null,
+      boardSettings: { defaultGroupField: "status", doneColumnId: null },
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    }));
+    summaryBoardPayload = {
+      ...summaryBoardPayload,
+      projects: crossProjectsFixture,
+      columns: [
+        summaryBoardPayload.columns[0]!,
+        {
+          ...summaryBoardPayload.columns[1]!,
+          sourceProjectIds: ["sp-personal"],
+          tasks: [
+            { ...task, id: "st-review", projectId: "sp-personal", columnId: "sp-personal-review" },
+          ],
+        },
+        summaryBoardPayload.columns[2]!,
+      ],
+    };
+    localStorage.setItem(
+      summaryStorageKey,
+      JSON.stringify({
+        collapsed: ["name:stale"],
+        hidden: ["name:stale"],
+        shown: ["name:stale"],
+        order: ["name:stale"],
+      }),
+    );
+    root.render(null);
+    await settle();
+    root.render(<SummaryColumnOrderFixture />);
+    for (
+      let i = 0;
+      i < 60 &&
+      (!summaryTitles().includes("Review") ||
+        !document.querySelector('[data-task-id="st-review"]'));
+      i++
+    ) {
+      await frame();
+    }
+    await settle();
+    assert(summaryTitles().includes("Review"), "unique column with a task was hidden");
+    assert(
+      localStorage.getItem(summaryStorageKey) ===
+        JSON.stringify({ collapsed: [], hidden: [], shown: [], order: [] }),
+      "stale summary column prefs were not pruned",
+    );
+    assert(
+      !personalProject.columns.some((column) => column.name === "To Do"),
+      "personal fixture already had To Do",
+    );
+    summaryBoardPayload = {
+      ...summaryBoardPayload,
+      projects: summaryBoardPayload.projects.map((item) =>
+        item.id === "sp-personal"
+          ? {
+              ...item,
+              columns: item.columns.map((column) =>
+                column.id === "sp-personal-review" ? { ...column, name: "To Do" } : column,
+              ),
+            }
+          : item,
+      ),
+    };
+    root.render(<SummaryColumnOrderFixture version={1} />);
+    const todoColumnAfterMerge = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>(".summary-board-workspace .board-column"),
+      ).find(
+        (column) => column.querySelector(".column-header h3")?.textContent?.trim() === "To Do",
+      );
+    for (
+      let i = 0;
+      i < 60 &&
+      (summaryTitles().includes("Review") ||
+        !todoColumnAfterMerge()?.querySelector('[data-task-id="st-review"]'));
+      i++
+    ) {
+      await frame();
+    }
+    assert(!summaryTitles().includes("Review"), "old column name remained after rename");
+    assert(
+      summaryTitles().filter((title) => title === "To Do").length === 1,
+      "rename did not merge columns",
+    );
+    assert(
+      Boolean(todoColumnAfterMerge()?.querySelector('[data-task-id="st-review"]')),
+      "merged task not found inside To Do column",
+    );
+    assert(
+      Boolean(todoColumnAfterMerge()?.querySelector('[data-task-id="st-1"]')),
+      "existing Alpha task missing from merged To Do column",
+    );
   } finally {
     root.render(null);
     await settle();
@@ -5565,8 +5755,10 @@ async function run() {
         "bulk complete did not exit selection mode",
       );
       assert(
-        Boolean(document.querySelector('[data-task-id="s4-1"] .status-chip.done')) &&
-          Boolean(document.querySelector('[data-task-id="s4-2"] .status-chip.done')),
+        Boolean(document.querySelector('[data-task-id="s4-1"] .card-complete.is-completed')) &&
+          Boolean(document.querySelector('[data-task-id="s4-2"] .card-complete.is-completed')) &&
+          !document.querySelector('[data-task-id="s4-1"] .status-chip.done') &&
+          !document.querySelector('[data-task-id="s4-2"] .status-chip.done'),
         "bulk complete did not mark both cards completed",
       );
 

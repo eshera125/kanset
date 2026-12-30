@@ -2059,7 +2059,6 @@ export function BoardView({
       cardCodeVisible ||
       Boolean(visibleCardProject) ||
       task.priority !== "none" ||
-      Boolean(task.completedAt) ||
       Boolean(task.archivedAt);
     const effectiveTaskColor = resolveTaskColor(task.color, defaultCardColor);
     const resolvedTaskAppearance = resolveSurfaceAppearance(task.color, defaultCardColor);
@@ -2333,6 +2332,17 @@ export function BoardView({
                 <NavIcon name="check" size={14} />
               </span>
             </button>
+          ) : task.completedAt !== null ? (
+            <span
+              className="card-complete is-completed is-readonly"
+              role="img"
+              aria-label={`Задача ${task.humanId} выполнена`}
+              title="Выполнено"
+            >
+              <span className="card-complete-ring" aria-hidden="true">
+                <NavIcon name="check" size={14} />
+              </span>
+            </span>
           ) : null}
           <button
             type="button"
@@ -2988,16 +2998,6 @@ export function BoardView({
                 role="img"
               >
                 <NavIcon name="priority" size={16} />
-              </span>
-            ) : null}
-            {task.completedAt ? (
-              <span
-                className="chip status-chip done"
-                title="Выполнено"
-                aria-label="Выполнено"
-                role="img"
-              >
-                <NavIcon name="check" size={16} />
               </span>
             ) : null}
             {task.archivedAt ? (

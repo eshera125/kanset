@@ -105,6 +105,7 @@ const renderBoard = (
       source: BoardGroupDto,
       target: BoardGroupDto,
     ) => Promise<string | void> | string | void;
+    readonly onToggleComplete?: () => Promise<string | void> | string | void;
   } = {},
 ) =>
   renderToStaticMarkup(
@@ -344,8 +345,37 @@ describe("BoardView hidden columns", () => {
     expect(hiddenWithMetaHtml).not.toContain('class="human-id"');
     expect(hiddenWithMetaHtml).not.toContain("project-chip");
     expect(hiddenWithMetaHtml).toContain("priority-chip priority-high");
-    expect(hiddenWithMetaHtml).toContain("status-chip done");
+    expect(hiddenWithMetaHtml).not.toContain("status-chip done");
     expect(hiddenWithMetaHtml).toContain("status-chip archived");
+
+    const completedHtml = renderBoard(
+      [makeGroup({ tasks: [{ ...task, completedAt: "2026-12-02T10:00:00.000Z" }] })],
+      {
+        cardCodeVisible: false,
+        cardProjectVisible: false,
+        permissionsByProject: { [task.projectId]: makeBoardPermissions(true) },
+        onToggleComplete: () => {},
+      },
+    );
+    expect(completedHtml.match(/class="card-complete is-completed/g)).toHaveLength(1);
+    expect(completedHtml).not.toContain("status-chip done");
+    expect(completedHtml).not.toContain('class="card-meta');
+
+    const readOnlyCompletedHtml = renderBoard(
+      [makeGroup({ tasks: [{ ...task, completedAt: "2026-12-02T10:00:00.000Z" }] })],
+      {
+        cardCodeVisible: false,
+        cardProjectVisible: false,
+        permissionsByProject: { [task.projectId]: makeBoardPermissions(false) },
+      },
+    );
+    expect(readOnlyCompletedHtml.match(/class="card-complete is-completed/g)).toHaveLength(1);
+    expect(readOnlyCompletedHtml).toContain(
+      '<span class="card-complete is-completed is-readonly" role="img"',
+    );
+    expect(readOnlyCompletedHtml).not.toContain('<button type="button" class="card-complete');
+    expect(readOnlyCompletedHtml).not.toContain("status-chip done");
+    expect(readOnlyCompletedHtml).not.toContain('class="card-meta');
   });
 
   it("renders empty states with Show all and Reset filters actions", () => {

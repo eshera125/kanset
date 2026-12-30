@@ -10,12 +10,15 @@ import { buildSummaryBoardColumns } from "@kanset/shared";
 import {
   canMoveSummaryColumn,
   emptySummaryColumnPrefs,
+  filterVisibleSummaryColumns,
+  hiddenSummaryColumnKeys,
   mergeSummaryBoards,
   moveSummaryColumn,
   normalizeSummarySelection,
   orderSummaryBoardColumns,
   parseSummaryColumnPrefs,
   parseSummarySelection,
+  pruneSummaryColumnPrefs,
   reorderSummaryColumnByTarget,
   resolveSummaryCreateTask,
   resolveSummaryMoveRequest,
@@ -169,6 +172,61 @@ describe("summary board helpers", () => {
         projectId: "missing",
         columnKey: "name:done",
         title: "Nope",
+      }),
+    ).toBeNull();
+  });
+
+  it("filters hidden columns and rejects creation when no visible target columns remain", () => {
+    const projectWithHidden: SummaryBoardProjectDto = project("p-hid", "HiddenMix", true, [
+      {
+        id: "col-hidden-flag",
+        name: "Secret",
+        color: null,
+        position: 0,
+        isDoneColumn: false,
+        hidden: true,
+      },
+      {
+        id: "col-hidden-summary",
+        name: "Review",
+        color: null,
+        position: 1,
+        isDoneColumn: false,
+        hidden: false,
+      },
+      {
+        id: "col-visible",
+        name: "To Do",
+        color: null,
+        position: 2,
+        isDoneColumn: false,
+        hidden: false,
+      },
+    ]);
+    const hidden = new Set(["name:review"]);
+    const visibleIds = filterVisibleSummaryColumns(projectWithHidden.columns, hidden).map(
+      (column) => column.id,
+    );
+    expect(visibleIds).toEqual(["col-visible"]);
+    expect(
+      resolveSummaryCreateTask({
+        projects: [projectWithHidden],
+        projectId: "p-hid",
+        columnKey: "name:review",
+        title: "Fallback visible",
+        hiddenKeys: hidden,
+      }),
+    ).toEqual({
+      projectId: "p-hid",
+      payload: { title: "Fallback visible", columnId: "col-visible" },
+    });
+    expect(
+      resolveSummaryCreateTask({
+        projects: [projectWithHidden],
+        projectId: "p-hid",
+        columnKey: "name:to do",
+        title: "Blocked",
+        hiddenKeys: new Set(["name:review", "name:to do"]),
       }),
     ).toBeNull();
   });
@@ -556,24 +614,76 @@ describe("summary selection helpers", () => {
     const collapsed = setSummaryColumnCollapsed(emptySummaryColumnPrefs(), "name:todo", true);
     expect(collapsed.collapsed).toEqual(["name:todo"]);
     const hidden = setSummaryColumnHidden(collapsed, "name:todo", true);
-    expect(hidden).toEqual({ collapsed: [], hidden: ["name:todo"], order: [] });
+    expect(hidden).toEqual({ collapsed: [], hidden: ["name:todo"], shown: [], order: [] });
     expect(setSummaryColumnCollapsed(hidden, "name:done", true)).toEqual({
       collapsed: ["name:done"],
       hidden: ["name:todo"],
+      shown: [],
       order: [],
     });
     expect(showAllSummaryColumns(hidden)).toEqual({
       collapsed: [],
       hidden: [],
+      shown: [],
       order: [],
     });
     expect(parseSummaryColumnPrefs(serializeSummaryColumnPrefs(hidden))).toEqual(hidden);
     expect(parseSummaryColumnPrefs('{"collapsed":["a"],"hidden":["b"]}')).toEqual({
       collapsed: ["a"],
       hidden: ["b"],
+      shown: [],
       order: [],
     });
-    expect(parseSummaryColumnPrefs("bad")).toEqual({ collapsed: [], hidden: [], order: [] });
+    expect(parseSummaryColumnPrefs("bad")).toEqual({
+      collapsed: [],
+      hidden: [],
+      shown: [],
+      order: [],
+    });
+    const shown = setSummaryColumnHidden(hidden, "name:todo", false);
+    expect(shown.shown).toEqual(["name:todo"]);
+    expect(parseSummaryColumnPrefs(serializeSummaryColumnPrefs(shown))).toEqual(shown);
+  });
+
+  it("automatically hides only empty unique columns and respects manual choices", () => {
+    const columns = [
+      { key: "unique", sourceProjectIds: ["p1"], tasks: [] },
+      { key: "active", sourceProjectIds: ["p1"], tasks: [{ archivedAt: null }] },
+      { key: "shared", sourceProjectIds: ["p1", "p2"], tasks: [] },
+      { key: "archived", sourceProjectIds: ["p2"], tasks: [{ archivedAt: "2026-01-01" }] },
+    ];
+    const prefs = emptySummaryColumnPrefs();
+    expect([...hiddenSummaryColumnKeys(columns, 2, prefs)]).toEqual(["unique", "archived"]);
+    expect([...hiddenSummaryColumnKeys(columns, 2, prefs, "archived")]).toEqual([
+      "unique",
+      "active",
+    ]);
+    expect([...hiddenSummaryColumnKeys(columns, 2, prefs, "all")]).toEqual(["unique"]);
+    const manuallyHidden = setSummaryColumnHidden(prefs, "archived", true);
+    expect([...hiddenSummaryColumnKeys(columns, 2, manuallyHidden, "all")]).toEqual([
+      "archived",
+      "unique",
+    ]);
+    expect([...hiddenSummaryColumnKeys(columns, 1, prefs)]).toEqual([]);
+    const shown = setSummaryColumnHidden(prefs, "unique", false);
+    const hidden = setSummaryColumnHidden(shown, "shared", true);
+    expect([...hiddenSummaryColumnKeys(columns, 2, hidden)]).toEqual(["shared", "archived"]);
+    const stale = setSummaryColumnHidden(prefs, "old-name", true);
+    expect([...hiddenSummaryColumnKeys(columns, 1, stale)]).toEqual([]);
+    const staleShown = {
+      collapsed: ["old-name"],
+      hidden: ["old-name"],
+      shown: ["old-name"],
+      order: ["old-name", "shared"],
+    };
+    const activeKeys = new Set(columns.map((column) => column.key));
+    expect(pruneSummaryColumnPrefs(staleShown, activeKeys)).toEqual({
+      collapsed: [],
+      hidden: [],
+      shown: [],
+      order: ["shared"],
+    });
+    expect([...hiddenSummaryColumnKeys(columns, 2, staleShown)]).toEqual(["unique", "archived"]);
   });
 
   it("orders, steps, and drag-reorders summary columns without mutating source projects", () => {

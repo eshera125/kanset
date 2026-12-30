@@ -326,6 +326,35 @@ const listActivity = async (
 };
 
 describe("board columns and default board", () => {
+  it("creates a done column without a color and preserves explicit color changes", async () => {
+    const { app } = setup();
+    const creator = await register(app, "done-color@example.com", "Creator");
+    const team = await createTeam(app, creator.token);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Board",
+      prefix: "done",
+    });
+    const done = await createColumn(app, creator.token, project.id, {
+      name: "Finished",
+      isDoneColumn: true,
+    });
+    expect(done).toMatchObject({ isDoneColumn: true, color: null });
+    const url = `/api/projects/${project.id}/columns/${done.id}`;
+    const colored = await app.request(
+      url,
+      methodRequest("PATCH", creator.token, { color: "#123456" }),
+    );
+    expect(colored.status).toBe(200);
+    expect((await colored.json()) as { column: ColumnDto }).toMatchObject({
+      column: { isDoneColumn: true, color: "#123456" },
+    });
+    const cleared = await app.request(url, methodRequest("PATCH", creator.token, { color: null }));
+    expect(cleared.status).toBe(200);
+    expect((await cleared.json()) as { column: ColumnDto }).toMatchObject({
+      column: { isDoneColumn: true, color: null },
+    });
+  });
+
   it("lazily creates default columns and supports CRUD, reorder and safe delete", async () => {
     const { app } = setup();
     const creator = await register(app, "creator@example.com", "Creator");
@@ -351,6 +380,7 @@ describe("board columns and default board", () => {
     expect(defaults.map((column) => column.name)).toEqual(["К выполнению", "В работе", "Готово"]);
     expect(defaults.map((column) => column.position)).toEqual([0, 1, 2]);
     expect(defaults.map((column) => column.isDoneColumn)).toEqual([false, false, true]);
+    expect(defaults[2]?.color).toBeNull();
     const todo = defaults[0] as ColumnDto;
     const done = defaults[2] as ColumnDto;
 

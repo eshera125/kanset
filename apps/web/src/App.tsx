@@ -1841,6 +1841,7 @@ export function App() {
           workspaces={workspaces}
           userId={user.id}
           refreshToken={refreshToken}
+          columnsVersion={columnsVersion}
           onOpenTask={handleOpenTask}
           onCreateProject={handleCreateProject}
           cardCodeVisible={cardCodeVisible}

@@ -402,6 +402,7 @@ describe("workspace summary board helpers", () => {
       position: 1,
       isDone: false,
       hidden: false,
+      sourceProjectIds: ["p1", "p2"],
     });
     expect(columns[0]?.tasks.map((task) => task.id)).toEqual(["t1", "t2"]);
     expect(columns[1]).toMatchObject({
