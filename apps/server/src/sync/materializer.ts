@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   validateDueDate,
@@ -8,6 +9,7 @@ import {
   validateNoteBody,
   validateNotePinned,
   validateNoteTitle,
+  validateMirrorOf,
   validateParent,
   validateProjectFieldSettingInput,
   validateTaskAddress,
@@ -16,9 +18,14 @@ import {
   validateTaskPinned,
 } from "@kanset/shared";
 import * as Y from "yjs";
-import { AutomationEngine, type AutomationExecutionResult } from "../automations/engine";
+import {
+  AutomationEngine,
+  type AutomationExecutionResult,
+  type MirrorContentPatch,
+} from "../automations/engine";
 import { HttpError } from "../errors";
 import { NotificationService, type NotifyCommentCreatedInput } from "../notifications/service";
+import { resolveProjectPermissions } from "../projects/permissions";
 import {
   recalculateAllNoteLinks,
   recalculateNoteLinks,
@@ -26,6 +33,14 @@ import {
   type NoteRow,
 } from "../notes/links";
 import { canWriteNoteProject, parseDocumentName } from "./acl";
+import {
+  applyMirrorContentPatch,
+  buildMirrorContentPatch,
+  canActorsEditMirrorGroups,
+  getMirrorGroupTaskRows,
+  isMirrorFieldAvailable,
+  type MirrorTaskSnapshot,
+} from "../tasks/mirror";
 import { syncStateChecksum } from "./persistence";
 import type { SyncDocumentKind } from "./registry";
 
@@ -68,6 +83,7 @@ export interface TaskImmutableFields {
 
 export interface HydrateDocumentOptions {
   readonly syncFromReadModel?: boolean;
+  readonly viewerUserId?: string;
 }
 
 export interface SyncDocumentFromReadModelOptions {
@@ -114,6 +130,9 @@ export interface ApplyDocumentOptions {
   readonly noteActorId?: string;
   readonly untrustedReseed?: boolean;
   readonly expectedWorkspaceId?: string;
+  readonly mirrorActorUserId?: string;
+  readonly mirrorActorUserIds?: readonly string[];
+  readonly skipMirrorSync?: boolean;
 }
 
 export interface MaterializeDocumentResult {
@@ -123,6 +142,7 @@ export interface MaterializeDocumentResult {
   readonly reason?: string;
   readonly revocations?: MaterializeRevocations;
   readonly automationsApplied?: boolean;
+  readonly syncedMirrorTaskIds?: readonly string[];
 }
 
 export interface RebuildSkip {
@@ -458,6 +478,7 @@ interface TaskRow {
   responsible_origin: string;
   responsible_origin_known: number;
   parent_id: string | null;
+  mirror_of_task_id: string | null;
   place_id: string | null;
   address: string | null;
   latitude: number | null;
@@ -1444,6 +1465,20 @@ const extractPendingTaskParent = (taskId: string, doc: Y.Doc): string | null => 
   return trimmed.length > 0 && trimmed !== taskId ? trimmed : null;
 };
 
+const extractPendingTaskMirror = (taskId: string, doc: Y.Doc): string | null => {
+  const fieldsType = sharedMap(doc, "fields");
+  const fields = fieldsType ? asRecord(fieldsType) : null;
+  if (!fields || (!has(fields, "mirrorOfTaskId") && !has(fields, "mirror_of_task_id"))) {
+    return null;
+  }
+  const raw = pick(fields, "mirrorOfTaskId", "mirror_of_task_id");
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed !== taskId ? trimmed : null;
+};
+
 export class SyncMaterializer {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
@@ -1497,8 +1532,8 @@ export class SyncMaterializer {
         "SELECT id, project_id, workspace_id, human_id, title, description, column_id, " +
           "priority, color, pinned, due_date, due_time, completed_at, archived_at, created_by, " +
           "responsible_user_id, due_email_origin, due_email_origin_known, responsible_origin, " +
-          "responsible_origin_known, parent_id, place_id, address, latitude, longitude, " +
-          "position, created_at, updated_at FROM tasks WHERE id = ?",
+          "responsible_origin_known, parent_id, mirror_of_task_id, place_id, address, latitude, " +
+          "longitude, position, created_at, updated_at FROM tasks WHERE id = ?",
       )
       .get(id) as unknown as TaskRow | undefined;
   }
@@ -1883,6 +1918,40 @@ export class SyncMaterializer {
     return { changed: true };
   }
 
+  normalizeTaskMirrorOfTaskId(taskId: string, doc: Y.Doc): { readonly changed: boolean } {
+    const task = this.getTask(taskId);
+    if (!task) {
+      return { changed: false };
+    }
+    const fields = sharedMap(doc, "fields");
+    if (!fields) {
+      return { changed: false };
+    }
+    const hasCamel = fields.has("mirrorOfTaskId");
+    const hasSnake = fields.has("mirror_of_task_id");
+    if (!hasCamel && !hasSnake) {
+      if (task.mirror_of_task_id === null) {
+        return { changed: false };
+      }
+      doc.transact(() => {
+        fields.set("mirrorOfTaskId", task.mirror_of_task_id);
+      }, "hydrate");
+      return { changed: true };
+    }
+    let changed = false;
+    doc.transact(() => {
+      if (hasSnake) {
+        fields.delete("mirror_of_task_id");
+        changed = true;
+      }
+      if (!hasCamel || fields.get("mirrorOfTaskId") !== task.mirror_of_task_id) {
+        fields.set("mirrorOfTaskId", task.mirror_of_task_id);
+        changed = true;
+      }
+    }, "hydrate");
+    return { changed };
+  }
+
   normalizeProjectFieldSettings(projectId: string, doc: Y.Doc): { readonly changed: boolean } {
     const project = this.getProject(projectId);
     if (!project) {
@@ -2192,13 +2261,14 @@ export class SyncMaterializer {
       return false;
     }
     const syncFromReadModel = options?.syncFromReadModel === true;
+    const viewerUserId = options?.viewerUserId;
     switch (parsed.kind) {
       case "workspace":
         return this.hydrateWorkspace(parsed.id, document, syncFromReadModel);
       case "project":
         return this.hydrateProject(parsed.id, document, syncFromReadModel);
       case "task":
-        return this.hydrateTask(parsed.id, document, syncFromReadModel);
+        return this.hydrateTask(parsed.id, document, syncFromReadModel, viewerUserId);
       case "view":
         return this.hydrateView(parsed.id, document, syncFromReadModel);
       case "note":
@@ -2843,7 +2913,12 @@ export class SyncMaterializer {
     return true;
   }
 
-  private hydrateTask(taskId: string, doc: Y.Doc, syncFromReadModel: boolean): boolean {
+  private hydrateTask(
+    taskId: string,
+    doc: Y.Doc,
+    syncFromReadModel: boolean,
+    viewerUserId?: string,
+  ): boolean {
     const task = this.getTask(taskId);
     if (!task) {
       return false;
@@ -2853,6 +2928,27 @@ export class SyncMaterializer {
       return false;
     }
     const children = this.readTaskChildren(taskId);
+    const visibleMirrorOfTaskId = (mirrorOfTaskId: string | null): string | null => {
+      if (mirrorOfTaskId === null || viewerUserId === undefined) {
+        return mirrorOfTaskId;
+      }
+      const root = this.getTask(mirrorOfTaskId);
+      if (!root) {
+        return null;
+      }
+      const permissions = resolveProjectPermissions({
+        db: this.db,
+        projectId: root.project_id,
+        userId: viewerUserId,
+      });
+      if (!permissions) {
+        return null;
+      }
+      return permissions.can("view_project", this.materializerTaskAssigned(root, viewerUserId))
+        ? mirrorOfTaskId
+        : null;
+    };
+    const mirrorOfTaskId = visibleMirrorOfTaskId(task.mirror_of_task_id);
 
     doc.transact(() => {
       const fields =
@@ -2921,6 +3017,7 @@ export class SyncMaterializer {
           "responsible_user_id",
         );
         setField("parentId", task.parent_id, "parent_id");
+        setField("mirrorOfTaskId", mirrorOfTaskId, "mirror_of_task_id");
         setField("placeId", task.place_id, "place_id");
         setField("address", task.address);
         setField("latitude", task.latitude, "lat");
@@ -3618,6 +3715,7 @@ export class SyncMaterializer {
           ["archivedAt", task.archived_at, ["archived_at", "archived"], archivedNorm],
           ["responsible", task.responsible_user_id, ["responsibleUserId", "responsible_user_id"]],
           ["parentId", task.parent_id, ["parent_id"]],
+          ["mirrorOfTaskId", task.mirror_of_task_id, ["mirror_of_task_id"]],
           ["placeId", task.place_id, ["place_id"]],
           ["address", task.address, []],
           ["latitude", task.latitude, ["lat"]],
@@ -3794,6 +3892,7 @@ export class SyncMaterializer {
       noteArchived?: string;
     } = {};
     const automationState = { applied: false };
+    const syncedMirrorTaskIds: string[] = [];
     const effectiveOptions =
       options?.untrustedReseed === true
         ? { ...options, skipAutomations: true, skipNotifications: true }
@@ -3814,6 +3913,7 @@ export class SyncMaterializer {
           effectiveOptions,
           revocations,
           automationState,
+          syncedMirrorTaskIds,
         );
         break;
       case "view":
@@ -3831,6 +3931,7 @@ export class SyncMaterializer {
       kind: parsed.kind,
       applied: true,
       ...(automationState.applied ? { automationsApplied: true } : {}),
+      ...(syncedMirrorTaskIds.length > 0 ? { syncedMirrorTaskIds } : {}),
     };
     if (hasRevocations(revocations)) {
       return { ...base, revocations };
@@ -3902,7 +4003,11 @@ export class SyncMaterializer {
     }
   }
 
-  rebuildDocument(documentName: string, timestamp?: string): MaterializeDocumentResult {
+  rebuildDocument(
+    documentName: string,
+    timestamp?: string,
+    mirrorOptions?: { readonly mirrorActorUserId?: string } | string,
+  ): MaterializeDocumentResult {
     const parsed = parseDocumentName(documentName);
     if (!parsed) {
       return { documentName, kind: null, applied: false, reason: "invalid_document_name" };
@@ -3921,12 +4026,15 @@ export class SyncMaterializer {
       return { documentName, kind: parsed.kind, applied: false, reason: decoded.reason };
     }
     const effectiveTimestamp = timestamp ?? timestampValue(row.updated_at) ?? this.nowIso();
+    const mirrorActorUserId =
+      typeof mirrorOptions === "string" ? mirrorOptions : mirrorOptions?.mirrorActorUserId;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       try {
         const result = this.applyDocument(documentName, decoded.document, effectiveTimestamp, {
           skipAutomations: true,
           skipNotifications: true,
+          ...(mirrorActorUserId !== undefined ? { mirrorActorUserId } : {}),
         });
         if (result.applied) {
           this.db.exec("COMMIT");
@@ -3947,7 +4055,7 @@ export class SyncMaterializer {
     }
   }
 
-  rebuildAll(): RebuildResult {
+  rebuildAll(options?: { readonly mirrorActorUserId?: string }): RebuildResult {
     const rows = this.db
       .prepare("SELECT document_name, state, checksum, updated_at FROM yjs_documents")
       .all() as unknown as YjsDocumentStateRow[];
@@ -3963,6 +4071,12 @@ export class SyncMaterializer {
     let applied = 0;
     const skipped: RebuildSkip[] = [];
     const pendingTaskParents: { taskId: string; parentId: string; timestamp: string }[] = [];
+    const rebuiltTaskIds: string[] = [];
+    const pendingTaskMirrors: {
+      taskId: string;
+      mirrorOfTaskId: string;
+      timestamp: string;
+    }[] = [];
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const row of ordered) {
@@ -3983,17 +4097,28 @@ export class SyncMaterializer {
             skipAutomations: true,
             skipNotifications: true,
             skipNoteLinks: true,
+            ...(options?.mirrorActorUserId !== undefined
+              ? { mirrorActorUserId: options.mirrorActorUserId }
+              : { skipMirrorSync: true }),
           });
           if (result.applied) {
             this.db.exec("RELEASE SAVEPOINT materialize_document");
             applied += 1;
             if (parsed.kind === "task") {
+              rebuiltTaskIds.push(parsed.id);
               const parentId = extractPendingTaskParent(parsed.id, decoded.document);
               if (parentId !== null) {
                 pendingTaskParents.push({ taskId: parsed.id, parentId, timestamp });
               }
+              const mirrorOfTaskId = extractPendingTaskMirror(parsed.id, decoded.document);
+              if (mirrorOfTaskId !== null) {
+                pendingTaskMirrors.push({ taskId: parsed.id, mirrorOfTaskId, timestamp });
+              }
             }
           } else {
+            if (result.reason === "forbidden") {
+              throw new HttpError("forbidden", 403);
+            }
             this.db.exec("ROLLBACK TO SAVEPOINT materialize_document");
             this.db.exec("RELEASE SAVEPOINT materialize_document");
             skipped.push({
@@ -4001,9 +4126,12 @@ export class SyncMaterializer {
               reason: result.reason ?? "skipped",
             });
           }
-        } catch {
+        } catch (error) {
           this.db.exec("ROLLBACK TO SAVEPOINT materialize_document");
           this.db.exec("RELEASE SAVEPOINT materialize_document");
+          if (error instanceof HttpError) {
+            throw error;
+          }
           skipped.push({ documentName: row.document_name, reason: "invalid_data" });
         } finally {
           decoded.document.destroy();
@@ -4026,6 +4154,104 @@ export class SyncMaterializer {
           this.db
             .prepare("UPDATE tasks SET parent_id = ?, updated_at = ? WHERE id = ?")
             .run(pending.parentId, pending.timestamp, pending.taskId);
+        }
+      }
+      const restoredMirrorRoots = new Set<string>();
+      const pendingMirrorTaskIds = new Set(pendingTaskMirrors.map((pending) => pending.taskId));
+      for (const pending of pendingTaskMirrors) {
+        const task = this.getTask(pending.taskId);
+        const mirrorTarget = this.getTask(pending.mirrorOfTaskId);
+        if (
+          !task ||
+          !mirrorTarget ||
+          mirrorTarget.workspace_id !== task.workspace_id ||
+          mirrorTarget.mirror_of_task_id !== null ||
+          !validateMirrorOf({
+            taskId: pending.taskId,
+            mirrorOfTaskId: pending.mirrorOfTaskId,
+            getMirrorOfTaskId: (id) => this.getTask(id)?.mirror_of_task_id ?? null,
+            hasMirrors: (id) =>
+              this.db.prepare("SELECT 1 FROM tasks WHERE mirror_of_task_id = ?").get(id) !==
+              undefined,
+          }).ok
+        ) {
+          continue;
+        }
+        if (task.mirror_of_task_id !== pending.mirrorOfTaskId) {
+          const mirrorActorIds =
+            options?.mirrorActorUserId !== undefined ? [options.mirrorActorUserId] : [];
+          if (
+            !canActorsEditMirrorGroups(
+              this.db,
+              [task.id, pending.mirrorOfTaskId],
+              mirrorActorIds,
+              task.workspace_id,
+            )
+          ) {
+            throw new HttpError("forbidden", 403);
+          }
+          this.db
+            .prepare("UPDATE tasks SET mirror_of_task_id = ?, updated_at = ? WHERE id = ?")
+            .run(pending.mirrorOfTaskId, pending.timestamp, pending.taskId);
+        }
+        restoredMirrorRoots.add(pending.mirrorOfTaskId);
+      }
+      for (const taskId of rebuiltTaskIds) {
+        const task = this.getTask(taskId);
+        if (task) {
+          restoredMirrorRoots.add(task.mirror_of_task_id ?? task.id);
+        }
+      }
+      if (options?.mirrorActorUserId === undefined) {
+        const hasLinkedTask = this.db.prepare(
+          "SELECT 1 FROM tasks WHERE id = ? AND (mirror_of_task_id IS NOT NULL OR " +
+            "EXISTS (SELECT 1 FROM tasks AS mirror WHERE mirror.mirror_of_task_id = tasks.id))",
+        );
+        if (rebuiltTaskIds.some((id) => hasLinkedTask.get(id) !== undefined)) {
+          throw new HttpError("forbidden", 403);
+        }
+      }
+      if (options?.mirrorActorUserId !== undefined) {
+        for (const rootId of restoredMirrorRoots) {
+          const root = this.getTask(rootId);
+          if (!root) {
+            continue;
+          }
+          const mirrorIds = (
+            this.db
+              .prepare("SELECT id FROM tasks WHERE mirror_of_task_id = ? ORDER BY id ASC")
+              .all(rootId) as unknown as { id: string }[]
+          ).map((row) => row.id);
+          const groupTasks = [root, ...mirrorIds.map((id) => this.getTask(id))].filter(
+            (row): row is TaskRow => row !== undefined,
+          );
+          if (groupTasks.length <= 1) {
+            continue;
+          }
+          const rebuiltGroupTasks = groupTasks.filter((task) => rebuiltTaskIds.includes(task.id));
+          const candidates = rebuiltGroupTasks.length > 0 ? rebuiltGroupTasks : groupTasks;
+          let source = candidates[0]!;
+          for (const candidate of candidates.slice(1)) {
+            if (
+              candidate.updated_at > source.updated_at ||
+              (candidate.updated_at === source.updated_at &&
+                pendingMirrorTaskIds.has(candidate.id) &&
+                !pendingMirrorTaskIds.has(source.id))
+            ) {
+              source = candidate;
+            }
+          }
+          const syncResult = this.syncMirrorContentToPeers(source.id, source.updated_at, {
+            skipAutomations: true,
+            skipNotifications: true,
+            mirrorActorUserId: options.mirrorActorUserId,
+          });
+          if (syncResult === "forbidden") {
+            throw new HttpError("forbidden", 403);
+          }
+          for (const peerTaskId of syncResult) {
+            this.syncDocumentFromReadModel(`task:${peerTaskId}`, { createIfMissing: true });
+          }
         }
       }
       recalculateAllNoteLinks(this.db, this.nowIso());
@@ -4730,6 +4956,164 @@ export class SyncMaterializer {
     }
   }
 
+  private loadTaskAssigneeIds(taskId: string): string[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT user_id FROM task_assignees WHERE task_id = ? ORDER BY created_at ASC, user_id ASC",
+        )
+        .all(taskId) as unknown as { user_id: string }[]
+    ).map((row) => row.user_id);
+  }
+
+  private loadTaskTagIds(taskId: string): string[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT tt.tag_id FROM task_tags tt JOIN tags t ON t.id = tt.tag_id " +
+            "WHERE tt.task_id = ? AND t.workspace_id = (SELECT workspace_id FROM tasks WHERE id = ?) " +
+            "ORDER BY t.name COLLATE NOCASE ASC, t.id ASC",
+        )
+        .all(taskId, taskId) as unknown as { tag_id: string }[]
+    ).map((row) => row.tag_id);
+  }
+
+  private readProjectEnabledFieldIds(projectId: string): string[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT s.field_id FROM project_field_settings s " +
+            "JOIN sticker_definitions f ON f.id = s.field_id AND f.workspace_id = s.workspace_id " +
+            "WHERE s.project_id = ? AND f.archived_at IS NULL ORDER BY s.field_id ASC",
+        )
+        .all(projectId) as unknown as { field_id: string }[]
+    ).map((row) => row.field_id);
+  }
+
+  shouldRedactTaskMirror(taskId: string, userId: string): boolean {
+    const task = this.getTask(taskId);
+    if (!task || task.mirror_of_task_id === null) {
+      return false;
+    }
+    const root = this.getTask(task.mirror_of_task_id);
+    if (!root) {
+      return false;
+    }
+    const permissions = resolveProjectPermissions({
+      db: this.db,
+      projectId: root.project_id,
+      userId,
+    });
+    if (!permissions) {
+      return true;
+    }
+    return !permissions.can("view_project", this.materializerTaskAssigned(root, userId));
+  }
+
+  private materializerTaskAssigned(row: TaskRow, userId: string): boolean {
+    if (row.responsible_user_id === userId) {
+      return true;
+    }
+    return (
+      this.db
+        .prepare("SELECT 1 AS ok FROM task_assignees WHERE task_id = ? AND user_id = ?")
+        .get(row.id, userId) !== undefined
+    );
+  }
+
+  private buildMirrorSnapshot(row: TaskRow): MirrorTaskSnapshot {
+    return {
+      id: row.id,
+      workspace_id: row.workspace_id,
+      project_id: row.project_id,
+      title: row.title,
+      description: row.description,
+      priority: row.priority,
+      due_date: row.due_date,
+      due_time: row.due_time,
+      color: row.color,
+      responsible_user_id: row.responsible_user_id,
+      mirror_of_task_id: row.mirror_of_task_id,
+      assignees: this.loadTaskAssigneeIds(row.id),
+      tags: this.loadTaskTagIds(row.id),
+      fieldValues: this.readTaskFieldValuesMap(row.id),
+      enabledFieldIds: this.readProjectEnabledFieldIds(row.project_id),
+    };
+  }
+
+  canEditMirrorGroup(taskId: string, actorId: string): boolean {
+    const source = this.getTask(taskId);
+    if (!source) {
+      return false;
+    }
+    return canActorsEditMirrorGroups(this.db, [taskId], [actorId], source.workspace_id);
+  }
+
+  private syncMirrorContentToPeers(
+    taskId: string,
+    timestamp: string,
+    options?: ApplyDocumentOptions,
+    revocations?: {
+      taskUnassignedUsers?: { taskId: string; userId: string }[];
+    },
+    patch?: MirrorContentPatch,
+  ): string[] | "forbidden" {
+    const source = this.getTask(taskId);
+    if (!source) {
+      return [];
+    }
+    const group = getMirrorGroupTaskRows(this.db, source.id);
+    if (group.length <= 1) {
+      return [];
+    }
+    const actorId = options?.mirrorActorUserId;
+    const actorIds = options?.mirrorActorUserIds ?? (actorId !== undefined ? [actorId] : []);
+    if (!canActorsEditMirrorGroups(this.db, [source.id], actorIds, source.workspace_id)) {
+      return "forbidden";
+    }
+    const effectivePatch = patch ?? buildMirrorContentPatch(null, this.buildMirrorSnapshot(source));
+    if (Object.keys(effectivePatch).length === 0) {
+      return [];
+    }
+    const peers = group.filter((row) => row.id !== source.id);
+    const insertActivity = this.db.prepare(
+      "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, " +
+        "type, changes, source, operation_id, mcp_token_id, created_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, 'task_updated', ?, 'user', NULL, NULL, ?)",
+    );
+    const removedAssignedUsers = revocations
+      ? (revocations.taskUnassignedUsers ?? (revocations.taskUnassignedUsers = []))
+      : undefined;
+    return applyMirrorContentPatch({
+      db: this.db,
+      peers,
+      source,
+      patch: effectivePatch,
+      validateFieldValues: (peerId, entries) =>
+        this.automationEngine.assertRequiredFieldsNotCleared(peerId, entries, false),
+      timestamp,
+      assigneeOrigin: "user",
+      filterAssigneesByWorkspace: true,
+      filterTagsByWorkspace: true,
+      removedAssignedUsers,
+      recordActivity:
+        options?.skipAutomations !== true
+          ? (peer, changes) => {
+              insertActivity.run(
+                randomUUID(),
+                peer.workspace_id,
+                peer.project_id,
+                peer.id,
+                peer.id,
+                actorId ?? null,
+                JSON.stringify(changes),
+                timestamp,
+              );
+            }
+          : undefined,
+    });
+  }
+
   private applyTask(
     taskId: string,
     doc: Y.Doc,
@@ -4740,6 +5124,7 @@ export class SyncMaterializer {
       taskTransferred?: string[];
     },
     automationState?: { applied: boolean },
+    syncedMirrorTaskIds?: string[],
   ): string | null {
     const fieldsType = sharedMap(doc, "fields");
     const fields = fieldsType ? (asRecord(fieldsType) ?? {}) : {};
@@ -4759,6 +5144,7 @@ export class SyncMaterializer {
         previousAssignedUsers.add(row.user_id);
       }
     }
+    const previousSnapshot = task ? this.buildMirrorSnapshot(task) : null;
     if (!task) {
       if (has(fields, "id") && fields.id !== undefined && nonEmptyString(fields.id) !== taskId) {
         return "invalid_data";
@@ -4878,14 +5264,43 @@ export class SyncMaterializer {
         : isRebuild && trustedOrigin
           ? toDbOrigin(serverOrigin.responsibleOrigin)
           : { origin: "user" as const, known: isRebuild ? 0 : 1 };
+      const mirrorRaw = pick(fields, "mirrorOfTaskId", "mirror_of_task_id");
+      let mirrorOfTaskId: string | null = null;
+      if (typeof mirrorRaw === "string" && mirrorRaw.trim().length > 0) {
+        const candidate = mirrorRaw.trim();
+        const mirrorTarget = this.getTask(candidate);
+        if (
+          mirrorTarget &&
+          mirrorTarget.workspace_id === project.workspace_id &&
+          mirrorTarget.mirror_of_task_id === null &&
+          validateMirrorOf({
+            taskId,
+            mirrorOfTaskId: candidate,
+            getMirrorOfTaskId: (id) => this.getTask(id)?.mirror_of_task_id ?? null,
+            hasMirrors: (id) =>
+              this.db.prepare("SELECT 1 FROM tasks WHERE mirror_of_task_id = ?").get(id) !==
+              undefined,
+          }).ok
+        ) {
+          mirrorOfTaskId = candidate;
+        }
+      }
+      if (isRebuild && mirrorOfTaskId !== null) {
+        const actorIds =
+          options?.mirrorActorUserIds ??
+          (options?.mirrorActorUserId !== undefined ? [options.mirrorActorUserId] : []);
+        if (!canActorsEditMirrorGroups(this.db, [mirrorOfTaskId], actorIds, project.workspace_id)) {
+          return "forbidden";
+        }
+      }
       this.db
         .prepare(
           "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
             "column_id, priority, color, pinned, due_date, due_time, completed_at, archived_at, " +
             "created_by, responsible_user_id, due_email_origin, due_email_origin_known, " +
-            "responsible_origin, responsible_origin_known, parent_id, place_id, address, " +
-            "latitude, longitude, position, created_at, updated_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, " +
+            "responsible_origin, responsible_origin_known, parent_id, mirror_of_task_id, " +
+            "place_id, address, latitude, longitude, position, created_at, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, " +
             "?, ?, ?, ?)",
         )
         .run(
@@ -4910,6 +5325,7 @@ export class SyncMaterializer {
           responsibleOrigin.origin,
           responsibleOrigin.known,
           parentId,
+          mirrorOfTaskId,
           placeId,
           address,
           latitude,
@@ -5167,6 +5583,45 @@ export class SyncMaterializer {
         sets.push("parent_id = ?");
         values.push(parentId);
       }
+      if (isRebuild && (has(fields, "mirrorOfTaskId") || has(fields, "mirror_of_task_id"))) {
+        const raw = pick(fields, "mirrorOfTaskId", "mirror_of_task_id");
+        let mirrorOfTaskId: string | null = null;
+        if (typeof raw === "string" && raw.trim().length > 0) {
+          const candidate = raw.trim();
+          const mirrorTarget = this.getTask(candidate);
+          if (
+            mirrorTarget &&
+            mirrorTarget.workspace_id === task.workspace_id &&
+            mirrorTarget.mirror_of_task_id === null &&
+            validateMirrorOf({
+              taskId,
+              mirrorOfTaskId: candidate,
+              getMirrorOfTaskId: (id) => this.getTask(id)?.mirror_of_task_id ?? null,
+              hasMirrors: (id) =>
+                this.db.prepare("SELECT 1 FROM tasks WHERE mirror_of_task_id = ?").get(id) !==
+                undefined,
+            }).ok
+          ) {
+            mirrorOfTaskId = candidate;
+          } else if (
+            this.db.prepare("SELECT 1 FROM tasks WHERE mirror_of_task_id = ?").get(taskId) !==
+            undefined
+          ) {
+            return "invalid_data";
+          }
+        }
+        if (mirrorOfTaskId !== task.mirror_of_task_id) {
+          const actorIds =
+            options?.mirrorActorUserIds ??
+            (options?.mirrorActorUserId !== undefined ? [options.mirrorActorUserId] : []);
+          const groupTaskIds = mirrorOfTaskId !== null ? [taskId, mirrorOfTaskId] : [taskId];
+          if (!canActorsEditMirrorGroups(this.db, groupTaskIds, actorIds, task.workspace_id)) {
+            return "forbidden";
+          }
+          sets.push("mirror_of_task_id = ?");
+          values.push(mirrorOfTaskId);
+        }
+      }
       if (has(fields, "placeId") || has(fields, "place_id")) {
         const placeId = this.resolveTaskPlaceId(
           task.workspace_id,
@@ -5322,6 +5777,40 @@ export class SyncMaterializer {
             transitionId: automationTransitionId,
           });
           collect(result);
+        }
+      }
+    }
+
+    const currentContentTask = this.getTask(taskId);
+    if (currentContentTask && options?.skipNoteLinks !== true && options?.skipMirrorSync !== true) {
+      const currentSnapshot = this.buildMirrorSnapshot(currentContentTask);
+      const mirrorLinkChanged =
+        previousSnapshot === null
+          ? currentSnapshot.mirror_of_task_id !== null
+          : previousSnapshot.mirror_of_task_id !== currentSnapshot.mirror_of_task_id;
+      const mirrorPatch =
+        previousSnapshot === null || mirrorLinkChanged
+          ? buildMirrorContentPatch(null, currentSnapshot)
+          : buildMirrorContentPatch(previousSnapshot, currentSnapshot);
+      const shouldSyncMirrors =
+        Object.keys(mirrorPatch).length > 0 &&
+        (previousSnapshot !== null || currentSnapshot.mirror_of_task_id !== null);
+      if (shouldSyncMirrors) {
+        const mirrorSync = this.syncMirrorContentToPeers(
+          taskId,
+          timestamp,
+          options,
+          revocations,
+          mirrorPatch,
+        );
+        if (mirrorSync === "forbidden") {
+          return "forbidden";
+        }
+        for (const peerTaskId of mirrorSync) {
+          this.syncDocumentFromReadModel(`task:${peerTaskId}`, { createIfMissing: true });
+          if (syncedMirrorTaskIds && !syncedMirrorTaskIds.includes(peerTaskId)) {
+            syncedMirrorTaskIds.push(peerTaskId);
+          }
         }
       }
     }
@@ -5891,7 +6380,7 @@ export class SyncMaterializer {
       .prepare("SELECT field_id FROM task_field_values WHERE task_id = ?")
       .all(task.id) as unknown as { field_id: string }[];
     for (const row of rows) {
-      if (!seen.has(row.field_id)) {
+      if (!seen.has(row.field_id) && isMirrorFieldAvailable(this.db, task, task, row.field_id)) {
         remove.run(task.id, row.field_id);
       }
     }
@@ -6344,10 +6833,15 @@ export const rebuildDocument = (
   db: DatabaseSync,
   documentName: string,
   now?: () => Date,
-): MaterializeDocumentResult => new SyncMaterializer({ db, now }).rebuildDocument(documentName);
+  mirrorOptions?: { readonly mirrorActorUserId?: string } | string,
+): MaterializeDocumentResult =>
+  new SyncMaterializer({ db, now }).rebuildDocument(documentName, undefined, mirrorOptions);
 
-export const rebuildAll = (db: DatabaseSync, now?: () => Date): RebuildResult =>
-  new SyncMaterializer({ db, now }).rebuildAll();
+export const rebuildAll = (
+  db: DatabaseSync,
+  now?: () => Date,
+  options?: { readonly mirrorActorUserId?: string },
+): RebuildResult => new SyncMaterializer({ db, now }).rebuildAll(options);
 
 export const syncDocumentFromReadModel = (
   db: DatabaseSync,

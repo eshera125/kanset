@@ -1098,3 +1098,21 @@ describe("BoardView cover banner", () => {
     expect(coveredHtml).toContain('src="/api/tasks/t-cover/cover?v=chk-1"');
   });
 });
+
+describe("BoardView mirror badge", () => {
+  it("renders a mirror badge for mirrored tasks and omits it for regular tasks", () => {
+    const plainHtml = renderBoard([makeGroup({ tasks: [task] })]);
+    expect(plainHtml).not.toContain("card-mirror-badge");
+
+    const mirrored: TaskDto = {
+      ...task,
+      id: "t-mirror",
+      humanId: "P-MIRROR",
+      mirrorOfTaskId: "t-root",
+    };
+    const mirroredHtml = renderBoard([makeGroup({ tasks: [mirrored] })]);
+    expect(mirroredHtml).toContain("card-mirror-badge");
+    expect(mirroredHtml).toContain('data-card-mirror-root="t-root"');
+    expect(mirroredHtml).toContain('aria-label="Зеркало задачи P-MIRROR: открыть оригинал"');
+  });
+});

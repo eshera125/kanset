@@ -1872,6 +1872,108 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
     }
   });
 
+  it("B1-mirror: blocks mirror content sync outside project token scope", async () => {
+    const h = await setupHarness({ mcpConfig: { writeEnabled: true } });
+    try {
+      await authedJson(h.app, h.alice.cookie, "/api/mcp/settings", {
+        method: "PATCH",
+        body: { writeEnabled: true },
+      });
+      const p1Only = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "P1 only mirror agent", scope: "agent", projectIds: [h.p1.id] },
+        })
+      ).body;
+      const mirrorColumn = await createColumn(h.app, h.alice.cookie, h.p2.id, "Mirror");
+      const mirrorRes = await authedJson<{ task: TaskDto }>(
+        h.app,
+        h.alice.cookie,
+        `/api/tasks/${h.t1.id}/mirror`,
+        {
+          method: "POST",
+          body: { projectId: h.p2.id, columnId: mirrorColumn.id },
+        },
+      );
+      expect(mirrorRes.status).toBe(201);
+      const mirror = mirrorRes.body.task;
+      expect(mirror.mirrorOfTaskId).toBe(h.t1.id);
+
+      const p2Only = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "P2 only mirror reader", scope: "agent", projectIds: [h.p2.id] },
+        })
+      ).body;
+      const readMirror = await callTool(h.app, p2Only.plaintext, "get_task", {
+        taskId: mirror.id,
+        includeActivity: true,
+      });
+      const mirrorPayload = readMirror.json?.result as {
+        structuredContent: { task: TaskDto; activity: ActivityEventDto[] };
+      };
+      expect(mirrorPayload.structuredContent.task.mirrorOfTaskId).toBeNull();
+      const created = mirrorPayload.structuredContent.activity.find(
+        (event) => event.changes.mirrorOfTaskId !== undefined,
+      );
+      expect(created?.changes.mirrorOfTaskId).toEqual({ from: null, to: null });
+      const listed = await callTool(h.app, p2Only.plaintext, "list_tasks", {
+        projectId: h.p2.id,
+      });
+      const listedTasks = (listed.json?.result as { structuredContent: { tasks: TaskDto[] } })
+        .structuredContent.tasks;
+      expect(listedTasks.find((task) => task.id === mirror.id)?.mirrorOfTaskId).toBeNull();
+
+      const both = (
+        await authedJson<CreateMcpTokenResponse>(h.app, h.alice.cookie, "/api/mcp/tokens", {
+          method: "POST",
+          body: { label: "Both mirror projects", scope: "agent", projectIds: [h.p1.id, h.p2.id] },
+        })
+      ).body;
+      const updated = await callTool(h.app, both.plaintext, "update_task", {
+        taskId: h.t1.id,
+        dueDate: "2027-01-01",
+        responsible: h.alice.id,
+      });
+      expect(updated.json?.result).toMatchObject({ isError: false });
+      expect(
+        h.db
+          .prepare(
+            "SELECT due_email_origin, due_email_origin_known, responsible_origin, " +
+              "responsible_origin_known FROM tasks WHERE id = ?",
+          )
+          .get(mirror.id),
+      ).toEqual({
+        due_email_origin: "mcp",
+        due_email_origin_known: 1,
+        responsible_origin: "mcp",
+        responsible_origin_known: 1,
+      });
+
+      const blocked = await callTool(h.app, p1Only.plaintext, "update_task", {
+        taskId: h.t1.id,
+        title: "Out of scope mirror sync",
+      });
+      expect(blocked.status).toBe(200);
+      expect(blocked.json?.result).toEqual(
+        expect.objectContaining({
+          isError: true,
+          structuredContent: { error: "scope_forbidden" },
+        }),
+      );
+      const originalRow = h.db.prepare("SELECT title FROM tasks WHERE id = ?").get(h.t1.id) as {
+        title: string;
+      };
+      const mirrorRow = h.db.prepare("SELECT title FROM tasks WHERE id = ?").get(mirror.id) as {
+        title: string;
+      };
+      expect(originalRow.title).toBe("Ship MCP endpoint");
+      expect(mirrorRow.title).toBe("Ship MCP endpoint");
+    } finally {
+      h.db.close();
+    }
+  });
+
   it("B2: filters and redacts prior-project history and comments after task transfer on token scope and user ACL", async () => {
     const h = await setupHarness({ mcpConfig: { writeEnabled: false } });
     try {
@@ -4819,7 +4921,7 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
 
       // Upgrade v19 -> latest
       expect(runMigrations(db, migrations).applied).toEqual([
-        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
       ]);
 
       const app = createApp({
@@ -5849,12 +5951,16 @@ describe("MCP Phase 3.2 security hardening regressions (B1-B4, M1-M7)", () => {
         const applied = runMigrations(db, migrations).applied;
         if (scenario === "v16") {
           expect(applied).toEqual([
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
           ]);
         } else if (scenario === "v19") {
-          expect(applied).toEqual([20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]);
+          expect(applied).toEqual([
+            20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+          ]);
         } else {
-          expect(applied).toEqual([21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]);
+          expect(applied).toEqual([
+            21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+          ]);
         }
 
         // Minor R1: in-place rebuildDocument (without deleting rows) must preserve c-p2-ctrl

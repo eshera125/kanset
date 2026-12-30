@@ -47,6 +47,7 @@ export const NAV_ICON_NAMES = [
   "image",
   "check-square",
   "template",
+  "mirror",
 ] as const;
 
 export type NavIconName = (typeof NAV_ICON_NAMES)[number];
@@ -389,6 +390,14 @@ export function NavIcon({ name, size = 20, ...props }: NavIconProps) {
         <svg {...common}>
           <rect x="4" y="4" width="16" height="16" rx="2.5" />
           <path d="M4 9.5h16M9.5 9.5V20" />
+        </svg>
+      );
+    case "mirror":
+      return (
+        <svg {...common}>
+          <rect x="3.5" y="5" width="10.5" height="14" rx="2" />
+          <path d="M9 19h9.5a2 2 0 0 0 2-2V8" />
+          <path d="M6.5 9.5h4M6.5 12.5h4" />
         </svg>
       );
   }

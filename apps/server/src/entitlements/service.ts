@@ -121,7 +121,8 @@ export class EntitlementsService {
           "(SELECT COALESCE(SUM(size_bytes), 0) FROM project_wallpapers) + " +
           "(SELECT COALESCE(SUM(size_bytes), 0) FROM workspace_wallpapers) + " +
           "(SELECT COALESCE(SUM(size_bytes), 0) FROM user_wallpapers) + " +
-          "(SELECT COALESCE(SUM(size_bytes), 0) FROM task_covers)" +
+          "(SELECT COALESCE(SUM(tc.size_bytes), 0) FROM task_cover_assets tc " +
+          "WHERE tc.task_id IN (SELECT MIN(tc2.task_id) FROM task_cover_assets tc2 GROUP BY tc2.storage_key))" +
           ") AS count",
       )
       .get();

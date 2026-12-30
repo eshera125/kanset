@@ -158,7 +158,7 @@ describe("encrypted remote backups", () => {
       });
       expect(taskCoverResponse.status).toBe(200);
       const taskCoverKey = (
-        db.prepare("SELECT storage_key FROM task_covers WHERE task_id = ?").get(task.id) as {
+        db.prepare("SELECT storage_key FROM task_cover_assets WHERE task_id = ?").get(task.id) as {
           storage_key: string;
         }
       ).storage_key;

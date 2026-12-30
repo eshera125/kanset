@@ -42,6 +42,7 @@ import type {
   CreateProjectRequest,
   CreateProjectRoleRequest,
   CreateSavedViewRequest,
+  CreateTaskMirrorRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
   DuplicateFieldRequest,
@@ -532,6 +533,8 @@ export const api = {
     ok<TaskResponse>(`/api/tasks/${segment(taskId)}/unarchive`, {}).then((res) => res.task),
   duplicateTask: (taskId: string): Promise<TaskDto> =>
     ok<TaskResponse>(`/api/tasks/${segment(taskId)}/duplicate`, {}).then((res) => res.task),
+  createTaskMirror: (taskId: string, input: CreateTaskMirrorRequest): Promise<TaskDto> =>
+    ok<TaskResponse>(`/api/tasks/${segment(taskId)}/mirror`, input).then((res) => res.task),
   uploadTaskCover: (taskId: string, file: Blob, mime?: string): Promise<TaskCoverResponse> =>
     uploadBinary<TaskCoverResponse>(
       `/api/tasks/${segment(taskId)}/cover`,

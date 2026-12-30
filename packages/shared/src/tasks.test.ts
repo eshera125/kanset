@@ -5,6 +5,7 @@ import {
   TASK_TITLE_MAX_LENGTH,
   taskCoverUrl,
   validateDueDate,
+  validateMirrorOf,
   validateParent,
   validateTaskColor,
   validateTaskPinned,
@@ -36,6 +37,7 @@ describe("task domain types", () => {
       assignees: ["user-2"],
       responsible: "user-2",
       parentId: null,
+      mirrorOfTaskId: null,
       position: 0,
       createdAt: "2026-12-26T00:00:00.000Z",
       updatedAt: "2026-12-26T00:00:00.000Z",
@@ -222,5 +224,44 @@ describe("validateParent", () => {
       getParentId: (id) => parents[id],
     });
     expect(result).toEqual({ ok: false, error: "parent_cycle" });
+  });
+});
+
+describe("validateMirrorOf", () => {
+  it("accepts null and a root original reference", () => {
+    expect(
+      validateMirrorOf({ taskId: "m1", mirrorOfTaskId: null, getMirrorOfTaskId: () => null }),
+    ).toEqual({ ok: true });
+    expect(
+      validateMirrorOf({ taskId: "m1", mirrorOfTaskId: "root", getMirrorOfTaskId: () => null }),
+    ).toEqual({ ok: true });
+  });
+
+  it("rejects self, cycles and chains of mirrors", () => {
+    expect(
+      validateMirrorOf({
+        taskId: "root",
+        mirrorOfTaskId: "other",
+        getMirrorOfTaskId: () => null,
+        hasMirrors: (id) => id === "root",
+      }),
+    ).toEqual({ ok: false, error: "mirror_not_root" });
+    expect(
+      validateMirrorOf({ taskId: "m1", mirrorOfTaskId: "m1", getMirrorOfTaskId: () => null }),
+    ).toEqual({ ok: false, error: "self_mirror" });
+    expect(
+      validateMirrorOf({
+        taskId: "m1",
+        mirrorOfTaskId: "m2",
+        getMirrorOfTaskId: (id) => (id === "m2" ? "m1" : null),
+      }),
+    ).toEqual({ ok: false, error: "mirror_cycle" });
+    expect(
+      validateMirrorOf({
+        taskId: "m1",
+        mirrorOfTaskId: "m2",
+        getMirrorOfTaskId: (id) => (id === "m2" ? "root" : null),
+      }),
+    ).toEqual({ ok: false, error: "mirror_not_root" });
   });
 });

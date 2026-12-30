@@ -327,6 +327,7 @@ export function SummaryBoardWorkspace({
 }: SummaryBoardWorkspaceProps) {
   const { selection, catalog, activeProjectIdsByWorkspace, localRefresh, setLocalRefresh } = scope;
   const [rawBoard, setBoard] = useState<WorkspaceSummaryBoardDto | null>(null);
+  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [columnPrefs, setColumnPrefs] = useState<SummaryColumnPrefs>(emptySummaryColumnPrefs);
   const [columnPreferences, setColumnPreferences] =
     useState<ColumnPreferences>(emptyColumnPreferences);
@@ -375,6 +376,13 @@ export function SummaryBoardWorkspace({
     },
     [],
   );
+  useEffect(() => {
+    if (!highlightedTaskId) {
+      return;
+    }
+    const timer = window.setTimeout(() => setHighlightedTaskId(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [highlightedTaskId]);
   const columnStorageKeyRef = useRef<string | null>(null);
   const columnPreferencesKeyRef = useRef<string | null>(null);
 
@@ -612,12 +620,16 @@ export function SummaryBoardWorkspace({
     () => summaryBoardPermissionsByProject(projects),
     [projects],
   );
-  const columnsByProject = useMemo<Record<string, readonly Pick<ColumnDto, "id">[]>>(
+  const columnsByProject = useMemo<
+    Record<string, readonly { readonly id: string; readonly name: string }[]>
+  >(
     () =>
       Object.fromEntries(
         projects.map((project) => [
           project.id,
-          project.columns.map((column) => ({ id: column.id })),
+          project.columns
+            .filter((column) => !column.hidden)
+            .map((column) => ({ id: column.id, name: column.name })),
         ]),
       ),
     [projects],
@@ -1243,6 +1255,25 @@ export function SummaryBoardWorkspace({
       setLocalRefresh((value) => value + 1);
     } catch (caught) {
       return `Не удалось дублировать задачу: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleCreateMirrorTask = async (
+    task: TaskDto,
+    projectId: string,
+    columnId: string,
+  ): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для создания зеркала задачи.";
+    }
+    setActionError(null);
+    try {
+      const created = await api.createTaskMirror(task.id, { projectId, columnId });
+      setHighlightedTaskId(created.id);
+      setLocalRefresh((value) => value + 1);
+      onOpenTask(created.id);
+    } catch (caught) {
+      return `Не удалось создать зеркало задачи: ${errorMessage(caught)}`;
     }
   };
 
@@ -1929,6 +1960,7 @@ export function SummaryBoardWorkspace({
               cardProjectVisible={cardProjectVisible}
               defaultCardColor={defaultCardColor}
               defaultColumnColor={defaultColumnColor}
+              highlightedTaskId={highlightedTaskId}
               onSetTaskColor={handleSetTaskColor}
               sortProjects={cardProjects}
               columnPreferences={columnPreferences}
@@ -1944,6 +1976,7 @@ export function SummaryBoardWorkspace({
               onTogglePinTask={handleTogglePinTask}
               onArchiveTask={handleArchiveTask}
               onDuplicateTask={handleDuplicateTask}
+              onCreateMirror={handleCreateMirrorTask}
               onDeleteTask={handleDeleteTask}
               onCreateSubtask={handleCreateSubtask}
               onCreateSubtaskFromTemplate={handleCreateSubtaskFromTemplate}

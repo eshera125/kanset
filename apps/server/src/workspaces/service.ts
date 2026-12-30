@@ -804,7 +804,7 @@ export class WorkspaceService {
     const taskCoverKeys = (
       this.db
         .prepare(
-          "SELECT tc.storage_key FROM task_covers tc " +
+          "SELECT tc.storage_key FROM task_cover_assets tc " +
             "JOIN tasks t ON t.id = tc.task_id WHERE t.workspace_id = ?",
         )
         .all(workspaceId) as unknown as { storage_key: string }[]
@@ -819,12 +819,22 @@ export class WorkspaceService {
         .prepare("SELECT id FROM saved_views WHERE workspace_id = ?")
         .all(workspaceId) as unknown as { id: string }[]
     ).map((item) => item.id);
+    this.db
+      .prepare(
+        "DELETE FROM task_cover_assets WHERE task_id IN (SELECT id FROM tasks WHERE workspace_id = ?)",
+      )
+      .run(workspaceId);
     this.db.prepare("DELETE FROM workspaces WHERE id = ?").run(workspaceId);
     for (const storageKey of wallpaperKeys) {
       this.wallpaperStore.remove(storageKey);
     }
-    for (const coverKey of taskCoverKeys) {
-      this.taskCoverStore.remove(coverKey);
+    for (const coverKey of new Set(taskCoverKeys)) {
+      const stillReferenced = this.db
+        .prepare("SELECT 1 AS ok FROM task_cover_refs WHERE storage_key = ?")
+        .get(coverKey);
+      if (stillReferenced === undefined) {
+        this.taskCoverStore.remove(coverKey);
+      }
     }
     this.syncSnapshot(`workspace:${workspaceId}`);
     for (const projectId of projectIds) {

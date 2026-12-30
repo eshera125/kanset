@@ -1035,16 +1035,24 @@ export class ProjectService {
   deleteProject(userId: string, projectId: string): void {
     const { project } = this.requireProjectFlag(userId, projectId, "manage_members");
     const now = this.nowIso();
-    const { taskIds, noteIds, wallpaperKey, taskCoverKeys } = this.transaction(() => {
+    const { taskIds, mirrorIds, noteIds, wallpaperKey, taskCoverKeys } = this.transaction(() => {
       const ids = (
         this.db.prepare("SELECT id FROM tasks WHERE project_id = ?").all(projectId) as unknown as {
           id: string;
         }[]
       ).map((item) => item.id);
+      const externalMirrorIds = (
+        this.db
+          .prepare(
+            "SELECT m.id FROM tasks m JOIN tasks src ON src.id = m.mirror_of_task_id " +
+              "WHERE src.project_id = ? AND m.project_id <> ?",
+          )
+          .all(projectId, projectId) as unknown as { id: string }[]
+      ).map((item) => item.id);
       const coverKeys = (
         this.db
           .prepare(
-            "SELECT tc.storage_key FROM task_covers tc " +
+            "SELECT tc.storage_key FROM task_cover_assets tc " +
               "JOIN tasks t ON t.id = tc.task_id WHERE t.project_id = ?",
           )
           .all(projectId) as unknown as { storage_key: string }[]
@@ -1055,6 +1063,12 @@ export class ProjectService {
         }[]
       ).map((item) => item.id);
       const wallpaper = this.getWallpaperRow(projectId);
+      this.db
+        .prepare(
+          "DELETE FROM task_cover_assets WHERE task_id IN " +
+            "(SELECT id FROM tasks WHERE project_id = ?)",
+        )
+        .run(projectId);
       this.db.prepare("DELETE FROM project_wallpapers WHERE project_id = ?").run(projectId);
       this.db.prepare("DELETE FROM project_members WHERE project_id = ?").run(projectId);
       this.db.prepare("DELETE FROM project_roles WHERE project_id = ?").run(projectId);
@@ -1064,18 +1078,27 @@ export class ProjectService {
       }
       return {
         taskIds: ids,
+        mirrorIds: externalMirrorIds,
         noteIds: keptNoteIds,
         wallpaperKey: wallpaper?.storage_key ?? null,
         taskCoverKeys: coverKeys,
       };
     });
     this.wallpaperStore.remove(wallpaperKey);
-    for (const coverKey of taskCoverKeys) {
-      this.taskCoverStore.remove(coverKey);
+    for (const coverKey of new Set(taskCoverKeys)) {
+      const stillReferenced = this.db
+        .prepare("SELECT 1 AS ok FROM task_cover_refs WHERE storage_key = ?")
+        .get(coverKey);
+      if (stillReferenced === undefined) {
+        this.taskCoverStore.remove(coverKey);
+      }
     }
     this.syncSnapshot(`project:${projectId}`);
     for (const taskId of taskIds) {
       this.syncSnapshot(`task:${taskId}`);
+    }
+    for (const mirrorId of mirrorIds) {
+      this.syncSnapshot(`task:${mirrorId}`);
     }
     for (const noteId of noteIds) {
       this.syncSnapshot(`note:${noteId}`);

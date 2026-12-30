@@ -21,12 +21,15 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../app";
 import { openDatabase, runMigrations } from "../db";
+import type { SyncAccessRevoker } from "../sync";
 
 type App = ReturnType<typeof createApp>;
 
 const openDatabases: { db: DatabaseSync; dir: string }[] = [];
 
-const setup = (): {
+const setup = (options?: {
+  syncAccessRevoker?: SyncAccessRevoker;
+}): {
   app: App;
   db: DatabaseSync;
   clock: { current: Date };
@@ -38,7 +41,12 @@ const setup = (): {
   runMigrations(db);
   const clock = { current: new Date("2026-02-01T00:00:00.000Z") };
   const wallpapersDir = join(dir, "wallpapers");
-  const app = createApp({ db, now: () => clock.current, wallpapersDir });
+  const app = createApp({
+    db,
+    now: () => clock.current,
+    wallpapersDir,
+    syncAccessRevoker: options?.syncAccessRevoker,
+  });
   return { app, db, clock, wallpapersDir };
 };
 
@@ -2227,7 +2235,7 @@ describe("permissions and own_only visibility", () => {
 
     const coversDir = join(wallpapersDir, "task-covers");
     const pngKey = (
-      db.prepare("SELECT storage_key FROM task_covers WHERE task_id = ?").get(task.id) as {
+      db.prepare("SELECT storage_key FROM task_cover_assets WHERE task_id = ?").get(task.id) as {
         storage_key: string;
       }
     ).storage_key;
@@ -2259,7 +2267,7 @@ describe("permissions and own_only visibility", () => {
     expect(putJpeg.status).toBe(200);
     const putJpegJson = (await putJpeg.json()) as TaskCoverResponse;
     const jpegKey = (
-      db.prepare("SELECT storage_key FROM task_covers WHERE task_id = ?").get(task.id) as {
+      db.prepare("SELECT storage_key FROM task_cover_assets WHERE task_id = ?").get(task.id) as {
         storage_key: string;
       }
     ).storage_key;
@@ -2268,7 +2276,7 @@ describe("permissions and own_only visibility", () => {
     expect(existsSync(join(coversDir, jpegKey))).toBe(true);
     expect(readdirSync(coversDir)).toHaveLength(1);
 
-    // Duplicate task copies cover independently
+    // Duplicate task shares the cover storage reference with refcount.
     const dupRes = await app.request(
       `/api/tasks/${task.id}/duplicate`,
       methodRequest("POST", owner.token, {}),
@@ -2279,9 +2287,15 @@ describe("permissions and own_only visibility", () => {
     expect(duplicated.coverUrl).toBe(
       `/api/tasks/${duplicated.id}/cover?v=${duplicated.coverVersion}`,
     );
-    expect(readdirSync(coversDir)).toHaveLength(2);
+    expect(readdirSync(coversDir)).toHaveLength(1);
+    expect(
+      db.prepare("SELECT storage_key FROM task_cover_assets WHERE task_id = ?").get(duplicated.id),
+    ).toEqual({ storage_key: jpegKey });
+    expect(
+      db.prepare("SELECT ref_count FROM task_cover_refs WHERE storage_key = ?").get(jpegKey),
+    ).toEqual({ ref_count: 2 });
 
-    // Delete cover on original keeps duplicate cover intact
+    // Delete cover on original keeps duplicate cover intact.
     const readerDelete = await app.request(`/api/tasks/${task.id}/cover`, {
       method: "DELETE",
       headers: authHeaders(reader.token),
@@ -2293,7 +2307,10 @@ describe("permissions and own_only visibility", () => {
     });
     expect(delCover.status).toBe(200);
     expect(((await delCover.json()) as { task: TaskDto }).task.coverUrl).toBeNull();
-    expect(existsSync(join(coversDir, jpegKey))).toBe(false);
+    expect(existsSync(join(coversDir, jpegKey))).toBe(true);
+    expect(
+      db.prepare("SELECT ref_count FROM task_cover_refs WHERE storage_key = ?").get(jpegKey),
+    ).toEqual({ ref_count: 1 });
     expect(readdirSync(coversDir)).toHaveLength(1);
 
     // Upload valid WebP cover
@@ -2352,5 +2369,498 @@ describe("permissions and own_only visibility", () => {
     });
     expect(delWs.status).toBe(200);
     expect(readdirSync(coversDir)).toHaveLength(0);
+  });
+
+  it("mirrors tasks with bidirectional content sync, permissions and workspace scope", async () => {
+    const { app, db, wallpapersDir } = setup();
+    const owner = await register(app, "mirror-owner@example.com", "Owner");
+    const reader = await register(app, "mirror-reader@example.com", "Reader");
+    const team = await createTeam(app, owner.token);
+    await ensureWorkspaceMember(app, owner.token, team.id, reader.id, "member");
+    const projectA = await createProject(app, owner.token, team.id, {
+      name: "Mirror A",
+      prefix: "MA",
+    });
+    const projectB = await createProject(app, owner.token, team.id, {
+      name: "Mirror B",
+      prefix: "MB",
+    });
+    const rolesA = await listRoles(app, owner.token, projectA.id);
+    const rolesB = await listRoles(app, owner.token, projectB.id);
+    await addProjectMember(
+      app,
+      owner.token,
+      projectA.id,
+      reader.id,
+      roleByPreset(rolesA, "member").id,
+    );
+    await addProjectMember(
+      app,
+      owner.token,
+      projectB.id,
+      reader.id,
+      roleByPreset(rolesB, "viewer").id,
+    );
+    const tagRes = await app.request(
+      `/api/workspaces/${team.id}/tags`,
+      jsonRequest({ name: "Shared tag", color: "#3e63dd" }, owner.token),
+    );
+    const tag = ((await tagRes.json()) as { tag: { id: string } }).tag;
+    const fieldRes = await app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest({ name: "Platform", type: "text" }, owner.token),
+    );
+    const field = ((await fieldRes.json()) as { field: { id: string } }).field;
+    for (const project of [projectA, projectB]) {
+      await app.request(
+        `/api/projects/${project.id}/fields`,
+        methodRequest("PUT", owner.token, {
+          fields: [{ fieldId: field.id, visible: true, showOnCard: true, position: 0 }],
+        }),
+      );
+    }
+    const placeholder = await createTask(app, owner.token, projectB.id, { title: "Placeholder" });
+    expect(placeholder.mirrorOfTaskId).toBeNull();
+    const columnsA = await listColumns(app, owner.token, projectA.id);
+    const columnsB = await listColumns(app, owner.token, projectB.id);
+    const original = await createTask(app, owner.token, projectA.id, {
+      title: "Original",
+      description: "Initial description",
+      priority: "high",
+      color: "#3e63dd",
+      dueDate: "2026-12-31",
+      dueTime: "12:30",
+      assignees: [owner.id, reader.id],
+      responsible: owner.id,
+      tagIds: [tag.id],
+      columnId: columnsA[0]!.id,
+    });
+    const coverPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const coverRes = await app.request(`/api/tasks/${original.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(owner.token), "content-type": "image/png" },
+      body: coverPng,
+    });
+    expect(coverRes.status).toBe(200);
+    const coverBody = (await coverRes.json()) as TaskCoverResponse;
+    await app.request(
+      `/api/tasks/${original.id}/fields`,
+      methodRequest("PATCH", owner.token, { values: { [field.id]: "Backend" } }),
+    );
+    const mirrorRes = await app.request(
+      `/api/tasks/${original.id}/mirror`,
+      methodRequest("POST", owner.token, {
+        projectId: projectB.id,
+        columnId: columnsB[1]!.id,
+      }),
+    );
+    expect(mirrorRes.status).toBe(201);
+    const mirror = ((await mirrorRes.json()) as { task: TaskDto }).task;
+    expect(mirror.id).not.toBe(original.id);
+    expect(mirror.mirrorOfTaskId).toBe(original.id);
+    expect(mirror.projectId).toBe(projectB.id);
+    expect(mirror.columnId).toBe(columnsB[1]!.id);
+    expect(mirror.title).toBe("Original");
+    expect(mirror.description).toBe("Initial description");
+    expect(mirror.priority).toBe("high");
+    expect(mirror.color).toBe("#3e63dd");
+    expect(mirror.dueDate).toBe("2026-12-31");
+    expect(mirror.dueTime).toBe("12:30");
+    expect(mirror.assignees).toEqual([owner.id, reader.id].sort());
+    expect(mirror.responsible).toBe(owner.id);
+    expect(mirror.tagIds).toEqual([tag.id]);
+    expect(mirror.coverVersion).toBe(coverBody.cover.checksum);
+
+    const mirrorFieldsRes = await app.request(`/api/tasks/${mirror.id}/fields`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(await mirrorFieldsRes.json()).toMatchObject({
+      fieldValues: { [field.id]: "Backend" },
+    });
+
+    const coversDir = join(wallpapersDir, "task-covers");
+    const mirrorCoverKey = (
+      db
+        .prepare("SELECT storage_key FROM task_cover_assets WHERE task_id = ?")
+        .get(original.id) as {
+        storage_key: string;
+      }
+    ).storage_key;
+    expect(
+      db.prepare("SELECT storage_key FROM task_cover_assets WHERE task_id = ?").get(mirror.id),
+    ).toEqual({ storage_key: mirrorCoverKey });
+    expect(
+      db.prepare("SELECT ref_count FROM task_cover_refs WHERE storage_key = ?").get(mirrorCoverKey),
+    ).toEqual({ ref_count: 2 });
+    expect(readdirSync(coversDir)).toHaveLength(1);
+    const sharedCoverPng = new Uint8Array([...coverPng, 1]);
+    const sharedCoverRes = await app.request(`/api/tasks/${mirror.id}/cover`, {
+      method: "PUT",
+      headers: { ...authHeaders(owner.token), "content-type": "image/png" },
+      body: sharedCoverPng,
+    });
+    expect(sharedCoverRes.status).toBe(200);
+    const sharedCoverBody = (await sharedCoverRes.json()) as TaskCoverResponse;
+    const sharedCoverKey = (
+      db
+        .prepare("SELECT storage_key FROM task_cover_assets WHERE task_id = ?")
+        .get(original.id) as {
+        storage_key: string;
+      }
+    ).storage_key;
+    expect(
+      db.prepare("SELECT storage_key FROM task_cover_assets WHERE task_id = ?").get(mirror.id),
+    ).toEqual({ storage_key: sharedCoverKey });
+    expect(
+      db.prepare("SELECT ref_count FROM task_cover_refs WHERE storage_key = ?").get(sharedCoverKey),
+    ).toEqual({ ref_count: 2 });
+    expect(existsSync(join(coversDir, mirrorCoverKey))).toBe(false);
+    expect(readdirSync(coversDir)).toHaveLength(1);
+
+    // A user who can view the mirror project but not the original project gets no root id leak.
+    const hiddenReader = await register(app, "mirror-hidden@example.com", "Hidden");
+    await ensureWorkspaceMember(app, owner.token, team.id, hiddenReader.id, "member");
+    await addProjectMember(
+      app,
+      owner.token,
+      projectB.id,
+      hiddenReader.id,
+      roleByPreset(rolesB, "viewer").id,
+    );
+    expect((await getTask(app, hiddenReader.token, mirror.id)).mirrorOfTaskId).toBeNull();
+    const hiddenOriginal = await app.request(`/api/tasks/${original.id}`, {
+      headers: authHeaders(hiddenReader.token),
+    });
+    expect(hiddenOriginal.status).toBe(404);
+    const hiddenActivity = await listActivity(app, hiddenReader.token, mirror.id);
+    const hiddenCreate = hiddenActivity.find(
+      (event) => event.type === "task_created" && event.changes.mirrorOfTaskId !== undefined,
+    );
+    expect(hiddenCreate?.changes.mirrorOfTaskId).toEqual({ from: null, to: null });
+    expect(sharedCoverBody.cover.checksum).toBeTruthy();
+
+    // Repeated creation in the same target column is deduplicated.
+    const repeatRes = await app.request(
+      `/api/tasks/${original.id}/mirror`,
+      methodRequest("POST", owner.token, {
+        projectId: projectB.id,
+        columnId: columnsB[1]!.id,
+      }),
+    );
+    expect(repeatRes.status).toBe(201);
+    expect(((await repeatRes.json()) as { task: TaskDto }).task.id).toBe(mirror.id);
+
+    // A mirror cannot be used as the source for another mirror.
+    const secondMirrorRes = await app.request(
+      `/api/tasks/${mirror.id}/mirror`,
+      methodRequest("POST", owner.token, {
+        projectId: projectA.id,
+        columnId: columnsA[1]!.id,
+      }),
+    );
+    expect(secondMirrorRes.status).toBe(400);
+    expect(await secondMirrorRes.json()).toMatchObject({ error: "mirror_not_root" });
+    const rootMirrorRes = await app.request(
+      `/api/tasks/${original.id}/mirror`,
+      methodRequest("POST", owner.token, {
+        projectId: projectA.id,
+        columnId: columnsA[1]!.id,
+      }),
+    );
+    expect(rootMirrorRes.status).toBe(201);
+    const secondMirror = ((await rootMirrorRes.json()) as { task: TaskDto }).task;
+    expect(secondMirror.mirrorOfTaskId).toBe(original.id);
+
+    // Content syncs in both directions, independent status/completion.
+    await updateTask(app, owner.token, original.id, {
+      title: "Updated original",
+      description: "Updated description",
+      priority: "urgent",
+      color: "#30a46c",
+      dueDate: "2027-01-15",
+      dueTime: "09:00",
+    });
+    const mirrorAfterOriginal = await getTask(app, owner.token, mirror.id);
+    expect(mirrorAfterOriginal.title).toBe("Updated original");
+    expect(mirrorAfterOriginal.description).toBe("Updated description");
+    expect(mirrorAfterOriginal.priority).toBe("urgent");
+    expect(mirrorAfterOriginal.color).toBe("#30a46c");
+    expect(mirrorAfterOriginal.dueDate).toBe("2027-01-15");
+    expect(mirrorAfterOriginal.dueTime).toBe("09:00");
+    const secondAfterOriginal = await getTask(app, owner.token, secondMirror.id);
+    expect(secondAfterOriginal.title).toBe("Updated original");
+
+    await updateTask(app, owner.token, mirror.id, {
+      title: "From mirror",
+      color: "#e5484d",
+    });
+    expect((await getTask(app, owner.token, original.id)).title).toBe("From mirror");
+    expect((await getTask(app, owner.token, original.id)).color).toBe("#e5484d");
+    expect((await getTask(app, owner.token, mirror.id)).title).toBe("From mirror");
+
+    // Field values sync through mirrors and only for enabled target fields.
+    await app.request(
+      `/api/tasks/${original.id}/fields`,
+      methodRequest("PATCH", owner.token, { values: { [field.id]: "Platform" } }),
+    );
+    const mirrorFieldsAfter = await app.request(`/api/tasks/${mirror.id}/fields`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(await mirrorFieldsAfter.json()).toMatchObject({
+      fieldValues: { [field.id]: "Platform" },
+    });
+    const mirrorFieldActivity = await listActivity(app, owner.token, mirror.id);
+    expect(
+      mirrorFieldActivity.some(
+        (event) =>
+          event.type === "task_updated" &&
+          event.actorId === owner.id &&
+          event.changes.fieldValues !== undefined &&
+          JSON.stringify(event.changes.fieldValues.to) ===
+            JSON.stringify({ [field.id]: "Platform" }),
+      ),
+    ).toBe(true);
+    await app.request(
+      `/api/tasks/${mirror.id}/fields`,
+      methodRequest("PATCH", owner.token, { values: { [field.id]: "Mobile" } }),
+    );
+    const originalFieldsAfter = await app.request(`/api/tasks/${original.id}/fields`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(await originalFieldsAfter.json()).toMatchObject({
+      fieldValues: { [field.id]: "Mobile" },
+    });
+    const originalFieldActivity = await listActivity(app, owner.token, original.id);
+    expect(
+      originalFieldActivity.some(
+        (event) =>
+          event.type === "task_updated" &&
+          event.actorId === owner.id &&
+          event.changes.fieldValues !== undefined &&
+          JSON.stringify(event.changes.fieldValues.to) === JSON.stringify({ [field.id]: "Mobile" }),
+      ),
+    ).toBe(true);
+
+    // Moving/completing the mirror does not affect the original.
+    await updateTask(app, owner.token, mirror.id, { columnId: columnsB[0]!.id });
+    await taskAction(app, owner.token, mirror.id, "complete");
+    const originalIndependent = await getTask(app, owner.token, original.id);
+    expect(originalIndependent.columnId).toBe(columnsA[0]!.id);
+    expect(originalIndependent.completedAt).toBeNull();
+    expect((await getTask(app, owner.token, mirror.id)).completedAt).not.toBeNull();
+
+    // Viewer in target project cannot edit the mirror -> whole update rolls back.
+    const denied = await app.request(
+      `/api/tasks/${original.id}`,
+      methodRequest("PATCH", reader.token, { title: "Should not apply" }),
+    );
+    expect(denied.status).toBe(403);
+    expect((await getTask(app, owner.token, original.id)).title).toBe("From mirror");
+
+    // Soft delete of the original is denied when the user cannot edit a mirror, without
+    // detaching the group or writing activity into inaccessible projects.
+    const mirrorActivityBeforeDelete = await listActivity(app, owner.token, mirror.id);
+    const deniedDelete = await app.request(`/api/tasks/${original.id}`, {
+      method: "DELETE",
+      headers: authHeaders(reader.token),
+    });
+    expect(deniedDelete.status).toBe(403);
+    expect((await getTask(app, owner.token, original.id)).archivedAt).toBeNull();
+    expect((await getTask(app, owner.token, mirror.id)).mirrorOfTaskId).toBe(original.id);
+    expect(await listActivity(app, owner.token, mirror.id)).toEqual(mirrorActivityBeforeDelete);
+
+    // Cross-workspace mirrors are rejected.
+    const otherTeam = await createTeam(app, owner.token, "Other Team");
+    const otherProject = await createProject(app, owner.token, otherTeam.id, {
+      name: "Other",
+      prefix: "OTH",
+    });
+    const otherTask = await createTask(app, owner.token, otherProject.id, { title: "Other task" });
+    const otherColumns = await listColumns(app, owner.token, otherProject.id);
+    const crossRes = await app.request(
+      `/api/tasks/${original.id}/mirror`,
+      methodRequest("POST", owner.token, {
+        projectId: otherProject.id,
+        columnId: otherColumns[0]?.id ?? otherTask.columnId,
+      }),
+    );
+    expect(crossRes.status).toBe(400);
+    expect(await crossRes.json()).toEqual({ error: "mirror_cross_workspace" });
+
+    // Hard delete breaks the relation through ON DELETE SET NULL without deleting mirrors.
+    const deleteRes = await app.request(`/api/tasks/${original.id}?hard=true`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(deleteRes.status).toBe(200);
+    const orphanMirror = await getTask(app, owner.token, mirror.id);
+    expect(orphanMirror.mirrorOfTaskId).toBeNull();
+    const orphanSecond = await getTask(app, owner.token, secondMirror.id);
+    expect(orphanSecond.mirrorOfTaskId).toBeNull();
+    expect(
+      db.prepare("SELECT 1 AS ok FROM task_cover_refs WHERE storage_key = ?").get(sharedCoverKey),
+    ).toEqual({ ok: 1 });
+    expect(existsSync(join(coversDir, sharedCoverKey))).toBe(true);
+    expect(existsSync(wallpapersDir)).toBe(true);
+  });
+
+  it("copies and synchronizes only fields enabled in both mirror projects", async () => {
+    const { app, db } = setup();
+    const owner = await register(app, "mirror-fields@example.com", "Owner");
+    const team = await createTeam(app, owner.token);
+    const sourceProject = await createProject(app, owner.token, team.id, {
+      name: "Source",
+      prefix: "SRC",
+    });
+    const targetProject = await createProject(app, owner.token, team.id, {
+      name: "Target",
+      prefix: "DST",
+    });
+    const response = await app.request(
+      `/api/workspaces/${team.id}/fields`,
+      jsonRequest({ name: "Secret", type: "text" }, owner.token),
+    );
+    const field = ((await response.json()) as { field: { id: string } }).field;
+    const setting = db.prepare(
+      "INSERT INTO project_field_settings (workspace_id, project_id, field_id) VALUES (?, ?, ?)",
+    );
+    setting.run(team.id, sourceProject.id, field.id);
+    setting.run(team.id, targetProject.id, field.id);
+    const original = await createTask(app, owner.token, sourceProject.id, { title: "Original" });
+    await app.request(
+      `/api/tasks/${original.id}/fields`,
+      methodRequest("PATCH", owner.token, { values: { [field.id]: "secret" } }),
+    );
+    db.prepare("DELETE FROM project_field_settings WHERE project_id = ? AND field_id = ?").run(
+      sourceProject.id,
+      field.id,
+    );
+    const created = await app.request(
+      `/api/tasks/${original.id}/mirror`,
+      methodRequest("POST", owner.token, { projectId: targetProject.id }),
+    );
+    expect(created.status).toBe(201);
+    const mirror = ((await created.json()) as { task: TaskDto }).task;
+    const readValue = db.prepare(
+      "SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?",
+    );
+    expect(readValue.get(mirror.id, field.id)).toBeUndefined();
+    await app.request(
+      `/api/tasks/${mirror.id}/fields`,
+      methodRequest("PATCH", owner.token, { values: { [field.id]: "target" } }),
+    );
+    expect(readValue.get(original.id, field.id)).toEqual({ value: '"secret"' });
+    setting.run(team.id, sourceProject.id, field.id);
+    db.prepare("DELETE FROM project_field_settings WHERE project_id = ? AND field_id = ?").run(
+      targetProject.id,
+      field.id,
+    );
+    await app.request(
+      `/api/tasks/${original.id}/fields`,
+      methodRequest("PUT", owner.token, { values: { [field.id]: "source" } }),
+    );
+    expect(readValue.get(mirror.id, field.id)).toEqual({ value: '"target"' });
+    setting.run(team.id, targetProject.id, field.id);
+    await app.request(
+      `/api/tasks/${original.id}/fields`,
+      methodRequest("PATCH", owner.token, { values: { [field.id]: "shared" } }),
+    );
+    expect(readValue.get(mirror.id, field.id)).toEqual({ value: '"shared"' });
+    await app.request(
+      `/api/tasks/${mirror.id}/fields`,
+      methodRequest("PATCH", owner.token, { values: { [field.id]: "reverse" } }),
+    );
+    expect(readValue.get(original.id, field.id)).toEqual({ value: '"reverse"' });
+    db.prepare(
+      "INSERT OR IGNORE INTO board_automation_settings (workspace_id, project_id) VALUES (?, ?)",
+    ).run(team.id, targetProject.id);
+    db.prepare(
+      "INSERT INTO board_automation_required_fields (workspace_id, project_id, field_id) VALUES (?, ?, ?)",
+    ).run(team.id, targetProject.id, field.id);
+    const cleared = await app.request(
+      `/api/tasks/${original.id}/fields`,
+      methodRequest("PATCH", owner.token, { values: { [field.id]: null } }),
+    );
+    expect(cleared.status).toBe(400);
+    expect(readValue.get(original.id, field.id)).toEqual({ value: '"reverse"' });
+    expect(readValue.get(mirror.id, field.id)).toEqual({ value: '"reverse"' });
+    db.prepare("UPDATE tasks SET title = ?, updated_at = ? WHERE id = ?").run(
+      "Already synchronized",
+      "2020-01-01T00:00:00.000Z",
+      mirror.id,
+    );
+    await updateTask(app, owner.token, original.id, { title: "Already synchronized" });
+    expect(db.prepare("SELECT updated_at FROM tasks WHERE id = ?").get(mirror.id)).toEqual({
+      updated_at: "2020-01-01T00:00:00.000Z",
+    });
+  });
+
+  it("revokes active task sessions across mirror peers when unassigning via a mirror", async () => {
+    const revokedTaskUsers: { taskId: string; userId: string }[] = [];
+    const revoker: SyncAccessRevoker = {
+      revokeWorkspace: () => {},
+      revokeUserInWorkspace: () => {},
+      revokeProject: () => {},
+      revokeUserInProject: () => {},
+      revokeTask: () => {},
+      revokeUserOnTask: (taskId, userId) => {
+        revokedTaskUsers.push({ taskId, userId });
+      },
+      revokeNote: () => {},
+      revokeView: () => {},
+      revokeUser: () => {},
+      revokeSession: () => {},
+    };
+    const { app } = setup({ syncAccessRevoker: revoker });
+    const owner = await register(app, "mirror-rev-owner@example.com", "Owner");
+    const worker = await register(app, "mirror-rev-worker@example.com", "Worker");
+    const team = await createTeam(app, owner.token);
+    await ensureWorkspaceMember(app, owner.token, team.id, worker.id, "member");
+    const projectA = await createProject(app, owner.token, team.id, {
+      name: "Revoke A",
+      prefix: "RA",
+    });
+    const projectB = await createProject(app, owner.token, team.id, {
+      name: "Revoke B",
+      prefix: "RB",
+    });
+    const rolesA = await listRoles(app, owner.token, projectA.id);
+    const rolesB = await listRoles(app, owner.token, projectB.id);
+    await addProjectMember(
+      app,
+      owner.token,
+      projectA.id,
+      worker.id,
+      roleByPreset(rolesA, "member").id,
+    );
+    await addProjectMember(
+      app,
+      owner.token,
+      projectB.id,
+      worker.id,
+      roleByPreset(rolesB, "member").id,
+    );
+    const columnsB = await listColumns(app, owner.token, projectB.id);
+    const original = await createTask(app, owner.token, projectA.id, {
+      title: "Revoke original",
+      assignees: [worker.id],
+      responsible: worker.id,
+    });
+    const mirrorRes = await app.request(
+      `/api/tasks/${original.id}/mirror`,
+      methodRequest("POST", owner.token, {
+        projectId: projectB.id,
+        columnId: columnsB[0]!.id,
+      }),
+    );
+    expect(mirrorRes.status).toBe(201);
+    const mirror = ((await mirrorRes.json()) as { task: TaskDto }).task;
+
+    await updateTask(app, owner.token, mirror.id, {
+      assignees: [],
+      responsible: null,
+    });
+    expect(revokedTaskUsers).toContainEqual({ taskId: mirror.id, userId: worker.id });
+    expect(revokedTaskUsers).toContainEqual({ taskId: original.id, userId: worker.id });
   });
 });

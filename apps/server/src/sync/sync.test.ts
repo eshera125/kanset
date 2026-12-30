@@ -6189,3 +6189,195 @@ describe("sync task place and location fields", () => {
     expect(thirdRows).toEqual([{ user_id: member.id, actor_id: owner.id, kind: "assignment" }]);
   });
 });
+
+describe("task mirror viewer redaction", () => {
+  it("redacts hidden mirror roots from shared task documents per connection", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "mirror-sync-owner@example.com", "Owner");
+    const viewer = await register(context.app, "mirror-sync-viewer@example.com", "Viewer");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, viewer.id);
+    const projectA = await createProject(context.app, owner.token, team.id, {
+      name: "Mirror source",
+      prefix: "MSA",
+    });
+    const projectB = await createProject(context.app, owner.token, team.id, {
+      name: "Mirror target",
+      prefix: "MSB",
+    });
+    const rolesB = await listRoles(context.app, owner.token, projectB.id);
+    await addProjectMember(
+      context.app,
+      owner.token,
+      projectB.id,
+      viewer.id,
+      roleByPreset(rolesB, "viewer").id,
+    );
+    const original = await createTask(context.app, owner.token, projectA.id, {
+      title: "Original task",
+    });
+    const columnsRes = await context.app.request(`/api/projects/${projectB.id}/columns`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(columnsRes.status).toBe(200);
+    const targetColumn = context.db
+      .prepare("SELECT id FROM columns WHERE project_id = ? ORDER BY position ASC LIMIT 1")
+      .get(projectB.id) as { id: string } | undefined;
+    expect(targetColumn).toBeDefined();
+    const mirrorRes = await context.app.request(
+      `/api/tasks/${original.id}/mirror`,
+      jsonRequest({ projectId: projectB.id, columnId: targetColumn?.id }, owner.token),
+    );
+    expect(mirrorRes.status).toBe(201);
+    const mirror = ((await mirrorRes.json()) as { task: TaskDto }).task;
+
+    const ownerClient = await connect(context, owner.token, `task:${mirror.id}`);
+    await waitFor(() => ownerClient.doc.getMap("fields").get("title") === "Original task");
+    const viewerClient = await connect(context, viewer.token, `task:${mirror.id}`);
+    await waitFor(() => viewerClient.doc.getMap("fields").get("title") === "Original task");
+
+    expect(ownerClient.doc.getMap("fields").get("mirrorOfTaskId")).toBe(original.id);
+    expect(viewerClient.doc.getMap("fields").get("mirrorOfTaskId") ?? null).toBeNull();
+
+    ownerClient.doc.getMap("fields").set("title", "Updated by owner");
+    await waitFor(() => viewerClient.doc.getMap("fields").get("title") === "Updated by owner");
+    expect(viewerClient.doc.getMap("fields").get("mirrorOfTaskId") ?? null).toBeNull();
+    expect(ownerClient.doc.getMap("fields").get("mirrorOfTaskId")).toBe(original.id);
+
+    ownerClient.provider.destroy();
+    ownerClient.socket.destroy();
+    viewerClient.provider.destroy();
+    viewerClient.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+
+  it("propagates live bidirectional mirror updates across open Yjs docs and revokes ownOnly sessions", async () => {
+    const context = await setup({ debounce: 50 });
+    const owner = await register(context.app, "mirror-live-owner@example.com", "Owner");
+    const editor = await register(context.app, "mirror-live-editor@example.com", "Editor");
+    const worker = await register(context.app, "mirror-live-worker@example.com", "Worker");
+    const team = await createTeam(context.app, owner.token);
+    await addWorkspaceMember(context.app, owner.token, team.id, editor.id);
+    await addWorkspaceMember(context.app, owner.token, team.id, worker.id);
+    const projectA = await createProject(context.app, owner.token, team.id, {
+      name: "Live A",
+      prefix: "LA",
+    });
+    const projectB = await createProject(context.app, owner.token, team.id, {
+      name: "Live B",
+      prefix: "LB",
+    });
+    const rolesA = await listRoles(context.app, owner.token, projectA.id);
+    const rolesB = await listRoles(context.app, owner.token, projectB.id);
+    const ownOnlyRoleA = await createRole(context.app, owner.token, projectA.id, {
+      name: "Own Only",
+      flags: { view_project: true, edit_tasks: true, comment: true },
+      ownOnly: true,
+    });
+    const ownOnlyRoleB = await createRole(context.app, owner.token, projectB.id, {
+      name: "Own Only",
+      flags: { view_project: true, edit_tasks: true, comment: true },
+      ownOnly: true,
+    });
+    await addProjectMember(
+      context.app,
+      owner.token,
+      projectA.id,
+      editor.id,
+      roleByPreset(rolesA, "member").id,
+    );
+    await addProjectMember(
+      context.app,
+      owner.token,
+      projectB.id,
+      editor.id,
+      roleByPreset(rolesB, "member").id,
+    );
+    await addProjectMember(context.app, owner.token, projectA.id, worker.id, ownOnlyRoleA.id);
+    await addProjectMember(context.app, owner.token, projectB.id, worker.id, ownOnlyRoleB.id);
+
+    const original = await createTask(context.app, owner.token, projectA.id, {
+      title: "Live initial",
+      assignees: [worker.id],
+      responsible: worker.id,
+    });
+    const columnsRes = await context.app.request(`/api/projects/${projectB.id}/columns`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(columnsRes.status).toBe(200);
+    const columnsA = context.db
+      .prepare("SELECT id FROM columns WHERE project_id = ? ORDER BY position ASC")
+      .all(projectA.id) as { id: string }[];
+    const columnsB = context.db
+      .prepare("SELECT id FROM columns WHERE project_id = ? ORDER BY position ASC")
+      .all(projectB.id) as { id: string }[];
+    expect(columnsA.length).toBeGreaterThan(0);
+    expect(columnsB.length).toBeGreaterThan(0);
+    const mirrorRes = await context.app.request(
+      `/api/tasks/${original.id}/mirror`,
+      jsonRequest({ projectId: projectB.id, columnId: columnsB[0]!.id }, owner.token),
+    );
+    expect(mirrorRes.status).toBe(201);
+    const mirror = ((await mirrorRes.json()) as { task: TaskDto }).task;
+
+    const ownerOrig = await connect(context, owner.token, `task:${original.id}`);
+    const editorMirror = await connect(context, editor.token, `task:${mirror.id}`);
+    const workerOrig = await connect(context, worker.token, `task:${original.id}`);
+    const workerMirror = await connect(context, worker.token, `task:${mirror.id}`);
+    await waitFor(() => editorMirror.doc.getMap("fields").get("title") === "Live initial");
+    await waitFor(() => workerOrig.doc.getMap("fields").get("title") === "Live initial");
+
+    // Author A edits original -> propagates live to Author B's already-open mirror doc.
+    ownerOrig.doc.getMap("fields").set("title", "From original live");
+    await waitFor(() => editorMirror.doc.getMap("fields").get("title") === "From original live");
+    await waitFor(() => workerMirror.doc.getMap("fields").get("title") === "From original live");
+
+    // Concurrent non-mirrored column move on mirror + title edit from original preserve both.
+    const targetColB = columnsB[1]?.id ?? columnsB[0]!.id;
+    editorMirror.doc.getMap("fields").set("columnId", targetColB);
+    ownerOrig.doc.getMap("fields").set("title", "Concurrent title");
+    await waitFor(() => editorMirror.doc.getMap("fields").get("title") === "Concurrent title");
+    await waitFor(() => {
+      const origCol = context.db
+        .prepare("SELECT column_id FROM tasks WHERE id = ?")
+        .get(original.id) as { column_id: string } | undefined;
+      const mirrorCol = context.db
+        .prepare("SELECT column_id FROM tasks WHERE id = ?")
+        .get(mirror.id) as { column_id: string } | undefined;
+      return origCol?.column_id === columnsA[0]!.id && mirrorCol?.column_id === targetColB;
+    });
+
+    // Author B removes worker via mirror -> propagates live to original AND revokes worker's
+    // active ownOnly sessions on both mirror and original.
+    const workerOrigDisconnected = waitForDisconnect(workerOrig.provider);
+    const workerMirrorDisconnected = waitForDisconnect(workerMirror.provider);
+    const assignees = editorMirror.doc.getArray("assignees");
+    editorMirror.doc.transact(() => {
+      editorMirror.doc.getMap("fields").set("title", "From mirror live");
+      editorMirror.doc.getMap("fields").set("responsible", null);
+      if (assignees.length > 0) {
+        assignees.delete(0, assignees.length);
+      }
+    });
+    await waitFor(() => ownerOrig.doc.getMap("fields").get("title") === "From mirror live");
+    await Promise.all([workerOrigDisconnected, workerMirrorDisconnected]);
+    expect(
+      context.db.prepare("SELECT 1 FROM task_assignees WHERE task_id = ?").get(original.id),
+    ).toBeUndefined();
+
+    // Ensure worker's revoked sockets stay disconnected and cannot read subsequent updates.
+    ownerOrig.doc.getMap("fields").set("title", "Secret after unassign");
+    await waitFor(() => editorMirror.doc.getMap("fields").get("title") === "Secret after unassign");
+    expect(workerOrig.doc.getMap("fields").get("title")).not.toBe("Secret after unassign");
+
+    ownerOrig.provider.destroy();
+    ownerOrig.socket.destroy();
+    editorMirror.provider.destroy();
+    editorMirror.socket.destroy();
+    workerOrig.provider.destroy();
+    workerOrig.socket.destroy();
+    workerMirror.provider.destroy();
+    workerMirror.socket.destroy();
+    await waitFor(() => context.registry.count() === 0);
+  });
+});

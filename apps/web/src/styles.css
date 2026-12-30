@@ -1876,6 +1876,21 @@ ul {
     opacity 140ms ease;
 }
 
+.task-card.is-highlighted {
+  animation: task-card-highlight 2.4s ease-out;
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+@keyframes task-card-highlight {
+  0% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
 .task-card:hover {
   border-color: var(--border-strong);
   background: var(--bg-card-strong);
@@ -1948,7 +1963,8 @@ ul {
 }
 
 .card-header .card-menu-wrap,
-.card-header .card-pin-marker {
+.card-header .card-pin-marker,
+.card-header .card-mirror-badge {
   flex: none;
 }
 
@@ -1958,6 +1974,40 @@ ul {
   width: 20px;
   height: 26px;
   color: var(--accent);
+}
+
+.card-mirror-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 26px;
+  padding: 0;
+  color: var(--accent);
+}
+
+.card-mirror-badge:hover,
+.card-mirror-badge:focus-visible {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.task-mirror-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.task-mirror-badge:hover,
+.task-mirror-badge:focus-visible {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 .card-complete-ring {

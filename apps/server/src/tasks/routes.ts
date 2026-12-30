@@ -370,6 +370,20 @@ export const registerTaskRoutes = (app: Hono, options: TaskRoutesOptions): void 
     }
   });
 
+  app.post("/api/tasks/:id/mirror", async (c) => {
+    try {
+      const { user } = requireUser(c, authService);
+      const body = await parseJsonBody(c);
+      const task = requireService().createMirror(user.id, c.req.param("id"), {
+        projectId: body.projectId,
+        columnId: body.columnId,
+      });
+      return c.json({ task }, 201);
+    } catch (error) {
+      return handleApiError(c, error);
+    }
+  });
+
   app.put("/api/tasks/:id/cover", async (c) => {
     try {
       const { user } = requireUser(c, authService);

@@ -15,6 +15,7 @@ import {
 import { createRoot } from "react-dom/client";
 import { useRef, useState } from "react";
 import { App } from "./App";
+import { api } from "./api";
 import { BoardView } from "./components/BoardView";
 import { makeGroup, task } from "./components/board-fixtures";
 import { PopoverMenu } from "./components/PopoverMenu";
@@ -5656,6 +5657,700 @@ async function run() {
       localStorage.removeItem(SUBTASK_TEMPLATES_STORAGE_KEY);
       root.render(null);
       await settle();
+    }
+  }
+
+  // Sprint 8 stage 5: mirror creation dialog, mirror badge and original navigation
+  {
+    let stage5NextId = 1;
+    const stage5MirrorCall: {
+      value: { url: string; method: string; projectId: string; columnId: string } | null;
+    } = { value: null };
+    const stage5Opened: string[] = [];
+    const originalFetch = window.fetch;
+    const Stage5Harness = () => {
+      const [tasks, setTasks] = useState<TaskDto[]>([
+        {
+          ...task,
+          id: "s5-1",
+          humanId: "S5-1",
+          title: "Оригинал",
+          columnId: "col-1",
+          status: "col-1",
+        },
+        {
+          ...task,
+          id: "s5-m",
+          humanId: "S5-M",
+          title: "Зеркало",
+          columnId: "col-1",
+          status: "col-1",
+          mirrorOfTaskId: "s5-1",
+        },
+      ]);
+      const g1 = makeGroup({
+        id: "col-1",
+        key: "col-1",
+        title: "В работе",
+        tasks: tasks.filter((item) => item.columnId === "col-1" && item.archivedAt === null),
+      });
+      const g2 = makeGroup({
+        id: "col-2",
+        key: "col-2",
+        title: "Готово",
+        isDone: true,
+        tasks: tasks.filter((item) => item.columnId === "col-2" && item.archivedAt === null),
+      });
+      return (
+        <BoardView
+          groups={[g1, g2]}
+          groupBy="status"
+          members={[]}
+          permissionsByProject={{
+            [task.projectId]: permissions,
+            "p-2": { ...permissions, projectId: "p-2" },
+            "p-3": { ...permissions, projectId: "p-3", workspaceId: "ws-other" },
+            "p-4": {
+              ...readOnly,
+              projectId: "p-4",
+            },
+            "p-5": {
+              ...permissions,
+              projectId: "p-5",
+              taskFlags: { assigned: flags, unassigned: readerFlags },
+            },
+          }}
+          columnsByProject={{
+            [task.projectId]: [
+              { id: "col-1", name: "В работе" },
+              { id: "col-hidden", name: "Скрытая" },
+            ],
+            "p-2": [{ id: "col-2", name: "Готово" }],
+            "p-3": [{ id: "col-3", name: "Чужая" }],
+            "p-4": [{ id: "col-4", name: "Просмотр" }],
+            "p-5": [{ id: "col-5", name: "Без прав" }],
+          }}
+          mirrorColumnsByProject={{
+            [task.projectId]: [{ id: "col-1", name: "В работе" }],
+            "p-2": [{ id: "col-2", name: "Готово" }],
+            "p-3": [{ id: "col-3", name: "Чужая" }],
+            "p-4": [{ id: "col-4", name: "Просмотр" }],
+            "p-5": [{ id: "col-5", name: "Без прав" }],
+          }}
+          projectOptions={[
+            { id: task.projectId, name: "Проект A" },
+            { id: "p-2", name: "Проект B" },
+            { id: "p-3", name: "Проект C" },
+            { id: "p-4", name: "Проект D" },
+            { id: "p-5", name: "Проект E" },
+          ]}
+          userId="u"
+          movingTaskId={null}
+          onOpenTask={(id) => stage5Opened.push(id)}
+          onMove={() => {}}
+          onCreateMirror={async (source, projectId, columnId) => {
+            const created = await api.createTaskMirror(source.id, { projectId, columnId });
+            setTasks((prev) => [...prev, created]);
+          }}
+        />
+      );
+    };
+    window.fetch = async (url, init) => {
+      const fullUrl = String(url);
+      const path = new URL(fullUrl, location.origin).pathname;
+      if (path === "/api/tasks/s5-1/mirror" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as {
+          projectId: string;
+          columnId: string;
+        };
+        stage5MirrorCall.value = {
+          url: path,
+          method: init.method,
+          projectId: body.projectId,
+          columnId: body.columnId,
+        };
+        stage5NextId += 1;
+        const created: TaskDto = {
+          ...task,
+          id: `s5-created-${stage5NextId}`,
+          humanId: `S5-C${stage5NextId}`,
+          title: "Оригинал",
+          projectId: body.projectId,
+          columnId: body.columnId,
+          status: body.columnId,
+          mirrorOfTaskId: "s5-1",
+        };
+        return Response.json({ task: created }, { status: 201 });
+      }
+      return new Response(null, { status: 503 });
+    };
+    try {
+      root.render(<Stage5Harness />);
+      await settle();
+
+      // Mirror badge opens the original.
+      find('[data-task-id="s5-m"] .card-mirror-badge').click();
+      await settle();
+      assert(stage5Opened.includes("s5-1"), "mirror badge did not open the original task");
+
+      // In selection mode the mirror badge selects the card instead of opening the original.
+      const openedBeforeSelection = stage5Opened.length;
+      find('[aria-label="Действия с задачей S5-1"]').click();
+      await settle();
+      Array.from(document.querySelectorAll<HTMLButtonElement>(".card-menu .card-menu-item"))
+        .find((btn) => btn.textContent?.includes("Выделить несколько"))!
+        .click();
+      await settle();
+      find('[data-task-id="s5-m"] .card-mirror-badge').click();
+      await settle();
+      assert(
+        stage5Opened.length === openedBeforeSelection,
+        "mirror badge opened the original task in selection mode",
+      );
+      assert(
+        find('[data-task-id="s5-m"] .card-select-checkbox').getAttribute("aria-checked") === "true",
+        "mirror badge did not select the card in selection mode",
+      );
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await settle();
+      assert(!document.querySelector(".bulk-actions-bar"), "selection mode did not exit");
+
+      // Card menu -> Создать зеркало -> dialog -> project/column selection -> board update.
+      find('[aria-label="Действия с задачей S5-1"]').click();
+      await settle();
+      Array.from(document.querySelectorAll<HTMLButtonElement>(".card-menu .card-menu-item"))
+        .find((btn) => btn.textContent?.includes("Создать зеркало"))!
+        .click();
+      await settle();
+      const dialog = find(".mirror-task-dialog");
+      assert(Boolean(dialog), "mirror dialog did not open");
+      const dialogRect = dialog.getBoundingClientRect();
+      assert(
+        dialogRect.left >= 0 &&
+          dialogRect.right <= innerWidth + 1 &&
+          dialogRect.top >= 0 &&
+          dialogRect.bottom <= innerHeight + 1,
+        "mirror dialog does not fit viewport",
+      );
+      assert(
+        document.documentElement.scrollWidth <= innerWidth,
+        "mirror dialog causes horizontal page overflow",
+      );
+      const selects = Array.from(dialog.querySelectorAll<HTMLSelectElement>("select"));
+      assert(selects.length === 2, "mirror dialog must have project and column selects");
+      const mirrorProjectValues = Array.from(selects[0]!.options).map((option) => option.value);
+      assert(
+        !mirrorProjectValues.includes("p-3") &&
+          !mirrorProjectValues.includes("p-4") &&
+          !mirrorProjectValues.includes("p-5"),
+        "mirror dialog included projects without workspace/edit permissions",
+      );
+      const currentProjectColumnValues = Array.from(selects[1]!.options).map(
+        (option) => option.value,
+      );
+      assert(
+        !currentProjectColumnValues.includes("col-hidden"),
+        "mirror dialog included a hidden column of the current project",
+      );
+      setSelect(selects[0]!, "p-2");
+      await settle();
+      const updatedSelects = Array.from(
+        document.querySelectorAll<HTMLSelectElement>(".mirror-task-dialog select"),
+      );
+      setSelect(updatedSelects[1]!, "col-2");
+      await settle();
+      dialog
+        .querySelector("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await settle();
+      assert(
+        stage5MirrorCall.value?.url === "/api/tasks/s5-1/mirror" &&
+          stage5MirrorCall.value?.method === "POST" &&
+          stage5MirrorCall.value?.projectId === "p-2" &&
+          stage5MirrorCall.value?.columnId === "col-2",
+        "mirror dialog did not call the mirror API with selected project/column",
+      );
+      assert(
+        Boolean(document.querySelector('[data-task-id^="s5-created-"] .card-mirror-badge')),
+        "created mirror did not render with mirror badge",
+      );
+      assert(!document.querySelector(".mirror-task-dialog"), "mirror dialog did not close");
+
+      const mirrorMenuTrigger = find('[aria-label="Действия с задачей S5-M"]');
+      mirrorMenuTrigger.click();
+      await settle();
+      assert(
+        !Array.from(
+          document.querySelectorAll<HTMLButtonElement>(".card-menu .card-menu-item"),
+        ).some((btn) => btn.textContent?.includes("Создать зеркало")),
+        "mirror task menu offered mirror creation",
+      );
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await settle();
+
+      // Escape closes the dialog and focus returns to the original card menu trigger.
+      const originalMenuTrigger = find('[aria-label="Действия с задачей S5-1"]');
+      originalMenuTrigger.click();
+      await settle();
+      Array.from(document.querySelectorAll<HTMLButtonElement>(".card-menu .card-menu-item"))
+        .find((btn) => btn.textContent?.includes("Создать зеркало"))!
+        .click();
+      await settle();
+      assert(
+        Boolean(document.querySelector(".mirror-task-dialog")),
+        "mirror dialog did not reopen",
+      );
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await settle();
+      assert(!document.querySelector(".mirror-task-dialog"), "Escape did not close mirror dialog");
+      assert(
+        document.activeElement === originalMenuTrigger,
+        "mirror dialog Escape did not return focus to the card menu trigger",
+      );
+    } finally {
+      root.render(null);
+      await settle();
+      window.fetch = originalFetch;
+    }
+  }
+
+  // Sprint 8 stage 5: async loading of mirror dialog and post-creation content sync
+  {
+    let asyncCreatedId = "";
+    let boardFetchCount = 0;
+    let renamedTitlePatch: string | null = null;
+    const mirrorMetaControl: { resolve: (() => void) | null } = { resolve: null };
+    const mirrorMetaReady = new Promise<void>((resolve) => {
+      mirrorMetaControl.resolve = resolve;
+    });
+    const asyncOpened: string[] = [];
+    const originalFetch = window.fetch;
+    const asyncSlot = document.createElement("div");
+    document.body.append(asyncSlot);
+    const asyncProjectA: ProjectDto = {
+      ...project,
+      id: "9",
+      workspaceId: "ws",
+      name: "Проект A",
+    };
+    const asyncProjectB: ProjectDto = {
+      ...project,
+      id: "p-2",
+      workspaceId: "ws",
+      name: "Проект B",
+    };
+    const asyncProjectC: ProjectDto = {
+      ...project,
+      id: "p-3",
+      workspaceId: "ws-other",
+      name: "Проект C",
+    };
+    const asyncProjectD: ProjectDto = {
+      ...project,
+      id: "p-4",
+      workspaceId: "ws",
+      name: "Проект D",
+    };
+    const asyncColumnsA: ColumnDto[] = [
+      {
+        id: "col-1",
+        name: "В работе",
+        workspaceId: "ws",
+        projectId: asyncProjectA.id,
+        position: 0,
+        color: null,
+        isDoneColumn: false,
+        hidden: false,
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+      },
+      {
+        id: "col-2",
+        name: "Готово",
+        workspaceId: "ws",
+        projectId: asyncProjectA.id,
+        position: 1,
+        color: null,
+        isDoneColumn: true,
+        hidden: false,
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+      },
+      {
+        id: "col-hidden",
+        name: "Скрытая",
+        workspaceId: "ws",
+        projectId: asyncProjectA.id,
+        position: 2,
+        color: null,
+        isDoneColumn: false,
+        hidden: true,
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+      },
+    ];
+    const serverTasks: TaskDto[] = [
+      {
+        ...task,
+        id: "s5a-1",
+        projectId: asyncProjectA.id,
+        humanId: "S5A-1",
+        title: "Оригинал async",
+        columnId: "col-1",
+        status: "col-1",
+        archivedAt: null,
+      },
+    ];
+    const buildAsyncBoard = (): BoardDto => ({
+      projectId: asyncProjectA.id,
+      boardSettings: asyncProjectA.boardSettings,
+      groupBy: "status",
+      columns: [
+        makeGroup({
+          id: "col-1",
+          key: "col-1",
+          title: "В работе",
+          position: 0,
+          tasks: serverTasks
+            .filter((item) => item.columnId === "col-1")
+            .map((item) => ({ ...item })),
+        }),
+        makeGroup({
+          id: "col-2",
+          key: "col-2",
+          title: "Готово",
+          position: 1,
+          isDone: true,
+          tasks: serverTasks
+            .filter((item) => item.columnId === "col-2")
+            .map((item) => ({ ...item })),
+        }),
+      ],
+    });
+    window.fetch = async (url, init) => {
+      const fullUrl = String(url);
+      const path = new URL(fullUrl, location.origin).pathname;
+      const method = init?.method ?? "GET";
+      if (path === "/api/projects/9/permissions") {
+        return Response.json({ permissions: editor });
+      }
+      if (path === "/api/projects/9/columns") {
+        return Response.json({ columns: asyncColumnsA });
+      }
+      if (path === "/api/workspaces/ws/members") {
+        return Response.json({ members: [] });
+      }
+      if (path === "/api/workspaces/ws/tags") {
+        return Response.json({ tags: [] });
+      }
+      if (path === "/api/projects/9/fields") {
+        return Response.json({ fields: [] });
+      }
+      if (path === "/api/task-fields/batch") {
+        return Response.json({ fieldValuesByTask: {} });
+      }
+      if (path === "/api/projects/9/board") {
+        boardFetchCount += 1;
+        return Response.json({ board: buildAsyncBoard() });
+      }
+      if (path === "/api/projects/p-2/columns") {
+        await mirrorMetaReady;
+        return Response.json({
+          columns: [
+            {
+              ...asyncColumnsA[1]!,
+              id: "col-p2",
+              projectId: "p-2",
+              name: "Готово",
+              position: 0,
+            },
+          ],
+        });
+      }
+      if (path === "/api/projects/p-2/permissions") {
+        await mirrorMetaReady;
+        return Response.json({
+          permissions: { ...permissions, projectId: "p-2", workspaceId: "ws" },
+        });
+      }
+      if (path === "/api/projects/p-3/columns") {
+        return Response.json({
+          columns: [
+            {
+              ...asyncColumnsA[0]!,
+              id: "col-3",
+              projectId: "p-3",
+              workspaceId: "ws-other",
+              name: "Чужая",
+            },
+          ],
+        });
+      }
+      if (path === "/api/projects/p-3/permissions") {
+        return Response.json({
+          permissions: { ...permissions, projectId: "p-3", workspaceId: "ws-other" },
+        });
+      }
+      if (path === "/api/projects/p-4/columns") {
+        return Response.json({
+          columns: [
+            {
+              ...asyncColumnsA[0]!,
+              id: "col-4",
+              projectId: "p-4",
+              name: "Просмотр",
+            },
+          ],
+        });
+      }
+      if (path === "/api/projects/p-4/permissions") {
+        return Response.json({
+          permissions: { ...readOnly, projectId: "p-4", workspaceId: "ws" },
+        });
+      }
+      if (path === "/api/tasks/s5a-1/mirror" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          projectId: string;
+          columnId: string;
+        };
+        const source = serverTasks.find((item) => item.id === "s5a-1")!;
+        const created: TaskDto = {
+          ...source,
+          id: "s5a-mirror",
+          humanId: "S5A-M1",
+          projectId: body.projectId,
+          columnId: body.columnId,
+          status: body.columnId,
+          mirrorOfTaskId: "s5a-1",
+        };
+        asyncCreatedId = created.id;
+        serverTasks.push(created);
+        return Response.json({ task: created }, { status: 201 });
+      }
+      if (path === "/api/tasks/s5a-1" && method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { title?: string };
+        if (typeof body.title === "string") {
+          renamedTitlePatch = body.title;
+          for (let index = 0; index < serverTasks.length; index += 1) {
+            const item = serverTasks[index]!;
+            if (item.id === "s5a-1" || item.mirrorOfTaskId === "s5a-1") {
+              serverTasks[index] = { ...item, title: body.title };
+            }
+          }
+        }
+        return Response.json({ task: serverTasks.find((item) => item.id === "s5a-1")! });
+      }
+      return new Response(null, { status: 503 });
+    };
+    try {
+      root.render(
+        <ProjectWorkspace
+          columnsSlot={asyncSlot}
+          project={asyncProjectA}
+          projects={[asyncProjectA, asyncProjectB, asyncProjectC, asyncProjectD]}
+          workspace={workspaces[0]!}
+          refreshToken={0}
+          action={null}
+          onActionHandled={() => {}}
+          onOpenTask={(id) => asyncOpened.push(id)}
+        />,
+      );
+      for (let i = 0; i < 60 && !document.querySelector('[data-task-id="s5a-1"]'); i++) {
+        await frame();
+      }
+      await settle();
+
+      // Open the dialog before async mirror metadata arrives.
+      find('[aria-label="Действия с задачей S5A-1"]').click();
+      await settle();
+      Array.from(document.querySelectorAll<HTMLButtonElement>(".card-menu .card-menu-item"))
+        .find((btn) => btn.textContent?.includes("Создать зеркало"))!
+        .click();
+      await settle();
+      const pendingDialog = find(".mirror-task-dialog");
+      assert(
+        pendingDialog.querySelectorAll("select").length === 0,
+        "mirror dialog should show empty state while columns load asynchronously",
+      );
+
+      // Resolve async mirror metadata and verify selects populate with filtered options.
+      mirrorMetaControl.resolve?.();
+      for (
+        let i = 0;
+        i < 60 && document.querySelectorAll(".mirror-task-dialog select").length !== 2;
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      const loadedSelects = Array.from(
+        document.querySelectorAll<HTMLSelectElement>(".mirror-task-dialog select"),
+      );
+      assert(
+        loadedSelects.length === 2,
+        "mirror dialog did not populate selects after async columns loaded",
+      );
+      const loadedProjectValues = Array.from(loadedSelects[0]!.options).map(
+        (option) => option.value,
+      );
+      assert(
+        loadedProjectValues.includes(asyncProjectA.id) &&
+          loadedProjectValues.includes("p-2") &&
+          !loadedProjectValues.includes("p-3") &&
+          !loadedProjectValues.includes("p-4"),
+        "async mirror dialog did not filter unauthorized or cross-workspace projects",
+      );
+      setSelect(loadedSelects[0]!, asyncProjectA.id);
+      await settle();
+      const nextSelects = Array.from(
+        document.querySelectorAll<HTMLSelectElement>(".mirror-task-dialog select"),
+      );
+      const columnValues = Array.from(nextSelects[1]!.options).map((option) => option.value);
+      assert(
+        columnValues.includes("col-1") &&
+          columnValues.includes("col-2") &&
+          !columnValues.includes("col-hidden"),
+        "async mirror dialog exposed hidden columns",
+      );
+      setSelect(nextSelects[1]!, "col-2");
+      await settle();
+      document
+        .querySelector(".mirror-task-dialog form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      for (
+        let i = 0;
+        i < 60 &&
+        (!document.querySelector('[data-task-id="s5a-mirror"]') ||
+          document.querySelector(".mirror-task-dialog"));
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(asyncCreatedId === "s5a-mirror", "async mirror creation did not return mirror task");
+      const createdCard = find('[data-task-id="s5a-mirror"]');
+      assert(
+        createdCard.querySelector(".card-title")?.textContent === "Оригинал async",
+        "created mirror card did not copy original title",
+      );
+      createdCard.querySelector<HTMLButtonElement>(".card-mirror-badge")?.click();
+      await settle();
+      assert(
+        asyncOpened.includes("s5a-1"),
+        "created mirror badge did not navigate to the original task",
+      );
+
+      // Rename the original through the UI and verify the app refreshes the synced mirror title.
+      const boardFetchesBeforeRename = boardFetchCount;
+      find('[aria-label="Действия с задачей S5A-1"]').click();
+      await settle();
+      Array.from(document.querySelectorAll<HTMLButtonElement>(".card-menu .card-menu-item"))
+        .find((btn) => btn.textContent?.includes("Переименовать"))!
+        .click();
+      await settle();
+      const renameInput = find('.modal input[type="text"]') as HTMLInputElement;
+      setInput(renameInput, "Синхронизировано");
+      await settle();
+      document
+        .querySelector(".modal form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      for (
+        let i = 0;
+        i < 60 &&
+        (boardFetchCount <= boardFetchesBeforeRename ||
+          document.querySelector('[data-task-id="s5a-mirror"] .card-title')?.textContent !==
+            "Синхронизировано");
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        renamedTitlePatch === "Синхронизировано",
+        "rename dialog did not send PATCH for the original task",
+      );
+      assert(
+        boardFetchCount > boardFetchesBeforeRename,
+        "ProjectWorkspace did not refresh the board after renaming the original task",
+      );
+      assert(
+        find('[data-task-id="s5a-1"] .card-title').textContent === "Синхронизировано" &&
+          find('[data-task-id="s5a-mirror"] .card-title').textContent === "Синхронизировано",
+        "mirror and original titles did not stay synced after creation",
+      );
+      const boardColumns = Array.from(document.querySelectorAll<HTMLElement>(".board-column"));
+      assert(
+        boardColumns.some(
+          (col) =>
+            col.textContent?.includes("В работе") &&
+            Boolean(col.querySelector('[data-task-id="s5a-1"]')) &&
+            !col.querySelector('[data-task-id="s5a-mirror"]'),
+        ) &&
+          boardColumns.some(
+            (col) =>
+              col.textContent?.includes("Готово") &&
+              Boolean(col.querySelector('[data-task-id="s5a-mirror"]')) &&
+              !col.querySelector('[data-task-id="s5a-1"]'),
+          ),
+        "original and created mirror did not stay in independent columns after sync",
+      );
+    } finally {
+      root.render(null);
+      await settle();
+      window.fetch = originalFetch;
+      asyncSlot.remove();
+    }
+  }
+
+  // Sprint 8 stage 5: mirror badge in TaskPanel opens the original task
+  {
+    const panelMirrorTask: TaskDto = {
+      ...task,
+      id: "s5-panel-mirror",
+      humanId: "S5-PM",
+      title: "Зеркало в панели",
+      mirrorOfTaskId: "s5-panel-root",
+    };
+    const openedFromPanel: string[] = [];
+    const originalFetch = window.fetch;
+    window.fetch = async (url) => {
+      const fullUrl = String(url);
+      const path = new URL(fullUrl, location.origin).pathname;
+      if (path === `/api/tasks/${panelMirrorTask.id}`) {
+        return Response.json({ task: panelMirrorTask });
+      }
+      if (path === `/api/projects/${panelMirrorTask.projectId}/permissions`) {
+        return Response.json({ permissions });
+      }
+      return new Response(null, { status: 503 });
+    };
+    try {
+      root.render(
+        <TaskPanel
+          taskId={panelMirrorTask.id}
+          userId="u"
+          onClose={() => {}}
+          onChanged={() => {}}
+          onOpenTask={(taskId) => openedFromPanel.push(taskId)}
+        />,
+      );
+      await settle();
+      await settle();
+      const badge = find(".task-mirror-badge");
+      assert(
+        badge.getAttribute("aria-label") === "Зеркало задачи: открыть оригинал",
+        "TaskPanel mirror badge aria-label missing",
+      );
+      badge.click();
+      await settle();
+      assert(
+        openedFromPanel.includes("s5-panel-root"),
+        "TaskPanel mirror badge did not open the original task",
+      );
+    } finally {
+      root.render(null);
+      await settle();
+      window.fetch = originalFetch;
     }
   }
 

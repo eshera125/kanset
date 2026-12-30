@@ -585,3 +585,201 @@ export function BulkDeleteTasksDialog({
     </div>
   );
 }
+
+export interface MirrorTaskProjectOption {
+  readonly id: string;
+  readonly name: string;
+  readonly color?: string | null;
+}
+
+interface MirrorTaskDialogProps {
+  readonly task: TaskDto;
+  readonly projects: readonly MirrorTaskProjectOption[];
+  readonly columnsByProject: Readonly<
+    Record<string, readonly { readonly id: string; readonly name?: string }[] | undefined>
+  >;
+  readonly busy: boolean;
+  readonly restoreFocusElement?: HTMLElement | null;
+  readonly onSubmit: (input: { projectId: string; columnId: string }) => Promise<void>;
+  readonly onClose: () => void;
+}
+
+export function MirrorTaskDialog({
+  task,
+  projects,
+  columnsByProject,
+  busy,
+  restoreFocusElement,
+  onSubmit,
+  onClose,
+}: MirrorTaskDialogProps) {
+  const availableProjects = projects.filter(
+    (project) => (columnsByProject[project.id] ?? []).length > 0,
+  );
+  const [projectId, setProjectId] = useState(() => availableProjects[0]?.id ?? "");
+  const [columnId, setColumnId] = useState(
+    () => columnsByProject[availableProjects[0]?.id ?? ""]?.[0]?.id ?? "",
+  );
+  const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const busyRef = useRef(busy);
+  const onCloseRef = useRef(onClose);
+  busyRef.current = busy;
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) {
+      return;
+    }
+    const unlock = lockScroll();
+    const detachViewport = attachViewportFit(dialog);
+    const unregister = registerBackLayer(() => {
+      if (!busyRef.current) {
+        onCloseRef.current();
+      }
+    }, ESCAPE_LAYER_PRIORITY.modal + 10);
+    const detachTrap = attachFocusTrap({
+      container: dialog,
+      priority: ESCAPE_LAYER_PRIORITY.modal + 10,
+      initialFocusSelector: "select",
+      restoreFocusElement,
+    });
+    return () => {
+      detachTrap();
+      unregister();
+      detachViewport();
+      unlock();
+    };
+  }, [restoreFocusElement]);
+
+  const selectedProjectId = availableProjects.some((project) => project.id === projectId)
+    ? projectId
+    : (availableProjects[0]?.id ?? "");
+  const columns = columnsByProject[selectedProjectId] ?? [];
+  const selectedColumnId = columns.some((column) => column.id === columnId)
+    ? columnId
+    : (columns[0]?.id ?? "");
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy) {
+      return;
+    }
+    if (!selectedProjectId || !selectedColumnId) {
+      setError("Выберите доступный проект и колонку.");
+      return;
+    }
+    setError(null);
+    try {
+      await onSubmit({ projectId: selectedProjectId, columnId: selectedColumnId });
+      onClose();
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  };
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      data-popover-portal="true"
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !busy) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        ref={dialogRef}
+        className="modal column-dialog mirror-task-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="mirror-task-title"
+        tabIndex={-1}
+      >
+        <div className="modal-header">
+          <h2 id="mirror-task-title">Создать зеркало</h2>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Закрыть"
+            title="Закрыть"
+            disabled={busy}
+            onClick={onClose}
+          >
+            <NavIcon name="close" size={18} />
+          </button>
+        </div>
+        {availableProjects.length === 0 ? (
+          <div className="form-stack">
+            <p className="muted small">
+              Нет доступных проектов и колонок для создания зеркала задачи «{task.title}».
+            </p>
+            <div className="button-row end">
+              <button type="button" className="ghost" onClick={onClose}>
+                Закрыть
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form className="form-stack" onSubmit={(event) => void handleSubmit(event)}>
+            <p className="muted small">
+              Зеркало «{task.title}» ({task.humanId}) будет связано с оригиналом: содержимое
+              синхронизируется, а колонка и завершение остаются независимыми.
+            </p>
+            <label className="field">
+              <span>Проект</span>
+              <select
+                value={selectedProjectId}
+                disabled={busy}
+                onChange={(event) => {
+                  const nextProjectId = event.target.value;
+                  setProjectId(nextProjectId);
+                  setColumnId(columnsByProject[nextProjectId]?.[0]?.id ?? "");
+                  setError(null);
+                }}
+              >
+                {availableProjects.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>Колонка</span>
+              <select
+                value={selectedColumnId}
+                disabled={busy || columns.length === 0}
+                onChange={(event) => {
+                  setColumnId(event.target.value);
+                  setError(null);
+                }}
+              >
+                {columns.map((column, index) => (
+                  <option key={column.id} value={column.id}>
+                    {column.name ?? `Колонка ${index + 1}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {error ? (
+              <p className="field-error column-dialog-error" role="alert">
+                {error}
+              </p>
+            ) : null}
+            <div className="button-row end">
+              <button type="button" className="ghost" disabled={busy} onClick={onClose}>
+                Отмена
+              </button>
+              <button type="submit" className="primary" disabled={busy || !selectedColumnId}>
+                {busy ? "Создание…" : "Создать зеркало"}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}

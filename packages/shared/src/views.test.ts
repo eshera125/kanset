@@ -286,6 +286,7 @@ const summaryTask = (id: string, projectId: string, columnId: string | null): Ta
   assignees: [],
   responsible: null,
   parentId: null,
+  mirrorOfTaskId: null,
   position: 0,
   createdAt: "2026-12-01T10:00:00.000Z",
   updatedAt: "2026-12-01T10:00:00.000Z",

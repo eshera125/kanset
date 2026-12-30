@@ -23,6 +23,7 @@ import { HttpError } from "../errors";
 import { AutomationEngine } from "../automations/engine";
 import { resolveProjectPermissions, type ProjectPermissions } from "../projects/permissions";
 import { SyncMaterializer } from "../sync/materializer";
+import { isMirrorFieldAvailable } from "../tasks/mirror";
 import type { SyncAccessRevoker } from "../sync/registry";
 
 export type FieldErrorCode =
@@ -122,6 +123,7 @@ interface TaskContextRow {
   workspace_id: string;
   project_id: string;
   responsible_user_id: string | null;
+  mirror_of_task_id: string | null;
   workspace_kind: string;
 }
 
@@ -927,7 +929,8 @@ export class FieldsService {
   ): { task: TaskContextRow; permissions: ProjectPermissions; isAssigned: boolean } {
     const task = this.db
       .prepare(
-        "SELECT t.id, t.workspace_id, t.project_id, t.responsible_user_id, w.kind AS workspace_kind " +
+        "SELECT t.id, t.workspace_id, t.project_id, t.responsible_user_id, t.mirror_of_task_id, " +
+          "w.kind AS workspace_kind " +
           "FROM tasks t JOIN projects p ON p.id = t.project_id " +
           "JOIN workspaces w ON w.id = t.workspace_id WHERE t.id = ?",
       )
@@ -1097,6 +1100,170 @@ export class FieldsService {
     return unwrap(validateTaskFieldValuesMap(input));
   }
 
+  private syncMirrorFieldValues(
+    userId: string,
+    task: TaskContextRow,
+    normalized: readonly { fieldId: string; value: unknown }[],
+    replace: boolean,
+    now: string,
+  ): string[] {
+    const rootId = task.mirror_of_task_id ?? task.id;
+    const groupRows = this.db
+      .prepare(
+        "SELECT id, workspace_id, project_id, responsible_user_id, mirror_of_task_id " +
+          "FROM tasks WHERE id = ? OR mirror_of_task_id = ? ORDER BY id ASC",
+      )
+      .all(rootId, rootId) as unknown as {
+      id: string;
+      workspace_id: string;
+      project_id: string;
+      responsible_user_id: string | null;
+      mirror_of_task_id: string | null;
+    }[];
+    if (!groupRows.some((row) => row.id === task.id)) {
+      groupRows.push({
+        id: task.id,
+        workspace_id: task.workspace_id,
+        project_id: task.project_id,
+        responsible_user_id: task.responsible_user_id,
+        mirror_of_task_id: task.mirror_of_task_id,
+      });
+    }
+    if (groupRows.length <= 1) {
+      return [];
+    }
+    for (const row of groupRows) {
+      if (row.workspace_id !== task.workspace_id) {
+        throw new FieldError("forbidden", 403);
+      }
+      const permissions = resolveProjectPermissions({
+        db: this.db,
+        projectId: row.project_id,
+        userId,
+      });
+      const assigned =
+        row.responsible_user_id === userId ||
+        Boolean(
+          this.db
+            .prepare("SELECT 1 AS assigned FROM task_assignees WHERE task_id = ? AND user_id = ?")
+            .get(row.id, userId),
+        );
+      if (
+        !permissions ||
+        !permissions.can("view_project", assigned) ||
+        !permissions.can("edit_tasks", assigned)
+      ) {
+        throw new FieldError("forbidden", 403);
+      }
+    }
+    const updatedIds: string[] = [];
+    const upsert = this.db.prepare(
+      "INSERT INTO task_field_values (workspace_id, task_id, field_id, value, updated_at) " +
+        "VALUES (?, ?, ?, ?, ?) " +
+        "ON CONFLICT(task_id, field_id) DO UPDATE SET " +
+        "value = excluded.value, updated_at = excluded.updated_at",
+    );
+    const remove = this.db.prepare(
+      "DELETE FROM task_field_values WHERE task_id = ? AND field_id = ?",
+    );
+    const touch = this.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?");
+    const readValue = this.db.prepare(
+      "SELECT value FROM task_field_values WHERE task_id = ? AND field_id = ?",
+    );
+    const insertActivity = this.db.prepare(
+      "INSERT INTO activity_events (id, workspace_id, project_id, task_id, task_ref_id, actor_id, " +
+        "type, changes, source, operation_id, mcp_token_id, created_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, 'task_updated', ?, 'user', NULL, NULL, ?)",
+    );
+    const sourceEnabled = new Set(this.loadProjectEnabledFields(task.project_id).keys());
+    const parseStoredValue = (raw: unknown): unknown => {
+      if (typeof raw !== "string") {
+        return null;
+      }
+      try {
+        return JSON.parse(raw) as unknown;
+      } catch {
+        return raw;
+      }
+    };
+    for (const row of groupRows) {
+      if (row.id === task.id) {
+        continue;
+      }
+      const enabled = this.loadProjectEnabledFields(row.project_id);
+      const available = (fieldId: string): boolean =>
+        isMirrorFieldAvailable(this.db, task, row, fieldId);
+      const trackedFieldIds = new Set<string>();
+      if (replace) {
+        for (const fieldId of enabled.keys()) {
+          if (sourceEnabled.has(fieldId) && available(fieldId)) {
+            trackedFieldIds.add(fieldId);
+          }
+        }
+      }
+      for (const entry of normalized) {
+        const field = enabled.get(entry.fieldId);
+        if (field && available(entry.fieldId)) {
+          trackedFieldIds.add(entry.fieldId);
+        }
+      }
+      const before = new Map<string, unknown>();
+      for (const fieldId of trackedFieldIds) {
+        const existing = readValue.get(row.id, fieldId) as { value: string } | undefined;
+        before.set(fieldId, existing ? parseStoredValue(existing.value) : null);
+      }
+      const peerEntries = [...trackedFieldIds].map((fieldId) => ({
+        fieldId,
+        value: normalized.find((entry) => entry.fieldId === fieldId)?.value ?? null,
+      }));
+      this.automations.assertRequiredFieldsNotCleared(row.id, peerEntries, false);
+      if (replace) {
+        for (const fieldId of enabled.keys()) {
+          if (sourceEnabled.has(fieldId) && available(fieldId)) {
+            remove.run(row.id, fieldId);
+          }
+        }
+      }
+      for (const entry of normalized) {
+        const field = enabled.get(entry.fieldId);
+        if (!field || !available(entry.fieldId)) {
+          continue;
+        }
+        if (entry.value === null || entry.value === undefined) {
+          remove.run(row.id, entry.fieldId);
+        } else {
+          upsert.run(row.workspace_id, row.id, entry.fieldId, JSON.stringify(entry.value), now);
+        }
+      }
+      const changedFrom: Record<string, unknown> = {};
+      const changedTo: Record<string, unknown> = {};
+      for (const fieldId of trackedFieldIds) {
+        const existing = readValue.get(row.id, fieldId) as { value: string } | undefined;
+        const afterValue = existing ? parseStoredValue(existing.value) : null;
+        const beforeValue = before.get(fieldId) ?? null;
+        if (JSON.stringify(beforeValue) !== JSON.stringify(afterValue)) {
+          changedFrom[fieldId] = beforeValue;
+          changedTo[fieldId] = afterValue;
+        }
+      }
+      if (Object.keys(changedTo).length > 0) {
+        touch.run(now, row.id);
+        insertActivity.run(
+          randomUUID(),
+          row.workspace_id,
+          row.project_id,
+          row.id,
+          row.id,
+          userId,
+          JSON.stringify({ fieldValues: { from: changedFrom, to: changedTo } }),
+          now,
+        );
+        updatedIds.push(row.id);
+      }
+    }
+    return updatedIds;
+  }
+
   private applyTaskFieldValues(
     userId: string,
     taskId: string,
@@ -1122,10 +1289,16 @@ export class FieldsService {
       });
     }
     this.automations.assertRequiredFieldsNotCleared(task.id, normalized, replace);
+    let mirrorPeerIds: string[] = [];
     this.transaction(() => {
       const now = this.nowIso();
       if (replace) {
-        this.db.prepare("DELETE FROM task_field_values WHERE task_id = ?").run(task.id);
+        const removeEnabled = this.db.prepare(
+          "DELETE FROM task_field_values WHERE task_id = ? AND field_id = ?",
+        );
+        for (const fieldId of enabledFields.keys()) {
+          removeEnabled.run(task.id, fieldId);
+        }
       }
       const upsert = this.db.prepare(
         "INSERT INTO task_field_values (workspace_id, task_id, field_id, value, updated_at) " +
@@ -1143,8 +1316,12 @@ export class FieldsService {
           upsert.run(task.workspace_id, task.id, entry.fieldId, JSON.stringify(entry.value), now);
         }
       }
+      mirrorPeerIds = this.syncMirrorFieldValues(userId, task, normalized, replace, now);
     });
     this.syncSnapshot(`task:${taskId}`);
+    for (const peerTaskId of mirrorPeerIds) {
+      this.syncSnapshot(`task:${peerTaskId}`);
+    }
     return this.getTaskFieldValues(userId, taskId);
   }
 

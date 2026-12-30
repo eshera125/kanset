@@ -2248,6 +2248,22 @@ export function TaskPanel({
           <div>
             <p className="eyebrow">{task ? task.humanId : "Задача"}</p>
             <h2>{task ? task.title : "Задача"}</h2>
+            {task?.mirrorOfTaskId ? (
+              <button
+                type="button"
+                className="task-mirror-badge"
+                title="Открыть оригинал задачи"
+                aria-label="Зеркало задачи: открыть оригинал"
+                onClick={() => {
+                  if (task?.mirrorOfTaskId) {
+                    onOpenTask(task.mirrorOfTaskId);
+                  }
+                }}
+              >
+                <NavIcon name="mirror" size={14} />
+                <span>Зеркало · открыть оригинал</span>
+              </button>
+            ) : null}
           </div>
           <button
             type="button"

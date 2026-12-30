@@ -171,6 +171,12 @@ export function ProjectWorkspace({
   const [members, setMembers] = useState<WorkspaceMemberDto[]>([]);
   const [tags, setTags] = useState<TagDto[]>([]);
   const [columns, setColumns] = useState<ColumnDto[]>([]);
+  const [mirrorColumnsByProject, setMirrorColumnsByProject] = useState<
+    Record<string, readonly { readonly id: string; readonly name: string }[]>
+  >({});
+  const [mirrorPermissionsByProject, setMirrorPermissionsByProject] = useState<
+    Record<string, ProjectPermissionsDto>
+  >({});
   const [permissions, setPermissions] = useState<ProjectPermissionsDto | null>(null);
   const [metaLoading, setMetaLoading] = useState(true);
   const [metaError, setMetaError] = useState<string | null>(null);
@@ -215,6 +221,7 @@ export function ProjectWorkspace({
     [onNotesDirtyChange],
   );
   const [localRefresh, setLocalRefresh] = useState(0);
+  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
   const [columnBusy, setColumnBusy] = useState(false);
@@ -575,25 +582,101 @@ export function ProjectWorkspace({
   ]);
 
   const permissionsByProject = useMemo<Record<string, ProjectPermissionsDto>>(() => {
-    if (!permissions) {
-      return {};
+    const merged: Record<string, ProjectPermissionsDto> = { ...mirrorPermissionsByProject };
+    if (permissions) {
+      merged[permissions.projectId] = permissions;
     }
-    return { [permissions.projectId]: permissions };
-  }, [permissions]);
+    return merged;
+  }, [permissions, mirrorPermissionsByProject]);
 
-  const columnsByProject = useMemo<Record<string, readonly Pick<ColumnDto, "id">[]>>(() => {
+  const columnsByProject = useMemo<
+    Record<string, readonly { readonly id: string; readonly name?: string }[]>
+  >(() => {
     if (columns.length > 0) {
-      return { [project.id]: columns };
+      return {
+        [project.id]: columns.map((column) => ({ id: column.id, name: column.name })),
+      };
     }
     if (board && board.projectId === project.id && board.groupBy === "status") {
       return {
         [project.id]: board.columns
           .filter((group) => group.kind === "column")
-          .map((group) => ({ id: group.id })),
+          .map((group) => ({ id: group.id, name: group.title })),
       };
     }
     return {};
   }, [project.id, columns, board]);
+
+  const projectListKey = projectList.map((item) => item.id).join("|");
+  useEffect(() => {
+    let cancelled = false;
+    const activeProjects = projectList.filter((item) => item.archivedAt === null);
+    type MirrorProjectEntry = {
+      readonly id: string;
+      readonly columns: readonly { readonly id: string; readonly name: string }[];
+      readonly permissions: ProjectPermissionsDto | null;
+    };
+    Promise.all(
+      activeProjects.map(async (item): Promise<MirrorProjectEntry> => {
+        if (item.id === project.id) {
+          return {
+            id: item.id,
+            columns: columns
+              .filter((column) => !column.hidden)
+              .map((column) => ({ id: column.id, name: column.name })),
+            permissions: null,
+          };
+        }
+        try {
+          const [list, projectPermissions] = await Promise.all([
+            api.listColumns(item.id),
+            api.getPermissions(item.id),
+          ]);
+          return {
+            id: item.id,
+            columns: list
+              .filter((column) => !column.hidden)
+              .map((column) => ({ id: column.id, name: column.name })),
+            permissions: projectPermissions,
+          };
+        } catch {
+          return {
+            id: item.id,
+            columns: [],
+            permissions: null,
+          };
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const nextColumns: Record<string, readonly { readonly id: string; readonly name: string }[]> =
+        {};
+      for (const entry of entries) {
+        nextColumns[entry.id] = entry.columns;
+      }
+      setMirrorColumnsByProject(nextColumns);
+      const nextPermissions: Record<string, ProjectPermissionsDto> = {};
+      for (const entry of entries) {
+        if (entry.permissions !== null) {
+          nextPermissions[entry.id] = entry.permissions;
+        }
+      }
+      setMirrorPermissionsByProject(nextPermissions);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // projectListKey captures the ids of the available project list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id, projectListKey, columns, refreshToken]);
+
+  useEffect(() => {
+    if (!highlightedTaskId) {
+      return;
+    }
+    const timer = window.setTimeout(() => setHighlightedTaskId(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [highlightedTaskId]);
 
   const currentUserId = permissions?.userId ?? "";
   const columnPreferencesKey = currentUserId
@@ -1027,6 +1110,46 @@ export function ProjectWorkspace({
       setLocalRefresh((value) => value + 1);
     } catch (caught) {
       return `Не удалось дублировать задачу: ${errorMessage(caught)}`;
+    }
+  };
+
+  const handleCreateMirrorTask = async (
+    task: TaskDto,
+    projectId: string,
+    columnId: string,
+  ): Promise<string | void> => {
+    if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
+      return "Недостаточно прав для создания зеркала задачи.";
+    }
+    setActionError(null);
+    try {
+      const created = await api.createTaskMirror(task.id, { projectId, columnId });
+      if (created.projectId === project.id) {
+        setBoard((current) =>
+          current
+            ? {
+                ...current,
+                columns: current.columns.map((group) => {
+                  const matches =
+                    current.groupBy === "status"
+                      ? group.kind === "column" && group.id === created.columnId
+                      : group.tasks.some((item) => item.id === task.id);
+                  if (!matches || group.tasks.some((item) => item.id === created.id)) {
+                    return group;
+                  }
+                  return { ...group, tasks: [...group.tasks, created] };
+                }),
+              }
+            : current,
+        );
+        setHighlightedTaskId(created.id);
+      } else {
+        onOpenProject?.(created.projectId);
+      }
+      setLocalRefresh((value) => value + 1);
+      onOpenTask(created.id);
+    } catch (caught) {
+      return `Не удалось создать зеркало задачи: ${errorMessage(caught)}`;
     }
   };
 
@@ -1887,12 +2010,17 @@ export function ProjectWorkspace({
           cardProjectVisible={cardProjectVisible}
           defaultCardColor={defaultCardColor}
           defaultColumnColor={defaultColumnColor}
+          highlightedTaskId={highlightedTaskId}
           onSetTaskColor={handleSetTaskColor}
           groups={displayedGroups}
           groupBy={board.groupBy}
           members={members}
           permissionsByProject={permissionsByProject}
           columnsByProject={columnsByProject}
+          mirrorColumnsByProject={mirrorColumnsByProject}
+          projectOptions={projectList
+            .filter((item) => item.archivedAt === null)
+            .map((item) => ({ id: item.id, name: item.name, color: item.color }))}
           sortProjects={sortProjects}
           columnPreferences={columnPreferences}
           onColumnPreferencesChange={updateColumnPreferences}
@@ -1902,6 +2030,7 @@ export function ProjectWorkspace({
           onTogglePinTask={handleTogglePinTask}
           onArchiveTask={handleArchiveTask}
           onDuplicateTask={handleDuplicateTask}
+          onCreateMirror={handleCreateMirrorTask}
           onDeleteTask={handleDeleteTask}
           onCreateSubtask={handleCreateSubtask}
           onCreateSubtaskFromTemplate={handleCreateSubtaskFromTemplate}

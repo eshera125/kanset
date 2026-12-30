@@ -2432,6 +2432,56 @@ describe("project wallpapers", () => {
     expect(existsSync(join(wallpapersDir, workspaceKey))).toBe(false);
   });
 
+  it("updates external mirror docs when deleting their source project", async () => {
+    const { app, db } = setup();
+    const owner = await register(app, "owner@example.com", "Owner");
+    const team = await createTeam(app, owner.token);
+    const sourceProject = await createProject(app, owner.token, team.id, {
+      name: "Mirror source",
+      prefix: "SRC",
+    });
+    const targetProject = await createProject(app, owner.token, team.id, {
+      name: "Mirror target",
+      prefix: "DST",
+    });
+    const taskRes = await app.request(
+      `/api/projects/${sourceProject.id}/tasks`,
+      jsonRequest({ title: "Source task" }, owner.token),
+    );
+    expect(taskRes.status).toBe(201);
+    const task = ((await taskRes.json()) as { task: { id: string } }).task;
+    const columnsRes = await app.request(`/api/projects/${targetProject.id}/columns`, {
+      headers: authHeaders(owner.token),
+    });
+    expect(columnsRes.status).toBe(200);
+    const targetColumnId = ((await columnsRes.json()) as { columns: { id: string }[] }).columns[0]!
+      .id;
+    const mirrorRes = await app.request(
+      `/api/tasks/${task.id}/mirror`,
+      jsonRequest({ projectId: targetProject.id, columnId: targetColumnId }, owner.token),
+    );
+    expect(mirrorRes.status).toBe(201);
+    const mirror = ((await mirrorRes.json()) as { task: { id: string } }).task;
+    const deleteRes = await app.request(`/api/projects/${sourceProject.id}`, {
+      method: "DELETE",
+      headers: authHeaders(owner.token),
+    });
+    expect(deleteRes.status).toBe(200);
+    const mirrorRow = db
+      .prepare("SELECT mirror_of_task_id FROM tasks WHERE id = ?")
+      .get(mirror.id) as { mirror_of_task_id: string | null } | undefined;
+    expect(mirrorRow).toEqual({ mirror_of_task_id: null });
+    const docRow = db
+      .prepare("SELECT state FROM yjs_documents WHERE document_name = ?")
+      .get(`task:${mirror.id}`) as { state: Uint8Array } | undefined;
+    expect(docRow).toBeDefined();
+    const snapshot = new Y.Doc();
+    Y.applyUpdate(snapshot, new Uint8Array(docRow!.state));
+    expect(snapshot.getMap("fields").get("mirrorOfTaskId")).toBeNull();
+    expect(snapshot.getMap("fields").get("title")).toBe("Source task");
+    snapshot.destroy();
+  });
+
   it("accepts an explicit none background to opt out of workspace wallpaper", async () => {
     const { app } = setup();
     const owner = await register(app, "owner@example.com", "Owner");

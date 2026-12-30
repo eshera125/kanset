@@ -1759,4 +1759,792 @@ describe("task parent cycles and createdAt protection", () => {
     unpinDoc.destroy();
     hydrated.destroy();
   });
+
+  it("materializes mirror links and syncs content across the group independently", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.prepare(
+      "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
+        "column_id, priority, color, created_by, mirror_of_task_id, position) " +
+        "VALUES ('t2', 'w1', 'p1', 'KAN-2', 'Mirror old', '', 'c1', 'none', NULL, 'u1', 't1', 1)",
+    ).run();
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+
+    const mirrorDoc = buildTaskDoc({ title: "Mirror updated" });
+    const mirrorFields = mirrorDoc.getMap("fields");
+    mirrorFields.set("humanId", "KAN-2");
+    mirrorFields.set("columnId", "c2");
+    mirrorFields.set("completedAt", "2026-03-02T00:00:00.000Z");
+    mirrorFields.set("mirrorOfTaskId", "t1");
+    expect(
+      materializer.materializeDocument("task:t2", mirrorDoc, undefined, {
+        mirrorActorUserId: "u1",
+      }).applied,
+    ).toBe(true);
+
+    // Content propagates from the mirror to the original, but status/completion do not.
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't1'")).toEqual({
+      title: "Mirror updated",
+    });
+    expect(
+      getRow<{ column_id: string; completed_at: string | null }>(
+        db,
+        "SELECT column_id, completed_at FROM tasks WHERE id = 't1'",
+      ),
+    ).toEqual({ column_id: "c1", completed_at: null });
+    expect(
+      getRow<{ column_id: string; completed_at: string | null }>(
+        db,
+        "SELECT column_id, completed_at FROM tasks WHERE id = 't2'",
+      ),
+    ).toEqual({ column_id: "c2", completed_at: "2026-03-02T00:00:00.000Z" });
+
+    const originalPeerActivity = getRow<{ actor_id: string; changes: string }>(
+      db,
+      "SELECT actor_id, changes FROM activity_events WHERE task_ref_id = 't1' " +
+        "AND type = 'task_updated' ORDER BY created_at ASC, rowid ASC LIMIT 1",
+    );
+    expect(originalPeerActivity.actor_id).toBe("u1");
+    expect(JSON.parse(originalPeerActivity.changes)).toMatchObject({
+      title: { from: "Old title", to: "Mirror updated" },
+    });
+
+    // Content propagates from the original to mirrors on Yjs updates.
+    const rootDoc = buildTaskDoc({ title: "Root sync" });
+    rootDoc.getMap("fields").set("color", "#30a46c");
+    expect(
+      materializer.materializeDocument("task:t1", rootDoc, undefined, {
+        mirrorActorUserId: "u1",
+      }).applied,
+    ).toBe(true);
+    const t2Row = getRow<{ title: string; color: string | null; column_id: string }>(
+      db,
+      "SELECT title, color, column_id FROM tasks WHERE id = 't2'",
+    );
+    expect(t2Row).toEqual({ title: "Root sync", color: "#30a46c", column_id: "c2" });
+    const mirrorPeerActivity = getRow<{ actor_id: string; changes: string }>(
+      db,
+      "SELECT actor_id, changes FROM activity_events WHERE task_ref_id = 't2' " +
+        "AND type = 'task_updated' ORDER BY created_at ASC, rowid ASC LIMIT 1",
+    );
+    expect(mirrorPeerActivity.actor_id).toBe("u1");
+    expect(JSON.parse(mirrorPeerActivity.changes)).toMatchObject({
+      title: { from: "Mirror updated", to: "Root sync" },
+      color: { from: null, to: "#30a46c" },
+    });
+
+    // Snapshot/hydration includes the mirror relation and normalization restores it.
+    const hydrated = new Y.Doc();
+    expect(materializer.hydrateDocument("task:t2", hydrated)).toBe(true);
+    const fields = hydrated.getMap("fields");
+    expect(fields.get("mirrorOfTaskId")).toBe("t1");
+    fields.set("mirrorOfTaskId", "forged");
+    expect(materializer.normalizeTaskMirrorOfTaskId("t2", hydrated)).toEqual({ changed: true });
+    expect(fields.get("mirrorOfTaskId")).toBe("t1");
+
+    mirrorDoc.destroy();
+    rootDoc.destroy();
+    hydrated.destroy();
+  });
+
+  it("rebuildDocument rolls back mirror changes without an authorized actor", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.prepare(
+      "INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id) " +
+        "VALUES ('pm2', 'w1', 'p1', 'u2', 'r-viewer')",
+    ).run();
+    db.prepare(
+      "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
+        "column_id, priority, color, created_by, mirror_of_task_id, position) " +
+        "VALUES ('t2', 'w1', 'p1', 'KAN-2', 'Mirror old', '', 'c1', 'none', NULL, 'u1', 't1', 1)",
+    ).run();
+    const persistence = new SqliteSyncPersistence({ db, now: () => FIXED_TIME });
+    const mirrorDoc = buildTaskDoc({ title: "Snapshot title" });
+    mirrorDoc.getMap("fields").set("humanId", "KAN-2");
+    mirrorDoc.getMap("fields").set("mirrorOfTaskId", "t1");
+    persistence.save("task:t2", Y.encodeStateAsUpdate(mirrorDoc));
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+
+    // Without an actor the entire mirror content change is rolled back.
+    expect(materializer.rebuildDocument("task:t2")).toMatchObject({
+      applied: false,
+      reason: "forbidden",
+    });
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't2'")).toEqual({
+      title: "Mirror old",
+    });
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't1'")).toEqual({
+      title: "Old title",
+    });
+
+    // A viewer cannot propagate mirror content through rebuildDocument.
+    db.prepare("UPDATE tasks SET title = 'Mirror old' WHERE id = 't2'").run();
+    expect(
+      materializer.rebuildDocument("task:t2", undefined, { mirrorActorUserId: "u2" }),
+    ).toMatchObject({ applied: false, reason: "forbidden" });
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't1'")).toEqual({
+      title: "Old title",
+    });
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't2'")).toEqual({
+      title: "Mirror old",
+    });
+
+    expect(
+      materializer.materializeDocument("task:t2", mirrorDoc, undefined, {
+        mirrorActorUserId: "u1",
+        mirrorActorUserIds: ["u2", "u1"],
+      }),
+    ).toMatchObject({ applied: false, reason: "forbidden" });
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't2'")).toEqual({
+      title: "Mirror old",
+    });
+
+    // An editor can propagate content to the whole mirror group.
+    expect(
+      materializer.rebuildDocument("task:t2", undefined, { mirrorActorUserId: "u1" }),
+    ).toMatchObject({ applied: true });
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't1'")).toEqual({
+      title: "Snapshot title",
+    });
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't2'")).toEqual({
+      title: "Snapshot title",
+    });
+    mirrorDoc.destroy();
+  });
+
+  it("rejects rebuilding a root as a mirror when it has mirrors", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.exec(`
+      INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description,
+        column_id, priority, created_by, mirror_of_task_id, position) VALUES
+        ('t2', 'w1', 'p1', 'KAN-2', 'Mirror', '', 'c1', 'none', 'u1', 't1', 1),
+        ('t3', 'w1', 'p1', 'KAN-3', 'Other root', '', 'c1', 'none', 'u1', NULL, 2);
+    `);
+    const doc = buildTaskDoc({ title: "Invalid root" });
+    doc.getMap("fields").set("mirrorOfTaskId", "t3");
+    new SqliteSyncPersistence({ db, now: () => FIXED_TIME }).save(
+      "task:t1",
+      Y.encodeStateAsUpdate(doc),
+    );
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+    expect(
+      materializer.rebuildDocument("task:t1", undefined, { mirrorActorUserId: "u1" }),
+    ).toMatchObject({ applied: false });
+    materializer.rebuildAll({ mirrorActorUserId: "u1" });
+    expect(
+      getRow<{ mirror_of_task_id: string | null }>(
+        db,
+        "SELECT mirror_of_task_id FROM tasks WHERE id = 't1'",
+      ),
+    ).toEqual({ mirror_of_task_id: null });
+    expect(
+      getRow<{ mirror_of_task_id: string }>(
+        db,
+        "SELECT mirror_of_task_id FROM tasks WHERE id = 't2'",
+      ),
+    ).toEqual({ mirror_of_task_id: "t1" });
+    doc.destroy();
+  });
+
+  it("rebuilds the whole mirror group when only the root has a snapshot", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.prepare(
+      "INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id) " +
+        "VALUES ('pm2', 'w1', 'p1', 'u2', 'r-viewer')",
+    ).run();
+    db.prepare(
+      "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
+        "column_id, priority, created_by, mirror_of_task_id, position) " +
+        "VALUES ('t2', 'w1', 'p1', 'KAN-2', 'Mirror old', '', 'c1', 'none', 'u1', 't1', 1)",
+    ).run();
+    const doc = buildTaskDoc({ title: "Restored root" });
+    new SqliteSyncPersistence({ db, now: () => FIXED_TIME }).save(
+      "task:t1",
+      Y.encodeStateAsUpdate(doc),
+    );
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+    expect(() => materializer.rebuildAll({ mirrorActorUserId: "u2" })).toThrow("forbidden");
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't1'")).toEqual({
+      title: "Old title",
+    });
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't2'")).toEqual({
+      title: "Mirror old",
+    });
+    materializer.rebuildAll({ mirrorActorUserId: "u1" });
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't2'")).toEqual({
+      title: "Restored root",
+    });
+    doc.destroy();
+  });
+
+  it("rebuildAll restores pending mirror links and syncs mirror content", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.prepare(
+      "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
+        "column_id, priority, color, created_by, mirror_of_task_id, position) " +
+        "VALUES ('t2', 'w1', 'p1', 'KAN-2', 'Mirror old', '', 'c1', 'none', NULL, 'u1', 't1', 1)",
+    ).run();
+    const rootPersistence = new SqliteSyncPersistence({
+      db,
+      now: () => new Date("2026-03-01T00:00:00.000Z"),
+    });
+    const rootDoc = buildTaskDoc({ title: "Root old" });
+    rootPersistence.save("task:t1", Y.encodeStateAsUpdate(rootDoc));
+    const mirrorPersistence = new SqliteSyncPersistence({
+      db,
+      now: () => new Date("2026-03-02T00:00:00.000Z"),
+    });
+    const mirrorDoc = buildTaskDoc({ title: "Mirror snapshot" });
+    mirrorDoc.getMap("fields").set("humanId", "KAN-2");
+    mirrorDoc.getMap("fields").set("mirrorOfTaskId", "t1");
+    mirrorPersistence.save("task:t2", Y.encodeStateAsUpdate(mirrorDoc));
+    db.prepare("UPDATE tasks SET mirror_of_task_id = NULL WHERE id = 't2'").run();
+
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+    const rebuilt = materializer.rebuildAll({ mirrorActorUserId: "u1" });
+    expect(rebuilt.skipped).toEqual([]);
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't1'")).toEqual({
+      title: "Mirror snapshot",
+    });
+    expect(
+      getRow<{ title: string; mirror_of_task_id: string | null }>(
+        db,
+        "SELECT title, mirror_of_task_id FROM tasks WHERE id = 't2'",
+      ),
+    ).toEqual({ title: "Mirror snapshot", mirror_of_task_id: "t1" });
+    rootDoc.destroy();
+    mirrorDoc.destroy();
+  });
+  it("rebuildAll without an actor does not mutate mirror peers and rolls back forbidden actor sync", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.prepare(
+      "INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id) " +
+        "VALUES ('pm2', 'w1', 'p1', 'u2', 'r-viewer')",
+    ).run();
+    db.prepare(
+      "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
+        "column_id, priority, color, created_by, mirror_of_task_id, position) " +
+        "VALUES ('t2', 'w1', 'p1', 'KAN-2', 'Old title', '', 'c1', 'none', NULL, 'u1', 't1', 1)",
+    ).run();
+    const rootPersistence = new SqliteSyncPersistence({
+      db,
+      now: () => new Date("2026-03-01T00:00:00.000Z"),
+    });
+    const rootDoc = buildTaskDoc({ title: "Root snapshot" });
+    rootPersistence.save("task:t1", Y.encodeStateAsUpdate(rootDoc));
+    const mirrorPersistence = new SqliteSyncPersistence({
+      db,
+      now: () => new Date("2026-03-02T00:00:00.000Z"),
+    });
+    const mirrorDoc = buildTaskDoc({ title: "Mirror snapshot" });
+    mirrorDoc.getMap("fields").set("humanId", "KAN-2");
+    mirrorDoc.getMap("fields").set("mirrorOfTaskId", "t1");
+    mirrorPersistence.save("task:t2", Y.encodeStateAsUpdate(mirrorDoc));
+
+    // Without an actor the entire rebuild rolls back instead of diverging linked tasks.
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+    expect(() => materializer.rebuildAll()).toThrow("forbidden");
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't1'")).toEqual({
+      title: "Old title",
+    });
+    expect(
+      getRow<{ title: string; mirror_of_task_id: string | null }>(
+        db,
+        "SELECT title, mirror_of_task_id FROM tasks WHERE id = 't2'",
+      ),
+    ).toEqual({ title: "Old title", mirror_of_task_id: "t1" });
+
+    db.prepare(
+      "UPDATE tasks SET title = 'Old title', mirror_of_task_id = NULL WHERE id = 't1'",
+    ).run();
+    db.prepare(
+      "UPDATE tasks SET title = 'Mirror old', mirror_of_task_id = NULL WHERE id = 't2'",
+    ).run();
+    expect(() => materializer.rebuildAll({ mirrorActorUserId: "u2" })).toThrow("forbidden");
+    expect(getRow<{ title: string }>(db, "SELECT title FROM tasks WHERE id = 't1'")).toEqual({
+      title: "Old title",
+    });
+    expect(
+      getRow<{ title: string; mirror_of_task_id: string | null }>(
+        db,
+        "SELECT title, mirror_of_task_id FROM tasks WHERE id = 't2'",
+      ),
+    ).toEqual({ title: "Mirror old", mirror_of_task_id: null });
+    rootDoc.destroy();
+    mirrorDoc.destroy();
+  });
+
+  it("reports taskUnassignedUsers for mirror peers and syncedMirrorTaskIds on unassign", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.prepare(
+      "INSERT INTO tasks (id, workspace_id, project_id, human_id, title, description, " +
+        "column_id, priority, color, created_by, responsible_user_id, mirror_of_task_id, position) " +
+        "VALUES ('t2', 'w1', 'p1', 'KAN-2', 'Mirror old', '', 'c1', 'none', NULL, 'u1', 'u2', 't1', 1)",
+    ).run();
+    db.prepare("UPDATE tasks SET responsible_user_id = 'u2' WHERE id = 't1'").run();
+    db.prepare(
+      "INSERT INTO task_assignees (task_id, user_id, created_at) VALUES " +
+        "('t2', 'u2', '2026-03-01T00:00:00.000Z')",
+    ).run();
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+    const mirrorDoc = buildTaskDoc({ title: "Mirror unassigned" });
+    mirrorDoc.getMap("fields").set("humanId", "KAN-2");
+    mirrorDoc.getMap("fields").set("mirrorOfTaskId", "t1");
+    mirrorDoc.getMap("fields").set("responsible", null);
+    mirrorDoc.getArray("assignees").delete(0, mirrorDoc.getArray("assignees").length);
+    const result = materializer.materializeDocument("task:t2", mirrorDoc, undefined, {
+      mirrorActorUserId: "u1",
+    });
+    expect(result.applied).toBe(true);
+    expect(result.syncedMirrorTaskIds).toEqual(["t1"]);
+    expect(result.revocations?.taskUnassignedUsers).toEqual([
+      { taskId: "t1", userId: "u2" },
+      { taskId: "t2", userId: "u2" },
+    ]);
+    mirrorDoc.destroy();
+  });
+
+  it("hydrateDocument masks an inaccessible mirror root for the viewer", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.exec(`
+      INSERT INTO projects (id, workspace_id, name, prefix, board_done_column_id)
+        VALUES ('p2', 'w1', 'Mirror project', 'MIR', 'c4');
+      INSERT INTO project_roles
+        (id, workspace_id, project_id, name, preset, builtin, view_project, edit_tasks,
+         manage_board, manage_fields, manage_automations, manage_members, comment, own_only)
+      VALUES
+        ('r2-manager', 'w1', 'p2', 'manager', 'manager', 1, 1, 1, 1, 1, 1, 1, 1, 0),
+        ('r2-viewer', 'w1', 'p2', 'viewer', 'viewer', 1, 1, 0, 0, 0, 0, 0, 0, 0);
+      INSERT INTO project_members
+        (id, workspace_id, project_id, user_id, role_id) VALUES
+        ('pm2-1', 'w1', 'p2', 'u1', 'r2-manager'),
+        ('pm2-2', 'w1', 'p2', 'u2', 'r2-viewer');
+      INSERT INTO columns
+        (id, workspace_id, project_id, name, position, is_done_column, hidden) VALUES
+        ('c3', 'w1', 'p2', 'To do', 0, 0, 0),
+        ('c4', 'w1', 'p2', 'Done', 1, 1, 0);
+      INSERT INTO tasks
+        (id, workspace_id, project_id, human_id, title, description, column_id, priority,
+         created_by, mirror_of_task_id, position)
+      VALUES ('t2', 'w1', 'p2', 'MIR-1', 'Mirror', '', 'c3', 'none', 'u1', 't1', 0);
+    `);
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+    const hiddenDoc = new Y.Doc();
+    expect(materializer.hydrateDocument("task:t2", hiddenDoc, { viewerUserId: "u2" })).toBe(true);
+    expect(hiddenDoc.getMap("fields").get("mirrorOfTaskId")).toBeNull();
+    const ownerDoc = new Y.Doc();
+    expect(materializer.hydrateDocument("task:t2", ownerDoc, { viewerUserId: "u1" })).toBe(true);
+    expect(ownerDoc.getMap("fields").get("mirrorOfTaskId")).toBe("t1");
+    hiddenDoc.destroy();
+    ownerDoc.destroy();
+  });
+
+  it("keeps Yjs mirror field values isolated when project settings differ", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.exec(`
+      INSERT INTO projects (id, workspace_id, name, prefix, board_done_column_id)
+        VALUES ('p2', 'w1', 'Mirror project', 'MIR', 'c4');
+      INSERT INTO project_roles
+        (id, workspace_id, project_id, name, preset, builtin, view_project, edit_tasks,
+         manage_board, manage_fields, manage_automations, manage_members, comment, own_only)
+      VALUES ('r2-manager', 'w1', 'p2', 'manager', 'manager', 1, 1, 1, 1, 1, 1, 1, 1, 0);
+      INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id)
+        VALUES ('pm2-1', 'w1', 'p2', 'u1', 'r2-manager');
+      INSERT INTO columns (id, workspace_id, project_id, name, position, is_done_column, hidden)
+      VALUES ('c3', 'w1', 'p2', 'To do', 0, 0, 0), ('c4', 'w1', 'p2', 'Done', 1, 1, 0);
+      INSERT INTO tasks
+        (id, workspace_id, project_id, human_id, title, description, column_id, priority,
+         created_by, mirror_of_task_id, position)
+      VALUES ('t2', 'w1', 'p2', 'MIR-1', 'Old title', '', 'c3', 'none', 'u1', 't1', 0);
+      INSERT INTO sticker_definitions (id, workspace_id, type, name, options, created_by)
+        VALUES ('f-1', 'w1', 'text', 'Field', '[]', 'u1');
+      INSERT INTO project_field_settings (workspace_id, project_id, field_id)
+        VALUES ('w1', 'p1', 'f-1');
+      INSERT INTO task_field_values (workspace_id, task_id, field_id, value, updated_at)
+      VALUES ('w1', 't1', 'f-1', '"source"', '2026-03-01T00:00:00.000Z'),
+             ('w1', 't2', 'f-1', '"target"', '2026-03-01T00:00:00.000Z');
+    `);
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+    const doc = buildTaskDoc({ title: "Changed", withChildren: false });
+    doc.getMap("fieldValues").set("f-1", "new source");
+    expect(
+      materializer.materializeDocument("task:t1", doc, undefined, { mirrorActorUserId: "u1" })
+        .applied,
+    ).toBe(true);
+    expect(
+      db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = 't2' AND field_id = 'f-1'")
+        .get(),
+    ).toEqual({ value: '"target"' });
+    db.prepare(
+      "DELETE FROM project_field_settings WHERE project_id = 'p1' AND field_id = 'f-1'",
+    ).run();
+    db.prepare(
+      "INSERT INTO project_field_settings (workspace_id, project_id, field_id) VALUES ('w1', 'p2', 'f-1')",
+    ).run();
+    const mirrorDoc = buildTaskDoc({ title: "Changed again", withChildren: false });
+    mirrorDoc.getMap("fields").set("projectId", "p2");
+    mirrorDoc.getMap("fields").set("columnId", "c3");
+    mirrorDoc.getMap("fields").set("humanId", "MIR-1");
+    mirrorDoc.getMap("fieldValues").set("f-1", "new target");
+    expect(
+      materializer.materializeDocument("task:t2", mirrorDoc, undefined, {
+        mirrorActorUserId: "u1",
+      }).applied,
+    ).toBe(true);
+    expect(
+      db
+        .prepare("SELECT value FROM task_field_values WHERE task_id = 't1' AND field_id = 'f-1'")
+        .get(),
+    ).toEqual({ value: '"new source"' });
+    doc.destroy();
+    mirrorDoc.destroy();
+  });
+
+  it("preserves disabled task field values when syncing Yjs fieldValues", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.exec(`
+      INSERT INTO sticker_definitions (id, workspace_id, type, name, options, created_by) VALUES
+        ('f-1', 'w1', 'text', 'Disabled', '[]', 'u1'),
+        ('f-2', 'w1', 'text', 'Enabled omitted', '[]', 'u1'),
+        ('f-3', 'w1', 'text', 'Enabled kept', '[]', 'u1');
+      INSERT INTO project_field_settings (workspace_id, project_id, field_id) VALUES
+        ('w1', 'p1', 'f-2'),
+        ('w1', 'p1', 'f-3');
+      INSERT INTO task_field_values (workspace_id, task_id, field_id, value, updated_at) VALUES
+        ('w1', 't1', 'f-1', '"disabled-val"', '2026-03-01T00:00:00.000Z'),
+        ('w1', 't1', 'f-2', '"enabled-val"', '2026-03-01T00:00:00.000Z'),
+        ('w1', 't1', 'f-3', '"old-val"', '2026-03-01T00:00:00.000Z');
+    `);
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+    const doc = buildTaskDoc({ title: "Updated", withChildren: false });
+    doc.getMap("fieldValues").set("f-3", "kept-val");
+    expect(materializer.materializeDocument("task:t1", doc).applied).toBe(true);
+    expect(
+      db
+        .prepare(
+          "SELECT field_id, value FROM task_field_values WHERE task_id = 't1' ORDER BY field_id",
+        )
+        .all(),
+    ).toEqual([
+      { field_id: "f-1", value: '"disabled-val"' },
+      { field_id: "f-3", value: '"kept-val"' },
+    ]);
+    doc.destroy();
+  });
+
+  it("rejects clearing a required field on a mirror peer via Yjs sync", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.exec(`
+      INSERT INTO projects (id, workspace_id, name, prefix, board_done_column_id)
+        VALUES ('p2', 'w1', 'Mirror project', 'MIR', 'c4');
+      INSERT INTO project_roles
+        (id, workspace_id, project_id, name, preset, builtin, view_project, edit_tasks,
+         manage_board, manage_fields, manage_automations, manage_members, comment, own_only)
+      VALUES ('r2-manager', 'w1', 'p2', 'manager', 'manager', 1, 1, 1, 1, 1, 1, 1, 1, 0);
+      INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id)
+        VALUES ('pm2-1', 'w1', 'p2', 'u1', 'r2-manager');
+      INSERT INTO columns (id, workspace_id, project_id, name, position, is_done_column, hidden)
+      VALUES ('c3', 'w1', 'p2', 'To do', 0, 0, 0), ('c4', 'w1', 'p2', 'Done', 1, 1, 0);
+      INSERT INTO tasks
+        (id, workspace_id, project_id, human_id, title, description, column_id, priority,
+         created_by, mirror_of_task_id, position)
+      VALUES ('t2', 'w1', 'p2', 'MIR-1', 'Mirror', '', 'c3', 'none', 'u1', 't1', 0);
+      INSERT INTO sticker_definitions (id, workspace_id, type, name, options, created_by)
+        VALUES ('f-1', 'w1', 'text', 'Shared', '[]', 'u1');
+      INSERT INTO project_field_settings (workspace_id, project_id, field_id)
+        VALUES ('w1', 'p1', 'f-1'), ('w1', 'p2', 'f-1');
+      INSERT INTO board_automation_settings (workspace_id, project_id) VALUES ('w1', 'p2');
+      INSERT INTO board_automation_required_fields (workspace_id, project_id, field_id, position)
+        VALUES ('w1', 'p2', 'f-1', 0);
+      INSERT INTO task_field_values (workspace_id, task_id, field_id, value, updated_at) VALUES
+        ('w1', 't1', 'f-1', '"source"', '2026-03-01T00:00:00.000Z'),
+        ('w1', 't2', 'f-1', '"mirror"', '2026-03-01T00:00:00.000Z');
+    `);
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+    const doc = buildTaskDoc({ title: "Clear shared", withChildren: false });
+    doc.getMap("fieldValues").set("f-1", null);
+    expect(() =>
+      materializer.materializeDocument("task:t1", doc, undefined, { mirrorActorUserId: "u1" }),
+    ).toThrow("invalid_input");
+    expect(
+      db
+        .prepare(
+          "SELECT task_id, value FROM task_field_values WHERE field_id = 'f-1' ORDER BY task_id",
+        )
+        .all(),
+    ).toEqual([
+      { task_id: "t1", value: '"source"' },
+      { task_id: "t2", value: '"mirror"' },
+    ]);
+    doc.destroy();
+  });
+
+  it("syncs shared custom field values bidirectionally across mirror projects", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.exec(`
+      INSERT INTO projects (id, workspace_id, name, prefix, board_done_column_id)
+        VALUES ('p2', 'w1', 'Mirror project', 'MIR', 'c4');
+      INSERT INTO project_roles
+        (id, workspace_id, project_id, name, preset, builtin, view_project, edit_tasks,
+         manage_board, manage_fields, manage_automations, manage_members, comment, own_only)
+      VALUES ('r2-manager', 'w1', 'p2', 'manager', 'manager', 1, 1, 1, 1, 1, 1, 1, 1, 0);
+      INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id)
+        VALUES ('pm2-1', 'w1', 'p2', 'u1', 'r2-manager');
+      INSERT INTO columns (id, workspace_id, project_id, name, position, is_done_column, hidden)
+      VALUES ('c3', 'w1', 'p2', 'To do', 0, 0, 0), ('c4', 'w1', 'p2', 'Done', 1, 1, 0);
+      INSERT INTO tasks
+        (id, workspace_id, project_id, human_id, title, description, column_id, priority,
+         created_by, mirror_of_task_id, position)
+      VALUES ('t2', 'w1', 'p2', 'MIR-1', 'Mirror', '', 'c3', 'none', 'u1', 't1', 0);
+      INSERT INTO sticker_definitions (id, workspace_id, type, name, options, created_by)
+        VALUES ('f-1', 'w1', 'text', 'Shared', '[]', 'u1');
+      INSERT INTO project_field_settings (workspace_id, project_id, field_id)
+        VALUES ('w1', 'p1', 'f-1'), ('w1', 'p2', 'f-1');
+      INSERT INTO task_field_values (workspace_id, task_id, field_id, value, updated_at) VALUES
+        ('w1', 't1', 'f-1', '"init"', '2026-03-01T00:00:00.000Z'),
+        ('w1', 't2', 'f-1', '"init"', '2026-03-01T00:00:00.000Z');
+    `);
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+    const sourceDoc = buildTaskDoc({ title: "From source", withChildren: false });
+    sourceDoc.getMap("fieldValues").set("f-1", "from-source");
+    expect(
+      materializer.materializeDocument("task:t1", sourceDoc, undefined, { mirrorActorUserId: "u1" })
+        .applied,
+    ).toBe(true);
+    expect(
+      db
+        .prepare(
+          "SELECT task_id, value FROM task_field_values WHERE field_id = 'f-1' ORDER BY task_id",
+        )
+        .all(),
+    ).toEqual([
+      { task_id: "t1", value: '"from-source"' },
+      { task_id: "t2", value: '"from-source"' },
+    ]);
+
+    const mirrorDoc = buildTaskDoc({ title: "From mirror", withChildren: false });
+    mirrorDoc.getMap("fields").set("projectId", "p2");
+    mirrorDoc.getMap("fields").set("humanId", "MIR-1");
+    mirrorDoc.getMap("fields").set("columnId", "c3");
+    mirrorDoc.getMap("fieldValues").set("f-1", "from-mirror");
+    expect(
+      materializer.materializeDocument("task:t2", mirrorDoc, undefined, { mirrorActorUserId: "u1" })
+        .applied,
+    ).toBe(true);
+    expect(
+      db
+        .prepare(
+          "SELECT task_id, value FROM task_field_values WHERE field_id = 'f-1' ORDER BY task_id",
+        )
+        .all(),
+    ).toEqual([
+      { task_id: "t1", value: '"from-mirror"' },
+      { task_id: "t2", value: '"from-mirror"' },
+    ]);
+    sourceDoc.destroy();
+    mirrorDoc.destroy();
+  });
+
+  it("applies targeted Yjs mirror patches without clobbering concurrent peer fields", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.exec(`
+      INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id) VALUES
+        ('pm2', 'w1', 'p1', 'u2', 'r-member');
+      INSERT INTO tags (id, workspace_id, name, color) VALUES
+        ('tag-2', 'w1', 'Urgent', '#ef4444');
+      INSERT INTO sticker_definitions (id, workspace_id, type, name, options, created_by) VALUES
+        ('f-1', 'w1', 'text', 'Note', '[]', 'u1'),
+        ('f-2', 'w1', 'text', 'Stage', '[]', 'u1');
+      INSERT INTO project_field_settings (workspace_id, project_id, field_id, position, visible)
+      VALUES
+        ('w1', 'p1', 'f-1', 0, 1),
+        ('w1', 'p1', 'f-2', 1, 1);
+      UPDATE tasks
+        SET description = 'Old description', priority = 'none', responsible_user_id = NULL,
+            due_date = NULL, due_time = NULL
+        WHERE id = 't1';
+      INSERT INTO tasks
+        (id, workspace_id, project_id, human_id, title, description, column_id, priority,
+         color, created_by, responsible_user_id, mirror_of_task_id, position)
+      VALUES
+        ('t2', 'w1', 'p1', 'KAN-2', 'Old title', 'Mirror desc', 'c1', 'none', NULL, 'u1', NULL, 't1', 1);
+      DELETE FROM task_assignees WHERE task_id = 't1';
+      INSERT INTO task_assignees (task_id, user_id, origin, origin_known, created_at) VALUES
+        ('t1', 'u1', 'user', 1, '2026-03-01T00:00:00.000Z'),
+        ('t2', 'u1', 'user', 1, '2026-03-01T00:00:00.000Z'),
+        ('t2', 'u2', 'user', 1, '2026-03-01T00:00:00.000Z');
+      INSERT INTO task_tags (task_id, tag_id, created_at) VALUES
+        ('t1', 'tag1', '2026-03-01T00:00:00.000Z'),
+        ('t2', 'tag1', '2026-03-01T00:00:00.000Z'),
+        ('t2', 'tag-2', '2026-03-01T00:00:00.000Z');
+      INSERT INTO task_field_values (workspace_id, task_id, field_id, value, updated_at) VALUES
+        ('w1', 't1', 'f-1', '"orig-f1"', '2026-03-01T00:00:00.000Z'),
+        ('w1', 't1', 'f-2', '"orig-f2"', '2026-03-01T00:00:00.000Z'),
+        ('w1', 't2', 'f-1', '"orig-f1"', '2026-03-01T00:00:00.000Z'),
+        ('w1', 't2', 'f-2', '"mirror-f2"', '2026-03-01T00:00:00.000Z');
+    `);
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+    const rootDoc = buildTaskDoc({ title: "New title", withChildren: false });
+    const rootFields = rootDoc.getMap("fields");
+    rootFields.set("description", "Old description");
+    rootFields.set("priority", "none");
+    rootFields.set("responsible", null);
+    rootFields.set("dueDate", null);
+    rootFields.set("dueTime", null);
+    rootDoc.getArray("assignees").push(["u1"]);
+    rootDoc.getArray("tagIds").push(["tag1"]);
+    const rootFieldValues = rootDoc.getMap("fieldValues");
+    rootFieldValues.set("f-1", "updated-f1");
+    rootFieldValues.set("f-2", "orig-f2");
+
+    const result = materializer.materializeDocument("task:t1", rootDoc, undefined, {
+      mirrorActorUserId: "u1",
+    });
+    expect(result.applied).toBe(true);
+
+    // Only changed fields (title, f-1) propagate; peer's concurrent edits stay intact.
+    expect(
+      getRow<{ title: string; description: string }>(
+        db,
+        "SELECT title, description FROM tasks WHERE id = 't2'",
+      ),
+    ).toEqual({ title: "New title", description: "Mirror desc" });
+    expect(
+      db
+        .prepare("SELECT user_id FROM task_assignees WHERE task_id = 't2' ORDER BY user_id ASC")
+        .all(),
+    ).toEqual([{ user_id: "u1" }, { user_id: "u2" }]);
+    expect(
+      db.prepare("SELECT tag_id FROM task_tags WHERE task_id = 't2' ORDER BY tag_id ASC").all(),
+    ).toEqual([{ tag_id: "tag-2" }, { tag_id: "tag1" }]);
+    expect(
+      db
+        .prepare(
+          "SELECT field_id, value FROM task_field_values WHERE task_id = 't2' ORDER BY field_id ASC",
+        )
+        .all(),
+    ).toEqual([
+      { field_id: "f-1", value: '"updated-f1"' },
+      { field_id: "f-2", value: '"mirror-f2"' },
+    ]);
+    rootDoc.destroy();
+  });
+
+  it("checks original and resulting mirror groups before changing mirror_of_task_id on rebuild", () => {
+    const db = createDb();
+    seedTeam(db);
+    db.exec(`
+      INSERT INTO projects (id, workspace_id, name, prefix, board_done_column_id) VALUES
+        ('p2', 'w1', 'Mirror project', 'MIR', 'c4'),
+        ('p3', 'w1', 'Third project', 'THR', 'c6');
+      INSERT INTO project_roles
+        (id, workspace_id, project_id, name, preset, builtin, view_project, edit_tasks,
+         manage_board, manage_fields, manage_automations, manage_members, comment, own_only)
+      VALUES
+        ('r2-editor', 'w1', 'p2', 'editor', 'member', 1, 1, 1, 0, 0, 0, 0, 1, 0),
+        ('r3-editor', 'w1', 'p3', 'editor', 'member', 1, 1, 1, 0, 0, 0, 0, 1, 0);
+      INSERT INTO project_members (id, workspace_id, project_id, user_id, role_id) VALUES
+        ('pm2-u1', 'w1', 'p2', 'u1', 'r2-editor'),
+        ('pm2-u2', 'w1', 'p2', 'u2', 'r2-editor'),
+        ('pm3-u1', 'w1', 'p3', 'u1', 'r3-editor'),
+        ('pm3-u2', 'w1', 'p3', 'u2', 'r3-editor');
+      INSERT INTO columns
+        (id, workspace_id, project_id, name, position, is_done_column, hidden) VALUES
+        ('c3', 'w1', 'p2', 'To do', 0, 0, 0),
+        ('c4', 'w1', 'p2', 'Done', 1, 1, 0),
+        ('c5', 'w1', 'p3', 'To do', 0, 0, 0),
+        ('c6', 'w1', 'p3', 'Done', 1, 1, 0);
+      INSERT INTO tasks
+        (id, workspace_id, project_id, human_id, title, description, column_id, priority,
+         created_by, mirror_of_task_id, position)
+      VALUES
+        ('t2', 'w1', 'p2', 'MIR-1', 'Mirror', '', 'c3', 'none', 'u1', 't1', 0),
+        ('t3', 'w1', 'p3', 'THR-1', 'Third', '', 'c5', 'none', 'u1', NULL, 0);
+    `);
+    const persistence = new SqliteSyncPersistence({ db, now: () => FIXED_TIME });
+    const unlinkDoc = buildTaskDoc({ title: "Mirror unlinked", withChildren: false });
+    const unlinkFields = unlinkDoc.getMap("fields");
+    unlinkFields.set("projectId", "p2");
+    unlinkFields.set("humanId", "MIR-1");
+    unlinkFields.set("columnId", "c3");
+    unlinkFields.set("mirrorOfTaskId", null);
+    persistence.save("task:t2", Y.encodeStateAsUpdate(unlinkDoc));
+
+    const materializer = new SyncMaterializer({ db, now: () => FIXED_TIME });
+
+    // Without an actor, clearing mirrorOfTaskId is rejected before mutation in rebuildDocument & rebuildAll.
+    expect(materializer.rebuildDocument("task:t2")).toMatchObject({
+      applied: false,
+      reason: "forbidden",
+    });
+    expect(
+      getRow<{ mirror_of_task_id: string | null }>(
+        db,
+        "SELECT mirror_of_task_id FROM tasks WHERE id = 't2'",
+      ),
+    ).toEqual({ mirror_of_task_id: "t1" });
+    expect(() => materializer.rebuildAll()).toThrow("forbidden");
+    expect(
+      getRow<{ mirror_of_task_id: string | null }>(
+        db,
+        "SELECT mirror_of_task_id FROM tasks WHERE id = 't2'",
+      ),
+    ).toEqual({ mirror_of_task_id: "t1" });
+
+    // Actor u2 can edit p2 and p3 but NOT p1 (original group) — unlinking must fail before mutation.
+    expect(
+      materializer.rebuildDocument("task:t2", undefined, { mirrorActorUserId: "u2" }),
+    ).toMatchObject({ applied: false, reason: "forbidden" });
+    expect(
+      getRow<{ mirror_of_task_id: string | null }>(
+        db,
+        "SELECT mirror_of_task_id FROM tasks WHERE id = 't2'",
+      ),
+    ).toEqual({ mirror_of_task_id: "t1" });
+
+    // Actor u2 relinking to p3 (permitted) from p1 (forbidden) must also fail before mutation.
+    const relinkDoc = buildTaskDoc({ title: "Mirror relinked", withChildren: false });
+    const relinkFields = relinkDoc.getMap("fields");
+    relinkFields.set("projectId", "p2");
+    relinkFields.set("humanId", "MIR-1");
+    relinkFields.set("columnId", "c3");
+    relinkFields.set("mirrorOfTaskId", "t3");
+    persistence.save("task:t2", Y.encodeStateAsUpdate(relinkDoc));
+    expect(
+      materializer.rebuildDocument("task:t2", undefined, { mirrorActorUserId: "u2" }),
+    ).toMatchObject({ applied: false, reason: "forbidden" });
+    expect(
+      getRow<{ mirror_of_task_id: string | null }>(
+        db,
+        "SELECT mirror_of_task_id FROM tasks WHERE id = 't2'",
+      ),
+    ).toEqual({ mirror_of_task_id: "t1" });
+
+    // Actor u1 (can edit p1, p2, and p3) can relink the mirror.
+    expect(
+      materializer.rebuildDocument("task:t2", undefined, { mirrorActorUserId: "u1" }),
+    ).toMatchObject({ applied: true });
+    expect(
+      getRow<{ mirror_of_task_id: string | null }>(
+        db,
+        "SELECT mirror_of_task_id FROM tasks WHERE id = 't2'",
+      ),
+    ).toEqual({ mirror_of_task_id: "t3" });
+
+    unlinkDoc.destroy();
+    relinkDoc.destroy();
+  });
 });

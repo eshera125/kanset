@@ -22,6 +22,7 @@ export interface Task {
   assignees: string[];
   responsible: string | null;
   parentId: string | null;
+  mirrorOfTaskId: string | null;
   position: number;
   createdAt: string;
   updatedAt: string;
@@ -130,6 +131,11 @@ export interface ActivityEventDto {
   operationId?: string | null;
   mcpTokenId?: string | null;
   createdAt: string;
+}
+
+export interface CreateTaskMirrorRequest {
+  projectId?: string;
+  columnId?: string;
 }
 
 export interface CreateTaskRequest {
@@ -638,6 +644,52 @@ export function validateTaskCoordinates(
     return result;
   }
   return { ok: true, value: { latitude: result.value.lat, longitude: result.value.lon } };
+}
+
+export type MirrorValidationError = "self_mirror" | "mirror_cycle" | "mirror_not_root";
+
+export interface MirrorValidationInput {
+  taskId: string;
+  mirrorOfTaskId: string | null;
+  getMirrorOfTaskId: (taskId: string) => string | null | undefined;
+  hasMirrors?: (taskId: string) => boolean;
+}
+
+export function validateMirrorOf({
+  taskId,
+  mirrorOfTaskId,
+  getMirrorOfTaskId,
+  hasMirrors,
+}: MirrorValidationInput): { ok: true } | { ok: false; error: MirrorValidationError } {
+  if (mirrorOfTaskId === null) {
+    return { ok: true };
+  }
+  if (mirrorOfTaskId === taskId) {
+    return { ok: false, error: "self_mirror" };
+  }
+  if (hasMirrors?.(taskId)) {
+    return { ok: false, error: "mirror_not_root" };
+  }
+  const visited = new Set<string>();
+  let current: string | null | undefined = mirrorOfTaskId;
+  while (current !== null && current !== undefined) {
+    if (current === taskId) {
+      return { ok: false, error: "mirror_cycle" };
+    }
+    if (visited.has(current)) {
+      return { ok: false, error: "mirror_cycle" };
+    }
+    visited.add(current);
+    const next = getMirrorOfTaskId(current);
+    if (next !== null && next !== undefined) {
+      if (next === taskId || visited.has(next)) {
+        return { ok: false, error: "mirror_cycle" };
+      }
+      return { ok: false, error: "mirror_not_root" };
+    }
+    return { ok: true };
+  }
+  return { ok: true };
 }
 
 export interface ParentValidationInput {

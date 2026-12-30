@@ -79,6 +79,7 @@ import {
   buildBoardMoveRequest,
   localizeBoardGroupTitle,
   PRIORITY_LABELS,
+  resolveMirrorTargetProjects,
   resolveTaskFlagsByProject,
 } from "../lib/view-utils";
 import { validateWallpaperFile } from "../lib/wallpapers";
@@ -89,6 +90,7 @@ import {
   BulkDeleteTasksDialog,
   DeleteTaskDialog,
   RenameTaskDialog,
+  MirrorTaskDialog,
   SubtaskTemplateDialog,
 } from "./TaskDialogs";
 
@@ -135,7 +137,12 @@ interface BoardViewProps {
   groupBy: BoardGroupingField;
   members: WorkspaceMemberDto[];
   permissionsByProject: Readonly<Record<string, ProjectPermissionsDto | undefined>>;
-  columnsByProject: Readonly<Record<string, readonly Pick<ColumnDto, "id">[] | undefined>>;
+  columnsByProject: Readonly<
+    Record<string, readonly { readonly id: string; readonly name?: string }[] | undefined>
+  >;
+  mirrorColumnsByProject?: Readonly<
+    Record<string, readonly { readonly id: string; readonly name?: string }[] | undefined>
+  >;
   userId: string;
   movingTaskId: string | null;
   fieldSettings?: readonly ProjectFieldSettingDto[];
@@ -151,6 +158,7 @@ interface BoardViewProps {
   cardProjectVisible?: boolean;
   defaultCardColor?: string | null;
   defaultColumnColor?: string | null;
+  highlightedTaskId?: string | null;
   onSetTaskColor?: (task: TaskDto, color: string | null) => Promise<string | void> | string | void;
   sortProjects?: readonly BoardViewProjectOption[];
   columnPreferences?: ColumnPreferences;
@@ -170,6 +178,11 @@ interface BoardViewProps {
   onTogglePinTask?: (task: TaskDto) => Promise<string | void> | string | void;
   onArchiveTask?: (task: TaskDto) => Promise<string | void> | string | void;
   onDuplicateTask?: (task: TaskDto) => Promise<string | void> | string | void;
+  onCreateMirror?: (
+    task: TaskDto,
+    projectId: string,
+    columnId: string,
+  ) => Promise<string | void> | string | void;
   onDeleteTask?: (task: TaskDto, hard: boolean) => Promise<void>;
   onCreateSubtask?: (parentTask: TaskDto, title: string) => Promise<void>;
   onCreateSubtaskFromTemplate?: (parentTask: TaskDto, template: SubtaskTemplate) => Promise<void>;
@@ -312,6 +325,7 @@ export function BoardView({
   members,
   permissionsByProject,
   columnsByProject,
+  mirrorColumnsByProject,
   userId,
   movingTaskId,
   fieldSettings = [],
@@ -327,6 +341,7 @@ export function BoardView({
   cardProjectVisible = true,
   defaultCardColor = null,
   defaultColumnColor = null,
+  highlightedTaskId = null,
   onSetTaskColor,
   sortProjects,
   columnPreferences,
@@ -338,6 +353,7 @@ export function BoardView({
   onTogglePinTask,
   onArchiveTask,
   onDuplicateTask,
+  onCreateMirror,
   onDeleteTask,
   onCreateSubtask,
   onCreateSubtaskFromTemplate,
@@ -467,6 +483,16 @@ export function BoardView({
   useEffect(() => () => onComposerDirtyChange?.(false), [onComposerDirtyChange]);
 
   useEffect(() => {
+    if (!highlightedTaskId) {
+      return;
+    }
+    const card = Array.from(document.querySelectorAll<HTMLElement>("[data-task-id]")).find(
+      (element) => element.dataset.taskId === highlightedTaskId,
+    );
+    card?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [groups, highlightedTaskId]);
+
+  useEffect(() => {
     if (!composerReset || composerReset.nonce === processedComposerReset.current) return;
     processedComposerReset.current = composerReset.nonce;
     if (
@@ -514,6 +540,8 @@ export function BoardView({
   const taskColorRequestRef = useRef(0);
   const taskColorMountedRef = useRef(true);
   const [renameTaskTarget, setRenameTaskTarget] = useState<TaskDto | null>(null);
+  const [mirrorTaskTarget, setMirrorTaskTarget] = useState<TaskDto | null>(null);
+  const [mirrorBusy, setMirrorBusy] = useState(false);
   const [deleteTaskTarget, setDeleteTaskTarget] = useState<{
     task: TaskDto;
     hard: boolean;
@@ -663,6 +691,24 @@ export function BoardView({
     knownSortProjectIds.length > 0
       ? knownSortProjectIds
       : Array.from(new Set(groups.flatMap((group) => group.tasks.map((item) => item.projectId))));
+  const mirrorProjects = useMemo(() => {
+    if (!mirrorTaskTarget) {
+      return [];
+    }
+    const base = projectOptions ?? cardProjects ?? sortProjects ?? [];
+    const unique = new Map<string, BoardViewProjectOption>();
+    for (const project of base) {
+      if (!unique.has(project.id)) {
+        unique.set(project.id, project);
+      }
+    }
+    return resolveMirrorTargetProjects(
+      [...unique.values()],
+      permissionsByProject,
+      mirrorTaskTarget,
+      userId,
+    );
+  }, [projectOptions, cardProjects, sortProjects, permissionsByProject, mirrorTaskTarget, userId]);
   const nameFor = (id: string): string => memberNames.get(id) ?? "Неизвестный участник";
   const fieldGrouping = isCustomFieldGroupField(groupBy);
 
@@ -2030,6 +2076,7 @@ export function BoardView({
       task.completedAt ? "is-completed" : "",
       selectionMode ? "is-selection-mode" : "",
       isSelected ? "is-selected" : "",
+      highlightedTaskId === task.id ? "is-highlighted" : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -2302,6 +2349,32 @@ export function BoardView({
             >
               <NavIcon name="pin" size={14} />
             </span>
+          ) : null}
+          {task.mirrorOfTaskId ? (
+            <button
+              type="button"
+              className="icon-button card-mirror-badge"
+              title="Зеркало задачи — открыть оригинал"
+              aria-label={
+                selectionMode
+                  ? `Выбрать задачу ${task.humanId}`
+                  : `Зеркало задачи ${task.humanId}: открыть оригинал`
+              }
+              aria-pressed={selectionMode ? selectedTaskIds.has(task.id) : undefined}
+              data-card-mirror-root={task.mirrorOfTaskId}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (selectionMode) {
+                  toggleTaskSelection(task.id);
+                  return;
+                }
+                if (task.mirrorOfTaskId) {
+                  onOpenTask(task.mirrorOfTaskId);
+                }
+              }}
+            >
+              <NavIcon name="mirror" size={14} />
+            </button>
           ) : null}
           {!selectionMode && canEdit && moveTargets.length > 0 ? (
             <div className="quick-move">
@@ -2610,6 +2683,21 @@ export function BoardView({
                             <NavIcon name="template" size={16} />
                             <span>Создать подзадачу по шаблону</span>
                             <NavIcon name="chevron-right" size={14} className="card-menu-chevron" />
+                          </button>
+                        ) : null}
+                        {canEdit && onCreateMirror && !task.mirrorOfTaskId ? (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="card-menu-item"
+                            disabled={cardMenuBusy}
+                            onClick={() => {
+                              closeCardMenu(false);
+                              setMirrorTaskTarget(task);
+                            }}
+                          >
+                            <NavIcon name="mirror" size={16} />
+                            <span>Создать зеркало</span>
                           </button>
                         ) : null}
                         {onCreateSubtask || onCreateSubtaskFromTemplate ? (
@@ -4014,6 +4102,30 @@ export function BoardView({
             }
           }}
           onClose={() => setBulkDeleteOpen(false)}
+        />
+      ) : null}
+
+      {mirrorTaskTarget && onCreateMirror ? (
+        <MirrorTaskDialog
+          task={mirrorTaskTarget}
+          projects={mirrorProjects}
+          columnsByProject={mirrorColumnsByProject ?? columnsByProject}
+          busy={mirrorBusy}
+          restoreFocusElement={cardMenuTriggerRef.current}
+          onSubmit={async ({ projectId, columnId }) => {
+            setMirrorBusy(true);
+            try {
+              const error = await Promise.resolve(
+                onCreateMirror(mirrorTaskTarget, projectId, columnId),
+              );
+              if (typeof error === "string" && error.length > 0) {
+                throw new Error(error);
+              }
+            } finally {
+              setMirrorBusy(false);
+            }
+          }}
+          onClose={() => setMirrorTaskTarget(null)}
         />
       ) : null}
 
