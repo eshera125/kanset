@@ -1,5 +1,13 @@
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import {
   TASK_SORT_FIELDS,
   resolveSummaryCreateColumnId,
@@ -100,6 +108,7 @@ interface SummaryBoardWorkspaceProps {
   readonly onComposerDirtyChange?: (dirty: boolean) => void;
   onSettings: () => void;
   columnsSlot: HTMLElement | null;
+  banners?: ReactNode;
   readonly workspace: WorkspaceDto;
   readonly workspaces: readonly WorkspaceDto[];
   readonly userId: string;
@@ -324,6 +333,7 @@ export function SummaryBoardWorkspace({
   onComposerDirtyChange,
   onSettings,
   columnsSlot,
+  banners,
   workspace,
   workspaces,
   userId,
@@ -1911,6 +1921,7 @@ export function SummaryBoardWorkspace({
       {showCatalogErrorCard ? (
         <>
           {mobileActions}
+          {banners}
           <div className="state-wrap">
             <div className="state-card error" role="alert">
               <p>{scope.catalogError}</p>
@@ -1929,6 +1940,7 @@ export function SummaryBoardWorkspace({
       ) : !selection || (loading && !board) ? (
         <>
           {mobileActions}
+          {banners}
           {error && !board ? (
             <div className="state-wrap">
               <div className="state-card error" role="alert">
@@ -1953,6 +1965,38 @@ export function SummaryBoardWorkspace({
       ) : (
         <>
           {mobileActions}
+          <header className="summary-compact-header">
+            <h1 className="summary-compact-title">Сводная</h1>
+            <div className="summary-compact-actions">
+              <details className="summary-column-settings-menu">
+                <summary>Столбцы сводной</summary>
+                <div className="summary-column-settings-panel">{summaryColumnsControls}</div>
+              </details>
+              <button
+                ref={filterTriggerRef}
+                type="button"
+                className={`icon-button toolbar-icon-btn filter-trigger-btn ${
+                  filterCount > 0 ? "has-active" : ""
+                } ${customSortActive ? "has-custom-sort" : ""}`.trim()}
+                aria-label={filterLabel}
+                aria-expanded={resolvedFiltersOpen}
+                aria-haspopup="dialog"
+                title={filterLabel}
+                data-tooltip={filterLabel}
+                onClick={() => setFiltersOpenState(!resolvedFiltersOpen)}
+              >
+                <NavIcon name="filter" size={16} />
+                {filterCount > 0 ? (
+                  <span className="filter-badge" aria-hidden="true">
+                    {filterCount}
+                  </span>
+                ) : customSortActive ? (
+                  <span className="toolbar-active-dot" aria-hidden="true" />
+                ) : null}
+              </button>
+            </div>
+          </header>
+          {banners}
           {scope.catalogError ? (
             <div className="banner error" role="alert">
               <span>{scope.catalogError}</span>
@@ -1985,37 +2029,6 @@ export function SummaryBoardWorkspace({
               </button>
             </div>
           ) : null}
-          <header className="summary-compact-header">
-            <h1 className="summary-compact-title">Сводная</h1>
-            <div className="summary-compact-actions">
-              <details className="summary-column-settings-menu">
-                <summary>Столбцы сводной</summary>
-                <div className="summary-column-settings-panel">{summaryColumnsControls}</div>
-              </details>
-              <button
-                ref={filterTriggerRef}
-                type="button"
-                className={`icon-button toolbar-icon-btn filter-trigger-btn ${
-                  filterCount > 0 ? "has-active" : ""
-                } ${customSortActive ? "has-custom-sort" : ""}`.trim()}
-                aria-label={filterLabel}
-                aria-expanded={resolvedFiltersOpen}
-                aria-haspopup="dialog"
-                title={filterLabel}
-                data-tooltip={filterLabel}
-                onClick={() => setFiltersOpenState(!resolvedFiltersOpen)}
-              >
-                <NavIcon name="filter" size={16} />
-                {filterCount > 0 ? (
-                  <span className="filter-badge" aria-hidden="true">
-                    {filterCount}
-                  </span>
-                ) : customSortActive ? (
-                  <span className="toolbar-active-dot" aria-hidden="true" />
-                ) : null}
-              </button>
-            </div>
-          </header>
           <TaskFilterBar
             filters={filters}
             columns={[]}

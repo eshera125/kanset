@@ -8821,22 +8821,6 @@ summary:focus-visible,
   background: #dc2626;
 }
 
-:root:not([data-theme="light"]) .app-shell.has-wallpaper .summary-compact-header {
-  background: var(--panel-bg);
-  border: 1px solid var(--panel-border);
-  border-radius: var(--radius);
-  padding: 6px 12px;
-  backdrop-filter: var(--panel-blur);
-}
-
-:root[data-theme="light"] .app-shell.has-wallpaper .summary-compact-header {
-  background: var(--panel-bg);
-  border: 1px solid var(--panel-border);
-  border-radius: var(--radius);
-  padding: 6px 12px;
-  backdrop-filter: var(--panel-blur);
-}
-
 :root:not([data-theme="light"]) .primary:focus-visible,
 :root:not([data-theme="light"]) .ghost:focus-visible,
 :root:not([data-theme="light"]) .danger:focus-visible,
@@ -8883,5 +8867,57 @@ summary:focus-visible,
   .column-empty {
     font-size: 12px;
     line-height: 16px;
+  }
+}
+
+.project-workspace > .banner,
+.my-tasks-view > .banner {
+  margin-bottom: 0;
+}
+
+@media (min-width: 901px) {
+  .app-main .project-workspace > .topbar,
+  .app-main .project-workspace > .summary-compact-header,
+  .app-main .my-tasks-view > .topbar {
+    margin-top: calc(-20px - env(safe-area-inset-top));
+    margin-right: calc(-24px - env(safe-area-inset-right));
+    margin-bottom: 0;
+    margin-left: -24px;
+    padding: calc(6px + env(safe-area-inset-top)) calc(24px + env(safe-area-inset-right)) 6px 24px;
+    min-height: 44px;
+    align-items: center;
+    border: 1px solid var(--panel-border);
+    border-top: 0;
+    border-left: 0;
+    border-radius: 0;
+    background: var(--panel-bg);
+    backdrop-filter: var(--panel-blur);
+  }
+
+  .topbar > div:first-child {
+    min-width: 0;
+  }
+
+  .topbar .breadcrumb {
+    margin: 0;
+  }
+
+  .topbar .project-title {
+    display: flex;
+    min-width: 0;
+    gap: 4px;
+    font-size: 18px;
+    line-height: 24px;
+  }
+
+  .topbar .project-title-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .topbar .project-title .archived {
+    flex-shrink: 0;
   }
 }

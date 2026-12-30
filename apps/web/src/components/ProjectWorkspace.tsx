@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from "react";
 import {
   TASK_SORT_FIELDS,
@@ -133,6 +134,7 @@ interface ProjectWorkspaceProps {
   projects?: ProjectDto[];
   workspace: WorkspaceDto;
   refreshToken: number;
+  banners?: ReactNode;
   action: { projectId: string; action: ProjectMenuAction } | null;
   onActionHandled: () => void;
   onOpenTask: (taskId: string) => void;
@@ -157,6 +159,7 @@ export function ProjectWorkspace({
   projects,
   workspace,
   refreshToken,
+  banners,
   action,
   onActionHandled,
   onOpenTask,
@@ -2181,11 +2184,9 @@ export function ProjectWorkspace({
       {mobile && columnsSlot && permissions && createPortal(mobileActions, columnsSlot)}
       <header className="topbar">
         <div>
-          <p className="breadcrumb">
-            {workspace.name} / {project.prefix}
-          </p>
+          <p className="breadcrumb">{project.prefix}</p>
           <h1 className="project-title">
-            {project.name}
+            <span className="project-title-name">{project.name}</span>
             {project.archivedAt ? (
               <>
                 {" "}
@@ -2222,6 +2223,7 @@ export function ProjectWorkspace({
           </div>
         </div>
       </header>
+      {banners}
 
       {metaLoading && !permissions ? (
         <div className="state-wrap">

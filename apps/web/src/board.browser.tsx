@@ -405,6 +405,55 @@ async function run() {
     taskFlags: { assigned: readerFlags, unassigned: readerFlags },
   };
   const mobile = innerWidth <= 900;
+  const assertHeaderChrome = (label: string, header: HTMLElement) => {
+    const sidebar = find(".sidebar");
+    const rect = header.getBoundingClientRect();
+    if (mobile) {
+      const mobileTop = find(".mobile-topbar").getBoundingClientRect();
+      assert(Math.abs(mobileTop.top) <= 1, `${label}: mobile topbar top ${mobileTop.top}`);
+      assert(rect.top >= mobileTop.bottom - 1, `${label}: mobile header overlaps topbar`);
+      assert(
+        rect.left >= 0 && rect.right <= innerWidth + 1,
+        `${label}: mobile header overflows viewport`,
+      );
+      return;
+    }
+    const sidebarRect = sidebar.getBoundingClientRect();
+    assert(Math.abs(rect.top) <= 1, `${label}: desktop header top ${rect.top}`);
+    assert(
+      Math.abs(rect.left - sidebarRect.right) <= 1,
+      `${label}: desktop header left ${rect.left} vs sidebar ${sidebarRect.right}`,
+    );
+    const style = getComputedStyle(header);
+    const sidebarStyle = getComputedStyle(sidebar);
+    assert(style.borderTopWidth === "0px", `${label}: desktop header has top border`);
+    assert(style.borderLeftWidth === "0px", `${label}: desktop header has left border`);
+    assert(style.borderTopLeftRadius === "0px", `${label}: desktop header top-left radius`);
+    assert(
+      style.backgroundColor === sidebarStyle.backgroundColor,
+      `${label}: header background differs from sidebar`,
+    );
+    assert(
+      style.backdropFilter === sidebarStyle.backdropFilter,
+      `${label}: header blur differs from sidebar`,
+    );
+    assert(
+      style.borderBottomColor === sidebarStyle.borderRightColor,
+      `${label}: header border differs from sidebar`,
+    );
+    assert(
+      style.borderRightColor === sidebarStyle.borderRightColor,
+      `${label}: header right border differs from sidebar`,
+    );
+  };
+  const assertNoPersonalWorkspaceName = (label: string, header: HTMLElement) => {
+    for (const variant of ["Personal", "Личное"]) {
+      assert(
+        !header.textContent?.includes(variant),
+        `${label}: workspace name ${variant} kept in header`,
+      );
+    }
+  };
   const project = projects[9]!;
   const fields: ProjectFieldSettingDto[] = Array.from({ length: 6 }, (_, index) => {
     const id = `field-${index}`;
@@ -1428,6 +1477,97 @@ async function run() {
           }
         }
       }
+      const headerChromeTheme = document.documentElement.dataset.theme;
+      const headerChromeAppearance = document.documentElement.getAttribute("data-panel-appearance");
+      try {
+        window.dispatchEvent(new Event("offline"));
+        for (
+          let i = 0;
+          i < 30 && !document.querySelector(".app-main .banner.pwa-offline-banner");
+          i++
+        ) {
+          await frame();
+        }
+        await settle();
+        assert(
+          Boolean(document.querySelector(".app-main .banner.pwa-offline-banner")),
+          "offline banner missing for header geometry check",
+        );
+        for (const theme of ["light", "dark"]) {
+          document.documentElement.dataset.theme = theme;
+          for (const appearance of ["solid", "translucent", "transparent"]) {
+            document.documentElement.dataset.panelAppearance = appearance;
+            for (const isSummary of [false, true]) {
+              await selectWorkspaceView(isSummary);
+              await settle();
+              if (mobile && find(".sidebar").classList.contains("open")) {
+                find(".sidebar-close").click();
+                await settle();
+              }
+              window.scrollTo(0, 0);
+              await settle();
+              const label = `header chrome ${theme}/${appearance}/${
+                isSummary ? "summary" : "project"
+              }`;
+              assert(
+                Boolean(document.querySelector(".app-shell.has-wallpaper")),
+                `${label}: wallpaper shell missing`,
+              );
+              const banner = find(".app-main .banner.pwa-offline-banner");
+              const bannerRect = banner.getBoundingClientRect();
+              assert(
+                bannerRect.left >= 0 && bannerRect.right <= innerWidth + 1,
+                `${label}: banner overflows viewport`,
+              );
+              if (mobile) {
+                const mobileTop = find(".mobile-topbar").getBoundingClientRect();
+                assert(
+                  Math.abs(mobileTop.top) <= 1,
+                  `${label}: mobile topbar top ${mobileTop.top}`,
+                );
+                assert(
+                  bannerRect.top >= mobileTop.bottom - 1,
+                  `${label}: banner overlaps mobile topbar`,
+                );
+                continue;
+              }
+              const header = find(
+                isSummary ? ".summary-compact-header" : ".project-workspace > .topbar",
+              );
+              assertHeaderChrome(label, header);
+              const headerRect = header.getBoundingClientRect();
+              assert(
+                bannerRect.top >= headerRect.bottom - 1,
+                `${label}: banner overlaps merged header`,
+              );
+              const content = find(
+                isSummary ? ".summary-board-workspace .board-column" : ".board-toolbar",
+              );
+              assert(
+                content.getBoundingClientRect().top >= bannerRect.bottom - 1,
+                `${label}: content overlaps banner`,
+              );
+            }
+          }
+        }
+      } finally {
+        window.dispatchEvent(new Event("online"));
+        for (
+          let i = 0;
+          i < 30 && document.querySelector(".app-main .banner.pwa-offline-banner");
+          i++
+        ) {
+          await frame();
+        }
+        await settle();
+        if (headerChromeTheme === undefined) delete document.documentElement.dataset.theme;
+        else document.documentElement.dataset.theme = headerChromeTheme;
+        if (headerChromeAppearance === null)
+          document.documentElement.removeAttribute("data-panel-appearance");
+        else document.documentElement.dataset.panelAppearance = headerChromeAppearance;
+        window.scrollTo(0, 0);
+        await settle();
+      }
     } finally {
       wallpaperTasksOverride = null;
       holdWallpaperRefresh = false;
@@ -1565,6 +1705,13 @@ async function run() {
           find(".sidebar-collapse").click();
           await settle();
           assert(sidebar.classList.contains("collapsed"), "sidebar did not collapse");
+          assert(
+            Math.abs(
+              find(".summary-compact-header").getBoundingClientRect().left -
+                sidebar.getBoundingClientRect().right,
+            ) <= 1,
+            "desktop summary header not flush with collapsed sidebar",
+          );
           for (const selector of [".sidebar-search-trigger", ".sidebar-item.active"]) {
             const item = sidebar.querySelector<HTMLElement>(selector);
             assert(Boolean(item), `collapsed sidebar icon missing: ${selector}`);
@@ -1660,6 +1807,7 @@ async function run() {
       });
       host.dataset.measurements = JSON.stringify(measurements);
       const originalTheme = document.documentElement.dataset.theme;
+      window.scrollTo(0, 0);
       for (const theme of ["light", "dark"]) {
         document.documentElement.dataset.theme = theme;
         assert(
@@ -1670,8 +1818,30 @@ async function run() {
           const headerBottom = find(".mobile-topbar").getBoundingClientRect().bottom;
           const columnTop = find(`${selector} .board-column`).getBoundingClientRect().top;
           assert(columnTop >= headerBottom && columnTop - headerBottom <= 16, "board gap");
+          if (isSummary) {
+            assert(
+              getComputedStyle(find(".summary-compact-header")).display === "none",
+              "mobile summary header shown",
+            );
+          } else {
+            assert(
+              getComputedStyle(find(".project-workspace > .topbar")).display === "none",
+              "mobile project topbar shown",
+            );
+          }
         } else {
           const header = find(isSummary ? ".summary-compact-header" : ".topbar");
+          assertHeaderChrome(`desktop ${isSummary ? "summary" : "project"} ${theme}`, header);
+          if (!isSummary) {
+            assert(
+              header.querySelector(".breadcrumb")?.textContent?.trim() === project.prefix,
+              `project header breadcrumb should keep only prefix in ${theme}`,
+            );
+            assert(
+              !header.textContent?.includes("ws /") && !header.textContent?.includes("ws "),
+              `project header kept workspace context in ${theme}`,
+            );
+          }
           const content = find(isSummary ? `${selector} .board-column` : ".board-toolbar");
           const gap = content.getBoundingClientRect().top - header.getBoundingClientRect().bottom;
           assert(gap >= 0 && gap <= 16, `desktop board gap in ${theme}`);
@@ -2313,6 +2483,18 @@ async function run() {
       assert(!find(".sidebar").classList.contains("open"), `mobile drawer stayed open: ${label}`);
     }
   };
+  const assertPersonalPageHeader = async (label: string, title: string) => {
+    window.scrollTo(0, 0);
+    await settle();
+    const header = find(".project-workspace > .topbar, .my-tasks-view > .topbar");
+    assert(
+      header.querySelector("h1.project-title")?.textContent?.trim() === title,
+      `${label}: heading changed`,
+    );
+    assert(!header.querySelector(".breadcrumb"), `${label}: workspace breadcrumb kept`);
+    assertNoPersonalWorkspaceName(label, header);
+    assertHeaderChrome(label, header);
+  };
   try {
     root.render(<App />);
     for (
@@ -2356,16 +2538,50 @@ async function run() {
       Boolean(document.body.textContent?.includes("Личная задача")),
       "personal task not created on board",
     );
+    window.scrollTo(0, 0);
+    await settle();
+    const personalProjectHeader = find(".project-workspace > .topbar");
+    assert(
+      personalProjectHeader.querySelector("h1")?.textContent?.trim() === "Личный проект",
+      "personal project heading changed",
+    );
+    assert(
+      personalProjectHeader.querySelector(".breadcrumb")?.textContent?.trim() === "PRS",
+      "personal project breadcrumb should keep only prefix",
+    );
+    assertNoPersonalWorkspaceName("personal project", personalProjectHeader);
+    assert(
+      personalProjectHeader.querySelectorAll('[role="tab"]').length === 4,
+      "personal project tabs missing",
+    );
+    if (mobile) {
+      assert(
+        getComputedStyle(personalProjectHeader).display === "none",
+        "personal project topbar shown on mobile",
+      );
+      assert(
+        find(".mobile-topbar strong").textContent?.trim() === "Личный проект",
+        "personal project mobile title changed",
+      );
+    } else {
+      assertHeaderChrome("personal project", personalProjectHeader);
+    }
 
     // Open My Tasks, Notes (create note), Places (create place), Calendar (see due task)
     await clickPersonalTool("Мои задачи");
     assert(Boolean(document.querySelector(".my-tasks-view")), "personal my-tasks did not open");
+    await assertPersonalPageHeader("personal my tasks", "Мои задачи");
+    assert(
+      Boolean(document.querySelector('.my-tasks-view input[type="search"]')),
+      "personal my tasks actions missing",
+    );
 
     await clickPersonalTool("Заметки");
     for (let i = 0; i < 40 && !document.querySelector(".notes-panel"); i++) {
       await frame();
     }
     assert(Boolean(document.querySelector(".notes-panel")), "personal notes did not open");
+    await assertPersonalPageHeader("personal notes", "Заметки");
     const newNoteBtn = Array.from(
       document.querySelectorAll<HTMLButtonElement>(".notes-header button"),
     ).find((button) => button.textContent?.includes("Новая заметка"));
@@ -2381,6 +2597,7 @@ async function run() {
       await frame();
     }
     assert(Boolean(document.querySelector(".places-panel")), "personal places did not open");
+    await assertPersonalPageHeader("personal places", "Места");
     const newPlaceBtn = Array.from(
       document.querySelectorAll<HTMLButtonElement>(".places-header button"),
     ).find((button) => button.textContent?.includes("Новое место"));
@@ -2410,6 +2627,11 @@ async function run() {
       Boolean(document.querySelector(".workspace-calendar")),
       "personal calendar did not open",
     );
+    await assertPersonalPageHeader("personal calendar", "Календарь");
+    assert(
+      find(".workspace-calendar").textContent?.includes("Настройки календаря") === true,
+      "personal calendar actions missing",
+    );
     for (
       let i = 0;
       i < 40 &&
@@ -2430,6 +2652,11 @@ async function run() {
       find(".members-workspace-page .project-title").textContent?.trim() === "Участники",
       "personal members did not open",
     );
+    await assertPersonalPageHeader("personal members", "Участники");
+    assert(
+      Boolean(document.querySelector(".members-workspace")),
+      "personal members actions missing",
+    );
     assert(
       document.title.startsWith("Участники"),
       `personal members document title mismatch: ${document.title}`,
@@ -2445,6 +2672,10 @@ async function run() {
     assert(
       Boolean(document.body.textContent?.includes("В личном пространстве приглашения недоступны.")),
       "personal members empty state missing",
+    );
+    assert(
+      Boolean(document.querySelector('.members-workspace input[type="search"]')),
+      "personal members search field missing after load",
     );
     assert(
       document.querySelectorAll(".member-card").length === 1 &&
@@ -2485,6 +2716,27 @@ async function run() {
       summaryBoardEl !== null && Boolean(summaryBoardEl.textContent?.includes("Личная задача")),
       "personal summary did not open with personal task",
     );
+    window.scrollTo(0, 0);
+    await settle();
+    if (mobile) {
+      assert(
+        find(".mobile-topbar strong").textContent?.trim() === "Сводная",
+        "personal summary mobile title changed",
+      );
+    } else {
+      const summaryHeader = find(".summary-compact-header");
+      assert(
+        summaryHeader.querySelector("h1")?.textContent?.trim() === "Сводная",
+        "personal summary heading changed",
+      );
+      assertNoPersonalWorkspaceName("personal summary", summaryHeader);
+      assert(
+        Boolean(summaryHeader.querySelector(".summary-column-settings-menu")) &&
+          Boolean(summaryHeader.querySelector(".filter-trigger-btn")),
+        "personal summary header actions missing",
+      );
+      assertHeaderChrome("personal summary", summaryHeader);
+    }
 
     const personalCompleteButton = document.querySelector<HTMLButtonElement>(
       '[aria-label="Выполнить задачу PRS-1"]',
@@ -2788,6 +3040,55 @@ async function run() {
     return new Response(null, { status: 503 });
   };
   try {
+    if (!mobile) {
+      const archivedProject: ProjectDto = {
+        ...project,
+        name: "Очень длинное название архивного проекта ".repeat(12),
+        archivedAt: task.createdAt,
+      };
+      root.render(
+        <div style={{ display: "flex", width: "min(901px, 100%)" }}>
+          <div style={{ flex: "0 0 240px" }} />
+          <main className="app-main">
+            <ProjectWorkspace
+              project={archivedProject}
+              projects={projects}
+              workspace={workspaces[0]!}
+              refreshToken={0}
+              action={null}
+              onActionHandled={() => {}}
+              onOpenTask={() => {}}
+            />
+          </main>
+        </div>,
+      );
+      await settle();
+      const header = find(".project-workspace > .topbar");
+      const title = find(".project-title-name");
+      const badge = find(".project-title .archived");
+      const tabs = Array.from(header.querySelectorAll<HTMLElement>('[role="tab"]'));
+      const headerRect = header.getBoundingClientRect();
+      const badgeRect = badge.getBoundingClientRect();
+      assert(title.scrollWidth > title.clientWidth, "long project title was not truncated");
+      assert(
+        badge.textContent?.trim() === "В архиве" &&
+          badgeRect.width > 0 &&
+          badgeRect.left >= headerRect.left &&
+          badgeRect.right <= headerRect.right,
+        "archived project badge clipped",
+      );
+      assert(
+        tabs.length === 4 &&
+          tabs.every((tab) => {
+            const rect = tab.getBoundingClientRect();
+            return rect.width > 0 && rect.left >= headerRect.left && rect.right <= headerRect.right;
+          }),
+        "archived project tabs clipped",
+      );
+      assert(header.scrollWidth <= header.clientWidth, "archived project header overflows");
+      root.render(null);
+      await settle();
+    }
     root.render(
       <ProjectWorkspace
         columnsSlot={slot}
