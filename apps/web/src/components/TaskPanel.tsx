@@ -1490,7 +1490,7 @@ export function TaskPanel({
             ? await api.uncompleteTask(currentTaskId)
             : action === "archive"
               ? await api.archiveTask(currentTaskId)
-              : await api.unarchiveTask(currentTaskId);
+              : await api.unarchiveTaskTree(currentTaskId);
       onChanged();
       if (isCurrent(currentTaskId)) {
         clearAutosaveTimer();

@@ -5,6 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   TASK_COVER_MAX_SIZE_BYTES,
   type ActivityEventDto,
+  type ArchiveDoneColumnResult,
   type ChecklistDto,
   type ChecklistItem,
   type ColumnDto,
@@ -283,6 +284,21 @@ const taskAction = async (
   );
   expect(response.status).toBe(expectedStatus);
   return ((await response.json()) as { task: TaskDto }).task;
+};
+
+const archiveDoneColumn = async (
+  app: App,
+  token: string,
+  projectId: string,
+  columnId: string,
+  expectedStatus = 200,
+): Promise<ArchiveDoneColumnResult> => {
+  const response = await app.request(
+    `/api/projects/${projectId}/columns/${columnId}/archive-done`,
+    methodRequest("POST", token),
+  );
+  expect(response.status).toBe(expectedStatus);
+  return (await response.json()) as ArchiveDoneColumnResult;
 };
 
 const createChecklist = async (
@@ -2892,5 +2908,369 @@ describe("permissions and own_only visibility", () => {
     });
     expect(revokedTaskUsers).toContainEqual({ taskId: mirror.id, userId: worker.id });
     expect(revokedTaskUsers).toContainEqual({ taskId: original.id, userId: worker.id });
+  });
+});
+
+describe("done column archive batches", () => {
+  it("archives active root done tasks with descendants in one batch and keeps old batches", async () => {
+    const { app, clock } = setup();
+    const creator = await register(app, "archive-creator@example.com", "Creator");
+    const team = await createTeam(app, creator.token);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Archive",
+      prefix: "ARC",
+    });
+    const columns = await listColumns(app, creator.token, project.id);
+    const todo = columns[0] as ColumnDto;
+    const done = columns[2] as ColumnDto;
+
+    const todoRoot = await createTask(app, creator.token, project.id, {
+      title: "Todo root",
+      columnId: todo.id,
+    });
+    const todoDoneChild = await createTask(app, creator.token, project.id, {
+      title: "Child in done with todo parent",
+      columnId: done.id,
+      parentId: todoRoot.id,
+    });
+    const rootA = await createTask(app, creator.token, project.id, {
+      title: "Done root A",
+      columnId: done.id,
+    });
+    const childA = await createTask(app, creator.token, project.id, {
+      title: "Child A",
+      columnId: done.id,
+      parentId: rootA.id,
+    });
+    const rootB = await createTask(app, creator.token, project.id, {
+      title: "Done root B",
+      columnId: done.id,
+    });
+
+    clock.current = new Date("2026-02-10T10:00:00.000Z");
+    const first = await archiveDoneColumn(app, creator.token, project.id, done.id);
+    expect(first.failures).toEqual([]);
+    expect(first.archivedAt).toBe("2026-02-10T10:00:00.000Z");
+    expect(first.archivedCount).toBe(3);
+    expect([...first.archivedIds].sort()).toEqual([rootA.id, childA.id, rootB.id].sort());
+
+    for (const id of [rootA.id, childA.id, rootB.id]) {
+      expect((await getTask(app, creator.token, id)).archivedAt).toBe("2026-02-10T10:00:00.000Z");
+    }
+    expect((await getTask(app, creator.token, todoDoneChild.id)).archivedAt).toBeNull();
+    expect((await getTask(app, creator.token, todoRoot.id)).archivedAt).toBeNull();
+    expect(
+      (await listActivity(app, creator.token, childA.id)).some(
+        (event) =>
+          event.type === "task_archived" &&
+          event.actorId === creator.id &&
+          event.taskId === childA.id,
+      ),
+    ).toBe(true);
+
+    const rootC = await createTask(app, creator.token, project.id, {
+      title: "Done root C",
+      columnId: done.id,
+    });
+    clock.current = new Date("2026-02-11T10:00:00.000Z");
+    const second = await archiveDoneColumn(app, creator.token, project.id, done.id);
+    expect(second.failures).toEqual([]);
+    expect(second.archivedCount).toBe(1);
+    expect(second.archivedIds).toEqual([rootC.id]);
+    expect(second.archivedAt).toBe("2026-02-11T10:00:00.000Z");
+    expect((await getTask(app, creator.token, rootA.id)).archivedAt).toBe(
+      "2026-02-10T10:00:00.000Z",
+    );
+
+    const archivedList = await listTasks(
+      app,
+      creator.token,
+      project.id,
+      `?archived=archived&status=${done.id}&sort=archivedAt:desc`,
+    );
+    expect(archivedList.total).toBe(4);
+    expect(archivedList.tasks[0]?.id).toBe(rootC.id);
+    expect(
+      archivedList.tasks
+        .slice(1)
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual([rootA.id, childA.id, rootB.id].sort());
+
+    const repeat = await archiveDoneColumn(app, creator.token, project.id, done.id);
+    expect(repeat).toEqual({
+      archivedIds: [],
+      archivedCount: 0,
+      archivedAt: null,
+      failures: [],
+    });
+
+    const restored = await taskAction(app, creator.token, rootA.id, "unarchive-tree");
+    expect(restored.archivedAt).toBeNull();
+    expect(restored.status).toBe(done.id);
+    expect((await getTask(app, creator.token, childA.id)).archivedAt).toBeNull();
+    const activeDone = await listTasks(
+      app,
+      creator.token,
+      project.id,
+      `?archived=active&status=${done.id}`,
+    );
+    expect(activeDone.tasks.map((item) => item.id).sort()).toEqual(
+      [rootA.id, childA.id, todoDoneChild.id].sort(),
+    );
+    expect(
+      (await listActivity(app, creator.token, childA.id)).some(
+        (event) => event.type === "task_unarchived" && event.taskId === childA.id,
+      ),
+    ).toBe(true);
+  });
+
+  it("archives several summary sources with one operation timestamp and per-project rights", async () => {
+    const { app, clock } = setup();
+    const creator = await register(app, "archive-batch-owner@example.com", "Owner");
+    const viewer = await register(app, "archive-batch-viewer@example.com", "Viewer");
+    const teamA = await createTeam(app, creator.token, "Batch A");
+    const teamB = await createTeam(app, creator.token, "Batch B");
+    const projectA = await createProject(app, creator.token, teamA.id, {
+      name: "Batch Alpha",
+      prefix: "BTA",
+    });
+    const projectB = await createProject(app, creator.token, teamB.id, {
+      name: "Batch Beta",
+      prefix: "BTB",
+    });
+    const doneA = (await listColumns(app, creator.token, projectA.id)).find(
+      (column) => column.isDoneColumn,
+    ) as ColumnDto;
+    const doneB = (await listColumns(app, creator.token, projectB.id)).find(
+      (column) => column.isDoneColumn,
+    ) as ColumnDto;
+    const rootA = await createTask(app, creator.token, projectA.id, {
+      title: "Batch A root",
+      columnId: doneA.id,
+    });
+    const childA = await createTask(app, creator.token, projectA.id, {
+      title: "Batch A child",
+      columnId: doneA.id,
+      parentId: rootA.id,
+    });
+    const rootB = await createTask(app, creator.token, projectB.id, {
+      title: "Batch B root",
+      columnId: doneB.id,
+    });
+    clock.current = new Date("2026-03-01T12:00:00.000Z");
+    const response = await app.request(
+      "/api/archive-done",
+      methodRequest("POST", creator.token, {
+        sources: [
+          { projectId: projectA.id, columnId: doneA.id },
+          { projectId: projectB.id, columnId: doneB.id },
+          { projectId: projectA.id, columnId: doneA.id },
+        ],
+      }),
+    );
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as ArchiveDoneColumnResult;
+    expect(result.failures).toEqual([]);
+    expect(result.archivedAt).toBe("2026-03-01T12:00:00.000Z");
+    expect(result.archivedCount).toBe(3);
+    expect([...result.archivedIds].sort()).toEqual([rootA.id, childA.id, rootB.id].sort());
+    for (const id of [rootA.id, childA.id, rootB.id]) {
+      expect((await getTask(app, creator.token, id)).archivedAt).toBe(result.archivedAt);
+    }
+
+    await ensureWorkspaceMember(app, creator.token, teamA.id, viewer.id);
+    const rolesA = await listRoles(app, creator.token, projectA.id);
+    await addProjectMember(
+      app,
+      creator.token,
+      projectA.id,
+      viewer.id,
+      roleByPreset(rolesA, "viewer").id,
+    );
+    const viewerRoot = await createTask(app, creator.token, projectA.id, {
+      title: "Viewer cannot hide",
+      columnId: doneA.id,
+    });
+    clock.current = new Date("2026-03-02T12:00:00.000Z");
+    const viewerResponse = await app.request(
+      "/api/archive-done",
+      methodRequest("POST", viewer.token, {
+        sources: [
+          { projectId: projectA.id, columnId: doneA.id },
+          { projectId: projectB.id, columnId: doneB.id },
+        ],
+      }),
+    );
+    expect(viewerResponse.status).toBe(200);
+    const viewerResult = (await viewerResponse.json()) as ArchiveDoneColumnResult;
+    expect(viewerResult.archivedCount).toBe(0);
+    expect(viewerResult.archivedAt).toBeNull();
+    expect(viewerResult.failures).toEqual([
+      { taskId: viewerRoot.id, code: "forbidden" },
+      { taskId: doneB.id, code: "project_not_found" },
+    ]);
+    expect((await getTask(app, creator.token, viewerRoot.id)).archivedAt).toBeNull();
+
+    const invalid = await app.request(
+      "/api/archive-done",
+      methodRequest("POST", creator.token, { sources: [{ projectId: projectA.id }] }),
+    );
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toEqual({ error: "invalid_input" });
+
+    const restored = await taskAction(app, creator.token, rootA.id, "unarchive-tree");
+    expect(restored.archivedAt).toBeNull();
+    expect((await getTask(app, creator.token, childA.id)).archivedAt).toBeNull();
+  });
+
+  it("enforces per-task rights, reports partial failures, and rejects read-only users", async () => {
+    const { app } = setup();
+    const creator = await register(app, "archive-owner@example.com", "Owner");
+    const limited = await register(app, "archive-limited@example.com", "Limited");
+    const viewer = await register(app, "archive-viewer@example.com", "Viewer");
+    const team = await createTeam(app, creator.token);
+    await ensureWorkspaceMember(app, creator.token, team.id, limited.id);
+    await ensureWorkspaceMember(app, creator.token, team.id, viewer.id);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Rights",
+      prefix: "RGH",
+    });
+    const roles = await listRoles(app, creator.token, project.id);
+    const ownOnlyEditor = await createRole(app, creator.token, project.id, {
+      name: "Own editor",
+      flags: { view_project: true, edit_tasks: true },
+      ownOnly: true,
+    });
+    await addProjectMember(app, creator.token, project.id, limited.id, ownOnlyEditor.id);
+    await addProjectMember(
+      app,
+      creator.token,
+      project.id,
+      viewer.id,
+      roleByPreset(roles, "viewer").id,
+    );
+    const done = (await listColumns(app, creator.token, project.id)).find(
+      (column) => column.isDoneColumn,
+    ) as ColumnDto;
+
+    const rootOwn = await createTask(app, creator.token, project.id, {
+      title: "Own root",
+      columnId: done.id,
+      assignees: [limited.id],
+    });
+    const childOwn = await createTask(app, creator.token, project.id, {
+      title: "Own child",
+      columnId: done.id,
+      parentId: rootOwn.id,
+      assignees: [limited.id],
+    });
+    const rootMixed = await createTask(app, creator.token, project.id, {
+      title: "Mixed root",
+      columnId: done.id,
+      assignees: [limited.id],
+    });
+    const childHidden = await createTask(app, creator.token, project.id, {
+      title: "Hidden child",
+      columnId: done.id,
+      parentId: rootMixed.id,
+      assignees: [creator.id],
+    });
+    const rootHidden = await createTask(app, creator.token, project.id, {
+      title: "Hidden root",
+      columnId: done.id,
+      assignees: [creator.id],
+    });
+
+    const partial = await archiveDoneColumn(app, limited.token, project.id, done.id);
+    expect(partial.archivedCount).toBe(2);
+    expect([...partial.archivedIds].sort()).toEqual([rootOwn.id, childOwn.id].sort());
+    expect(partial.failures).toEqual([{ taskId: rootMixed.id, code: "forbidden" }]);
+    expect((await getTask(app, creator.token, rootOwn.id)).archivedAt).not.toBeNull();
+    expect((await getTask(app, creator.token, childOwn.id)).archivedAt).not.toBeNull();
+    expect((await getTask(app, creator.token, rootMixed.id)).archivedAt).toBeNull();
+    expect((await getTask(app, creator.token, childHidden.id)).archivedAt).toBeNull();
+    expect((await getTask(app, creator.token, rootHidden.id)).archivedAt).toBeNull();
+
+    const denied = await app.request(
+      `/api/projects/${project.id}/columns/${done.id}/archive-done`,
+      methodRequest("POST", viewer.token),
+    );
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toEqual({ error: "forbidden" });
+
+    const missingColumn = await app.request(
+      `/api/projects/${project.id}/columns/missing-column/archive-done`,
+      methodRequest("POST", creator.token),
+    );
+    expect(missingColumn.status).toBe(404);
+    expect(await missingColumn.json()).toEqual({ error: "column_not_found" });
+
+    const viewerRestore = await app.request(
+      `/api/tasks/${rootOwn.id}/unarchive-tree`,
+      methodRequest("POST", viewer.token),
+    );
+    expect(viewerRestore.status).toBe(403);
+    expect(await viewerRestore.json()).toEqual({ error: "forbidden" });
+
+    const restoredOwn = await taskAction(app, limited.token, rootOwn.id, "unarchive-tree");
+    expect(restoredOwn.archivedAt).toBeNull();
+    expect((await getTask(app, limited.token, childOwn.id)).archivedAt).toBeNull();
+  });
+
+  it("rejects archiving a non-done column through the single-column endpoint", async () => {
+    const { app } = setup();
+    const creator = await register(app, "archive-non-done@example.com", "Creator");
+    const team = await createTeam(app, creator.token);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Archive Non Done",
+      prefix: "AND",
+    });
+    const columns = await listColumns(app, creator.token, project.id);
+    const todo = columns.find((column) => !column.isDoneColumn) as ColumnDto;
+    const task = await createTask(app, creator.token, project.id, {
+      title: "Todo task must stay active",
+      columnId: todo.id,
+    });
+
+    const response = await app.request(
+      `/api/projects/${project.id}/columns/${todo.id}/archive-done`,
+      methodRequest("POST", creator.token),
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "invalid_input" });
+    expect((await getTask(app, creator.token, task.id)).archivedAt).toBeNull();
+  });
+
+  it("archives active descendants below an already archived intermediate task", async () => {
+    const { app } = setup();
+    const creator = await register(app, "archive-chain@example.com", "Chain");
+    const team = await createTeam(app, creator.token);
+    const project = await createProject(app, creator.token, team.id, {
+      name: "Chain",
+      prefix: "CHN",
+    });
+    const done = (await listColumns(app, creator.token, project.id)).find(
+      (column) => column.isDoneColumn,
+    ) as ColumnDto;
+    const root = await createTask(app, creator.token, project.id, {
+      title: "Chain root",
+      columnId: done.id,
+    });
+    const middle = await createTask(app, creator.token, project.id, {
+      title: "Chain middle",
+      columnId: done.id,
+      parentId: root.id,
+    });
+    const leaf = await createTask(app, creator.token, project.id, {
+      title: "Chain leaf",
+      columnId: done.id,
+      parentId: middle.id,
+    });
+    await taskAction(app, creator.token, middle.id, "archive");
+    const result = await archiveDoneColumn(app, creator.token, project.id, done.id);
+    expect(result.failures).toEqual([]);
+    expect([...result.archivedIds].sort()).toEqual([root.id, leaf.id].sort());
+    expect((await getTask(app, creator.token, leaf.id)).archivedAt).toBe(result.archivedAt);
   });
 });

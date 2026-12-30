@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import {
   TASK_SORT_FIELDS,
   resolveSummaryCreateColumnId,
+  type ArchiveDoneColumnResult,
   type BoardDto,
   type BoardGroupDto,
   type BoardMoveRequest,
@@ -80,6 +81,12 @@ import {
   type SummaryColumnPrefs,
   type SummarySelection,
 } from "../lib/summary-board";
+import {
+  loadSummaryArchivePage,
+  resolveSummaryArchiveSources,
+  type ArchiveTaskPage,
+  type ArchiveTaskQuery,
+} from "../lib/task-archive";
 import { applyViewToBoard, resolveTaskFlagsByProject } from "../lib/view-utils";
 import { BoardView } from "./BoardView";
 import { NavIcon } from "./NavIcons";
@@ -769,6 +776,26 @@ export function SummaryBoardWorkspace({
       fieldValuesByTask,
     }).filter((group) => !hiddenKeys.has(group.key));
   }, [pseudoBoard, filters, sort, fieldValuesByTask, hiddenKeys]);
+  const archiveGroups = useMemo(() => {
+    if (!pseudoBoard || !board) {
+      return [];
+    }
+    return pseudoBoard.columns.map((group) => {
+      if (!group.isDone) {
+        return group;
+      }
+      const sources = resolveSummaryArchiveSources(board.projects, group);
+      const sourceKeys = new Set(
+        sources.map((source) => `${source.projectId}\u0000${source.columnId}`),
+      );
+      return {
+        ...group,
+        tasks: group.tasks.filter((item) =>
+          sourceKeys.has(`${item.projectId}\u0000${item.columnId}`),
+        ),
+      };
+    });
+  }, [pseudoBoard, board]);
   const editableProjectIds = useMemo(
     () =>
       projects
@@ -1253,7 +1280,7 @@ export function SummaryBoardWorkspace({
     setActionError(null);
     try {
       const updated = task.archivedAt
-        ? await api.unarchiveTask(task.id)
+        ? await api.unarchiveTaskTree(task.id)
         : await api.archiveTask(task.id);
       setBoard((current) => {
         if (!current) return current;
@@ -1274,6 +1301,85 @@ export function SummaryBoardWorkspace({
       return `Не удалось изменить архивный статус: ${errorMessage(caught)}`;
     }
   };
+
+  const handleArchiveDoneTasks = useCallback(
+    async (group: BoardGroupDto): Promise<ArchiveDoneColumnResult> => {
+      if (!board) {
+        return { archivedIds: [], archivedCount: 0, archivedAt: null, failures: [] };
+      }
+      const column = board.columns.find((item) => item.key === group.key);
+      const sources = column ? resolveSummaryArchiveSources(board.projects, column) : [];
+      const editableSources: { projectId: string; columnId: string }[] = [];
+      const failures: { taskId: string; code: string }[] = [];
+      for (const source of sources) {
+        const activeRoots = (column?.tasks ?? []).filter(
+          (task) =>
+            task.projectId === source.projectId &&
+            task.columnId === source.columnId &&
+            task.archivedAt === null &&
+            task.parentId === null,
+        );
+        const hasEdit = permissionsByProject[source.projectId]?.projectFlags.edit_tasks ?? false;
+        if (!hasEdit) {
+          failures.push(...activeRoots.map((task) => ({ taskId: task.id, code: "forbidden" })));
+          continue;
+        }
+        editableSources.push({ projectId: source.projectId, columnId: source.columnId });
+      }
+      let result: ArchiveDoneColumnResult = {
+        archivedIds: [],
+        archivedCount: 0,
+        archivedAt: null,
+        failures: [],
+      };
+      if (editableSources.length > 0) {
+        try {
+          result = await api.archiveDoneColumns(editableSources);
+        } catch (caught) {
+          const code = caught instanceof ApiError ? caught.code : "network_error";
+          failures.push(...editableSources.map((source) => ({ taskId: source.columnId, code })));
+        }
+      }
+      failures.push(...result.failures);
+      if (result.archivedCount > 0) {
+        setLocalRefresh((value) => value + 1);
+      }
+      return {
+        archivedIds: result.archivedIds,
+        archivedCount: result.archivedCount,
+        archivedAt: result.archivedAt,
+        failures,
+      };
+    },
+    [board, permissionsByProject],
+  );
+
+  const loadArchivedTasks = useCallback(
+    async (
+      group: BoardGroupDto,
+      query: ArchiveTaskQuery,
+      signal?: AbortSignal,
+    ): Promise<ArchiveTaskPage> => {
+      if (!board) {
+        return { tasks: [], total: 0 };
+      }
+      const column = board.columns.find((item) => item.key === group.key);
+      const sources = column ? resolveSummaryArchiveSources(board.projects, column) : [];
+      return loadSummaryArchivePage(
+        board.projects,
+        sources,
+        query,
+        (workspaceId, params, requestSignal) =>
+          api.listWorkspaceTasks(
+            workspaceId,
+            params,
+            requestSignal ? { signal: requestSignal } : undefined,
+          ),
+        signal,
+      );
+    },
+    [board],
+  );
 
   const handleDuplicateTask = async (task: TaskDto): Promise<string | void> => {
     if (!resolveTaskFlagsByProject(permissionsByProject, task, currentUserId).edit_tasks) {
@@ -2061,6 +2167,7 @@ export function SummaryBoardWorkspace({
               positionKey={`summary:${workspace.id}`}
               columnColorSource="local"
               groups={displayedGroups}
+              unfilteredGroups={archiveGroups}
               groupBy="status"
               members={members}
               permissionsByProject={permissionsByProject}
@@ -2094,6 +2201,9 @@ export function SummaryBoardWorkspace({
               onRenameTask={handleRenameTask}
               onTogglePinTask={handleTogglePinTask}
               onArchiveTask={handleArchiveTask}
+              onArchiveDoneTasks={handleArchiveDoneTasks}
+              loadArchivedTasks={loadArchivedTasks}
+              archiveEnabled={(filters.archived ?? "active") === "active"}
               onDuplicateTask={handleDuplicateTask}
               onCreateMirror={handleCreateMirrorTask}
               onDeleteTask={handleDeleteTask}

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  collectTaskSubtreeIds,
   isTaskCoverMime,
   TASK_COVER_MAX_SIZE_BYTES,
   TASK_TITLE_MAX_LENGTH,
@@ -33,6 +34,9 @@ import {
   validateViewSort,
   type ActivityChanges,
   type ActivityEventDto,
+  type ArchiveBatchFailure,
+  type ArchiveDoneColumnResult,
+  type ArchiveDoneColumnSource,
   type ChecklistDto,
   type ChecklistItem,
   type ColumnDto,
@@ -1741,6 +1745,24 @@ export class TaskService {
             comparison = priorityRank(left.priority) - priorityRank(right.priority);
             break;
           }
+          case "archivedAt": {
+            if (left.archived_at === null && right.archived_at === null) {
+              comparison = 0;
+            } else if (left.archived_at === null) {
+              comparison = 1;
+            } else if (right.archived_at === null) {
+              comparison = -1;
+            } else {
+              comparison = compareText(left.archived_at, right.archived_at);
+              if (spec.direction === "desc") {
+                comparison = -comparison;
+              }
+            }
+            if (comparison !== 0) {
+              return comparison;
+            }
+            continue;
+          }
           case "title": {
             comparison = compareText(left.title.toLowerCase(), right.title.toLowerCase());
             break;
@@ -3281,6 +3303,243 @@ export class TaskService {
         targetId: finalRow.id,
         humanId: finalRow.human_id,
       });
+      return this.toTaskDto(userId, finalRow);
+    });
+  }
+
+  archiveDoneColumn(userId: string, projectId: string, columnId: string): ArchiveDoneColumnResult {
+    return this.transaction(() => {
+      const now = this.nowIso();
+      return this.archiveDoneColumnSource(userId, projectId, columnId, now);
+    });
+  }
+
+  archiveDoneColumns(
+    userId: string,
+    sources: readonly ArchiveDoneColumnSource[],
+  ): ArchiveDoneColumnResult {
+    const uniqueSources: ArchiveDoneColumnSource[] = [];
+    const seenSources = new Set<string>();
+    for (const source of sources) {
+      const key = `${source.projectId}\u0000${source.columnId}`;
+      if (seenSources.has(key)) {
+        continue;
+      }
+      seenSources.add(key);
+      uniqueSources.push(source);
+    }
+    if (uniqueSources.length === 0) {
+      return { archivedIds: [], archivedCount: 0, archivedAt: null, failures: [] };
+    }
+    const now = this.nowIso();
+    const archivedIds: string[] = [];
+    const archivedIdSet = new Set<string>();
+    const failures: ArchiveBatchFailure[] = [];
+    this.transaction(() => {
+      for (const source of uniqueSources) {
+        try {
+          const result = this.archiveDoneColumnSource(
+            userId,
+            source.projectId,
+            source.columnId,
+            now,
+          );
+          for (const id of result.archivedIds) {
+            if (!archivedIdSet.has(id)) {
+              archivedIdSet.add(id);
+              archivedIds.push(id);
+            }
+          }
+          failures.push(...result.failures);
+        } catch (error) {
+          if (!(error instanceof TaskError)) {
+            throw error;
+          }
+          failures.push(...this.archiveDoneColumnFailures(userId, source, error.code));
+        }
+      }
+    });
+    return {
+      archivedIds,
+      archivedCount: archivedIds.length,
+      archivedAt: archivedIds.length > 0 ? now : null,
+      failures,
+    };
+  }
+
+  private archiveDoneColumnFailures(
+    userId: string,
+    source: ArchiveDoneColumnSource,
+    code: string,
+  ): ArchiveBatchFailure[] {
+    try {
+      const access = this.requireProjectAccess(userId, source.projectId);
+      if (!access.permissions.projectFlags.edit_tasks) {
+        const rows = this.db
+          .prepare(
+            `${TASK_SELECT}WHERE t.project_id = ? AND t.column_id = ? ` +
+              "AND t.archived_at IS NULL AND t.parent_id IS NULL " +
+              "ORDER BY t.position ASC, t.created_at ASC, t.id ASC",
+          )
+          .all(source.projectId, source.columnId) as unknown as TaskRow[];
+        const failures = rows
+          .filter((row) => this.taskVisibleToUser(userId, row))
+          .map((row) => ({ taskId: row.id, code }));
+        if (failures.length > 0) {
+          return failures;
+        }
+      }
+    } catch {
+      // Fall back to a source-level failure when the project or column is inaccessible.
+    }
+    return [{ taskId: source.columnId, code }];
+  }
+
+  private archiveDoneColumnSource(
+    userId: string,
+    projectId: string,
+    columnId: string,
+    now: string,
+  ): ArchiveDoneColumnResult {
+    const access = this.requireProjectAccess(userId, projectId);
+    if (!access.permissions.projectFlags.edit_tasks) {
+      throw new TaskError("forbidden", 403);
+    }
+    const column = this.assertColumn(projectId, columnId);
+    if (Number(column.is_done_column) !== 1) {
+      throw new TaskError("invalid_input", 400);
+    }
+    const rows = this.db
+      .prepare(
+        `${TASK_SELECT}WHERE t.project_id = ? ORDER BY t.position ASC, t.created_at ASC, t.id ASC`,
+      )
+      .all(projectId) as unknown as TaskRow[];
+    const parentLinks = rows.map((row) => ({ id: row.id, parentId: row.parent_id }));
+    const activeRows = rows.filter((row) => row.archived_at === null);
+    const activeById = new Map(activeRows.map((row) => [row.id, row]));
+    const roots = activeRows.filter((row) => row.column_id === columnId && row.parent_id === null);
+    const canEditRow = (row: TaskRow): boolean => {
+      const permissions = resolveProjectPermissions({
+        db: this.db,
+        projectId: row.project_id,
+        userId,
+      });
+      return permissions?.can("edit_tasks", this.taskIsAssigned(row, userId)) ?? false;
+    };
+    const failures: ArchiveBatchFailure[] = [];
+    const eligibleRows: TaskRow[] = [];
+    for (const root of roots) {
+      if (!this.taskVisibleToUser(userId, root)) {
+        continue;
+      }
+      const subtreeIds = collectTaskSubtreeIds(parentLinks, [root.id]);
+      const subtree: TaskRow[] = [];
+      let allowed = true;
+      for (const id of subtreeIds) {
+        const row = activeById.get(id);
+        if (!row) {
+          continue;
+        }
+        if (!this.taskVisibleToUser(userId, row) || !canEditRow(row)) {
+          allowed = false;
+          break;
+        }
+        subtree.push(row);
+      }
+      if (!allowed) {
+        failures.push({ taskId: root.id, code: "forbidden" });
+        continue;
+      }
+      eligibleRows.push(...subtree);
+    }
+    if (eligibleRows.length === 0) {
+      return { archivedIds: [], archivedCount: 0, archivedAt: null, failures };
+    }
+    const archivedIds: string[] = [];
+    for (const row of eligibleRows) {
+      const result = this.db
+        .prepare(
+          "UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL",
+        )
+        .run(now, now, row.id);
+      if (Number(result.changes) === 0) {
+        continue;
+      }
+      archivedIds.push(row.id);
+      this.recordActivity({
+        workspaceId: row.workspace_id,
+        projectId: row.project_id,
+        taskId: row.id,
+        actorId: userId,
+        type: "task_archived",
+        changes: { archivedAt: { from: null, to: now } },
+      });
+      this.syncSnapshotNow(`task:${row.id}`, { createIfMissing: true });
+    }
+    return {
+      archivedIds,
+      archivedCount: archivedIds.length,
+      archivedAt: archivedIds.length > 0 ? now : null,
+      failures,
+    };
+  }
+
+  unarchiveTaskTree(userId: string, taskId: string): TaskDto {
+    return this.transaction(() => {
+      const root = this.requireTaskEdit(userId, taskId);
+      const rows = this.db
+        .prepare(
+          `${TASK_SELECT}WHERE t.project_id = ? ORDER BY t.position ASC, t.created_at ASC, t.id ASC`,
+        )
+        .all(root.project.id) as unknown as TaskRow[];
+      const rowById = new Map(rows.map((row) => [row.id, row]));
+      const subtreeIds = collectTaskSubtreeIds(
+        rows.map((row) => ({ id: row.id, parentId: row.parent_id })),
+        [taskId],
+      );
+      const archivedRows: TaskRow[] = [];
+      for (const id of subtreeIds) {
+        const row = rowById.get(id);
+        if (!row || row.archived_at === null) {
+          continue;
+        }
+        if (id !== taskId) {
+          if (!this.taskVisibleToUser(userId, row)) {
+            throw new TaskError("forbidden", 403);
+          }
+          const permissions = resolveProjectPermissions({
+            db: this.db,
+            projectId: row.project_id,
+            userId,
+          });
+          if (!permissions?.can("edit_tasks", this.taskIsAssigned(row, userId))) {
+            throw new TaskError("forbidden", 403);
+          }
+        }
+        archivedRows.push(row);
+      }
+      const now = this.nowIso();
+      for (const row of archivedRows) {
+        this.db
+          .prepare(
+            "UPDATE tasks SET archived_at = NULL, due_email_origin = ?, " +
+              "due_email_origin_known = 1, updated_at = ? WHERE id = ?",
+          )
+          .run("user", now, row.id);
+        this.recordActivity({
+          workspaceId: row.workspace_id,
+          projectId: row.project_id,
+          taskId: row.id,
+          actorId: userId,
+          type: "task_unarchived",
+          changes: { archivedAt: { from: row.archived_at, to: null } },
+        });
+        this.syncSnapshotNow(`task:${row.id}`, { createIfMissing: true });
+      }
+      const finalRow = this.getTaskRow(taskId);
+      if (!finalRow) {
+        throw new TaskError("task_not_found", 404);
+      }
       return this.toTaskDto(userId, finalRow);
     });
   }

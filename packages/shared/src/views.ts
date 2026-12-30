@@ -38,6 +38,7 @@ export const TASK_SORT_FIELDS = [
   "dueDate",
   "priority",
   "title",
+  "archivedAt",
 ] as const;
 export type TaskSortField = (typeof TASK_SORT_FIELDS)[number];
 
@@ -161,6 +162,11 @@ export const SUMMARY_COLUMN_KEY_PREFIX = "name:";
 export const SUMMARY_COLUMN_NONE_KEY = "none";
 export const SUMMARY_COLUMN_NONE_TITLE = "Без статуса";
 
+export interface SummaryBoardColumnSourceDto {
+  projectId: string;
+  columnId: string;
+}
+
 export interface SummaryBoardColumnDto {
   id: string;
   key: string;
@@ -170,6 +176,7 @@ export interface SummaryBoardColumnDto {
   isDone: boolean;
   hidden: boolean;
   sourceProjectIds: string[];
+  sourceColumns?: SummaryBoardColumnSourceDto[];
   tasks: TaskDto[];
 }
 
@@ -264,6 +271,7 @@ interface SummaryColumnAccumulator {
   isDone: boolean;
   hidden: boolean;
   sourceProjectIds: string[];
+  sourceColumns: SummaryBoardColumnSourceDto[];
   tasks: TaskDto[];
 }
 
@@ -284,6 +292,13 @@ export const buildSummaryBoardColumns = (
         if (!existing.sourceProjectIds.includes(project.id)) {
           existing.sourceProjectIds.push(project.id);
         }
+        if (
+          !existing.sourceColumns.some(
+            (source) => source.projectId === project.id && source.columnId === column.id,
+          )
+        ) {
+          existing.sourceColumns.push({ projectId: project.id, columnId: column.id });
+        }
         existing.color = existing.color ?? column.color;
         existing.position = Math.min(existing.position, column.position);
         existing.isDone = existing.isDone || column.isDoneColumn;
@@ -297,6 +312,7 @@ export const buildSummaryBoardColumns = (
           isDone: column.isDoneColumn,
           hidden: column.hidden,
           sourceProjectIds: [project.id],
+          sourceColumns: [{ projectId: project.id, columnId: column.id }],
           tasks: [],
         });
       }
@@ -312,6 +328,7 @@ export const buildSummaryBoardColumns = (
     isDone: false,
     hidden: false,
     sourceProjectIds: [],
+    sourceColumns: [],
     tasks: [],
   };
 
@@ -350,6 +367,7 @@ export const buildSummaryBoardColumns = (
     isDone: column.isDone,
     hidden: column.hidden,
     sourceProjectIds: column.sourceProjectIds,
+    sourceColumns: column.sourceColumns,
     tasks: [...column.tasks].sort((left, right) =>
       left.pinned === right.pinned ? 0 : left.pinned ? -1 : 1,
     ),
@@ -517,6 +535,7 @@ export function validateTaskSortField(value: unknown): ValidationResult<TaskSort
     duedate: "dueDate",
     priority: "priority",
     title: "title",
+    archivedat: "archivedAt",
   };
   const field = hasOwn(mapping, normalized) ? mapping[normalized] : undefined;
   return field ? ok(field) : fail("view_sort_invalid");

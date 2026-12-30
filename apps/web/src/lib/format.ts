@@ -454,4 +454,5 @@ export const TASK_SORT_LABELS: Record<TaskSortField, string> = {
   dueDate: "Срок",
   priority: "Приоритет",
   title: "Название",
+  archivedAt: "Архив",
 };

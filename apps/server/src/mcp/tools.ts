@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   NOTE_LIST_DEFAULT_LIMIT,
   NOTE_LIST_MAX_LIMIT,
+  TASK_SORT_FIELDS,
   type ActivityChanges,
   type ActivityEventDto,
   type CommentDto,
@@ -118,7 +119,7 @@ const READ_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         search: { type: "string" },
         sortBy: {
           type: "string",
-          enum: ["position", "createdAt", "updatedAt", "dueDate", "priority", "title"],
+          enum: [...TASK_SORT_FIELDS],
         },
         sortDir: { type: "string", enum: ["asc", "desc"] },
         limit: { type: "integer", minimum: 1, maximum: 500 },

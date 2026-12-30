@@ -32,6 +32,7 @@ import type { ColumnPreferences } from "./lib/column-preferences";
 import { DEFAULT_MAP_ZOOM } from "./lib/places";
 import { SUBTASK_TEMPLATES_STORAGE_KEY } from "./lib/subtask-templates";
 import { summaryBoardProjectOptions } from "./lib/summary-board";
+import { sortArchivedTasksNewestFirst } from "./lib/task-archive";
 import { SyncClient } from "./sync/client";
 import "./styles.css";
 
@@ -5877,6 +5878,1021 @@ async function run() {
       localStorage.removeItem(SUBTASK_TEMPLATES_STORAGE_KEY);
       root.render(null);
       await settle();
+    }
+  }
+
+  // Sprint 9 stage 2: done column archive batches, persistent archive section, restore and read-only
+  {
+    let stage9Tasks: TaskDto[] = [
+      {
+        ...task,
+        id: "s9-root",
+        humanId: "S9-1",
+        title: "Выполненная задача",
+        description: "Описание выполненной задачи",
+        columnId: "s9-done",
+        status: "s9-done",
+        completedAt: "2026-12-30T09:00:00.000Z",
+      },
+      {
+        ...task,
+        id: "s9-child",
+        humanId: "S9-2",
+        title: "Подзадача выполненной",
+        parentId: "s9-root",
+        columnId: "s9-done",
+        status: "s9-done",
+        completedAt: "2026-12-30T09:05:00.000Z",
+      },
+    ];
+    let stage9Batch = 0;
+    let stage9OpenedTaskId: string | null = null;
+    const stage9ReadOnly: ProjectPermissionsDto = {
+      ...permissions,
+      projectFlags: readerFlags,
+      taskFlags: { assigned: readerFlags, unassigned: readerFlags },
+    };
+    const Stage9Harness = ({ readOnly = false }: { readOnly?: boolean }) => {
+      const [, setTick] = useState(0);
+      const scopedPermissions = readOnly ? stage9ReadOnly : permissions;
+      const update = (updater: (current: TaskDto[]) => TaskDto[]) => {
+        stage9Tasks = updater(stage9Tasks);
+        setTick((value) => value + 1);
+      };
+      const activeDone = stage9Tasks.filter(
+        (item) => item.columnId === "s9-done" && item.archivedAt === null,
+      );
+      const activeTodo = stage9Tasks.filter(
+        (item) => item.columnId === "s9-todo" && item.archivedAt === null,
+      );
+      const groups = [
+        makeGroup({ id: "s9-todo", key: "s9-todo", title: "В работе", tasks: activeTodo }),
+        makeGroup({
+          id: "s9-done",
+          key: "s9-done",
+          title: "Готово",
+          isDone: true,
+          tasks: activeDone,
+        }),
+      ];
+      return (
+        <div>
+          <button
+            type="button"
+            className="harness-add-done"
+            onClick={() =>
+              update((current) => [
+                ...current,
+                {
+                  ...task,
+                  id: `s9-new-${Date.now()}`,
+                  humanId: "S9-NEW",
+                  title: "Новая выполненная",
+                  columnId: "s9-done",
+                  status: "s9-done",
+                  completedAt: "2026-12-30T12:00:00.000Z",
+                  createdAt: "2026-12-30T12:00:00.000Z",
+                  updatedAt: "2026-12-30T12:00:00.000Z",
+                },
+              ])
+            }
+          >
+            add done
+          </button>
+          <BoardView
+            groups={groups}
+            groupBy="status"
+            members={[]}
+            permissionsByProject={{ [task.projectId]: scopedPermissions }}
+            columnsByProject={{ [task.projectId]: [{ id: "s9-todo" }, { id: "s9-done" }] }}
+            cardProjects={[{ id: task.projectId, name: "Проект", color: "#3b82f6" }]}
+            userId="u"
+            movingTaskId={null}
+            onOpenTask={(taskId) => {
+              stage9OpenedTaskId = taskId;
+            }}
+            onMove={() => {}}
+            onArchiveDoneTasks={(group) => {
+              stage9Batch += 1;
+              const archivedAt = `2026-12-30T10:0${stage9Batch}.000Z`;
+              const ids = new Set<string>();
+              for (const root of group.tasks.filter((item) => item.parentId === null)) {
+                const queue = [root.id];
+                while (queue.length > 0) {
+                  const id = queue.shift();
+                  if (!id || ids.has(id)) continue;
+                  ids.add(id);
+                  for (const child of stage9Tasks) {
+                    if (child.parentId === id) queue.push(child.id);
+                  }
+                }
+              }
+              update((current) =>
+                current.map((item) => (ids.has(item.id) ? { ...item, archivedAt } : item)),
+              );
+              return { archivedIds: [...ids], archivedCount: ids.size, archivedAt, failures: [] };
+            }}
+            loadArchivedTasks={async (_group, query) => {
+              const needle = query.search.trim().toLowerCase();
+              const matches = sortArchivedTasksNewestFirst(
+                stage9Tasks.filter(
+                  (item) =>
+                    item.columnId === "s9-done" &&
+                    item.archivedAt !== null &&
+                    (needle.length === 0 ||
+                      item.title.toLowerCase().includes(needle) ||
+                      item.description.toLowerCase().includes(needle)),
+                ),
+              );
+              return {
+                tasks: matches.slice(query.offset, query.offset + query.limit),
+                total: matches.length,
+              };
+            }}
+            onArchiveTask={async (target) => {
+              if (readOnly) return "Недостаточно прав для архивации задачи.";
+              update((current) =>
+                current.map((item) =>
+                  item.id === target.id ? { ...item, archivedAt: null } : item,
+                ),
+              );
+            }}
+          />
+        </div>
+      );
+    };
+    try {
+      root.render(<Stage9Harness />);
+      await settle();
+      const firstHide = find(".column-archive-hide");
+      assert(
+        firstHide.textContent?.includes("Скрыть выполненные в архив (1)") === true,
+        "done archive hide action missing root count",
+      );
+      firstHide.click();
+      await settle();
+      assert(!document.querySelector('[data-task-id="s9-root"]'), "archived root stayed on board");
+      assert(
+        !document.querySelector('[data-task-id="s9-child"]'),
+        "archived child stayed on board",
+      );
+      assert(
+        find(".column-archive-toggle").textContent?.includes("Архив (2)") === true,
+        "archive counter did not include root and child",
+      );
+
+      find(".harness-add-done").click();
+      await settle();
+      assert(
+        Boolean(document.querySelector('[data-task-id^="s9-new-"]')),
+        "new active done card missing",
+      );
+      find(".column-archive-hide").click();
+      await settle();
+      assert(
+        find(".column-archive-toggle").textContent?.includes("Архив (3)") === true,
+        "repeat hide did not extend archive",
+      );
+
+      find(".column-archive-toggle").click();
+      await settle();
+      for (
+        let i = 0;
+        i < 60 && document.querySelectorAll(".column-archive-row").length !== 3;
+        i++
+      ) {
+        await frame();
+      }
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 3,
+        "archive list not loaded",
+      );
+      assert(
+        document.querySelectorAll(".column-archive-batch").length === 2,
+        "archive batches were not separated",
+      );
+      find(".column-archive-open").click();
+      await settle();
+      assert(stage9OpenedTaskId !== null, "archive row did not open task panel");
+
+      const archiveSearch = find('[aria-label="Поиск по архиву"]') as HTMLInputElement;
+      setInput(archiveSearch, "Новая");
+      for (
+        let i = 0;
+        i < 120 && document.querySelectorAll(".column-archive-row").length !== 1;
+        i++
+      ) {
+        await frame();
+      }
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 1 &&
+          find(".column-archive-open").textContent?.includes("Новая выполненная") === true,
+        "archive search did not filter rows",
+      );
+      find(".column-archive-restore").click();
+      await settle();
+      for (let i = 0; i < 60 && !document.querySelector('[data-task-id^="s9-new-"]'); i++) {
+        await frame();
+      }
+      assert(
+        Boolean(document.querySelector('[data-task-id^="s9-new-"]')),
+        "restored task did not return to done column",
+      );
+
+      root.render(null);
+      await settle();
+      root.render(<Stage9Harness />);
+      await settle();
+      assert(
+        find(".column-archive-toggle").textContent?.includes("Архив (2)") === true,
+        "archive counter lost after reload",
+      );
+      find(".column-archive-toggle").click();
+      await settle();
+      for (
+        let i = 0;
+        i < 60 && document.querySelectorAll(".column-archive-row").length !== 2;
+        i++
+      ) {
+        await frame();
+      }
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 2,
+        "archive lost after reload",
+      );
+
+      root.render(null);
+      await settle();
+      root.render(<Stage9Harness readOnly />);
+      await settle();
+      assert(!document.querySelector(".column-archive-hide"), "read-only saw hide action");
+      find(".column-archive-toggle").click();
+      await settle();
+      for (
+        let i = 0;
+        i < 60 && document.querySelectorAll(".column-archive-row").length !== 2;
+        i++
+      ) {
+        await frame();
+      }
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 2,
+        "read-only archive list missing",
+      );
+      assert(!document.querySelector(".column-archive-restore"), "read-only saw restore action");
+    } finally {
+      root.render(null);
+      await settle();
+    }
+  }
+
+  // Sprint 9 stage 2: summary archive across workspaces, API reload, panel, pagination and rights
+  {
+    const originalFetch = window.fetch;
+    const summarySelectionKey = "kanset.summarySelection.u";
+    const summaryColumnsKey = "kanset.summaryColumns.u.other,ws";
+    const summaryColumnPrefsKey = "kanset.columnPreferences.u.summary:other,ws";
+    localStorage.removeItem(summarySelectionKey);
+    localStorage.removeItem(summaryColumnsKey);
+    localStorage.removeItem(summaryColumnPrefsKey);
+    localStorage.setItem(
+      summarySelectionKey,
+      JSON.stringify({ workspaceIds: ["ws", "other"], projectSelection: ["s9p-a", "s9p-b"] }),
+    );
+    const pAProject: ProjectDto = {
+      ...project,
+      id: "s9p-a",
+      workspaceId: "ws",
+      name: "Alpha",
+      prefix: "ALP",
+      color: "#3e63dd",
+    };
+    const pBProject: ProjectDto = {
+      ...project,
+      id: "s9p-b",
+      workspaceId: "other",
+      name: "Beta",
+      prefix: "BET",
+      color: "#30a46c",
+    };
+    const pAColumns: SummaryBoardProjectDto["columns"] = [
+      {
+        id: "s9p-a-done",
+        name: "Готово",
+        color: null,
+        position: 0,
+        isDoneColumn: true,
+        hidden: false,
+      },
+    ];
+    const pBColumns: SummaryBoardProjectDto["columns"] = [
+      {
+        id: "s9p-b-done",
+        name: "Готово",
+        color: null,
+        position: 0,
+        isDoneColumn: true,
+        hidden: false,
+      },
+    ];
+    const projectById = new Map<string, ProjectDto>([
+      [pAProject.id, pAProject],
+      [pBProject.id, pBProject],
+    ]);
+    const columnsByProject = new Map<string, SummaryBoardProjectDto["columns"]>([
+      [pAProject.id, pAColumns],
+      [pBProject.id, pBColumns],
+    ]);
+    const workspaceProjectIds: Record<string, string[]> = {
+      ws: [pAProject.id],
+      other: [pBProject.id],
+    };
+    let s9ReadOnly = false;
+    const s9ViewerProjects = new Set<string>();
+    let s9ArchiveSeq = 0;
+    let s9ArchiveRequests = 0;
+    const s9RestoredIds: string[] = [];
+    const s9CanEdit = (projectId: string): boolean =>
+      !s9ReadOnly && !s9ViewerProjects.has(projectId);
+    const s9PermissionsFor = (projectId: string, workspaceId: string): ProjectPermissionsDto => {
+      const editable = s9CanEdit(projectId);
+      const base = editable ? permissions : readOnly;
+      const taskFlags = editable
+        ? { assigned: flags, unassigned: flags }
+        : { assigned: readerFlags, unassigned: readerFlags };
+      return {
+        ...base,
+        projectId,
+        workspaceId,
+        workspaceRole: editable ? "member" : "guest",
+        projectFlags: editable ? flags : readerFlags,
+        taskFlags,
+      };
+    };
+    const makeS9Task = (
+      overrides: Partial<TaskDto> & {
+        readonly id: string;
+        readonly title: string;
+        readonly projectId: string;
+        readonly columnId: string;
+      },
+    ): TaskDto => ({
+      ...task,
+      status: overrides.columnId,
+      humanId: overrides.id.toUpperCase(),
+      description: "",
+      completedAt: "2026-12-30T09:00:00.000Z",
+      archivedAt: null,
+      parentId: null,
+      checklists: [],
+      ...overrides,
+    });
+    const s9Tasks: TaskDto[] = [
+      makeS9Task({
+        id: "a-root",
+        humanId: "ALP-1",
+        projectId: "s9p-a",
+        columnId: "s9p-a-done",
+        title: "Уникальный отчёт",
+        description: "Описание Alpha",
+        checklists: [
+          {
+            id: "cl-a",
+            taskId: "a-root",
+            title: "Пометка",
+            position: 0,
+            items: [
+              {
+                id: "ci-a",
+                checklistId: "cl-a",
+                taskId: "a-root",
+                title: "Проверить",
+                done: false,
+                position: 0,
+              },
+            ],
+            progress: { completed: 0, total: 1 },
+            createdAt: task.createdAt,
+            updatedAt: task.updatedAt,
+          },
+        ],
+      }),
+      makeS9Task({
+        id: "a-child",
+        humanId: "ALP-2",
+        projectId: "s9p-a",
+        columnId: "s9p-a-done",
+        title: "Подзадача Alpha",
+        parentId: "a-root",
+      }),
+      makeS9Task({
+        id: "b-root",
+        humanId: "BET-1",
+        projectId: "s9p-b",
+        columnId: "s9p-b-done",
+        title: "Отчёт Beta",
+        description: "Описание Beta",
+      }),
+      makeS9Task({
+        id: "old-a-1",
+        humanId: "ALP-OLD",
+        projectId: "s9p-a",
+        columnId: "s9p-a-done",
+        title: "Старый архив A",
+        archivedAt: "2026-12-20T10:00:00.000Z",
+      }),
+      ...Array.from({ length: 24 }, (_, index) =>
+        makeS9Task({
+          id: `old-b-${index + 1}`,
+          humanId: `BET-OLD-${index + 1}`,
+          projectId: "s9p-b",
+          columnId: "s9p-b-done",
+          title: `Архив B ${index + 1}`,
+          archivedAt: "2026-12-20T10:00:00.000Z",
+        }),
+      ),
+    ];
+    const collectS9SubtreeIds = (rootId: string): string[] => {
+      const queue = [rootId];
+      const seen = new Set<string>();
+      const result: string[] = [];
+      while (queue.length > 0) {
+        const id = queue.shift();
+        if (!id || seen.has(id)) {
+          continue;
+        }
+        seen.add(id);
+        result.push(id);
+        for (const item of s9Tasks) {
+          if (item.parentId === id) {
+            queue.push(item.id);
+          }
+        }
+      }
+      return result;
+    };
+    const summaryBoardFor = (workspaceId: string): WorkspaceSummaryBoardDto => {
+      const projects: SummaryBoardProjectDto[] = (workspaceProjectIds[workspaceId] ?? []).map(
+        (projectId) => {
+          const definition = projectById.get(projectId)!;
+          const columns = columnsByProject.get(projectId)!;
+          return {
+            id: definition.id,
+            name: definition.name,
+            prefix: definition.prefix,
+            color: definition.color,
+            icon: definition.icon,
+            archivedAt: definition.archivedAt,
+            permissions: s9PermissionsFor(definition.id, definition.workspaceId),
+            columns,
+          };
+        },
+      );
+      const columns: WorkspaceSummaryBoardDto["columns"] = [];
+      for (const summaryProject of projects) {
+        for (const column of summaryProject.columns) {
+          const key = `name:${column.name.trim().toLowerCase()}`;
+          const tasks = s9Tasks.filter(
+            (item) =>
+              item.projectId === summaryProject.id &&
+              item.columnId === column.id &&
+              item.archivedAt === null,
+          );
+          const existing = columns.find((item) => item.key === key);
+          if (existing) {
+            existing.sourceProjectIds = [...existing.sourceProjectIds, summaryProject.id];
+            existing.sourceColumns = [
+              ...(existing.sourceColumns ?? []),
+              { projectId: summaryProject.id, columnId: column.id },
+            ];
+            existing.tasks = [...existing.tasks, ...tasks];
+            continue;
+          }
+          columns.push({
+            id: key,
+            key,
+            title: column.name,
+            color: column.color,
+            position: column.position,
+            isDone: column.isDoneColumn,
+            hidden: column.hidden,
+            sourceProjectIds: [summaryProject.id],
+            sourceColumns: [{ projectId: summaryProject.id, columnId: column.id }],
+            tasks,
+          });
+        }
+      }
+      return {
+        workspaceId,
+        columns,
+        projects,
+        tags: [],
+        fieldSettingsByProject: {},
+        fieldValuesByTask: {},
+      };
+    };
+    window.fetch = async (input, init) => {
+      const url = new URL(String(input), location.origin);
+      const path = url.pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const segments = path.split("/");
+      if (method === "GET" && path.endsWith("/projects") && path.startsWith("/api/workspaces/")) {
+        const workspaceId = segments[3] ?? "";
+        const projects = (workspaceProjectIds[workspaceId] ?? [])
+          .map((id) => projectById.get(id))
+          .filter((item): item is ProjectDto => item !== undefined);
+        return Response.json({ projects });
+      }
+      if (
+        method === "GET" &&
+        path.endsWith("/summary-board") &&
+        path.startsWith("/api/workspaces/")
+      ) {
+        const workspaceId = segments[3] ?? "";
+        return Response.json({ board: summaryBoardFor(workspaceId) });
+      }
+      if (method === "GET" && path.startsWith("/api/workspaces/") && path.endsWith("/members")) {
+        return Response.json({ members: [] });
+      }
+      if (method === "GET" && path.startsWith("/api/workspaces/") && path.endsWith("/tags")) {
+        return Response.json({ tags: [] });
+      }
+      if (method === "GET" && path.startsWith("/api/workspaces/") && path.endsWith("/places")) {
+        return Response.json({ places: [], total: 0, limit: 20, offset: 0 });
+      }
+      if (method === "GET" && path.startsWith("/api/workspaces/") && path.endsWith("/tasks")) {
+        const workspaceId = segments[3] ?? "";
+        const archived = url.searchParams.get("archived");
+        const statusIds = (url.searchParams.get("status") ?? "").split(",").filter(Boolean);
+        const projectIds = (url.searchParams.get("projectIds") ?? "").split(",").filter(Boolean);
+        const needle = (url.searchParams.get("search") ?? "").trim().toLowerCase();
+        const limit = Number(url.searchParams.get("limit") ?? "25");
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        const workspaceProjects = new Set(workspaceProjectIds[workspaceId] ?? []);
+        const matches = s9Tasks
+          .filter((item) => {
+            if (!workspaceProjects.has(item.projectId)) return false;
+            if (projectIds.length > 0 && !projectIds.includes(item.projectId)) return false;
+            if (statusIds.length > 0 && !statusIds.includes(item.columnId)) return false;
+            if (archived === "archived" && item.archivedAt === null) return false;
+            if (archived === "active" && item.archivedAt !== null) return false;
+            if (
+              needle.length > 0 &&
+              !item.title.toLowerCase().includes(needle) &&
+              !item.description.toLowerCase().includes(needle)
+            ) {
+              return false;
+            }
+            return true;
+          })
+          .sort((left, right) => {
+            const leftAt = left.archivedAt ?? "";
+            const rightAt = right.archivedAt ?? "";
+            if (leftAt !== rightAt) return leftAt < rightAt ? 1 : -1;
+            if (left.position !== right.position) return left.position - right.position;
+            return left.id.localeCompare(right.id);
+          });
+        return Response.json({
+          tasks: matches.slice(offset, offset + limit),
+          total: matches.length,
+          limit,
+          offset,
+        });
+      }
+      if (method === "GET" && path === "/api/maps/config") {
+        return Response.json({ enabled: false, geocoderEnabled: false, tilesUrl: null });
+      }
+      if (method === "POST" && path === "/api/archive-done") {
+        s9ArchiveRequests += 1;
+        s9ArchiveSeq += 1;
+        const archivedAt = `2026-12-30T10:0${s9ArchiveSeq}:00.000Z`;
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          readonly sources?: readonly { readonly projectId: string; readonly columnId: string }[];
+        };
+        const archivedIds: string[] = [];
+        const failures: { taskId: string; code: string }[] = [];
+        for (const source of body.sources ?? []) {
+          const sourceProject = projectById.get(source.projectId);
+          if (
+            !sourceProject ||
+            !(workspaceProjectIds[sourceProject.workspaceId] ?? []).includes(source.projectId)
+          ) {
+            failures.push({ taskId: source.columnId, code: "project_not_found" });
+            continue;
+          }
+          const roots = s9Tasks.filter(
+            (item) =>
+              item.projectId === source.projectId &&
+              item.columnId === source.columnId &&
+              item.archivedAt === null &&
+              item.parentId === null,
+          );
+          if (!s9CanEdit(source.projectId)) {
+            failures.push(...roots.map((item) => ({ taskId: item.id, code: "forbidden" })));
+            continue;
+          }
+          const ids = new Set<string>();
+          for (const root of roots) {
+            for (const id of collectS9SubtreeIds(root.id)) {
+              ids.add(id);
+            }
+          }
+          for (const item of s9Tasks) {
+            if (ids.has(item.id) && item.archivedAt === null) {
+              item.archivedAt = archivedAt;
+              archivedIds.push(item.id);
+            }
+          }
+        }
+        return Response.json({
+          archivedIds,
+          archivedCount: archivedIds.length,
+          archivedAt: archivedIds.length > 0 ? archivedAt : null,
+          failures,
+        });
+      }
+      if (method === "POST" && /^\/api\/tasks\/[^/]+\/unarchive-tree$/.test(path)) {
+        const taskId = segments[3] ?? "";
+        const target = s9Tasks.find((item) => item.id === taskId);
+        if (!target) {
+          return Response.json({ error: "task_not_found" }, { status: 404 });
+        }
+        if (!s9CanEdit(target.projectId)) {
+          return Response.json({ error: "forbidden" }, { status: 403 });
+        }
+        const ids = new Set(collectS9SubtreeIds(taskId));
+        for (const item of s9Tasks) {
+          if (ids.has(item.id) && item.archivedAt !== null) {
+            item.archivedAt = null;
+            s9RestoredIds.push(item.id);
+          }
+        }
+        return Response.json({ task: target });
+      }
+      if (path.startsWith("/api/tasks/")) {
+        const taskId = segments[3] ?? "";
+        const target = s9Tasks.find((item) => item.id === taskId);
+        if (!target) {
+          return Response.json({ error: "task_not_found" }, { status: 404 });
+        }
+        const suffix = segments.slice(4).join("/");
+        if (method === "GET" && suffix === "") return Response.json({ task: target });
+        if (method === "GET" && suffix === "fields") return Response.json({ fieldValues: {} });
+        if (method === "GET" && suffix === "comments") return Response.json({ comments: [] });
+        if (method === "GET" && suffix === "activity") {
+          return Response.json({ activity: [], events: [] });
+        }
+        if (method === "GET" && suffix === "backlinks") return Response.json({ links: [] });
+        if (method === "POST" && suffix === "archive") {
+          target.archivedAt = "2026-12-30T12:00:00.000Z";
+          return Response.json({ task: target });
+        }
+        if (method === "POST" && suffix === "unarchive") {
+          target.archivedAt = null;
+          return Response.json({ task: target });
+        }
+        if (method === "PATCH" && suffix === "") return Response.json({ task: target });
+        return new Response(null, { status: 503 });
+      }
+      if (path.startsWith("/api/projects/")) {
+        const projectId = segments[3] ?? "";
+        const definition = projectById.get(projectId);
+        if (!definition) {
+          return Response.json({ error: "project_not_found" }, { status: 404 });
+        }
+        const suffix = segments.slice(4).join("/");
+        if (method === "GET" && suffix === "permissions") {
+          return Response.json({
+            permissions: s9PermissionsFor(definition.id, definition.workspaceId),
+          });
+        }
+        if (method === "GET" && suffix === "columns") {
+          const columns = (columnsByProject.get(projectId) ?? []).map((column) => ({
+            id: column.id,
+            workspaceId: definition.workspaceId,
+            projectId: definition.id,
+            name: column.name,
+            color: column.color,
+            position: column.position,
+            isDoneColumn: column.isDoneColumn,
+            hidden: column.hidden,
+            createdAt: task.createdAt,
+            updatedAt: task.updatedAt,
+          }));
+          return Response.json({ columns });
+        }
+        if (method === "GET" && suffix === "fields") return Response.json({ fields: [] });
+        if (method === "GET" && suffix === "tasks") {
+          const items = s9Tasks.filter(
+            (item) => item.projectId === projectId && item.archivedAt === null,
+          );
+          return Response.json({ tasks: items, total: items.length, limit: 200, offset: 0 });
+        }
+        return new Response(null, { status: 503 });
+      }
+      return new Response(null, { status: 503 });
+    };
+    const S9SummaryHarness = () => {
+      const scope = useSummaryScope(
+        "u",
+        "ws",
+        [workspaces[0]!, workspaces[1]!],
+        0,
+        true,
+        true,
+        () => true,
+      );
+      const [panelTaskId, setPanelTaskId] = useState<string | null>(null);
+      return (
+        <div>
+          <SummaryBoardWorkspace
+            scope={scope}
+            onSettings={() => {}}
+            columnsSlot={null}
+            workspace={workspaces[0]!}
+            workspaces={[workspaces[0]!, workspaces[1]!]}
+            userId="u"
+            refreshToken={0}
+            columnsVersion={0}
+            onOpenTask={setPanelTaskId}
+            onCreateProject={async () => {}}
+          />
+          {panelTaskId ? (
+            <TaskPanel
+              key={panelTaskId}
+              taskId={panelTaskId}
+              userId="u"
+              onClose={() => setPanelTaskId(null)}
+              onChanged={() => {}}
+              onOpenTask={setPanelTaskId}
+            />
+          ) : null}
+        </div>
+      );
+    };
+    const archiveToggleText = () =>
+      document.querySelector(".column-archive-toggle")?.textContent ?? "";
+    const waitArchiveCount = async (count: number) => {
+      for (let i = 0; i < 100 && !archiveToggleText().includes(`Архив (${count})`); i++) {
+        await frame();
+      }
+      await settle();
+    };
+    try {
+      root.render(<S9SummaryHarness />);
+      for (
+        let i = 0;
+        i < 100 &&
+        !(
+          document.querySelector(".summary-board-workspace .column-archive-toggle") &&
+          document.querySelector('[data-task-id="a-root"]') &&
+          document.querySelector('[data-task-id="b-root"]')
+        );
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        archiveToggleText().includes("Архив (25)"),
+        "summary archive counter missing initial archived tasks",
+      );
+      assert(
+        find(".column-archive-hide").textContent?.includes("Скрыть выполненные в архив (2)") ===
+          true,
+        "summary hide action missing active root count",
+      );
+      find(".column-archive-hide").click();
+      await waitArchiveCount(28);
+      assert(s9ArchiveRequests === 1, "summary hide should issue one batch request");
+      assert(
+        !document.querySelector('[data-task-id="a-root"]') &&
+          !document.querySelector('[data-task-id="b-root"]'),
+        "summary hide did not remove active done cards",
+      );
+      assert(
+        s9Tasks
+          .filter((item) => ["a-root", "a-child", "b-root"].includes(item.id))
+          .every((item) => item.archivedAt === "2026-12-30T10:01:00.000Z"),
+        "summary hide did not archive one shared batch timestamp",
+      );
+
+      find(".column-archive-toggle").click();
+      for (
+        let i = 0;
+        i < 100 && document.querySelectorAll(".column-archive-row").length !== 25;
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 25,
+        "summary archive first page did not load",
+      );
+      const moreButton = find(".column-archive-more");
+      assert(moreButton.textContent?.includes("Показать ещё") === true, "load more missing");
+      moreButton.click();
+      for (
+        let i = 0;
+        i < 100 && document.querySelectorAll(".column-archive-row").length !== 28;
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 28,
+        "archive load more did not append old tasks",
+      );
+      assert(
+        document.querySelectorAll(".column-archive-batch").length === 2,
+        "summary archive batches were not grouped",
+      );
+
+      s9Tasks.push(
+        makeS9Task({
+          id: "b-new",
+          humanId: "BET-NEW",
+          projectId: "s9p-b",
+          columnId: "s9p-b-done",
+          title: "Новая выполненная B",
+        }),
+      );
+      root.render(null);
+      await settle();
+      root.render(<S9SummaryHarness />);
+      for (
+        let i = 0;
+        i < 100 &&
+        !(
+          document.querySelector('[data-task-id="b-new"]') &&
+          archiveToggleText().includes("Архив (28)")
+        );
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        archiveToggleText().includes("Архив (28)"),
+        "summary archive counter lost after reload",
+      );
+      find(".column-archive-hide").click();
+      await waitArchiveCount(29);
+      assert(s9ArchiveRequests === 2, "repeat hide should be a single batch request");
+      assert(
+        (s9Tasks.find((item) => item.id === "old-a-1")?.archivedAt ?? null) ===
+          "2026-12-20T10:00:00.000Z",
+        "repeat hide changed old archive batch",
+      );
+      assert(
+        (s9Tasks.find((item) => item.id === "b-new")?.archivedAt ?? null) ===
+          "2026-12-30T10:02:00.000Z",
+        "repeat hide did not archive only the new task",
+      );
+
+      find(".column-archive-toggle").click();
+      for (
+        let i = 0;
+        i < 100 && document.querySelectorAll(".column-archive-row").length !== 25;
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      const archiveSearch = find('.column-archive-panel input[type="search"]') as HTMLInputElement;
+      setInput(archiveSearch, "Уникальный");
+      for (
+        let i = 0;
+        i < 140 &&
+        !(
+          document.querySelectorAll(".column-archive-row").length === 1 &&
+          document.querySelector(".column-archive-open")?.textContent?.includes("Уникальный отчёт")
+        );
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 1 &&
+          find(".column-archive-open").textContent?.includes("Уникальный отчёт") === true,
+        "summary archive search did not filter rows",
+      );
+      find(".column-archive-open").click();
+      for (let i = 0; i < 100 && !document.querySelector(".task-panel"); i++) {
+        await frame();
+      }
+      await settle();
+      assert(
+        find(".task-panel-header").textContent?.includes("Уникальный отчёт") === true,
+        "archive row did not open full task panel",
+      );
+      assert(
+        (find(".task-description textarea") as HTMLTextAreaElement).value === "Описание Alpha",
+        "full task panel lost archived description",
+      );
+      find('.task-panel-header [aria-label="Закрыть"]').click();
+      for (let i = 0; i < 80 && document.querySelector(".task-panel"); i++) {
+        await frame();
+      }
+      await settle();
+      find(".column-archive-restore").click();
+      for (let i = 0; i < 100 && !document.querySelector('[data-task-id="a-root"]'); i++) {
+        await frame();
+      }
+      await settle();
+      assert(
+        Boolean(document.querySelector('[data-task-id="a-root"]')),
+        "restored task did not return to summary done column",
+      );
+      assert(
+        s9RestoredIds.includes("a-root") && s9RestoredIds.includes("a-child"),
+        "summary restore did not cascade archived subtask",
+      );
+      await waitArchiveCount(27);
+
+      s9Tasks.push(
+        makeS9Task({
+          id: "b-locked",
+          humanId: "BET-LOCKED",
+          projectId: "s9p-b",
+          columnId: "s9p-b-done",
+          title: "Недоступная для архива B",
+        }),
+      );
+      s9ViewerProjects.add("s9p-b");
+      root.render(null);
+      await settle();
+      root.render(<S9SummaryHarness />);
+      for (
+        let i = 0;
+        i < 100 &&
+        !(
+          document.querySelector('[data-task-id="b-locked"]') &&
+          archiveToggleText().includes("Архив (27)")
+        );
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        find(".column-archive-hide").textContent?.includes("Скрыть выполненные в архив (2)") ===
+          true,
+        "summary partial-rights hide count incorrect",
+      );
+      find(".column-archive-hide").click();
+      await waitArchiveCount(29);
+      assert(
+        Boolean(document.querySelector('[data-task-id="b-locked"]')),
+        "summary hide archived task from read-only project",
+      );
+      assert(
+        find(".column-archive-message.field-error").textContent?.includes("Недостаточно прав") ===
+          true,
+        "summary partial failure message missing",
+      );
+
+      s9ReadOnly = true;
+      root.render(null);
+      await settle();
+      root.render(<S9SummaryHarness />);
+      for (
+        let i = 0;
+        i < 100 &&
+        !(
+          document.querySelector('[data-task-id="b-locked"]') &&
+          archiveToggleText().includes("Архив (29)")
+        );
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(!document.querySelector(".column-archive-hide"), "read-only saw hide action");
+      find(".column-archive-toggle").click();
+      for (
+        let i = 0;
+        i < 100 && document.querySelectorAll(".column-archive-row").length !== 25;
+        i++
+      ) {
+        await frame();
+      }
+      await settle();
+      assert(
+        document.querySelectorAll(".column-archive-row").length === 25,
+        "read-only archive list missing",
+      );
+      assert(!document.querySelector(".column-archive-restore"), "read-only saw restore action");
+    } finally {
+      root.render(null);
+      await settle();
+      window.fetch = originalFetch;
+      localStorage.removeItem(summarySelectionKey);
+      localStorage.removeItem(summaryColumnsKey);
+      localStorage.removeItem(summaryColumnPrefsKey);
     }
   }
 

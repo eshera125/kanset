@@ -250,6 +250,28 @@ describe("view utils", () => {
     const byUpdated = sortTasksForView([a, b, c], [{ field: "updatedAt", direction: "desc" }]);
     expect(byUpdated.map((t) => t.id)).toEqual(["b", "c", "a"]);
 
+    const activeTask = makeTask({ id: "ar-active", archivedAt: null, position: 0 });
+    const olderArchive = makeTask({
+      id: "ar-older",
+      archivedAt: "2026-12-01T10:00:00.000Z",
+      position: 1,
+    });
+    const newerArchive = makeTask({
+      id: "ar-newer",
+      archivedAt: "2026-12-02T10:00:00.000Z",
+      position: 2,
+    });
+    const archivedDesc = sortTasksForView(
+      [activeTask, olderArchive, newerArchive],
+      [{ field: "archivedAt", direction: "desc" }],
+    );
+    expect(archivedDesc.map((t) => t.id)).toEqual(["ar-newer", "ar-older", "ar-active"]);
+    const archivedAsc = sortTasksForView(
+      [activeTask, newerArchive, olderArchive],
+      [{ field: "archivedAt", direction: "asc" }],
+    );
+    expect(archivedAsc.map((t) => t.id)).toEqual(["ar-older", "ar-newer", "ar-active"]);
+
     const tied1 = makeTask({ id: "t-2", projectId: "p-1", position: 1, dueDate: null });
     const tied2 = makeTask({ id: "t-1", projectId: "p-1", position: 1, dueDate: null });
     const tiedSorted = sortTasksForView([tied1, tied2], [{ field: "dueDate", direction: "asc" }]);
@@ -600,6 +622,7 @@ describe("view utils", () => {
     ]);
 
     expect(isTaskSortField("dueDate")).toBe(true);
+    expect(isTaskSortField("archivedAt")).toBe(true);
     expect(isTaskSortField("unknown")).toBe(false);
   });
 
