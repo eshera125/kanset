@@ -1,11 +1,18 @@
-import { COLUMN_NAME_MAX_LENGTH, type ColumnDto } from "@kanset/shared";
-import { describe, expect, it } from "vitest";
 import {
+  COLUMN_NAME_MAX_LENGTH,
+  TASK_LABEL_COLOR_MAX_LENGTH,
+  type ColumnDto,
+} from "@kanset/shared";
+import { describe, expect, it } from "vitest";
+import { SURFACE_DARK_TOKEN, SURFACE_LIGHT_TOKEN } from "./appearance";
+import {
+  COLUMN_COLOR_PRESETS,
   canDeleteColumn,
   canMoveColumn,
   removeDeletedColumnFromFilters,
   reorderColumnIds,
   reorderColumnIdsByTarget,
+  resolveColorPresetSwatch,
   resolveColumnForTaskDraft,
   resolveDeleteColumnOptions,
   validateColumnNameDraft,
@@ -104,5 +111,18 @@ describe("columns helpers", () => {
       statusIds: ["c-1"],
     });
     expect(removeDeletedColumnFromFilters(filters, "c-3")).toBe(filters);
+  });
+
+  it("includes surface tone presets within label length limit and resolves swatch colors", () => {
+    const light = COLUMN_COLOR_PRESETS.find((preset) => preset.value === SURFACE_LIGHT_TOKEN);
+    const dark = COLUMN_COLOR_PRESETS.find((preset) => preset.value === SURFACE_DARK_TOKEN);
+    expect(light?.label).toBe("Светлая");
+    expect(dark?.label).toBe("Тёмная");
+    for (const preset of COLUMN_COLOR_PRESETS) {
+      expect(preset.value.length).toBeLessThanOrEqual(TASK_LABEL_COLOR_MAX_LENGTH);
+      const swatch = resolveColorPresetSwatch(preset);
+      expect(swatch.startsWith("#")).toBe(true);
+      expect(swatch).not.toContain("surface-");
+    }
   });
 });

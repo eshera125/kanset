@@ -744,6 +744,34 @@ async function run() {
     await settle();
     find("#settings-nav-appearance").click();
     await settle();
+    find('[aria-label="Цвет карточек по умолчанию: Светлая"]').click();
+    find('[aria-label="Цвет колонок по умолчанию: Тёмная"]').click();
+    await settle();
+    assert(
+      localStorage.getItem("kanset.defaultCardColor") === "surface-light",
+      "card surface token not stored",
+    );
+    assert(
+      localStorage.getItem("kanset.defaultColumnColor") === "surface-dark",
+      "column surface token not stored",
+    );
+    assert(
+      document.documentElement.dataset.defaultCardSurface === "light" &&
+        document.documentElement.dataset.defaultColumnSurface === "dark" &&
+        !document.documentElement.style.getPropertyValue("--default-card-color") &&
+        !document.documentElement.style.getPropertyValue("--default-column-color"),
+      "surface default leaked into css color property",
+    );
+    find('[aria-label="Цвет карточек по умолчанию"] .column-color-clear').click();
+    find('[aria-label="Цвет колонок по умолчанию"] .column-color-clear').click();
+    await settle();
+    assert(
+      localStorage.getItem("kanset.defaultCardColor") === null &&
+        localStorage.getItem("kanset.defaultColumnColor") === null &&
+        !document.documentElement.dataset.defaultCardSurface &&
+        !document.documentElement.dataset.defaultColumnSurface,
+      "theme reset did not clear surface defaults",
+    );
     find('[aria-label="Цвет карточек по умолчанию: Синий"]').click();
     find('[aria-label="Цвет колонок по умолчанию: Зелёный"]').click();
     await settle();
@@ -7120,6 +7148,305 @@ async function run() {
     rolloutDefaultColumnColor = null;
     root.render(renderRolloutWorkspace());
     await settle();
+
+    const waitForTransitions = async (element: HTMLElement) => {
+      await settle();
+      const durations = getComputedStyle(element)
+        .transitionDuration.split(",")
+        .map((part) => Number.parseFloat(part) * (part.trim().endsWith("ms") ? 1 : 1000))
+        .filter((ms) => Number.isFinite(ms) && ms > 0);
+      const maxDurationMs = durations.length > 0 ? Math.max(...durations) : 0;
+      if (maxDurationMs > 0) {
+        const animations =
+          typeof element.getAnimations === "function" ? element.getAnimations() : [];
+        if (animations.length > 0) {
+          await Promise.all(
+            animations.map((animation) => animation.finished.catch(() => undefined)),
+          );
+        } else {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, maxDurationMs + 20));
+        }
+        await settle();
+      }
+    };
+    const previousSurfaceTheme = document.documentElement.getAttribute("data-theme");
+    const previousSurfaceColumnColors = document.documentElement.getAttribute("data-column-colors");
+    try {
+      document.documentElement.dataset.columnColors = "on";
+      document.documentElement.dataset.theme = "dark";
+      rolloutDefaultCardColor = "surface-light";
+      rolloutDefaultColumnColor = null;
+      root.render(renderRolloutWorkspace());
+      await waitForTransitions(find("#workspace-tabpanel .task-card"));
+      const lightCardInDark = find("#workspace-tabpanel .task-card");
+      const darkColumnInDark = find("#workspace-tabpanel .board-column");
+      assert(
+        lightCardInDark.dataset.cardSurface === "light" &&
+          !lightCardInDark.style.getPropertyValue("--card-tint") &&
+          !darkColumnInDark.dataset.columnSurface,
+        "light card surface in dark theme did not apply independently",
+      );
+      assert(
+        getComputedStyle(lightCardInDark).color === "rgb(15, 23, 42)" &&
+          getComputedStyle(lightCardInDark).backgroundColor !== "rgb(53, 58, 69)",
+        "light card surface in dark theme did not override card text/background",
+      );
+
+      rolloutDefaultCardColor = null;
+      rolloutDefaultColumnColor = "surface-light";
+      root.render(renderRolloutWorkspace());
+      await waitForTransitions(find("#workspace-tabpanel .task-card"));
+      const defaultDarkCardInLightCol = find("#workspace-tabpanel .task-card");
+      const lightColInDark = find("#workspace-tabpanel .board-column");
+      assert(
+        lightColInDark.dataset.columnSurface === "light" &&
+          !lightColInDark.style.getPropertyValue("--column-tint") &&
+          !defaultDarkCardInLightCol.dataset.cardSurface &&
+          getComputedStyle(defaultDarkCardInLightCol).backgroundColor === "rgb(53, 58, 69)" &&
+          getComputedStyle(find("#workspace-tabpanel .column-header h3")).color ===
+            "rgb(15, 23, 42)",
+        "light column in dark theme leaked tokens into theme-matched card or broke header contrast",
+      );
+
+      document.documentElement.dataset.theme = "light";
+      rolloutDefaultCardColor = "surface-dark";
+      rolloutDefaultColumnColor = "surface-dark";
+      root.render(renderRolloutWorkspace());
+      await waitForTransitions(find("#workspace-tabpanel .task-card"));
+      const darkCardInLight = find("#workspace-tabpanel .task-card");
+      const darkColInLight = find("#workspace-tabpanel .board-column");
+      assert(
+        darkCardInLight.dataset.cardSurface === "dark" &&
+          darkColInLight.dataset.columnSurface === "dark" &&
+          getComputedStyle(darkCardInLight).backgroundColor === "rgb(53, 58, 69)" &&
+          getComputedStyle(darkCardInLight).color === "rgb(248, 250, 252)",
+        "dark card/column surfaces in light theme did not apply",
+      );
+
+      const previousColumnColorUpdates = columnColorUpdates;
+      find(".column-menu-trigger").click();
+      await settle();
+      find(".column-menu-item[aria-expanded]").click();
+      await settle();
+      find('[aria-label="Светлая"]').click();
+      for (let i = 0; i < 60 && columnColorUpdates === previousColumnColorUpdates; i++) {
+        await frame();
+      }
+      await waitForTransitions(find("#workspace-tabpanel .board-column"));
+      const individualColumn = find("#workspace-tabpanel .board-column");
+      const individualHeader = find("#workspace-tabpanel .column-header h3");
+      const lightColumnBackground = getComputedStyle(individualColumn).backgroundColor;
+      assert(
+        columnColorUpdates === previousColumnColorUpdates + 1 &&
+          completionColumns[0]!.color === "surface-light" &&
+          individualColumn.dataset.columnSurface === "light" &&
+          getComputedStyle(individualHeader).color === "rgb(15, 23, 42)",
+        "individual column surface was not saved and applied",
+      );
+      document.documentElement.dataset.columnColors = "off";
+      await waitForTransitions(individualColumn);
+      assert(
+        getComputedStyle(individualColumn).backgroundColor !== lightColumnBackground &&
+          getComputedStyle(individualHeader).color === "rgb(15, 23, 42)",
+        "disabling column colors did not restore theme styles",
+      );
+      document.documentElement.dataset.columnColors = "on";
+      await waitForTransitions(individualColumn);
+      assert(
+        getComputedStyle(individualColumn).backgroundColor === lightColumnBackground,
+        "enabling column colors did not restore the individual surface",
+      );
+      find(".column-menu-trigger").click();
+      await settle();
+      find(".column-menu-item[aria-expanded]").click();
+      await settle();
+      find(".column-color-clear").click();
+      for (let i = 0; i < 60 && columnColorUpdates < previousColumnColorUpdates + 2; i++) {
+        await frame();
+      }
+      await waitForTransitions(find("#workspace-tabpanel .board-column"));
+      assert(
+        columnColorUpdates === previousColumnColorUpdates + 2 &&
+          completionColumns[0]!.color === null &&
+          find("#workspace-tabpanel .board-column").dataset.columnSurface === "dark" &&
+          getComputedStyle(find("#workspace-tabpanel .column-header h3")).color ===
+            "rgb(248, 250, 252)",
+        "resetting individual column surface did not save or restore the default",
+      );
+      document.documentElement.dataset.columnColors = "off";
+      await waitForTransitions(find("#workspace-tabpanel .board-column"));
+      assert(
+        getComputedStyle(find("#workspace-tabpanel .column-header h3")).color === "rgb(15, 23, 42)",
+        "disabling column colors did not restore theme header tokens",
+      );
+      document.documentElement.dataset.columnColors = "on";
+      await waitForTransitions(find("#workspace-tabpanel .board-column"));
+      assert(
+        getComputedStyle(find("#workspace-tabpanel .column-header h3")).color ===
+          "rgb(248, 250, 252)",
+        "enabling column colors did not restore default surface tokens",
+      );
+
+      const previousTaskColorUpdates = taskColorUpdates.length;
+      find('[aria-label="Действия с задачей P-30"]').click();
+      await settle();
+      find('.card-menu [aria-label="Цвет задачи: Светлая"]').click();
+      for (let i = 0; i < 60 && taskColorUpdates.length === previousTaskColorUpdates; i++) {
+        await frame();
+      }
+      await settle();
+      assert(
+        taskColorUpdates.length === previousTaskColorUpdates + 1 &&
+          taskColorUpdates[previousTaskColorUpdates] === "surface-light" &&
+          completionBoard.columns[0]!.tasks[0]!.color === "surface-light",
+        "individual task surface was not saved to server",
+      );
+      assert(
+        find("#workspace-tabpanel .task-card").dataset.cardSurface === "light",
+        "individual task surface did not override default surface",
+      );
+      find('[aria-label="Действия с задачей P-30"]').click();
+      await settle();
+      find(".card-menu .column-color-clear").click();
+      for (let i = 0; i < 60 && taskColorUpdates.length < previousTaskColorUpdates + 2; i++) {
+        await frame();
+      }
+      await settle();
+      assert(
+        taskColorUpdates.length === previousTaskColorUpdates + 2 &&
+          taskColorUpdates[previousTaskColorUpdates + 1] === null &&
+          completionBoard.columns[0]!.tasks[0]!.color === null,
+        "individual task surface reset was not saved to server",
+      );
+      assert(
+        find("#workspace-tabpanel .task-card").dataset.cardSurface === "dark",
+        "resetting individual task surface did not fall back to default",
+      );
+
+      const nestedSurfaceContainer = document.createElement("div");
+      document.body.append(nestedSurfaceContainer);
+      const nestedSurfaceRoot = createRoot(nestedSurfaceContainer);
+      const renderNestedSurfaceBoard = (parentColor: string | null) => {
+        const parentTask: TaskDto = {
+          ...task,
+          id: "nested-surface-parent",
+          humanId: "NS-1",
+          title: "Parent surface",
+          color: parentColor,
+          priority: "high",
+          columnId: "col-1",
+          status: "col-1",
+          position: 0,
+        };
+        const childTask: TaskDto = {
+          ...task,
+          id: "nested-surface-child",
+          humanId: "NS-2",
+          title: "Child theme default",
+          parentId: parentTask.id,
+          color: null,
+          priority: "high",
+          columnId: "col-1",
+          status: "col-1",
+          position: 1,
+        };
+        const siblingTask: TaskDto = {
+          ...task,
+          id: "nested-surface-sibling",
+          humanId: "NS-3",
+          title: "Sibling theme default",
+          color: null,
+          columnId: "col-1",
+          status: "col-1",
+          position: 2,
+        };
+        const group = makeGroup({
+          id: "col-1",
+          key: "col-1",
+          title: "Nested surface",
+          tasks: [parentTask, childTask, siblingTask],
+        });
+        return (
+          <BoardView
+            groups={[group]}
+            groupBy="status"
+            members={[]}
+            permissionsByProject={{ [task.projectId]: permissions }}
+            columnsByProject={{ [task.projectId]: [{ id: "col-1" }] }}
+            userId="u"
+            movingTaskId={null}
+            onOpenTask={() => {}}
+            onMove={() => {}}
+          />
+        );
+      };
+      try {
+        document.documentElement.dataset.theme = "dark";
+        nestedSurfaceRoot.render(renderNestedSurfaceBoard("surface-light"));
+        await settle();
+        find('[aria-label="Подзадачи NS-1: 0 из 1"]').click();
+        await settle();
+        const nestedParent = find('[data-task-id="nested-surface-parent"]');
+        const nestedChild = find('[data-task-id="nested-surface-child"]');
+        const nestedSibling = find('[data-task-id="nested-surface-sibling"]');
+        await waitForTransitions(nestedParent);
+        await waitForTransitions(nestedChild);
+        await waitForTransitions(nestedSibling);
+        assert(
+          nestedParent.dataset.cardSurface === "light" &&
+            !nestedChild.dataset.cardSurface &&
+            getComputedStyle(nestedParent).color === "rgb(15, 23, 42)" &&
+            getComputedStyle(nestedChild).backgroundColor === "rgb(53, 58, 69)" &&
+            getComputedStyle(nestedChild).color === "rgb(248, 250, 252)" &&
+            getComputedStyle(nestedChild).backgroundColor ===
+              getComputedStyle(nestedSibling).backgroundColor &&
+            getComputedStyle(
+              nestedParent.querySelector<HTMLElement>(":scope > .card-meta > .chip.priority-high")!,
+            ).color === "rgb(194, 65, 12)" &&
+            getComputedStyle(
+              nestedChild.querySelector<HTMLElement>(":scope > .card-meta > .chip.priority-high")!,
+            ).color === "rgb(251, 146, 60)",
+          "light parent card surface leaked into nested theme-default subtask in dark theme",
+        );
+
+        document.documentElement.dataset.theme = "light";
+        nestedSurfaceRoot.render(renderNestedSurfaceBoard("surface-dark"));
+        await settle();
+        const lightThemeParent = find('[data-task-id="nested-surface-parent"]');
+        const lightThemeChild = find('[data-task-id="nested-surface-child"]');
+        const lightThemeSibling = find('[data-task-id="nested-surface-sibling"]');
+        await waitForTransitions(lightThemeParent);
+        await waitForTransitions(lightThemeChild);
+        await waitForTransitions(lightThemeSibling);
+        assert(
+          lightThemeParent.dataset.cardSurface === "dark" &&
+            !lightThemeChild.dataset.cardSurface &&
+            getComputedStyle(lightThemeParent).backgroundColor === "rgb(53, 58, 69)" &&
+            getComputedStyle(lightThemeParent).color === "rgb(248, 250, 252)" &&
+            getComputedStyle(lightThemeChild).color === "rgb(15, 23, 42)" &&
+            getComputedStyle(lightThemeChild).backgroundColor ===
+              getComputedStyle(lightThemeSibling).backgroundColor,
+          "dark parent card surface leaked into nested theme-default subtask in light theme",
+        );
+      } finally {
+        nestedSurfaceRoot.unmount();
+        nestedSurfaceContainer.remove();
+      }
+    } finally {
+      rolloutDefaultCardColor = null;
+      rolloutDefaultColumnColor = null;
+      completionBoard.columns[0]!.tasks[0]!.color = null;
+      completionColumns[0]!.color = null;
+      if (previousSurfaceTheme === null) document.documentElement.removeAttribute("data-theme");
+      else document.documentElement.setAttribute("data-theme", previousSurfaceTheme);
+      if (previousSurfaceColumnColors === null) {
+        document.documentElement.removeAttribute("data-column-colors");
+      } else {
+        document.documentElement.setAttribute("data-column-colors", previousSurfaceColumnColors);
+      }
+      root.render(renderRolloutWorkspace());
+      await settle();
+    }
     find(".column-menu-trigger").click();
     await settle();
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));

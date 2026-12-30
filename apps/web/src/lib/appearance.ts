@@ -13,10 +13,50 @@ export const DEFAULT_COLUMN_COLOR_STORAGE_KEY = "kanset.defaultColumnColor";
 export const CARD_CODE_STORAGE_KEY = "kanset.cardCode";
 export const CARD_PROJECT_STORAGE_KEY = "kanset.cardProject";
 
+export type SurfaceTone = "light" | "dark";
+export type SurfaceToneToken = "surface-light" | "surface-dark";
+
+export const SURFACE_LIGHT_TOKEN: SurfaceToneToken = "surface-light";
+export const SURFACE_DARK_TOKEN: SurfaceToneToken = "surface-dark";
+export const SURFACE_TONE_TOKENS: readonly SurfaceToneToken[] = [
+  SURFACE_LIGHT_TOKEN,
+  SURFACE_DARK_TOKEN,
+];
+
+export interface ResolvedSurfaceAppearance {
+  readonly surface: SurfaceTone | null;
+  readonly tint: string | null;
+}
+
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
 export const isHexColorToken = (value: unknown): value is string =>
   typeof value === "string" && HEX_COLOR_PATTERN.test(value.trim());
+
+export const isSurfaceToneToken = (value: unknown): boolean => {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const trimmed = value.trim();
+  return trimmed === SURFACE_LIGHT_TOKEN || trimmed === SURFACE_DARK_TOKEN;
+};
+
+export const resolveSurfaceTone = (value: string | null | undefined): SurfaceTone | null => {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (trimmed === SURFACE_LIGHT_TOKEN) {
+    return "light";
+  }
+  if (trimmed === SURFACE_DARK_TOKEN) {
+    return "dark";
+  }
+  return null;
+};
+
+export const isDefaultColorToken = (value: unknown): value is string =>
+  isHexColorToken(value) || isSurfaceToneToken(value);
 
 export const isCssColor = (value: unknown): value is string => {
   if (typeof value !== "string" || !value.trim()) return false;
@@ -41,7 +81,7 @@ export const readDefaultColor = (
       return null;
     }
     const trimmed = stored.trim();
-    return isHexColorToken(trimmed) ? trimmed : null;
+    return isDefaultColorToken(trimmed) ? trimmed : null;
   } catch {
     return null;
   }
@@ -58,7 +98,7 @@ export const writeDefaultColor = (
   }
   try {
     const trimmed = typeof color === "string" ? color.trim() : "";
-    if (trimmed && isHexColorToken(trimmed)) {
+    if (trimmed && isDefaultColorToken(trimmed)) {
       target.setItem(key, trimmed);
     } else if (target.removeItem) {
       target.removeItem(key);
@@ -89,8 +129,40 @@ export const writeDefaultColumnColor = (
 export const resolveTaskColor = (
   taskColor: string | null | undefined,
   defaultColor: string | null | undefined,
-): string | null =>
-  isCssColor(taskColor) ? taskColor.trim() : isCssColor(defaultColor) ? defaultColor.trim() : null;
+): string | null => {
+  const normalizedTaskColor = typeof taskColor === "string" ? taskColor.trim() : "";
+  if (
+    normalizedTaskColor &&
+    (isSurfaceToneToken(normalizedTaskColor) || isCssColor(normalizedTaskColor))
+  ) {
+    return normalizedTaskColor;
+  }
+  const normalizedDefaultColor = typeof defaultColor === "string" ? defaultColor.trim() : "";
+  if (
+    normalizedDefaultColor &&
+    (isSurfaceToneToken(normalizedDefaultColor) || isCssColor(normalizedDefaultColor))
+  ) {
+    return normalizedDefaultColor;
+  }
+  return null;
+};
+
+export const resolveSurfaceAppearance = (
+  ownColor: string | null | undefined,
+  defaultColor: string | null | undefined,
+): ResolvedSurfaceAppearance => {
+  const ownSurface = resolveSurfaceTone(ownColor);
+  if (ownSurface) {
+    return { surface: ownSurface, tint: null };
+  }
+  const ownTint = isCssColor(ownColor) ? ownColor.trim() : null;
+  const defaultSurface = resolveSurfaceTone(defaultColor);
+  if (ownTint) {
+    return { surface: defaultSurface, tint: ownTint };
+  }
+  const defaultTint = isCssColor(defaultColor) ? defaultColor.trim() : null;
+  return { surface: defaultSurface, tint: defaultTint };
+};
 
 export const readCardVisibility = (key: string, storage?: AppearanceStorage | null): boolean => {
   try {
@@ -238,39 +310,59 @@ export const applyColumnColorsEnabled = (
   doc.documentElement.dataset.columnColors = enabled ? "on" : "off";
 };
 
-export const applyDefaultCardColor = (
+const applyDefaultSurfaceOrColor = (
   color: string | null | undefined,
-  doc: AppearanceDocument | null = getAppearanceDocument(),
+  datasetColorKey: "defaultCardColor" | "defaultColumnColor",
+  datasetSurfaceKey: "defaultCardSurface" | "defaultColumnSurface",
+  cssVarName: "--default-card-color" | "--default-column-color",
+  doc: AppearanceDocument | null,
 ): void => {
   if (!doc) {
     return;
   }
-  const value = typeof color === "string" && isHexColorToken(color) ? color.trim() : null;
-  if (value) {
-    doc.documentElement.dataset.defaultCardColor = value;
-    doc.documentElement.style?.setProperty("--default-card-color", value);
+  const trimmed = typeof color === "string" ? color.trim() : "";
+  const surface = resolveSurfaceTone(trimmed);
+  const hex = isHexColorToken(trimmed) ? trimmed : null;
+  if (surface || hex) {
+    doc.documentElement.dataset[datasetColorKey] = hex ?? trimmed;
   } else {
-    delete doc.documentElement.dataset.defaultCardColor;
-    doc.documentElement.style?.removeProperty("--default-card-color");
+    delete doc.documentElement.dataset[datasetColorKey];
+  }
+  if (surface) {
+    doc.documentElement.dataset[datasetSurfaceKey] = surface;
+  } else {
+    delete doc.documentElement.dataset[datasetSurfaceKey];
+  }
+  if (hex) {
+    doc.documentElement.style?.setProperty(cssVarName, hex);
+  } else {
+    doc.documentElement.style?.removeProperty(cssVarName);
   }
 };
+
+export const applyDefaultCardColor = (
+  color: string | null | undefined,
+  doc: AppearanceDocument | null = getAppearanceDocument(),
+): void =>
+  applyDefaultSurfaceOrColor(
+    color,
+    "defaultCardColor",
+    "defaultCardSurface",
+    "--default-card-color",
+    doc,
+  );
 
 export const applyDefaultColumnColor = (
   color: string | null | undefined,
   doc: AppearanceDocument | null = getAppearanceDocument(),
-): void => {
-  if (!doc) {
-    return;
-  }
-  const value = typeof color === "string" && isHexColorToken(color) ? color.trim() : null;
-  if (value) {
-    doc.documentElement.dataset.defaultColumnColor = value;
-    doc.documentElement.style?.setProperty("--default-column-color", value);
-  } else {
-    delete doc.documentElement.dataset.defaultColumnColor;
-    doc.documentElement.style?.removeProperty("--default-column-color");
-  }
-};
+): void =>
+  applyDefaultSurfaceOrColor(
+    color,
+    "defaultColumnColor",
+    "defaultColumnSurface",
+    "--default-column-color",
+    doc,
+  );
 
 export const applyAppearance = (
   state: AppearanceState,

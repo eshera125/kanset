@@ -284,5 +284,25 @@ describe("SettingsDialog sections", () => {
     expect(appearance).toContain("Загрузить обои");
     expect(appearance).not.toContain("wallpaper-scope");
     expect(appearance).toContain("Стартовая страница");
+
+    const surfaceDefaults = renderDialog("appearance", {
+      defaultColumnColor: "surface-dark",
+      defaultCardColor: "surface-light",
+      onDefaultColumnColorChange: () => {},
+      onDefaultCardColorChange: () => {},
+    });
+    expect(surfaceDefaults).toContain('aria-label="Цвет колонок по умолчанию: Светлая"');
+    expect(surfaceDefaults).toContain('aria-label="Цвет колонок по умолчанию: Тёмная"');
+    expect(surfaceDefaults).toContain('aria-label="Цвет карточек по умолчанию: Светлая"');
+    expect(surfaceDefaults).toContain('aria-label="Цвет карточек по умолчанию: Тёмная"');
+    expect(surfaceDefaults).toContain('data-surface-swatch="light"');
+    expect(surfaceDefaults).toContain('data-surface-swatch="dark"');
+    expect(surfaceDefaults).toMatch(
+      /class="column-color-swatch active"[^>]*data-surface-swatch="dark"[^>]*aria-label="Цвет колонок по умолчанию: Тёмная"[^>]*aria-pressed="true"/,
+    );
+    expect(surfaceDefaults).toMatch(
+      /class="column-color-swatch active"[^>]*data-surface-swatch="light"[^>]*aria-label="Цвет карточек по умолчанию: Светлая"[^>]*aria-pressed="true"/,
+    );
+    expect(surfaceDefaults).not.toContain("background:surface-");
   });
 });
