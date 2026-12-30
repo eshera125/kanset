@@ -4,6 +4,16 @@ import { describe, expect, it } from "vitest";
 const styles = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
 
 describe("board layout css regressions", () => {
+  it("shares page heading typography and removes the board toolbar", () => {
+    expect(styles).toMatch(
+      /\.project-title,\s*\.summary-compact-title\s*\{[^}]*font-size:\s*15px;[^}]*font-weight:\s*600;[^}]*line-height:\s*1\.45;[^}]*color:\s*var\(--text-soft\);/s,
+    );
+    expect(styles).not.toContain(".board-toolbar");
+    expect(styles).toMatch(
+      /\.project-workspace > \.topbar \.toolbar-menu-content\s*\{[^}]*right:\s*0;/s,
+    );
+  });
+
   it("keeps panel text readable over contrasting wallpaper and hover layers", () => {
     expect(styles).toContain("color-mix(in srgb, var(--panel-accent) 16%, transparent)");
     expect(styles).toContain("color-mix(in srgb, var(--panel-danger) 16%, transparent)");
@@ -226,10 +236,10 @@ describe("dark theme, mobile typography, and motion regressions", () => {
     );
     expect(styles).toMatch(/\.filter-row\s*\{[^}]*font-size:\s*15px;\s*line-height:\s*20px;/s);
     expect(styles).toMatch(
-      /\.mobile-topbar strong\s*\{[^}]*font-size:\s*16px;\s*line-height:\s*21px;\s*font-weight:\s*600;/s,
+      /\.mobile-topbar strong\s*\{[^}]*font-size:\s*15px;\s*line-height:\s*1\.45;\s*font-weight:\s*600;[^}]*color:\s*var\(--text-soft\);/s,
     );
     expect(styles).toMatch(
-      /\.project-title,\s*\.task-panel-header h2\s*\{[^}]*font-size:\s*16px;\s*line-height:\s*21px;\s*font-weight:\s*600;/s,
+      /\.task-panel-header h2\s*\{[^}]*font-size:\s*16px;\s*line-height:\s*21px;\s*font-weight:\s*600;/s,
     );
     expect(styles).toMatch(
       /\.task-mobile-tabs button,\s*\.topbar \.tab\s*\{[^}]*font-size:\s*13px;\s*line-height:\s*18px;/s,
@@ -319,7 +329,7 @@ describe("panel appearance, column colors toggle, and global wallpaper css", () 
     );
     expect(desktop).toMatch(/\.topbar \.breadcrumb\s*\{[^}]*margin:\s*0;/s);
     expect(desktop).toMatch(
-      /\.topbar \.project-title\s*\{[^}]*display:\s*flex;[^}]*min-width:\s*0;[^}]*font-size:\s*18px;[^}]*line-height:\s*24px;/s,
+      /\.topbar \.project-title\s*\{[^}]*display:\s*flex;[^}]*min-width:\s*0;[^}]*gap:\s*4px;/s,
     );
     expect(desktop).toMatch(
       /\.topbar \.project-title-name\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,

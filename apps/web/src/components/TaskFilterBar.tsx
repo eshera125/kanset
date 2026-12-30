@@ -129,6 +129,147 @@ const computePopoverStyle = (trigger: HTMLButtonElement | null): CSSProperties |
   return { position: "fixed", top, left, width, maxHeight };
 };
 
+function filterPresentation({
+  columns,
+  members,
+  tags,
+  projects,
+  fieldSettings = [],
+  workspaceNames,
+}: Props) {
+  const filterableFields = fieldSettings.filter(
+    (setting) =>
+      setting.visible &&
+      setting.field.archivedAt === null &&
+      (setting.field.type === "select" ||
+        setting.field.type === "multi_select" ||
+        setting.field.type === "checkbox"),
+  );
+  const labelCounts = new Map<string, number>();
+  for (const setting of filterableFields) {
+    const base = resolveFieldLabel(setting);
+    labelCounts.set(base, (labelCounts.get(base) ?? 0) + 1);
+  }
+  const fieldDisplayLabel = (setting: ProjectFieldSettingDto): string => {
+    const base = resolveFieldLabel(setting);
+    if ((labelCounts.get(base) ?? 0) <= 1) return base;
+    const workspaceName = workspaceNames?.[setting.workspaceId];
+    return workspaceName ? `${base} (${workspaceName})` : base;
+  };
+  const names = new Map([
+    ...columns.map((item) => [item.id, item.name] as const),
+    ...members.map((item) => [item.userId, item.displayName] as const),
+    ...tags.map((item) => [item.id, item.name] as const),
+    ...(projects ?? []).map((item) => [item.id, item.name] as const),
+  ]);
+  const labels: Record<keyof ViewFiltersDto, string> = {
+    search: "Поиск",
+    statusIds: "Статус",
+    priorities: "Приоритет",
+    assigneeIds: "Назначенный",
+    responsibleIds: "Ответственный",
+    tagIds: "Тег",
+    archived: "Архив",
+    parentId: "Родитель",
+    placeId: "Место",
+    rootOnly: "Только корневые",
+    dueFrom: "Срок от",
+    dueTo: "Срок до",
+    projectIds: "Проект",
+    fieldFilters: "Поле",
+  };
+  const displayFrom = (source: ViewFiltersDto, key: keyof ViewFiltersDto) => {
+    const value = source[key];
+    const format = (item: string) => {
+      if (key === "search") return item;
+      if (key === "priorities") return PRIORITY_LABELS[item as TaskPriority] ?? item;
+      if (key === "archived") return ARCHIVED_LABELS[item as ArchivedFilter] ?? item;
+      return item === "none" ? "Не назначен" : (names.get(item) ?? item);
+    };
+    return Array.isArray(value)
+      ? value.map(format).join(", ")
+      : typeof value === "string"
+        ? format(value)
+        : "Да";
+  };
+
+  return { filterableFields, fieldDisplayLabel, labels, displayFrom };
+}
+
+export function ActiveFilterChips(props: Props) {
+  const {
+    filters,
+    fieldSettings = [],
+    disabled,
+    onChange,
+    sort,
+    sortOptions,
+    onSortChange,
+  } = props;
+  const { fieldDisplayLabel, labels, displayFrom } = filterPresentation(props);
+  const activeKeys = activeFilterKeys(filters).filter((key) => key !== "fieldFilters");
+  const fieldFilterEntries = Object.entries(filters.fieldFilters ?? {});
+  const activeCount = activeFilterCount(filters);
+  const customSortActive =
+    Boolean(sortOptions && sortOptions.length > 0 && onSortChange) && isCustomSort(sort);
+  if (activeCount === 0 && !customSortActive) return null;
+  return (
+    <div className="active-filter-chips" aria-label="Активные условия и сортировка">
+      {activeKeys.map((key) => (
+        <button
+          key={key}
+          type="button"
+          className="chip"
+          disabled={disabled}
+          onClick={() => onChange({ ...filters, [key]: key === "archived" ? "active" : undefined })}
+          aria-label={`Убрать фильтр ${labels[key]}`}
+        >
+          {labels[key]}: {displayFrom(filters, key)} ×
+        </button>
+      ))}
+      {fieldFilterEntries.map(([fieldId, tokens]) => {
+        const setting = fieldSettings.find((item) => item.fieldId === fieldId);
+        const label = setting ? fieldDisplayLabel(setting) : "Поле";
+        const value = tokens
+          .map((token) => (setting ? formatFieldFilterToken(setting, token) : token))
+          .join(", ");
+        return (
+          <button
+            key={`field:${fieldId}`}
+            type="button"
+            className="chip"
+            disabled={disabled}
+            onClick={() => onChange(setFieldFilterValues(filters, fieldId, undefined))}
+            aria-label={`Убрать фильтр ${label}`}
+          >
+            {label}: {value} ×
+          </button>
+        );
+      })}
+      {customSortActive && sort ? (
+        <button
+          type="button"
+          className="chip chip-sort"
+          disabled={disabled}
+          onClick={() => onSortChange?.(DEFAULT_TASK_SORT)}
+          aria-label="Сбросить сортировку"
+        >
+          Сортировка: {TASK_SORT_LABELS[sort.field]} ({sort.direction === "asc" ? "↑" : "↓"}) ×
+        </button>
+      ) : null}
+      {!disabled && activeCount > 0 ? (
+        <button
+          type="button"
+          className="chip chip-reset"
+          onClick={() => onChange(resetTaskFilters())}
+        >
+          Сбросить условия
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export function TaskFilterBar({
   filters,
   columns,
@@ -166,29 +307,17 @@ export function TaskFilterBar({
   const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const mobileViewport = useMobileLayout();
-  const keys = activeFilterKeys(filters);
-  const fieldFilterEntries = Object.entries(filters.fieldFilters ?? {});
-  const activeKeys = keys.filter((key) => key !== "fieldFilters");
   const activeCount = activeFilterCount(filters);
-  const filterableFields = fieldSettings.filter(
-    (setting) =>
-      setting.visible &&
-      setting.field.archivedAt === null &&
-      (setting.field.type === "select" ||
-        setting.field.type === "multi_select" ||
-        setting.field.type === "checkbox"),
-  );
-  const labelCounts = new Map<string, number>();
-  for (const setting of filterableFields) {
-    const base = resolveFieldLabel(setting);
-    labelCounts.set(base, (labelCounts.get(base) ?? 0) + 1);
-  }
-  const fieldDisplayLabel = (setting: ProjectFieldSettingDto): string => {
-    const base = resolveFieldLabel(setting);
-    if ((labelCounts.get(base) ?? 0) <= 1) return base;
-    const workspaceName = workspaceNames?.[setting.workspaceId];
-    return workspaceName ? `${base} (${workspaceName})` : base;
-  };
+  const { filterableFields, fieldDisplayLabel, labels, displayFrom } = filterPresentation({
+    filters,
+    columns,
+    members,
+    tags,
+    projects,
+    fieldSettings,
+    workspaceNames,
+    onChange,
+  });
   const hasSortControl = Boolean(sortOptions && sortOptions.length > 0 && onSortChange);
   const hasGroupControl = Boolean(groupOptions && groupOptions.length > 0 && onGroupByChange);
   const customSortActive = hasSortControl && isCustomSort(sort);
@@ -259,42 +388,6 @@ export function TaskFilterBar({
 
   const patch = (value: Partial<ViewFiltersDto>) =>
     setDraft((current) => ({ ...current, ...value }));
-  const names = new Map([
-    ...columns.map((item) => [item.id, item.name] as const),
-    ...members.map((item) => [item.userId, item.displayName] as const),
-    ...tags.map((item) => [item.id, item.name] as const),
-    ...(projects ?? []).map((item) => [item.id, item.name] as const),
-  ]);
-  const labels: Record<keyof ViewFiltersDto, string> = {
-    search: "Поиск",
-    statusIds: "Статус",
-    priorities: "Приоритет",
-    assigneeIds: "Назначенный",
-    responsibleIds: "Ответственный",
-    tagIds: "Тег",
-    archived: "Архив",
-    parentId: "Родитель",
-    placeId: "Место",
-    rootOnly: "Только корневые",
-    dueFrom: "Срок от",
-    dueTo: "Срок до",
-    projectIds: "Проект",
-    fieldFilters: "Поле",
-  };
-  const displayFrom = (source: ViewFiltersDto, key: keyof ViewFiltersDto) => {
-    const value = source[key];
-    const format = (item: string) => {
-      if (key === "search") return item;
-      if (key === "priorities") return PRIORITY_LABELS[item as TaskPriority] ?? item;
-      if (key === "archived") return ARCHIVED_LABELS[item as ArchivedFilter] ?? item;
-      return item === "none" ? "Не назначен" : (names.get(item) ?? item);
-    };
-    return Array.isArray(value)
-      ? value.map(format).join(", ")
-      : typeof value === "string"
-        ? format(value)
-        : "Да";
-  };
 
   type FilterPage = {
     id: string;
@@ -511,62 +604,21 @@ export function TaskFilterBar({
           ) : null}
         </button>
       ) : null}
-      {shouldShowActiveChips && (activeCount > 0 || customSortActive) ? (
-        <div className="active-filter-chips" aria-label="Активные условия и сортировка">
-          {activeKeys.map((key) => (
-            <button
-              key={key}
-              type="button"
-              className="chip"
-              disabled={disabled}
-              onClick={() =>
-                onChange({ ...filters, [key]: key === "archived" ? "active" : undefined })
-              }
-              aria-label={`Убрать фильтр ${labels[key]}`}
-            >
-              {labels[key]}: {displayFrom(filters, key)} ×
-            </button>
-          ))}
-          {fieldFilterEntries.map(([fieldId, tokens]) => {
-            const setting = fieldSettings.find((item) => item.fieldId === fieldId);
-            const label = setting ? fieldDisplayLabel(setting) : "Поле";
-            const value = tokens
-              .map((token) => (setting ? formatFieldFilterToken(setting, token) : token))
-              .join(", ");
-            return (
-              <button
-                key={`field:${fieldId}`}
-                type="button"
-                className="chip"
-                disabled={disabled}
-                onClick={() => onChange(setFieldFilterValues(filters, fieldId, undefined))}
-                aria-label={`Убрать фильтр ${label}`}
-              >
-                {label}: {value} ×
-              </button>
-            );
-          })}
-          {customSortActive && sort ? (
-            <button
-              type="button"
-              className="chip chip-sort"
-              disabled={disabled}
-              onClick={() => onSortChange?.(DEFAULT_TASK_SORT)}
-              aria-label="Сбросить сортировку"
-            >
-              Сортировка: {TASK_SORT_LABELS[sort.field]} ({sort.direction === "asc" ? "↑" : "↓"}) ×
-            </button>
-          ) : null}
-          {!disabled && activeCount > 0 ? (
-            <button
-              type="button"
-              className="chip chip-reset"
-              onClick={() => onChange(resetTaskFilters())}
-            >
-              Сбросить условия
-            </button>
-          ) : null}
-        </div>
+      {shouldShowActiveChips ? (
+        <ActiveFilterChips
+          filters={filters}
+          columns={columns}
+          members={members}
+          tags={tags}
+          projects={projects}
+          fieldSettings={fieldSettings}
+          workspaceNames={workspaceNames}
+          disabled={disabled}
+          onChange={onChange}
+          sort={sort}
+          sortOptions={sortOptions}
+          onSortChange={onSortChange}
+        />
       ) : null}
       {isOpen
         ? createPortal(

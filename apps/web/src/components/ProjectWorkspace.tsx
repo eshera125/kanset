@@ -51,6 +51,7 @@ import {
   type ColumnPreferences,
 } from "../lib/column-preferences";
 import { ApiError, errorMessage, isAccessError } from "../lib/errors";
+import { ESCAPE_LAYER_PRIORITY } from "../lib/escape-stack";
 import { TASK_SORT_LABELS } from "../lib/format";
 import {
   buildBoardGroupingOptions,
@@ -98,7 +99,7 @@ import { NewTaskModal } from "./NewTaskModal";
 import { NotesPanel } from "./NotesPanel";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import { TableView } from "./TableView";
-import { TaskFilterBar } from "./TaskFilterBar";
+import { ActiveFilterChips, TaskFilterBar } from "./TaskFilterBar";
 import { canOpenProjectAction, type ProjectMenuAction } from "../lib/project-menu";
 
 type WorkspaceTab = "board" | "table" | "calendar" | "notes";
@@ -1859,26 +1860,145 @@ export function ProjectWorkspace({
     `icon-button toolbar-icon-btn ${boardSortActive ? "has-active" : ""}`.trim();
 
   const mobile = useMobileLayout() && Boolean(columnsSlot);
-  const boardFilter = (
-    <TaskFilterBar
-      filters={boardFilters}
-      columns={columns}
-      members={members}
-      tags={tags}
-      fieldSettings={fieldSettings}
-      onChange={setBoardFilters}
-      sort={boardPrimarySort}
-      sortOptions={SORT_OPTIONS}
-      onSortChange={updateBoardPrimarySort}
-      groupBy={boardGroupBy}
-      groupOptions={groupOptions}
-      defaultGroupBy={defaultGroupField}
-      onGroupByChange={handleGroupByChange}
-    />
+  const renderBoardFilter = (chipsOnly = false) => {
+    const Filter = chipsOnly ? ActiveFilterChips : TaskFilterBar;
+    return (
+      <Filter
+        showActiveChips={!mobile}
+        filters={boardFilters}
+        columns={columns}
+        members={members}
+        tags={tags}
+        fieldSettings={fieldSettings}
+        onChange={setBoardFilters}
+        sort={boardPrimarySort}
+        sortOptions={SORT_OPTIONS}
+        onSortChange={updateBoardPrimarySort}
+        groupBy={boardGroupBy}
+        groupOptions={groupOptions}
+        defaultGroupBy={defaultGroupField}
+        onGroupByChange={handleGroupByChange}
+      />
+    );
+  };
+  const renderBoardTools = (close?: () => void) => (
+    <>
+      <DetailsMenu
+        className="toolbar-menu board-sort-menu"
+        escapePriority={mobile ? ESCAPE_LAYER_PRIORITY.modal + 5 : undefined}
+      >
+        <summary
+          tabIndex={0}
+          className={boardSortTriggerClass}
+          aria-label="Сортировка"
+          title="Сортировка"
+          data-tooltip="Сортировка"
+        >
+          <NavIcon name="sort" size={16} />
+          {boardSortActive ? <span className="toolbar-active-dot" aria-hidden="true" /> : null}
+        </summary>
+        <div className="toolbar-menu-content">
+          <label className="inline-field">
+            <span>Поле</span>
+            <select
+              value={boardPrimarySort.field}
+              onChange={(event) =>
+                updateBoardPrimarySort({
+                  field: event.target.value as TaskSortField,
+                  direction: boardPrimarySort.direction,
+                })
+              }
+            >
+              {TASK_SORT_FIELDS.map((field) => (
+                <option key={field} value={field}>
+                  {TASK_SORT_LABELS[field]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <select
+            aria-label="Направление сортировки на доске"
+            value={boardPrimarySort.direction}
+            onChange={(event) =>
+              updateBoardPrimarySort({
+                field: boardPrimarySort.field,
+                direction: event.target.value as SortDirection,
+              })
+            }
+          >
+            <option value="asc">По возрастанию</option>
+            <option value="desc">По убыванию</option>
+          </select>
+        </div>
+      </DetailsMenu>
+      <DetailsMenu
+        className="toolbar-menu board-group-menu"
+        escapePriority={mobile ? ESCAPE_LAYER_PRIORITY.modal + 5 : undefined}
+      >
+        <summary
+          tabIndex={0}
+          className={boardGroupTriggerClass}
+          aria-label="Группировка"
+          title="Группировка"
+          data-tooltip="Группировка"
+        >
+          <NavIcon name="group" size={16} />
+          {boardGroupActive ? <span className="toolbar-active-dot" aria-hidden="true" /> : null}
+        </summary>
+        <div className="toolbar-menu-content toolbar-group-options" role="menu">
+          {groupOptions.map((option) => {
+            const active = option.value === boardGroupBy;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="menuitemradio"
+                aria-checked={active}
+                className={`ghost small toolbar-menu-option ${active ? "active" : ""}`.trim()}
+                onClick={() => handleGroupByChange(option.value)}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+      </DetailsMenu>
+      <DetailsMenu
+        className="toolbar-menu"
+        escapePriority={mobile ? ESCAPE_LAYER_PRIORITY.modal + 5 : undefined}
+      >
+        <summary
+          tabIndex={0}
+          className="icon-button toolbar-icon-btn"
+          aria-label="Дополнительные действия"
+          title="Дополнительные действия"
+          data-tooltip="Дополнительные действия"
+        >
+          <NavIcon name="more" size={16} />
+        </summary>
+        <div className="toolbar-menu-content">
+          <button
+            type="button"
+            className="ghost small toolbar-menu-option"
+            disabled={!canCreateTasks}
+            title={
+              permissions && !canCreateTasks ? "Недостаточно прав для создания задач." : undefined
+            }
+            onClick={() => {
+              close?.();
+              handleOpenFullCreate();
+            }}
+          >
+            Новая задача (полная форма)
+          </button>
+        </div>
+      </DetailsMenu>
+    </>
   );
+
   const mobileActions = (
     <>
-      {tab === "board" && boardFilter}
+      {tab === "board" && renderBoardFilter()}
       <PopoverMenu
         label="Действия проекта"
         triggerClassName="icon-button"
@@ -1886,7 +2006,10 @@ export function ProjectWorkspace({
       >
         {(close) => (
           <div className="project-mobile-actions">
-            {canCreateTasks && (
+            {tab === "board" && renderBoardFilter(true)}
+            {tab === "board" ? (
+              renderBoardTools(close)
+            ) : canCreateTasks ? (
               <button
                 type="button"
                 className="ghost"
@@ -1897,7 +2020,7 @@ export function ProjectWorkspace({
               >
                 Новая задача
               </button>
-            )}
+            ) : null}
             {WORKSPACE_TABS.map((item) => (
               <button
                 key={item.value}
@@ -1920,104 +2043,6 @@ export function ProjectWorkspace({
 
   const renderBoard = () => (
     <>
-      <div className="toolbar board-toolbar">
-        {!mobile && boardFilter}
-        <DetailsMenu className="toolbar-menu board-sort-menu">
-          <summary
-            className={boardSortTriggerClass}
-            aria-label="Сортировка"
-            title="Сортировка"
-            data-tooltip="Сортировка"
-          >
-            <NavIcon name="sort" size={16} />
-            {boardSortActive ? <span className="toolbar-active-dot" aria-hidden="true" /> : null}
-          </summary>
-          <div className="toolbar-menu-content">
-            <label className="inline-field">
-              <span>Поле</span>
-              <select
-                value={boardPrimarySort.field}
-                onChange={(event) =>
-                  updateBoardPrimarySort({
-                    field: event.target.value as TaskSortField,
-                    direction: boardPrimarySort.direction,
-                  })
-                }
-              >
-                {TASK_SORT_FIELDS.map((field) => (
-                  <option key={field} value={field}>
-                    {TASK_SORT_LABELS[field]}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <select
-              aria-label="Направление сортировки на доске"
-              value={boardPrimarySort.direction}
-              onChange={(event) =>
-                updateBoardPrimarySort({
-                  field: boardPrimarySort.field,
-                  direction: event.target.value as SortDirection,
-                })
-              }
-            >
-              <option value="asc">По возрастанию</option>
-              <option value="desc">По убыванию</option>
-            </select>
-          </div>
-        </DetailsMenu>
-        <DetailsMenu className="toolbar-menu board-group-menu">
-          <summary
-            className={boardGroupTriggerClass}
-            aria-label="Группировка"
-            title="Группировка"
-            data-tooltip="Группировка"
-          >
-            <NavIcon name="group" size={16} />
-            {boardGroupActive ? <span className="toolbar-active-dot" aria-hidden="true" /> : null}
-          </summary>
-          <div className="toolbar-menu-content toolbar-group-options" role="menu">
-            {groupOptions.map((option) => {
-              const active = option.value === boardGroupBy;
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={active}
-                  className={`ghost small toolbar-menu-option ${active ? "active" : ""}`.trim()}
-                  onClick={() => handleGroupByChange(option.value)}
-                >
-                  {option.label}
-                </button>
-              );
-            })}
-          </div>
-        </DetailsMenu>
-        <DetailsMenu className="toolbar-menu">
-          <summary
-            className="icon-button toolbar-icon-btn"
-            aria-label="Дополнительные действия"
-            title="Дополнительные действия"
-            data-tooltip="Дополнительные действия"
-          >
-            <NavIcon name="more" size={16} />
-          </summary>
-          <div className="toolbar-menu-content">
-            <button
-              type="button"
-              className="ghost small toolbar-menu-option"
-              disabled={!canCreateTasks}
-              title={
-                permissions && !canCreateTasks ? "Недостаточно прав для создания задач." : undefined
-              }
-              onClick={() => handleOpenFullCreate()}
-            >
-              Новая задача (полная форма)
-            </button>
-          </div>
-        </DetailsMenu>
-      </div>
       {isCustomFieldGroupField(boardGroupBy) ? (
         <p className="board-hint muted small" role="note">
           Группировка по пользовательскому полю: перетаскивание карточек недоступно. Откройте
@@ -2196,6 +2221,12 @@ export function ProjectWorkspace({
           </h1>
         </div>
         <div className="topbar-actions">
+          {!mobile && permissions && tab === "board" && (
+            <>
+              {renderBoardFilter()}
+              {renderBoardTools()}
+            </>
+          )}
           <div className="tabs" role="tablist" aria-label="Вид проекта">
             {WORKSPACE_TABS.map((item) => {
               const active = tab === item.value;
